@@ -992,6 +992,11 @@ export type AdminGateResponse = {
      */
     editable: boolean;
     /**
+     * True when neither list restricts anything: anyone who reaches this
+     * server gets the console's sign-in page.
+     */
+    open: boolean;
+    /**
      * Where the active config came from.
      */
     source: AdminGateSource;
@@ -2417,9 +2422,9 @@ export type AnalyticsIdentitySettings = {
      */
     limitations: Array<string>;
     /**
-     * `persistent` (the default): ids stored in a cookie or `localStorage`,
-     * visitors recognised across days. `cookieless`: nothing stored on the
-     * device; a visitor is a new visitor every day.
+     * `persistent`: ids stored in a cookie or `localStorage`, visitors
+     * recognised across days. `cookieless` (the default for new projects):
+     * nothing stored on the device; a visitor is a new visitor every day.
      */
     mode: AnalyticsIdentityMode;
     project_id: number;
@@ -13864,6 +13869,22 @@ export type DeploymentTokenListResponse = {
 };
 
 export type DeploymentTokenResponse = {
+    /**
+     * Whether this is the token Temps minted and injects into this
+     * project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
+     * credential). Its state is respected on every deploy:
+     * narrowed permissions are kept, and while it is deactivated or expired
+     * Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
+     * itself is left as it is). An environment's own injected token is used
+     * before a project-wide one, so withholding or deleting the project-wide
+     * one does not affect an environment that has its own. When a deploy finds
+     * neither (the environment's was deleted and there is no project-wide
+     * one, or the project-wide one was deleted and the environment has none
+     * of its own), it mints a new full-access token for the environment. At
+     * most one token per project and environment (or project-wide) carries
+     * it.
+     */
+    auto_injected: boolean;
     created_at: string;
     created_by?: number | null;
     deployment_id?: number | null;
@@ -15502,6 +15523,17 @@ export type DomainResponse = {
     dns_challenge_token?: string | null;
     dns_challenge_value?: string | null;
     domain: string;
+    /**
+     * Set when this domain duplicates another of the same name (they differ
+     * only in case, from before names were stored lowercase): the name it
+     * duplicates, the one that is used. A duplicate is never served,
+     * renewed or issued for; delete it by id. `None` for a domain in use.
+     */
+    duplicate_of?: string | null;
+    /**
+     * The id of the domain this one duplicates, while it exists.
+     */
+    duplicate_of_id?: number | null;
     expiration_time?: string | null;
     failure_cause?: CertFailureCause | null;
     id: number;
@@ -15515,7 +15547,16 @@ export type DomainResponse = {
      * `None` means no active backoff.
      */
     on_demand_backoff_until?: string | null;
+    /**
+     * The spelling this domain had before it was stored lowercase, when it
+     * had another.
+     */
+    original_domain?: string | null;
     status: string;
+    /**
+     * When this domain was set aside as a duplicate.
+     */
+    superseded_at?: string | null;
     updated_at: string;
     verification_method: string;
 };
@@ -24747,7 +24788,7 @@ export type JournalEntry = {
     unwritten?: boolean;
 };
 
-export type JournalState = 'pending' | 'done' | 'absent' | 'conflict';
+export type JournalState = 'pending' | 'done' | 'absent' | 'conflict' | 'kept';
 
 /**
  * A single event in the visitor journey timeline
@@ -31930,6 +31971,34 @@ export type PortMapping = {
     protocol: Protocol;
 };
 
+/**
+ * What the next deployment would do to one linked database.
+ */
+export type PostgresLoginDatabasePreview = {
+    /**
+     * Installed extensions that only the service administrator can update.
+     */
+    administrator_extensions: Array<string>;
+    database: string;
+    /**
+     * Absent when every environment of the project shares the database.
+     */
+    environment?: string | null;
+    /**
+     * Tables, functions and other objects whose owner would change.
+     */
+    objects: number;
+    outcome: PostgresLoginPreviewOutcome;
+    /**
+     * Why the database is blocked, unsupported or could not be read.
+     */
+    reasons: Array<string>;
+    service_id: number;
+    service_name: string;
+};
+
+export type PostgresLoginPreviewOutcome = 'new' | 'ready' | 'already_scoped' | 'unsupported' | 'blocked' | 'unknown';
+
 export type PostgresWalHealth = {
     /**
      * Number of `archive_status*.ready` files — un-shipped WAL segments.
@@ -33265,6 +33334,17 @@ export type ProjectPersonTeam = {
     role?: TeamRole | null;
     team_id: number;
     team_name: string;
+};
+
+/**
+ * What using the project's PostgreSQL login would do, before switching.
+ */
+export type ProjectPostgresLoginPreview = {
+    databases: Array<PostgresLoginDatabasePreview>;
+    /**
+     * The project has more databases than one preview inspects.
+     */
+    truncated: boolean;
 };
 
 /**
@@ -37552,6 +37632,7 @@ export type RunResource = {
     type: 'address_audience';
 } | {
     domain: string;
+    domain_id?: number | null;
     type: 'certificate';
 } | {
     aud: string;
@@ -45699,11 +45780,22 @@ export type UnavailableSource = {
 };
 
 /**
- * What undoing one resource did.
+ * What undoing one resource did. Built only through [`UndoResult::done`],
+ * [`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a
+ * resource left in place on purpose always carries its reason in `kept`,
+ * so the run, the console and the audit never count it as removed.
  */
 export type UndoResult = {
     error?: string | null;
+    /**
+     * Set when undo left the resource in place on purpose, with why and
+     * what the user can do about it; it was not removed.
+     */
+    kept?: string | null;
     label: string;
+    /**
+     * The resource is settled: removed, put back, or kept on purpose.
+     */
     ok: boolean;
     resource: RunResource;
 };
@@ -51914,6 +52006,10 @@ export type RecordSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type RecordSpeedMetricsError = RecordSpeedMetricsErrors[keyof RecordSpeedMetricsErrors];
@@ -51958,6 +52054,10 @@ export type UpdateSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type UpdateSpeedMetricsError = UpdateSpeedMetricsErrors[keyof UpdateSpeedMetricsErrors];
@@ -65292,6 +65392,46 @@ export type GetOnDemandCertStatusResponses = {
 
 export type GetOnDemandCertStatusResponse = GetOnDemandCertStatusResponses[keyof GetOnDemandCertStatusResponses];
 
+export type DeleteDomainByIdData = {
+    body?: never;
+    path: {
+        /**
+         * Domain id
+         */
+        domain_id: number;
+    };
+    query?: never;
+    url: '/domains/by-id/{domain_id}';
+};
+
+export type DeleteDomainByIdErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Domain not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteDomainByIdResponses = {
+    /**
+     * Domain deleted successfully
+     */
+    204: void;
+};
+
+export type DeleteDomainByIdResponse = DeleteDomainByIdResponses[keyof DeleteDomainByIdResponses];
+
 export type ListOnDemandCertsData = {
     body?: never;
     path?: never;
@@ -65532,10 +65672,16 @@ export type CancelDomainOrderErrors = {
      */
     404: unknown;
     /**
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CancelDomainOrderError = CancelDomainOrderErrors[keyof CancelDomainOrderErrors];
 
 export type CancelDomainOrderResponses = {
     /**
@@ -65604,10 +65750,16 @@ export type CreateOrRecreateOrderErrors = {
      */
     404: unknown;
     /**
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate or order was stored for the domain while this order was being placed, and kept
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateOrRecreateOrderError = CreateOrRecreateOrderErrors[keyof CreateOrRecreateOrderErrors];
 
 export type CreateOrRecreateOrderResponses = {
     /**
@@ -65648,7 +65800,7 @@ export type FinalizeOrderErrors = {
      */
     404: unknown;
     /**
-     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action
+     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept, or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**
@@ -65704,7 +65856,7 @@ export type SetupDnsChallengeErrors = {
      */
     404: unknown;
     /**
-     * Ambiguous managed DNS zone
+     * Ambiguous managed DNS zone, the order can no longer be finalized, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**
@@ -65744,10 +65896,16 @@ export type DeleteDomainErrors = {
      */
     404: unknown;
     /**
+     * Duplicates share this name; nothing was deleted. The problem lists every row (`rows`: id, domain, status, live); delete the one you mean by id
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type DeleteDomainError = DeleteDomainErrors[keyof DeleteDomainErrors];
 
 export type DeleteDomainResponses = {
     /**
@@ -65936,10 +66094,16 @@ export type RenewDomainErrors = {
      */
     404: unknown;
     /**
+     * The renewal's order was invalidated, or replaced or cancelled by another request, or another certificate or order for the domain was stored meanwhile and kept
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type RenewDomainError = RenewDomainErrors[keyof RenewDomainErrors];
 
 export type RenewDomainResponses = {
     /**
@@ -108637,6 +108801,46 @@ export type SetProjectPostgresLoginResponses = {
 
 export type SetProjectPostgresLoginResponse = SetProjectPostgresLoginResponses[keyof SetProjectPostgresLoginResponses];
 
+export type PreviewProjectPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/postgres-login/preview';
+};
+
+export type PreviewProjectPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PreviewProjectPostgresLoginResponses = {
+    /**
+     * What the next deployment would do to each linked database
+     */
+    200: ProjectPostgresLoginPreview;
+};
+
+export type PreviewProjectPostgresLoginResponse = PreviewProjectPostgresLoginResponses[keyof PreviewProjectPostgresLoginResponses];
+
 export type ListProguardMappingsData = {
     body?: never;
     path: {
@@ -122800,6 +123004,10 @@ export type TerminalData = {
          * Initial rows (default 24)
          */
         rows?: number;
+        /**
+         * Wait for a first text frame {"type":"env","vars":{...}} and pass those variables to the program the tab starts (never logged or stored)
+         */
+        session_env?: boolean;
     };
     url: '/v1/sandboxes/{id}/terminal';
 };

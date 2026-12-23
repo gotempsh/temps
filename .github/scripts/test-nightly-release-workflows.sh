@@ -388,6 +388,46 @@ Dir.mktmpdir("scanned-server-test-") do |directory|
       File.readlines(environment["PROMOTED"], chomp: true) == [refs["amd64_ref"], refs["arm64_ref"]]
   end
 end
+# The published nightly's ARM64 binary is tested after publication, in a run
+# whose result cannot reach the release.
+workflow = ->(name) { YAML.safe_load(File.read(File.join(repository_root, ".github/workflows", name)), aliases: true) }
+arm64_dispatch = release.dig("jobs", "test-nightly-linux-arm64")
+abort "a published nightly does not start the Linux ARM64 tests" unless
+  arm64_dispatch && arm64_dispatch["needs"] == "create-release" &&
+  arm64_dispatch["if"] == "inputs.dry_run != true && contains(github.ref_name, '-nightly.')" &&
+  arm64_dispatch.fetch("steps").any? { |step|
+    step.dig("env", "RELEASE_TAG") == "${{ github.ref_name }}" &&
+    step.fetch("run", "").include?("gh workflow run linux-arm64-nightly.yml") &&
+    step.fetch("run", "").include?('--field tag="$RELEASE_TAG"') }
+abort "starting the ARM64 tests can fail a release that is already published" unless
+  arm64_dispatch["continue-on-error"] == true && arm64_dispatch["permissions"] == {"actions" => "write"} &&
+  jobs.none? { |_, job| Array(job["needs"]).include?("test-nightly-linux-arm64") }
+arm64 = workflow.call("linux-arm64-nightly.yml")
+abort "the ARM64 nightly tests must stay read-only" if
+  [arm64, *arm64.fetch("jobs").values].any? { |scope| scope.fetch("permissions", {}).values.include?("write") }
+resolved_tag = "${{ needs.resolve.outputs.tag }}"
+abort "the ARM64 suites do not test the one resolved release" unless
+  arm64.dig("jobs", "first-run", "with") == {"arch" => "arm64", "release-tag" => resolved_tag} &&
+  arm64.dig("jobs", "upgrade", "with") ==
+    {"arch" => "arm64", "candidate-version" => resolved_tag, "source-ref" => "refs/tags/#{resolved_tag}"}
+%w[first-run.yml upgrade-tests.yml].each do |name|
+  suite = workflow.call(name)
+  triggers = suite["on"] || suite[true]
+  %w[workflow_call workflow_dispatch].each do |event|
+    abort "#{name} must default to amd64 on #{event}" unless
+      triggers.dig(event, "inputs", "arch", "default") == "amd64"
+  end
+end
+# A fork's pull request has the release tag resolved here, not in the fork.
+suite_env = workflow.call("first-run.yml").dig("jobs", "first-run", "steps")
+  .find { |step| step["name"] == "Run the first-run suite" }.fetch("env")
+abort "a release's sample app must be cloned from this repository at the release tag" unless
+  suite_env["FIRST_RUN_GIT_URL"].include?("!inputs.release-tag && github.event.pull_request.head.repo.full_name || github.repository") &&
+  suite_env["FIRST_RUN_GIT_BRANCH"].start_with?("${{ inputs.release-tag ||")
+upgrade_call = rust_tests.fetch("jobs").values.find { |job| job["uses"] == "./.github/workflows/upgrade-tests.yml" }
+abort "pull requests must run the amd64 upgrade test on the binary they built" unless
+  upgrade_call && upgrade_call.fetch("with").keys == ["binary-artifact"]
+
 dependency_scan = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/dependency-scan.yml")), aliases: true)
 audit_job = dependency_scan.fetch("jobs").fetch("cargo-audit")
 audit_steps = audit_job.fetch("steps")
@@ -610,6 +650,7 @@ expected_release_permissions = {
   "build-darwin-amd64" => read_contents,
   "build-darwin-arm64" => read_contents,
   "create-release" => {"contents" => "write", "id-token" => "write", "attestations" => "write"},
+  "test-nightly-linux-arm64" => {"actions" => "write"},
   "build-and-push-docker" => publish_packages,
   "create-docker-manifest" => publish_packages.merge("id-token" => "write", "attestations" => "write"),
   "prepare-sandbox-context" => read_contents,

@@ -27,7 +27,7 @@ const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.s
 const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
-const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
+pub(super) const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
 pub(super) const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
 pub(super) const INSTALL_COMMON_EXTENSIONS: &str = r#"
     DO $temps$
@@ -69,6 +69,38 @@ pub fn project_login_identity_command(
             SERVER_IDENTITY_SQL.into(),
         ],
         local_admin_environment(admin_user, admin_password, port),
+    )
+}
+
+/// Run one read-only statement inside the container as the service
+/// administrator and print its single value.
+pub fn project_login_read_command(
+    admin_user: &str,
+    admin_password: &str,
+    port: u16,
+    database: &str,
+    statement: &str,
+) -> (Vec<String>, HashMap<String, String>) {
+    let mut environment = local_admin_environment(admin_user, admin_password, port);
+    environment.insert(
+        "PGOPTIONS".into(),
+        "-c statement_timeout=10s -c default_transaction_read_only=on".into(),
+    );
+    (
+        vec![
+            "env".into(),
+            "-u".into(),
+            "PGSERVICE".into(),
+            "psql".into(),
+            "-XwAt".into(),
+            "-v".into(),
+            "ON_ERROR_STOP=1".into(),
+            "-d".into(),
+            database.into(),
+            "-c".into(),
+            statement.into(),
+        ],
+        environment,
     )
 }
 
@@ -160,6 +192,15 @@ pub struct ProjectLoginServer<'a> {
     pub admin_database: &'a str,
 }
 
+/// Why no project login may own `database`, when it is one PostgreSQL or Temps
+/// administers the server through.
+pub fn reserved_database_reason(database: &str, admin_database: &str) -> Option<String> {
+    (database == admin_database
+        || matches!(database, "postgres" | "template0" | "template1")
+        || database.starts_with(INITIALIZING_DATABASE_PREFIX))
+    .then(|| format!("Database '{database}' is reserved for PostgreSQL administration"))
+}
+
 pub struct PreparedProjectLogin {
     /// Holds the PostgreSQL advisory lock through the HBA updates and login
     /// activation. Dropping the connection releases the lock on every path.
@@ -183,14 +224,8 @@ impl ProjectLoginServer<'_> {
         adopt_existing: bool,
         expected_identity: &str,
     ) -> Result<PreparedProjectLogin> {
-        if database == self.admin_database
-            || matches!(database, "postgres" | "template0" | "template1")
-            || database.starts_with(INITIALIZING_DATABASE_PREFIX)
-        {
-            return Err(EngineError::conflict(
-                self.service,
-                format!("Database '{database}' is reserved for PostgreSQL administration"),
-            ));
+        if let Some(reason) = reserved_database_reason(database, self.admin_database) {
+            return Err(EngineError::conflict(self.service, reason));
         }
         let bootstrap = self.connect("postgres").await?;
         let version: i32 = bootstrap
@@ -955,6 +990,23 @@ mod tests {
     }
 
     #[test]
+    fn administration_databases_are_reserved() {
+        for reserved in [
+            "postgres",
+            "template0",
+            "template1",
+            "main",
+            "temps_project_init_1",
+        ] {
+            assert!(
+                reserved_database_reason(reserved, "main").is_some_and(|r| r.contains(reserved)),
+                "{reserved}"
+            );
+        }
+        assert_eq!(reserved_database_reason("shop", "main"), None);
+    }
+
+    #[test]
     fn no_database_means_no_login() {
         let access = ProjectLoginAccess::new(Uuid::nil(), []).unwrap();
         assert!(access.hba_rules.starts_with("local all "));
@@ -1171,6 +1223,67 @@ mod tests {
             )
             .await
             .unwrap();
+        // The preview counts what the switch below transfers, names what
+        // would stop it, and changes nothing.
+        async fn preview<T: serde::de::DeserializeOwned>(client: &Client, sql: String) -> T {
+            let value: serde_json::Value = client.query_one(&sql, &[]).await.unwrap().get(0);
+            serde_json::from_value(value).unwrap()
+        }
+        use super::super::project_login_preview::{
+            database_preview_sql, server_preview_sql, DatabasePreview, ServerPreview,
+        };
+        let server_view: ServerPreview =
+            preview(&legacy, server_preview_sql(&["legacy", "beta", "missing"])).await;
+        assert!(server_view.supports_project_logins() && server_view.managed_hba);
+        assert_eq!(
+            server_view.owners,
+            HashMap::from([
+                ("legacy".to_string(), "postgres".to_string()),
+                ("beta".to_string(), beta.role().to_string()),
+            ])
+        );
+        assert!(server_view.templates.is_empty());
+        root.batch_execute("CREATE DATABASE model IS_TEMPLATE true")
+            .await
+            .unwrap();
+        let server_view: ServerPreview =
+            preview(&legacy, server_preview_sql(&["legacy", "model"])).await;
+        assert_eq!(server_view.templates, ["model"]);
+        // DROP DATABASE cannot share a statement batch.
+        for sql in [
+            "ALTER DATABASE model IS_TEMPLATE false",
+            "DROP DATABASE model",
+        ] {
+            root.batch_execute(sql).await.unwrap();
+        }
+        let clean: DatabasePreview = preview(&legacy, database_preview_sql("postgres")).await;
+        // The schema, the table and the publication. The identity sequence
+        // follows its table.
+        assert_eq!((clean.transferable, clean.blocked), (3, 0), "{clean:?}");
+        legacy
+            .batch_execute(
+                "CREATE TEXT SEARCH CONFIGURATION application.words (COPY = simple);
+                 CREATE EXTENSION file_fdw;
+                 CREATE EXTENSION pgcrypto;",
+            )
+            .await
+            .unwrap();
+        let extended: DatabasePreview = preview(&legacy, database_preview_sql("postgres")).await;
+        assert_eq!(
+            (extended.transferable, extended.blocked),
+            (4, 0),
+            "{extended:?}"
+        );
+        // pgcrypto is trusted, and still the administrator's to update.
+        assert_eq!(extended.administrator_extensions, ["file_fdw", "pgcrypto"]);
+        assert_eq!(
+            root.query_one(super::super::sandbox::DATABASE_OWNER_QUERY, &[&"legacy"])
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+            "postgres"
+        );
+
         let switched = server
             .prepare("legacy", Uuid::from_u128(3), true, &identity)
             .await
@@ -1198,10 +1311,26 @@ mod tests {
                  INSERT INTO application.existing DEFAULT VALUES;
                  CREATE TABLE application.after_switch (value text);
                  ALTER PUBLICATION application_updates ADD TABLE application.after_switch;
-                 INSERT INTO application.after_switch VALUES ('after switch');",
+                 INSERT INTO application.after_switch VALUES ('after switch');
+                 CREATE EXTENSION hstore;",
             )
             .await
             .unwrap();
+        assert!(scoped
+            .batch_execute("ALTER EXTENSION pgcrypto UPDATE")
+            .await
+            .is_err());
+        scoped
+            .batch_execute("ALTER EXTENSION hstore UPDATE")
+            .await
+            .unwrap();
+        let switched_view: DatabasePreview =
+            preview(&legacy, database_preview_sql("postgres")).await;
+        assert_eq!(
+            switched_view.administrator_extensions,
+            ["file_fdw", "pgcrypto"]
+        );
+        assert_eq!((switched_view.transferable, switched_view.blocked), (0, 0));
         let reporting = connect(port, "reporting", "test-reporting-password", "legacy")
             .await
             .unwrap();

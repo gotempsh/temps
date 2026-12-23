@@ -555,11 +555,17 @@ impl ComposeExecutor {
             &request.compose_content,
             request.compose_override.as_deref(),
         );
+        let restart_defaults = Self::restart_defaults(
+            &request.compose_content,
+            request.compose_override.as_deref(),
+            &request.routed_services,
+        );
         let security_content = self.generate_security_override_with_image_init(
             &request.compose_content,
             &request.unsandboxed_services,
             detected_image_owned_init_services,
             &healthcheck_loopback_overrides,
+            &restart_defaults,
         );
         let security_override_path = Self::confined_write_path(
             project_dir,

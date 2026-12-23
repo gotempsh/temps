@@ -131,6 +131,10 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
+import {
+  duplicateLabel,
+  isDuplicateDomain,
+} from '@/components/domains/domain-duplicates'
 
 type ChallengeData = {
   challenge_type: 'dns-01' | 'http-01'
@@ -318,10 +322,16 @@ export function DomainDetail() {
   })
 
   const order = orderQuery.data ?? undefined
-  const cleanupReceipt =
-    order?.status === 'valid'
-      ? (order.authorizations as ChallengeData | undefined)?.temps_dns_cleanup
-      : undefined
+  const storedReceipt = (order?.authorizations as ChallengeData | undefined)
+    ?.temps_dns_cleanup
+  // A duplicate's order is never finalized or replaced, so whatever its
+  // status, its receipt goes with the row: list the records before that. One
+  // that lists nothing asks for nothing.
+  const showsReceipt =
+    domain && isDuplicateDomain(domain)
+      ? storedReceipt?.records?.length !== 0
+      : order?.status === 'valid'
+  const cleanupReceipt = showsReceipt ? storedReceipt : undefined
   const pendingOrder =
     order && order.status !== 'valid' && !isTerminalOrderStatus(order.status)
   const pendingMethod = pendingOrder
@@ -346,6 +356,7 @@ export function DomainDetail() {
     }),
     enabled:
       !!domain?.domain &&
+      !isDuplicateDomain(domain) &&
       effectiveMethod === 'http-01' &&
       (pendingOrder ||
         domain?.status === 'challenge_requested' ||
@@ -647,12 +658,17 @@ export function DomainDetail() {
   const hasHttpChallenge =
     !!activeOrder && effectiveMethod === 'http-01' && !!challengeData
 
+  // A duplicate of a name another row serves is never issued for, renewed,
+  // verified or cancelled: it awaits nothing, so no challenge, Verify or
+  // Cancel is offered (the server refuses them too); it can only be deleted.
+  const isDuplicate = isDuplicateDomain(domain)
   const isPendingState =
-    domain.status === 'challenge_requested' ||
-    domain.status === 'pending_dns' ||
-    domain.status === 'pending_http' ||
-    domain.status === 'pending' ||
-    (isServingCert(domain.status) && !!activeOrder)
+    !isDuplicate &&
+    (domain.status === 'challenge_requested' ||
+      domain.status === 'pending_dns' ||
+      domain.status === 'pending_http' ||
+      domain.status === 'pending' ||
+      (isServingCert(domain.status) && !!activeOrder))
 
   // The user can (re)create an order when the domain is awaiting issuance and either
   // no order exists or the existing order is in a terminal state.
@@ -664,7 +680,10 @@ export function DomainDetail() {
   // instead of "Renew". Legacy/unknown values (e.g. "acme") are treated as
   // auto-renewable since the backend resolves the challenge type.
   const canRenew =
-    canManageCertificates && !!domain.verification_method && !cleanupReceipt
+    canManageCertificates &&
+    !isDuplicate &&
+    !!domain.verification_method &&
+    !cleanupReceipt
   const renewLabel =
     domain.verification_method === 'dns-01'
       ? 'Start renewal'
@@ -675,6 +694,19 @@ export function DomainDetail() {
       <div className="lg:col-span-2 space-y-6">
         <Card>
           <div className="p-6 space-y-4">
+            {isDuplicate && (
+              <Alert>
+                <AlertTriangle className="size-4" />
+                <AlertTitle>{duplicateLabel(domain)}</AlertTitle>
+                <AlertDescription>
+                  This domain is not served, renewed or issued for: another
+                  domain of the same name serves its certificate. It is kept so
+                  nothing is lost; delete it from Domains once you no longer
+                  need it.
+                </AlertDescription>
+              </Alert>
+            )}
+
             {domain.status === STATUS_ACTIVE_RENEWAL_FAILED && (
               <Alert variant="warning">
                 <AlertTriangle className="size-4" />
@@ -704,9 +736,9 @@ export function DomainDetail() {
                 <AlertTitle>DNS cleanup pending</AlertTitle>
                 <AlertDescription className="space-y-3">
                   <p>
-                    Your certificate was issued. Temporary ACME TXT records
-                    still need cleanup. Retry automatic cleanup, or remove the
-                    records below in your DNS provider and clear the receipt.
+                    {isDuplicate
+                      ? 'The certificate order of this duplicate left temporary ACME TXT records. Remove the records below in your DNS provider before you delete this duplicate.'
+                      : 'Your certificate was issued. Temporary ACME TXT records still need cleanup. Retry automatic cleanup, or remove the records below in your DNS provider and clear the receipt.'}
                   </p>
                   {Array.isArray(cleanupReceipt.records) && (
                     <ul className="space-y-1 text-xs">
@@ -717,48 +749,50 @@ export function DomainDetail() {
                       ))}
                     </ul>
                   )}
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      aria-disabled={
-                        !canManageCertificates ||
-                        finalizeOrder.isPending ||
-                        cancelOrder.isPending
-                      }
-                      onClick={() => {
-                        if (
-                          canManageCertificates &&
-                          !finalizeOrder.isPending &&
-                          !cancelOrder.isPending
-                        )
-                          handleCompleteDns()
-                      }}
-                    >
-                      {finalizeOrder.isPending
-                        ? 'Cleaning up…'
-                        : 'Retry DNS cleanup'}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      aria-disabled={
-                        !canManageCertificates ||
-                        finalizeOrder.isPending ||
-                        cancelOrder.isPending
-                      }
-                      onClick={() => {
-                        if (
-                          canManageCertificates &&
-                          !finalizeOrder.isPending &&
-                          !cancelOrder.isPending
-                        )
-                          setIsClearCleanupOpen(true)
-                      }}
-                    >
-                      Clear cleanup receipt
-                    </Button>
-                  </div>
+                  {!isDuplicate && (
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-disabled={
+                          !canManageCertificates ||
+                          finalizeOrder.isPending ||
+                          cancelOrder.isPending
+                        }
+                        onClick={() => {
+                          if (
+                            canManageCertificates &&
+                            !finalizeOrder.isPending &&
+                            !cancelOrder.isPending
+                          )
+                            handleCompleteDns()
+                        }}
+                      >
+                        {finalizeOrder.isPending
+                          ? 'Cleaning up…'
+                          : 'Retry DNS cleanup'}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-disabled={
+                          !canManageCertificates ||
+                          finalizeOrder.isPending ||
+                          cancelOrder.isPending
+                        }
+                        onClick={() => {
+                          if (
+                            canManageCertificates &&
+                            !finalizeOrder.isPending &&
+                            !cancelOrder.isPending
+                          )
+                            setIsClearCleanupOpen(true)
+                        }}
+                      >
+                        Clear cleanup receipt
+                      </Button>
+                    </div>
+                  )}
                 </AlertDescription>
               </Alert>
             )}
@@ -1078,7 +1112,7 @@ export function DomainDetail() {
                 onNewOrder={handleCreateOrder}
                 onCancel={handleCancelOrder}
                 retrying={finalizeOrder.isPending || createOrder.isPending}
-                canManage={canManageCertificates}
+                canManage={canManageCertificates && !isDuplicate}
                 keyPrefix="current-failed"
                 withHeader
               />
@@ -1184,9 +1218,13 @@ export function DomainDetail() {
           </Card>
         )}
       </div>
-      <div className="lg:col-span-3">
-        <RenewalAttemptsTimeline domainName={domain.domain} />
-      </div>
+      {/* History is read by name, which is the live domain's: a duplicate
+          would show another certificate's attempts as its own. */}
+      {!isDuplicate && (
+        <div className="lg:col-span-3">
+          <RenewalAttemptsTimeline domainName={domain.domain} />
+        </div>
+      )}
     </div>
   )
 
@@ -1238,6 +1276,9 @@ export function DomainDetail() {
                 </Badge>
                 {domain.is_wildcard && (
                   <Badge variant="outline">Wildcard</Badge>
+                )}
+                {isDuplicate && (
+                  <Badge variant="outline">{duplicateLabel(domain)}</Badge>
                 )}
               </>
             }
