@@ -153,7 +153,6 @@ impl Harness {
             runtime.clone(),
             runtime,
             encryption,
-            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
         let resource_executor = Arc::new(super::super::ResourceExecutor::new(
             external_services,

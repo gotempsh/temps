@@ -540,11 +540,6 @@ const DnsPage = lazy(() =>
     default: m.DnsPage,
   }))
 )
-const ImagePolicyPage = lazy(() =>
-  import('./pages/settings/ImagePolicyPage').then((m) => ({
-    default: m.ImagePolicyPage,
-  }))
-)
 const NetworkPolicyPage = lazy(() =>
   import('./pages/settings/NetworkPolicyPage').then((m) => ({
     default: m.NetworkPolicyPage,
@@ -1160,10 +1155,6 @@ const FullAppRoutes = () => {
                             element={<TraefikDiscoveryPage />}
                           />
                           <Route path="dns" element={<DnsPage />} />
-                          <Route
-                            path="image-policy"
-                            element={<ImagePolicyPage />}
-                          />
                           <Route
                             path="network-policy"
                             element={<NetworkPolicyPage />}

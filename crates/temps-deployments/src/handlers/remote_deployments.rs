@@ -1370,7 +1370,6 @@ pub struct PaginatedStaticBundlesResponse {
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of"),
-        (status = 422, description = "The image policy does not allow this image"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1481,10 +1480,6 @@ pub async fn deploy_from_image(
             claim_local_image(&state, project_id, environment_id, &image_ref).await?;
         (internal_ref, Some(image_id))
     } else {
-        state
-            .deployment_service
-            .check_requested_image(environment_id, &image_ref)
-            .await?;
         (image_ref, None)
     };
 

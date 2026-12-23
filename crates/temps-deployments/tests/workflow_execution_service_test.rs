@@ -314,7 +314,6 @@ async fn test_workflow_execution_service_with_real_jobs() {
         config_service.clone(),
         dsn_service,
         encryption_service.clone(),
-        temps_workload_images::ImageAdmissionService::without_rules(),
     );
 
     let jobs_created = match workflow_planner
@@ -484,7 +483,6 @@ async fn test_workflow_execution_service_with_real_jobs() {
             )
             .expect("CI dispatch service"),
         ),
-        temps_workload_images::ImageAdmissionService::without_rules(),
     ));
 
     // Execute the workflow

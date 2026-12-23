@@ -135,7 +135,6 @@ impl Registry {
             self.tag(),
             None,
             Arc::new(DockerHandle::available(self.docker.clone())),
-            ImagePolicyCheck::without_rules(),
         )
         .with_recorded_image(recorded);
         let context = crate::test_utils::create_test_context("run-registry".into(), 1, 1, 1);

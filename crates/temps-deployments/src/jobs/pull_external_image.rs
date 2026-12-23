@@ -7,7 +7,6 @@
 //! This job is used for remote deployments where images are built externally
 //! and only the pre-built image reference is provided.
 
-use crate::services::image_check::ImagePolicyCheck;
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowContext;
 use crate::workflow::WorkflowError;
@@ -82,8 +81,6 @@ pub struct PullExternalImageJob {
     /// The digest reference an earlier deployment recorded for `image_ref`,
     /// when this one moves it to another node: pulled instead of the tag.
     recorded_image: Option<String>,
-    /// Asked before anything is pulled.
-    image_policy: ImagePolicyCheck,
     /// Optional external image ID (from external_images table)
     external_image_id: Option<i32>,
     /// Process-wide Docker handle. Resolved lazily in `execute`, so this job
@@ -116,13 +113,11 @@ impl PullExternalImageJob {
         image_ref: String,
         external_image_id: Option<i32>,
         docker_handle: Arc<DockerHandle>,
-        image_policy: ImagePolicyCheck,
     ) -> Self {
         Self {
             job_id,
             image_ref,
             recorded_image: None,
-            image_policy,
             external_image_id,
             docker_handle,
             log_service: None,
@@ -294,19 +289,6 @@ impl WorkflowTask for PullExternalImageJob {
     async fn execute(&self, mut context: WorkflowContext) -> Result<JobResult, WorkflowError> {
         let (registry, _image_name, tag) = self.parse_image_ref();
 
-        // The policy may have changed since the deployment was requested, and
-        // a refused image is not downloaded first.
-        if let Err(refusal) = self
-            .image_policy
-            .check(
-                context.environment_id,
-                self.recorded_image.as_ref().unwrap_or(&self.image_ref),
-            )
-            .await
-        {
-            self.log(LogLevel::Error, &format!("❌ {refusal}")).await;
-            return Ok(JobResult::failure(context, refusal.to_string()));
-        }
         let wanted = self.wanted_image();
         let pull_reference = wanted
             .as_ref()
@@ -545,7 +527,6 @@ mod tests {
             "ghcr.io/org/app:v1.0".to_string(),
             None,
             disabled_handle(),
-            ImagePolicyCheck::without_rules(),
         );
 
         let context = crate::test_utils::create_test_context("run-dockerless".into(), 1, 1, 1);
@@ -596,29 +577,6 @@ mod tests {
             .unwrap()
     }
 
-    /// The policy can change between the request and the pull.
-    #[tokio::test]
-    async fn an_image_the_policy_refuses_is_not_pulled() {
-        let job = PullExternalImageJob::new(
-            "pull_external_image".to_string(),
-            "ghcr.io/org/app:v1.0".to_string(),
-            None,
-            disabled_handle(),
-            ImagePolicyCheck::new(temps_workload_images::ImageAdmissionService::new(Arc::new(
-                temps_workload_images::ImageRules {
-                    require_digest: Some(temps_workload_images::RuleOrigin::Server),
-                },
-            ))),
-        );
-        let context = crate::test_utils::create_test_context("run-refused".into(), 1, 1, 1);
-
-        let result = job.execute(context).await.unwrap();
-
-        assert_eq!(result.status, crate::workflow::JobStatus::Failure);
-        let message = result.message.unwrap_or_default();
-        assert!(message.contains("has no digest"), "{message}");
-    }
-
     /// A digest needs no lookup, so it is known even when a worker pulls.
     #[tokio::test]
     async fn a_known_digest_is_reported_without_docker() {
@@ -642,7 +600,6 @@ mod tests {
                 image.clone(),
                 None,
                 disabled_handle(),
-                ImagePolicyCheck::without_rules(),
             )
             .with_recorded_image(recorded);
             let context = crate::test_utils::create_test_context("run-digest".into(), 1, 1, 1);
@@ -664,7 +621,6 @@ mod tests {
             "ghcr.io/org/app:v1.0".to_string(),
             None,
             docker,
-            ImagePolicyCheck::without_rules(),
         );
 
         let (registry, image_name, tag) = job.parse_image_ref();
@@ -683,7 +639,6 @@ mod tests {
             "nginx:latest".to_string(),
             None,
             docker,
-            ImagePolicyCheck::without_rules(),
         );
 
         let (registry, image_name, tag) = job.parse_image_ref();
@@ -702,7 +657,6 @@ mod tests {
             "localhost:5000/myapp:v2".to_string(),
             None,
             docker,
-            ImagePolicyCheck::without_rules(),
         );
 
         let (registry, image_name, tag) = job.parse_image_ref();
@@ -721,7 +675,6 @@ mod tests {
             "myregistry.io/app".to_string(),
             None,
             docker,
-            ImagePolicyCheck::without_rules(),
         );
 
         let (registry, image_name, tag) = job.parse_image_ref();
@@ -818,7 +771,6 @@ mod tests {
             local_only.clone(),
             None,
             Arc::new(DockerHandle::available(docker.clone())),
-            ImagePolicyCheck::without_rules(),
         );
         let context = crate::test_utils::create_test_context("run-1".into(), 1, 1, 1);
         let result = job.execute(context).await.expect("job should not error");
@@ -897,7 +849,6 @@ mod tests {
             planted.clone(),
             None,
             Arc::new(DockerHandle::available(docker.clone())),
-            ImagePolicyCheck::without_rules(),
         );
         let context = crate::test_utils::create_test_context("run-3".into(), 1, 1, 1);
         let result = job.execute(context).await.expect("job should not error");
@@ -940,7 +891,6 @@ mod tests {
             missing.clone(),
             None,
             Arc::new(DockerHandle::available(Arc::new(docker))),
-            ImagePolicyCheck::without_rules(),
         );
         let context = crate::test_utils::create_test_context("run-2".into(), 1, 1, 1);
         let result = job.execute(context).await.expect("job should not error");

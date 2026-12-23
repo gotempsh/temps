@@ -367,8 +367,6 @@ impl DeploymentService {
                         image,
                     )
                     .await?;
-                self.check_reused_image(environment_id, &target_deployment, &provenance, image)
-                    .await?;
                 if provenance.served_only_by_control_plane()
                     && self
                         .control_plane_image_is_gone(image, project_id, deployment_id)
@@ -680,11 +678,7 @@ impl DeploymentService {
             // one. A rollback or promotion of a granted project that omitted
             // it would be placed anywhere and started without its socket.
             let mut deploy_builder =
-                crate::jobs::DeployImageJobBuilder::new(
-                    project.slug.clone(),
-                    caller,
-                    crate::services::image_check::ImagePolicyCheck::new(self.image_policy.clone()),
-                )
+                crate::jobs::DeployImageJobBuilder::new(project.slug.clone(), caller)
                     // The project's container security opt-in, as it is now:
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())

@@ -137,17 +137,6 @@ impl DeploymentService {
         Ok(())
     }
 
-    /// Whether `image_ref`, an image a request wants pulled from a registry,
-    /// may be deployed to `environment_id`. For a handler that creates the
-    /// deployment itself: the refusal then comes before anything exists.
-    pub async fn check_requested_image(
-        &self,
-        environment_id: i32,
-        image_ref: &str,
-    ) -> Result<(), DeploymentError> {
-        Ok(self.image_policy.check(environment_id, image_ref).await?)
-    }
-
     /// Trigger a real deployment of a pre-built Docker image, with no build
     /// step. This is the DockerImage-source counterpart to `trigger_pipeline`
     /// (which is Git-only and requires `repo_owner`/`repo_name`) — used to
@@ -238,15 +227,6 @@ impl DeploymentService {
             return Err(DeploymentError::InvalidInput(
                 "Image reference is missing".to_string(),
             ));
-        }
-
-        // Refused here rather than by a deployment that fails later, while the
-        // caller can still be told. Moving a running workload is not a
-        // request for a new image.
-        if continues_deployment_id.is_none() {
-            self.image_policy
-                .check(target_environment_id, &image_ref)
-                .await?;
         }
 
         info!(

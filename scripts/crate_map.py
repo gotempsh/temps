@@ -166,7 +166,6 @@ LAYERS: dict[str, str] = {
     "temps-revenue": "domain",
     "temps-sandbox": "domain",
     "temps-workload-egress": "domain",
-    "temps-workload-images": "domain",
     "temps-sandbox-providers": "domain",
     "temps-status-page": "domain",
     "temps-teams": "domain",

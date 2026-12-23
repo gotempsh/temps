@@ -13,7 +13,6 @@ homepage.workspace = true
 
 [dependencies]
 temps-docker-util = { path = "../temps-docker-util" }
-temps-workload-images = { path = "../temps-workload-images" }
 temps-runtime-health = { path = "../temps-runtime-health" }
 temps-auth = { path = "../temps-auth" }
 temps-blob = { path = "../temps-blob" }

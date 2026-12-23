@@ -16,10 +16,7 @@ impl FromJobRecord for PullExternalImageJob {
     /// registry is the configured one.
     async fn from_record(record: &JobRecord<'_>) -> Result<Self, WorkflowExecutionError> {
         let JobRecord {
-            service,
-            db_job,
-            deployment,
-            ..
+            service, db_job, ..
         } = *record;
 
         let config = record.config()?;
@@ -38,7 +35,6 @@ impl FromJobRecord for PullExternalImageJob {
             image_ref,
             external_image_id,
             service.docker_handle.clone(),
-            service.image_policy_for(deployment),
         )
         .with_recorded_image(
             config

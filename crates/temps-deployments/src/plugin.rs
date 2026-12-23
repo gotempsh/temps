@@ -203,10 +203,6 @@ impl DeploymentsPlugin {
                 let node_state = context.require_service::<crate::services::NodeStateService>();
                 node_state.set_plane(plane.clone());
                 node_state.start_retention(node_service);
-                // A `job` run starts a container of its own, so it is held to
-                // the image policy like a deployment. Set before the plane:
-                // no run can start without it.
-                cron_service.set_image_check(deployment_service.clone());
                 cron_service.set_workload_plane(plane.clone());
                 // Backups as jobs (Phase 9) read it from here.
                 if let Some(slot) = context.get_service::<temps_workload_plane::PlaneSlot>() {
@@ -348,10 +344,6 @@ impl TempsPlugin for DeploymentsPlugin {
             let image_builder = context.require_service::<dyn temps_deployer::ImageBuilder>();
             let git_provider_manager = context.require_service::<temps_git::GitProviderManager>();
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
-            let image_policy = context
-                .require_service::<temps_workload_images::ImageAdmissionService>()
-                .as_ref()
-                .clone();
 
             // Anonymous telemetry reporter (optional). Defaults to a no-op when
             // the TelemetryPlugin isn't registered, so deploys never depend on it.
@@ -370,7 +362,6 @@ impl TempsPlugin for DeploymentsPlugin {
                 deployer.clone(),
                 image_builder.clone(),
                 encryption_service.clone(),
-                image_policy.clone(),
             ));
             // Wire telemetry for deploy-funnel events (rollback_triggered).
             deployment_service.set_telemetry(telemetry.clone());
@@ -746,7 +737,6 @@ impl TempsPlugin for DeploymentsPlugin {
                 capture_guard.clone(),
                 docker_handle,
                 context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
-                image_policy.clone(),
             ));
 
             // Wire SourceMapService for auto-capture during deployments (optional)
@@ -859,7 +849,6 @@ impl TempsPlugin for DeploymentsPlugin {
                 config_service.clone(),
                 dsn_service.clone(),
                 encryption_service.clone(),
-                image_policy.clone(),
             ));
             deployment_service.set_workflow_planner(workflow_planner.clone());
             let source_drop_planner = workflow_planner.clone();
@@ -985,10 +974,6 @@ impl TempsPlugin for DeploymentsPlugin {
                         context.require_service::<temps_core::DockerHandle>(),
                         config_service.data_dir(),
                     )),
-                    context
-                        .require_service::<temps_workload_images::ImageAdmissionService>()
-                        .as_ref()
-                        .clone(),
                 )
                 .with_local_workloads_enabled(
                     temps_core::policy_or_default(
@@ -1086,16 +1071,18 @@ impl TempsPlugin for DeploymentsPlugin {
             // An optional last check on images (e.g. from a plugin verifying
             // signatures). These start containers from a project's image: the
             // workflow for ordinary deploys, DeploymentService for rollback
-            // and promotion and for `job` runs.
+            // and promotion, the cron scheduler for `job` runs.
             if let Some(admission) =
                 context.get_service::<dyn temps_deployer::image_admission::ImageAdmission>()
             {
                 context
                     .require_service::<WorkflowExecutionService>()
                     .set_image_admission(admission.clone());
+                let deployments = context.require_service::<DeploymentService>();
+                deployments.set_image_admission(admission);
                 context
-                    .require_service::<DeploymentService>()
-                    .set_image_admission(admission);
+                    .require_service::<crate::services::DatabaseCronConfigService>()
+                    .set_image_check(deployments);
                 tracing::debug!("Image admission wired into deployments");
             }
 
@@ -1288,10 +1275,6 @@ impl TempsPlugin for DeploymentsPlugin {
         let encryption_service = context.require_service::<temps_core::EncryptionService>();
 
         // Create WorkflowPlanner for remote deployments
-        let image_policy = context
-            .require_service::<temps_workload_images::ImageAdmissionService>()
-            .as_ref()
-            .clone();
         let workflow_planner = Arc::new(WorkflowPlanner::new(
             db.clone(),
             log_service.clone(),
@@ -1299,7 +1282,6 @@ impl TempsPlugin for DeploymentsPlugin {
             config_service.clone(),
             dsn_service,
             encryption_service,
-            image_policy.clone(),
         ));
 
         // Wire the SecretsManagerResolver into this secondary WorkflowPlanner

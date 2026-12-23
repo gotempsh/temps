@@ -9,7 +9,6 @@ use super::image_source::{DeployImageSource, ExpectedImageIdentity};
 use super::node_image::{copy_node_built_image, NodeImageCopy};
 use super::pull_external_image::RESOLVED_IMAGE_OUTPUT;
 use crate::services::entrypoint_capability::{detect_exec_eperm, EntrypointCapabilityFailure};
-use crate::services::image_check::ImagePolicyCheck;
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
 use crate::workflow::WorkflowContext;
@@ -656,9 +655,6 @@ struct ReplicaTarget<'a> {
     assignment: &'a crate::services::NodeAssignment,
     /// Whether the scheduler gated this placement on the host Docker socket.
     docker_socket_required: bool,
-    /// The image as the deployment resolved it. The node may know it by
-    /// another name.
-    image_reference: &'a str,
 }
 
 fn has_explicit_placement_constraints(
@@ -743,8 +739,6 @@ pub struct DeployImageJob {
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
     /// The optional last check on the image, asked before every create.
     image_admission: Option<Arc<dyn ImageAdmission>>,
-    /// The server's own image policy, asked before `image_admission`.
-    image_policy: ImagePolicyCheck,
     /// ADR-055: set for `shadow`/`enforce` environments only.
     workload_plane: Option<WorkloadPlaneDeploy>,
     log_id: Option<String>,
@@ -1607,7 +1601,6 @@ impl DeployImageJob {
         build_job_id: String,
         target: DeploymentTarget,
         container_deployer: Arc<dyn ContainerDeployer>,
-        image_policy: ImagePolicyCheck,
     ) -> Self {
         Self {
             job_id,
@@ -1618,7 +1611,6 @@ impl DeployImageJob {
             node_scheduler: None,
             egress_recorder: None,
             image_admission: None,
-            image_policy,
             workload_plane: None,
             log_id: None,
             log_service: None,
@@ -3932,9 +3924,6 @@ impl DeployImageJob {
             let mut replica_image_tag = image_output
                 .tag_for_platform(assignment.platform().or(local_platform.as_deref()))
                 .to_string();
-            // What the policy is asked about: the image as it was resolved,
-            // whatever name the node ends up holding it under.
-            let mut image_reference = replica_image_tag.clone();
             self.log(
                 context,
                 format!(
@@ -4069,8 +4058,6 @@ impl DeployImageJob {
                         image_output.to_mut().image_tag = pinned.clone();
                         replica_image_tag = pinned;
                     }
-                    image_reference = replica_image_tag.clone();
-
                     // Transfer image to remote node if it doesn't already exist there
                     let builder_node_id = image_output.builder_node_for_tag(&replica_image_tag);
                     let held = self
@@ -4106,7 +4093,6 @@ impl DeployImageJob {
                     ReplicaTarget {
                         assignment,
                         docker_socket_required,
-                        image_reference: &image_reference,
                     },
                 )
                 .await
@@ -4960,7 +4946,6 @@ pub struct DeployImageJobBuilder {
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
     /// The optional last check on the image, asked before every create.
     image_admission: Option<Arc<dyn ImageAdmission>>,
-    image_policy: ImagePolicyCheck,
     workload_plane: Option<WorkloadPlaneDeploy>,
     log_id: Option<String>,
     log_service: Option<Arc<LogService>>,
@@ -5032,13 +5017,9 @@ impl DeployImageJobBuilder {
     /// forced through, so the check lives here, and a new deploy route cannot
     /// reach a container without having said, in a required argument, on whose
     /// authority it is running.
-    ///
-    /// `image_policy` is required too: a path that forgot it would start any
-    /// image on a server that allows only some.
     pub fn new(
         project_slug: impl Into<String>,
         caller: temps_core::docker_socket_grant::DeployCaller,
-        image_policy: ImagePolicyCheck,
     ) -> Self {
         Self {
             caller,
@@ -5062,7 +5043,6 @@ impl DeployImageJobBuilder {
             node_scheduler: None,
             egress_recorder: None,
             image_admission: None,
-            image_policy,
             workload_plane: None,
             log_id: None,
             log_service: None,
@@ -5434,7 +5414,6 @@ impl DeployImageJobBuilder {
             build_job_id,
             target,
             container_deployer,
-            self.image_policy,
         )
         .with_config(self.config);
 

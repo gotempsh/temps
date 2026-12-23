@@ -359,7 +359,6 @@ fn validate_job_creation() -> Result<(), String> {
     let deploy_job = DeployImageJobBuilder::new(
         "webapp",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy_image".to_string())
     .build_job_id("build_image".to_string()) // Typed dependency!
@@ -542,7 +541,6 @@ fn validate_workflow_builder_integration() -> Result<(), String> {
         DeployImageJobBuilder::new(
             "webapp",
             temps_core::docker_socket_grant::DeployCaller::Platform,
-            crate::services::image_check::ImagePolicyCheck::without_rules(),
         )
         .job_id("deploy_image".to_string())
         .build_job_id("build_image".to_string())
@@ -665,7 +663,6 @@ pub fn validate_deployment_configurations() -> Result<(), String> {
     let docker_job = DeployImageJobBuilder::new(
         "webapp",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy_docker".to_string())
     .build_job_id("build_image".to_string())

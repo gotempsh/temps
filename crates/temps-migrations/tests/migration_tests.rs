@@ -15002,8 +15002,8 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
 /// one policy for the server and one per environment; the migration can run
 /// again over its own result, and reverses.
 #[tokio::test]
-async fn test_image_policies_restrict_nothing_and_reverse() -> anyhow::Result<()> {
-    const MIGRATION: &str = "m20261222_000001_image_policies";
+async fn test_resolved_image_is_added_and_reversed() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261223_000006_deployment_resolved_image";
     if external_db_configured() {
         return Ok(());
     }
@@ -15026,7 +15026,7 @@ async fn test_image_policies_restrict_nothing_and_reverse() -> anyhow::Result<()
         Ok(container) => container,
         Err(error) => {
             if !temps_test_utils::docker_available().await {
-                eprintln!("Skipping image policies migration test: Docker unavailable");
+                eprintln!("Skipping resolved image migration test: Docker unavailable");
                 return Ok(());
             }
             return Err(error.into());
@@ -15067,11 +15067,6 @@ async fn test_image_policies_restrict_nothing_and_reverse() -> anyhow::Result<()
         }
     };
     assert_eq!(
-        count("SELECT count(*) AS n FROM image_policies").await?,
-        0,
-        "an upgrade adds no rule"
-    );
-    assert_eq!(
         count(
             "SELECT count(*) AS n FROM deployments \
              WHERE image_name = 'nginx:1' AND resolved_image IS NULL"
@@ -15081,39 +15076,19 @@ async fn test_image_policies_restrict_nothing_and_reverse() -> anyhow::Result<()
         "an earlier deployment is unchanged"
     );
 
-    let server = "INSERT INTO image_policies (require_digest) VALUES (true)";
-    let environment = "INSERT INTO image_policies (environment_id) VALUES (1)";
-    for policy in [server, environment] {
-        db.execute_unprepared(policy).await?;
-        assert!(
-            db.execute_unprepared(policy).await.is_err(),
-            "one policy per scope: {policy}"
-        );
-    }
-
-    // The schema change runs again over its own result, as it does after a
-    // restart that lost the record of it.
+    let pinned = "SELECT count(*) AS n FROM deployments WHERE resolved_image = 'nginx@sha256:1'";
+    db.execute_unprepared("UPDATE deployments SET resolved_image = 'nginx@sha256:1'")
+        .await?;
     db.execute_unprepared(&format!(
         "DELETE FROM seaql_migrations WHERE version = '{MIGRATION}'"
     ))
     .await?;
     Migrator::up(&db, Some(1)).await?;
-    assert_eq!(
-        count("SELECT count(*) AS n FROM image_policies").await?,
-        2,
-        "running again keeps the policies"
-    );
-    db.execute_unprepared("DELETE FROM environments WHERE id = 1")
-        .await?;
-    assert_eq!(
-        count("SELECT count(*) AS n FROM image_policies WHERE require_digest").await?,
-        1,
-        "an environment takes its policy along, the server's stays"
-    );
+    assert_eq!(count(pinned).await?, 1, "running again keeps the digests");
 
     roll_back_through(&db, MIGRATION).await?;
-    assert_eq!(tables_named(&db, "image_policies").await?, 0);
+    assert!(count(pinned).await.is_err(), "the column is gone");
     Migrator::up(&db, None).await?;
-    assert_eq!(tables_named(&db, "image_policies").await?, 1);
+    assert_eq!(count(pinned).await?, 0);
     Ok(())
 }

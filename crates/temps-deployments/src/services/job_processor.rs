@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::services::continued_deployment::ContinuedDeployment;
+use crate::services::continued_deployment::continued_image;
 use crate::services::workflow_execution_service::WorkflowExecutionService;
 use crate::services::workflow_planner::WorkflowPlanner;
 use sea_orm::{
@@ -1327,8 +1327,20 @@ WHERE d.id = a.deployment_id
             let deployment_config_snapshot = merged_config
                 .map(|config| DeploymentConfigSnapshot::from_config(&config, HashMap::new()));
 
-            let continued = ContinuedDeployment::of_job(db.as_ref(), environment.id, &job).await?;
-            let trigger_context = continued.trigger_context(&job, durable_job_id);
+            let resolved_image = continued_image(db.as_ref(), environment.id, &job).await?;
+            let trigger_context = match job.recovery_of_deployment_id {
+                Some(source_deployment_id) => serde_json::json!({
+                    "trigger": "failover_recovery",
+                    "source": "docker_image",
+                    "recovery_of_deployment_id": source_deployment_id,
+                    "durable_job_id": durable_job_id,
+                }),
+                None => serde_json::json!({
+                    "trigger": "template_image",
+                    "source": "docker_image",
+                    "durable_job_id": durable_job_id,
+                }),
+            };
             let new_deployment = deployments::ActiveModel {
                 project_id: Set(project.id),
                 environment_id: Set(environment.id),
@@ -1337,7 +1349,7 @@ WHERE d.id = a.deployment_id
                 metadata: Set(Some(metadata)),
                 context_vars: Set(Some(trigger_context)),
                 image_name: Set(Some(job.image_ref.clone())),
-                resolved_image: Set(continued.resolved_image),
+                resolved_image: Set(resolved_image),
                 deployment_config: Set(deployment_config_snapshot),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
@@ -5256,7 +5268,6 @@ mod tests {
             config_service.clone(),
             create_test_dsn_service(db.clone()),
             encryption_service.clone(),
-            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
         use crate::services::workflow_execution_service::tests as executor_tests;
         let workflow_executor = Arc::new(
@@ -5976,7 +5987,6 @@ mod tests {
             config_service,
             dsn_service,
             encryption_service.clone(),
-            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         // Create test project, environment, and deployment
@@ -6069,7 +6079,6 @@ mod tests {
             config_service,
             dsn_service,
             encryption_service.clone(),
-            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         // Create project without git info (empty repo_owner and repo_name)
@@ -6177,7 +6186,6 @@ mod tests {
             config_service,
             dsn_service,
             encryption_service.clone(),
-            temps_workload_images::ImageAdmissionService::without_rules(),
         ));
 
         // Create test setup

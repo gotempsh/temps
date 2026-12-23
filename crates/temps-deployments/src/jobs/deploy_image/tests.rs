@@ -891,7 +891,6 @@ fn job_with_image_builder(builder: PlatformOnlyImageBuilder) -> DeployImageJob {
     DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -1208,7 +1207,6 @@ fn job_for_cleanup_test(deployer: Arc<TrackingMockContainerDeployer>) -> DeployI
     DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -1301,7 +1299,6 @@ async fn retaining_a_failed_container_survives_a_broken_log_writer() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -1499,7 +1496,6 @@ async fn deploying_a_replica_count_saved_above_the_maximum_fails_before_allocati
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("test_deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -1540,7 +1536,6 @@ fn test_deploy_image_job_builder() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("test_deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -1577,7 +1572,6 @@ async fn failed_app_container_is_registered_without_becoming_ready() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -1651,7 +1645,6 @@ async fn a_gated_replica_whose_host_did_not_mount_the_socket_fails_the_deploymen
     let job = DeployImageJobBuilder::new(
         "node-daemon",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .build_job_id("build_image".to_string())
     .target(DeploymentTarget::Docker {
@@ -1726,7 +1719,6 @@ async fn persist_docker_socket_mounted_updates_the_deployment_row() {
     let job = DeployImageJobBuilder::new(
         "node-daemon",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -1773,7 +1765,6 @@ async fn persist_docker_socket_mounted_is_a_no_op_without_a_wired_database() {
     let job = DeployImageJobBuilder::new(
         "node-daemon",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -1855,7 +1846,6 @@ fn test_health_check_path_override_default_is_none() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("d".to_string())
     .build_job_id("build_image".to_string())
@@ -1878,7 +1868,6 @@ fn test_health_check_path_override_flows_to_config() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("d".to_string())
     .build_job_id("build_image".to_string())
@@ -1910,7 +1899,6 @@ async fn test_resolve_container_port_prefers_explicit_override_over_image_detect
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -1942,7 +1930,6 @@ async fn test_resolve_container_port_falls_back_to_default_without_override() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -1970,7 +1957,6 @@ fn port_job(configured_port: Option<u16>) -> DeployImageJob {
     DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -2060,7 +2046,6 @@ async fn test_resolve_container_port_uses_the_config_of_a_reused_worker_build() 
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("external-image".to_string())
@@ -2175,7 +2160,6 @@ async fn deployed_container_port_env_matches_image_expose_port() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -2246,7 +2230,6 @@ async fn dockerfile_runtime_overrides_reach_each_container_request() {
         let job = DeployImageJobBuilder::new(
             "test-project",
             temps_core::docker_socket_grant::DeployCaller::Platform,
-            crate::services::image_check::ImagePolicyCheck::without_rules(),
         )
         .job_id("deploy".into())
         .build_job_id("build".into())
@@ -2309,7 +2292,6 @@ async fn test_multi_replica_deployment() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("test_deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -2380,7 +2362,6 @@ async fn test_deployment_config_validation() {
         "build_job".to_string(),
         target,
         container_deployer,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     );
 
     let context = crate::test_utils::create_test_context("test".to_string(), 1, 1, 1);
@@ -2405,7 +2386,6 @@ fn test_deploy_image_job_builder_with_node_scheduler() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("test_deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -2438,7 +2418,6 @@ fn test_deploy_image_job_builder_without_node_scheduler() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("test_deploy".to_string())
     .build_job_id("build_image".to_string())
@@ -2501,7 +2480,6 @@ async fn test_node_scheduling_no_scheduler_returns_local_assignments() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("test".to_string())
     .build_job_id("build".to_string())
@@ -2838,7 +2816,6 @@ async fn test_deploy_image_job_target_nodes_config_flows_to_scheduler() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .job_id("deploy".to_string())
     .build_job_id("build".to_string())
@@ -2898,7 +2875,6 @@ async fn test_get_node_token_local_returns_error() {
             network: None,
         },
         container_deployer,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     );
 
     let result = job.get_node_token(&NodeAssignment::Local).await;
@@ -2921,7 +2897,6 @@ async fn test_get_node_token_no_scheduler_returns_error() {
             network: None,
         },
         container_deployer,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     );
 
     let result = job
@@ -3016,7 +2991,6 @@ async fn test_get_node_token_success() {
             network: None,
         },
         container_deployer,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     );
     job.node_scheduler = Some(scheduler);
     job.encryption_service = Some(enc_service);
@@ -3112,7 +3086,6 @@ async fn test_get_node_token_no_encrypted_token() {
             network: None,
         },
         container_deployer,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     );
     job.node_scheduler = Some(scheduler);
     job.encryption_service = Some(enc_service);
@@ -3307,7 +3280,6 @@ pub(super) fn job_with_target(container_deployer: Arc<dyn ContainerDeployer>) ->
             network: None,
         },
         container_deployer,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
 }
 
@@ -5035,7 +5007,6 @@ fn external_image_job_from_config(config: &serde_json::Value) -> DeployImageJob 
     DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .build_job_id("verify_local_image".to_string())
     .target(DeploymentTarget::Docker {
@@ -5111,7 +5082,6 @@ fn expected_image_identity_prefers_bound_identity_over_workflow_output() {
     let job = DeployImageJobBuilder::new(
         "test-project",
         temps_core::docker_socket_grant::DeployCaller::Platform,
-        crate::services::image_check::ImagePolicyCheck::without_rules(),
     )
     .build_job_id("pull_external_image".to_string())
     .target(DeploymentTarget::Docker {
