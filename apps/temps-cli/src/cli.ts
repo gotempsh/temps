@@ -90,6 +90,7 @@ import { registerMcpServersCommands } from './commands/mcp-servers/index.js'
 import { registerMcpCommands } from './commands/mcp/index.js'
 import { registerSecretsCommands } from './commands/secrets/index.js'
 import { registerSandboxCommands } from './commands/sandbox/index.js'
+import { registerRunCommand } from './commands/run/index.js'
 import { registerDurableWorkflowCommands } from './commands/workflows/index.js'
 import { registerWorkflowCommands } from './commands/workflow/index.js'
 import { registerRevenueCommands } from './commands/revenue/index.js'
@@ -261,6 +262,7 @@ export function createProgram(): Command {
   registerMcpCommands(program)
   registerSecretsCommands(program)
   registerSandboxCommands(program)
+  registerRunCommand(program)
   registerWorkflowCommands(program)
   registerDurableWorkflowCommands(program)
   registerRevenueCommands(program)

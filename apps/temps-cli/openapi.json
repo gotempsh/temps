@@ -2590,6 +2590,10 @@
             "description": "True when the config is writable through this API. False when env\nvars are dictating the active config.",
             "type": "boolean"
           },
+          "open": {
+            "description": "True when neither list restricts anything: anyone who reaches this\nserver gets the console's sign-in page.",
+            "type": "boolean"
+          },
           "source": {
             "$ref": "#/components/schemas/AdminGateSource",
             "description": "Where the active config came from."
@@ -2604,7 +2608,8 @@
           "allowed_hosts",
           "trust_forwarded_for",
           "source",
-          "editable"
+          "editable",
+          "open"
         ],
         "type": "object"
       },
@@ -68111,6 +68116,71 @@
         ],
         "type": "object"
       },
+      "PostgresLoginDatabasePreview": {
+        "description": "What the next deployment would do to one linked database.",
+        "properties": {
+          "administrator_extensions": {
+            "description": "Installed extensions that only the service administrator can update.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "environment": {
+            "description": "Absent when every environment of the project shares the database.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "objects": {
+            "description": "Tables, functions and other objects whose owner would change.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PostgresLoginPreviewOutcome"
+          },
+          "reasons": {
+            "description": "Why the database is blocked, unsupported or could not be read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "database",
+          "outcome",
+          "reasons",
+          "objects",
+          "administrator_extensions"
+        ],
+        "type": "object"
+      },
+      "PostgresLoginPreviewOutcome": {
+        "enum": [
+          "new",
+          "ready",
+          "already_scoped",
+          "unsupported",
+          "blocked",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "PostgresWalHealth": {
         "properties": {
           "archive_backlog": {
@@ -70630,6 +70700,26 @@
         "required": [
           "team_id",
           "team_name"
+        ],
+        "type": "object"
+      },
+      "ProjectPostgresLoginPreview": {
+        "description": "What using the project's PostgreSQL login would do, before switching.",
+        "properties": {
+          "databases": {
+            "items": {
+              "$ref": "#/components/schemas/PostgresLoginDatabasePreview"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "The project has more databases than one preview inspects.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "databases",
+          "truncated"
         ],
         "type": "object"
       },
@@ -203790,6 +203880,56 @@
         ]
       }
     },
+    "/projects/{project_id}/postgres-login/preview": {
+      "get": {
+        "operationId": "preview_project_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPostgresLoginPreview"
+                }
+              }
+            },
+            "description": "What the next deployment would do to each linked database"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Report what using the project login would change, without changing it",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
     "/projects/{project_id}/proguard-mappings": {
       "get": {
         "operationId": "list_proguard_mappings",
@@ -225856,6 +225996,15 @@
               "format": "int32",
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Wait for a first text frame {\"type\":\"env\",\"vars\":{...}} and pass those variables to the program the tab starts (never logged or stored)",
+            "in": "query",
+            "name": "session_env",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
