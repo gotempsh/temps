@@ -45,6 +45,11 @@ pub fn service_log_config(max_size: &str, max_file: u32) -> bollard::models::Hos
     }
 }
 
+/// The labels of a managed service's container, with the ones network
+/// policy identifies a container by pinned: the control plane knows a
+/// service by its container name, and its image must not claim otherwise.
+pub use temps_workload::labels::pinned as pinned_labels;
+
 /// Create default Docker log configuration for external service containers.
 /// 20MB max per file, 3 rotated files = 60MB max total.
 pub fn default_service_log_config() -> bollard::models::HostConfigLogConfig {

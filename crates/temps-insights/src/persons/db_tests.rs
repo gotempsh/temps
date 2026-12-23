@@ -41,6 +41,11 @@ pub(crate) async fn create_project(db: &DatabaseConnection, slug: &str) -> (i32,
         main_branch: Set("main".to_string()),
         is_deleted: Set(false),
         is_public_repo: Set(false),
+        // Persons and experiments need stored visitor ids; a new project
+        // would otherwise start cookieless.
+        analytics_identity_mode: Set(
+            temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+        ),
         ..Default::default()
     }
     .insert(db)

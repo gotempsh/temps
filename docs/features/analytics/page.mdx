@@ -991,7 +991,7 @@ await analytics.reset();
 ```
 </CodeGroup>
 
-The browser can only label the visitor it already is: the server applies the call to the visitor the request resolves to, the same way it does for events, and never takes a visitor id from the caller. Calling `identify()` again with the same user and traits sends nothing, so it is safe to call on every page load. `reset()` deletes the ids the tracker stored and expires the proxy's tracking cookies, so the next event starts a new, anonymous visitor. A session replay in progress ends there, and a new replay starts once the server has confirmed the reset, so two people sharing a device never appear in one recording. A recorder created or enabled while the reset is pending waits for it too, and turning recording off in that window keeps it off. `reset()` rejects with a `ResetFailedError` when the server did not confirm it (the device was offline, say): the ids stored in the browser are already gone, but on a site Temps serves the tracking cookie still names the signed-out visitor, so retry the call; session replay stays off until a reset succeeds. An `identify()` still waiting for its page view when `reset()` runs sends nothing.
+The browser can only label the visitor it already is: the server applies the call to the visitor the request resolves to, the same way it does for events, and never takes a visitor id from the caller. Calling `identify()` again with the same user and traits sends nothing, so it is safe to call on every page load. `reset()` deletes the ids the tracker stored and expires the proxy's tracking cookies, so the next event starts a new, anonymous visitor. On a site Temps serves, the browser gets that new visitor with the next page it loads from the server, so after `reset()` leave with a full page load (`window.location.assign`), not a client-side route change: until then `identify()` answers `visitor_not_found`. A session replay in progress ends there, and a new replay starts once the server has confirmed the reset, so two people sharing a device never appear in one recording. A recorder created or enabled while the reset is pending waits for it too, and turning recording off in that window keeps it off. `reset()` rejects with a `ResetFailedError` when the server did not confirm it (the device was offline, say): the ids stored in the browser are already gone, but on a site Temps serves the tracking cookie still names the signed-out visitor, so retry the call; until one succeeds, Temps records the pages this browser loads under that visitor, whatever the tracker in the page does, and session replay stays off. An `identify()` still waiting for its page view when `reset()` runs sends nothing.
 
 ### From your backend
 
@@ -1007,7 +1007,7 @@ export async function POST(request: Request) {
 }
 ```
 
-On Temps this needs no configuration: the visitor is the request's `_temps_visitor_id` cookie, which the Temps proxy sets, and `TEMPS_API_URL` and `TEMPS_API_TOKEN` are injected into every deployment. The deployment token needs the `visitors:enrich` permission and has the [same limits as enrichment](#enriching-from-a-deployed-app): sealed visitor ids only, its own project only, 32 keys and 8 KB, and 300 visitor-changing writes per minute. Every change is written to the audit log with the trait names, never the user id or the values. `analytics.identify` never throws; its result says what happened.
+On Temps this needs no configuration in a persistent project: the visitor is the request's `_temps_visitor_id` cookie, which the Temps proxy sets, and `TEMPS_API_URL` and `TEMPS_API_TOKEN` are injected into every deployment. The deployment token needs the `visitors:enrich` permission and has the [same limits as enrichment](#enriching-from-a-deployed-app): sealed visitor ids only, its own project only, 32 keys and 8 KB, and 300 visitor-changing writes per minute. Every change is written to the audit log with the trait names, never the user id or the values. `analytics.identify` never throws; its result says what happened. A [cookieless](#cookieless) project, which every new project is, has no visitor cookie, so there the call finds no visitor, sends nothing and answers `no_visitor` (see "Cookieless projects" below).
 
 From the CLI:
 
@@ -1033,6 +1033,7 @@ Both calls resolve to `{ applied, outcome, message }`. `outcome` is one of:
   <Property name="updated">The user id or traits were stored.</Property>
   <Property name="unchanged">The visitor already had exactly this identity.</Property>
   <Property name="visitor_not_found">The request has no visitor yet, for example before its first page view was recorded. The browser tracker waits for the page view in flight before identifying.</Property>
+  <Property name="no_visitor">Backend only: the request has no `_temps_visitor_id` cookie and no `visitorId` was given, so nothing was sent. A cookieless project sets no such cookie, so this is what its backend gets.</Property>
   <Property name="cookieless_project">The project is cookieless, so nothing was stored (see below).</Property>
   <Property name="browser_identify_refused">The project only accepts identify from the backend.</Property>
   <Property name="server_identity_kept">The browser named a different user than the one your backend set; the backend's identity stays.</Property>
@@ -1040,7 +1041,7 @@ Both calls resolve to `{ applied, outcome, message }`. `outcome` is one of:
 
 ### Cookieless projects
 
-In a [cookieless](#cookieless) project identify stores nothing, from the browser or from your backend, and answers `cookieless_project`. A cookieless visitor is a new visitor every day, and putting the same user id on each day's visitor would link those days together, which is exactly what cookieless tracking rules out. The browser tracker in cookieless mode does not send the call at all.
+In a [cookieless](#cookieless) project identify stores nothing, from the browser or from your backend. A cookieless visitor is a new visitor every day, and putting the same user id on each day's visitor would link those days together, which is exactly what cookieless tracking rules out. From the browser the answer is `cookieless_project`; the tracker in cookieless mode gives it without sending the call at all. Your backend's call finds no visitor cookie on the request, so it sends nothing and answers `no_visitor`; when it does name a visitor, with an explicit `visitorId` or a cookie left from when the project was persistent, the answer is `cookieless_project` too.
 
 ### Finding a user
 
@@ -1140,7 +1141,7 @@ async function clearTrialData(visitorId: string) {
 ### Getting Visitor ID from Frontend
 
 To attach your user to a visitor, use [`identify()`](#identify-users): it needs no visitor id at all. To call enrichment yourself, you need the visitor's id, which can be:
-- A sealed, encrypted ID (e.g., `"enc_..."`): `enc_` followed by the value of the `_temps_visitor_id` cookie, which Temps sets on every request it proxies (the cookie itself has no prefix). Your backend reads it from the request; deployment tokens accept only this form. The Node SDK's `visitorIdFromRequest(request)` builds it for you.
+- A sealed, encrypted ID (e.g., `"enc_..."`): `enc_` followed by the value of the `_temps_visitor_id` cookie, which Temps sets on every request it proxies for a persistent project (the cookie itself has no prefix; a [cookieless](#cookieless) project, which every new project is, has no visitor cookie, so there is no visitor to enrich from a request). Your backend reads it from the request; deployment tokens accept only this form. The Node SDK's `visitorIdFromRequest(request)` builds it for you.
 - A GUID (e.g., `"550e8400-e29b-41d4-a716-446655440000"`), which the browser tracker stores when Temps does not serve the page. `getVisitorId()` returns it, for a backend calling with an API key.
 - A numeric ID (e.g., `123`), as shown in the console.
 
@@ -1160,7 +1161,8 @@ An app that Temps deploys doesn't need an API key to enrich its own visitors. Te
 
 ```typescript {{ title: 'Deployed app — enrich with the injected token' }}
 // Server-side handler inside your deployed app.
-// `_temps_visitor_id` is set by the Temps proxy on every request it serves.
+// `_temps_visitor_id` is set by the Temps proxy on every request it serves
+// for a persistent project. A cookieless project has no such cookie.
 export async function POST(request: Request) {
   const cookie = request.headers.get('cookie') ?? '';
   const sealedValue = cookie.match(/_temps_visitor_id=([^;]+)/)?.[1];
@@ -1433,15 +1435,20 @@ visitors.forEach(v => {
 
 ## Cookieless Tracking {{ anchor: true, id: 'cookieless' }}
 
-By default Temps recognises a returning visitor by an id kept on their device: the `_temps_visitor_id` cookie (365 days) when Temps serves the page, or `localStorage` when Temps is only the analytics backend. In the EU that usually needs consent before tracking starts.
+A project has one of two identity modes:
 
-A project can instead be **cookieless**. Nothing is stored on the device. Temps counts a visitor by a hash of a daily salt, the project, the client address and the browser's user agent. The salt is 32 random bytes per UTC day, kept encrypted in the database so every node derives the same id, and deleted once the day is over, after which yesterday's ids cannot be recomputed from anything Temps keeps.
+- **Persistent** recognises a returning visitor by an id kept on their device: the `_temps_visitor_id` cookie (365 days) when Temps serves the page, or `localStorage` when Temps is only the analytics backend. In the EU that usually needs consent before tracking starts.
+- **Cookieless** keeps no identifier on the device: the proxy sets no cookie, and a tracker [told it is cookieless](#cookieless) writes nothing to `localStorage` either (a tracker left on its default still writes its ids there, which the server then ignores). It is the mode a new project starts in. Projects created before it became the default keep the mode they had, which for most is persistent; check with `temps analytics identity show`.
+
+In cookieless mode Temps counts a visitor by a hash of a daily salt, the project, the client address and the browser's user agent. The salt is 32 random bytes per UTC day, kept encrypted in the database so every node derives the same id. Once the day is over it is deleted from the database by the next cookieless event or the hourly sweep, whichever comes first, so within about an hour; a node can still hold it in memory until it handles its next cookieless event or restarts. After that, yesterday's ids cannot be recomputed from anything Temps keeps.
 
 Switch it under **Analytics → Settings → Visitor identity**, or from the CLI:
 
 ```bash
 temps analytics identity show -p my-site
 temps analytics identity set -p my-site --mode cookieless
+# or, to recognise visitors across days (needs consent in the EU):
+temps analytics identity set -p my-site --mode persistent
 ```
 
 In cookieless mode the proxy stops setting `_temps_visitor_id` and `_temps_sid`, and expires them when a browser still sends them. Tell the tracker too, so it does not write to `localStorage` either:
@@ -1539,7 +1546,7 @@ What a completed deletion does:
 ### GDPR Compliance
 
 <Note>
-  In the default `persistent` identity mode, the **proxy** sets cookies on the pages it serves, whether or not a page loads the analytics script: `_temps_sid` (30 minutes) on every navigation, renewing the session window, and `_temps_visitor_id` (365 days) whenever the request does not already carry a valid one. The consent example below gates only the JavaScript tracker, not these cookies. To set no identifier before consent, switch the project to [cookieless](#cookieless), which stops the proxy's cookies too.
+  In the `persistent` identity mode (which projects created before cookieless became the default still use), the **proxy** sets cookies on the pages it serves, whether or not a page loads the analytics script: `_temps_sid` (30 minutes) on every navigation, renewing the session window, and `_temps_visitor_id` (365 days) whenever the request does not already carry a valid one. The consent example below gates only the JavaScript tracker, not these cookies. To set no identifier before consent, switch the project to [cookieless](#cookieless), which stops the proxy's cookies too.
 </Note>
 
 <CodeGroup title="Consent for the tracker">

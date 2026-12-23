@@ -1025,7 +1025,7 @@ async fn run_docker_pg_dump(
         entrypoint: Some(vec!["pg_dump".to_string()]),
         cmd: Some(args),
         env: password.map(|password| vec![format!("PGPASSWORD={password}")]),
-        labels: Some(labels),
+        labels: Some(temps_workload::labels::pinned(labels)),
         host_config: Some(bollard::models::HostConfig {
             // Same as the control-plane engine: reach the database by the
             // address this process reaches it by.
@@ -1576,7 +1576,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_cleanup_removes_only_this_directorys_containers() {
+    async fn orphan_cleanup_removes_only_containers_of_this_directory() {
         let (_data_dir, dir) = backup_dir();
         let identity = backup_dir_identity(&dir);
         let runtime = FakeRuntime {
