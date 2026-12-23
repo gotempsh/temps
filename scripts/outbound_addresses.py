@@ -12,7 +12,9 @@ it honest. For production Rust code it requires that:
   ``destinations`` host or as a ``references`` host (one that also or only
   appears in a link or an identifier);
 * a declared destination is only named by the crates its entry lists, so a new
-  crate contacting a known host is a reviewed change too;
+  crate contacting a known host is a reviewed change too. An image name is
+  different: whichever crate holds it, the Docker daemon asks the registry, so
+  any crate may name an image from a declared registry;
 * every host and every crate in the list is still in use, so the list does not
   tell operators to allow addresses Temps no longer needs;
 * everything Temps does on its own is stopped by the private server setting:
@@ -88,19 +90,25 @@ def code_only(text: str) -> str:
     return _TOKEN.sub(" ", text)
 
 
-def hosts_in(content: str) -> set[str]:
-    """The internet hosts a string literal names."""
+def url_hosts(content: str) -> set[str]:
+    """The internet hosts a string literal has the URL of."""
     found = {match.group(1).lower() for match in _URL.finditer(content)}
-    image = _IMAGE.match(content.strip())
-    if image:
-        found.add(image.group(1).lower())
     return {host for host in found if not _LOCAL.search(host)}
 
 
-def scan(root: Path) -> tuple[dict[str, dict[str, list[str]]], set[str]]:
-    """What production code names: host -> crate -> places, and the
-    `OutboundCall` variants it asks `permit` for."""
+def hosts_in(content: str) -> set[str]:
+    """The internet hosts a string literal names, in a URL or as the registry
+    of a container image."""
+    image = _IMAGE.match(content.strip())
+    return url_hosts(content) | ({image.group(1).lower()} if image else set())
+
+
+def scan(root: Path) -> tuple[dict[str, dict[str, list[str]]], dict[str, set[str]], set[str]]:
+    """What production code names: host -> crate -> places, host -> the crates
+    that have a URL of it, and the `OutboundCall` variants it asks `permit`
+    for."""
     found: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    contacted: dict[str, set[str]] = defaultdict(set)
     permitted: set[str] = set()
     for source in discover_files(root):
         if not source.production:
@@ -112,9 +120,11 @@ def scan(root: Path) -> tuple[dict[str, dict[str, list[str]]], set[str]]:
         for offset, content in literals(text):
             for host in hosts_in(content):
                 found[host][source.crate].append(f"{source.rel}:{line_of(text, offset)}")
+            for host in url_hosts(content):
+                contacted[host].add(source.crate)
         if source.rel != CALLS.as_posix():
             permitted.update(_PERMIT.findall(code_only(text)))
-    return found, permitted
+    return found, contacted, permitted
 
 
 def declared_calls(source: str) -> dict[str, str]:
@@ -126,6 +136,7 @@ def declared_calls(source: str) -> dict[str, str]:
 def problems(
     declaration: dict,
     found: dict[str, dict[str, list[str]]],
+    contacted: dict[str, set[str]],
     calls: dict[str, str],
     permitted: set[str],
 ) -> list[str]:
@@ -155,6 +166,8 @@ def problems(
             continue
         for crate in sorted(set(found[host]) - allowed.get(host, set())):
             place = found[host][crate][0]
+            if host in allowed and crate not in contacted.get(host, set()):
+                continue
             if host in allowed:
                 out.append(f"{place}: {crate} contacts {host}, which is declared for other crates only")
             else:
@@ -179,7 +192,7 @@ def main() -> int:
     parser.add_argument("--hosts", action="store_true", help="print every host found and where")
     args = parser.parse_args()
 
-    found, permitted = scan(args.root)
+    found, contacted, permitted = scan(args.root)
     if args.hosts:
         for host in sorted(found):
             for crate, places in sorted(found[host].items()):
@@ -188,7 +201,7 @@ def main() -> int:
 
     declaration = json.loads((args.root / ADDRESSES).read_text(encoding="utf-8"))
     calls = declared_calls((args.root / CALLS).read_text(encoding="utf-8"))
-    wrong = problems(declaration, found, calls, permitted)
+    wrong = problems(declaration, found, contacted, calls, permitted)
     if wrong:
         print(f"Outgoing addresses: {len(wrong)} problem(s) with {ADDRESSES}\n", file=sys.stderr)
         for message in wrong:
