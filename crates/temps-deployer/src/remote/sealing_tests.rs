@@ -116,6 +116,7 @@ fn deploy_request(values: bool) -> DeployRequest {
         project_slug: None,
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        read_only_root: None,
         cluster_dns_hosts: Vec::new(),
     }
 }
