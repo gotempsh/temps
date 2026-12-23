@@ -233,12 +233,13 @@ Two things a pin refuses are values, not whole checks: a lifecycle hook with
 `privileged: true` (`privileged`), and the machine's own network called `host`
 (`host_network`). Each machine refuses them as it reads the files, but the list
 it sends a worker cannot say so. A control plane without Docker does not read
-what `include` and `extends` bring in, because the worker merges those. For
-such a stack it also keeps back the exceptions that could carry the value
+what `include`, `extends` and merge tags bring in, because the worker merges
+those. For such a stack it also keeps back the exceptions that could carry the value
 (`lifecycle_hooks`; `external_networks` and `network_names`), so any worker
 refuses it. The cost is that the worker then refuses an ordinary hook or
-external network in that stack too; the deployment log says why and how to
-avoid it.
+external network in that stack too; the deployment log and "Run compose check"
+say why and how to avoid it. A project override on its own changes nothing: the
+control plane reads both documents.
 
 An exec session or terminal in a workload on a worker is opened by the control
 plane, which relays it to the worker's agent. Both processes check

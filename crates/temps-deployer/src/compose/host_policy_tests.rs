@@ -383,14 +383,18 @@ async fn a_check_report_applies_the_hosts_pins_to_the_policy_it_is_given() {
 
 /// Check `content` as a control plane with no Docker does before it hands the
 /// stack to a worker, and return the exceptions it keeps back.
-async fn withheld_by(control_plane: &ComposeExecutor, content: &str) -> Vec<PolicyCheck> {
+async fn withheld_by(
+    control_plane: &ComposeExecutor,
+    content: &str,
+    override_content: Option<&str>,
+) -> Vec<PolicyCheck> {
     let checked = control_plane
         .check_configuration(&ComposeCheckInput {
             project_name: "temps-1-2",
             project_dir: None,
             compose_file: "compose.yaml",
             content,
-            override_content: None,
+            override_content,
             excluded_services: &[],
             environment: &std::collections::HashMap::new(),
             repository_env: None,
@@ -428,7 +432,7 @@ async fn a_worker_refuses_what_the_control_plane_pins_in_files_only_the_worker_m
             .with_host_policy(pinning(&[pin]), "control-plane")
             .with_security_policy(project.clone());
 
-        let withheld = withheld_by(&control_plane, INCLUDES).await;
+        let withheld = withheld_by(&control_plane, INCLUDES, None).await;
         assert_eq!(withheld.len(), granted.len(), "{withheld:?}");
 
         // A worker with no policy file, sent the project's list as it was: the
@@ -459,5 +463,40 @@ async fn a_stack_the_control_plane_read_in_full_keeps_every_exception() {
         .with_security_policy(exceptions(&[PolicyCheck::LifecycleHooks]));
     let single_file =
         "services:\n  web:\n    image: example/web:1\n    post_start:\n      - command: [id]\n";
-    assert!(withheld_by(&control_plane, single_file).await.is_empty());
+    let environment = "services:\n  web:\n    environment:\n      MODE: production\n";
+    for override_content in [None, Some(environment)] {
+        // An override is read here too, each document on its own.
+        let withheld = withheld_by(&control_plane, single_file, override_content).await;
+        assert!(withheld.is_empty(), "{withheld:?}");
+    }
+}
+
+/// The check a person runs before deploying says what the deployment would do,
+/// whether or not the Compose CLI could merge the files for the check itself.
+#[tokio::test]
+async fn a_check_report_names_the_exceptions_a_worker_would_not_be_sent() {
+    let report = |content: &'static str| async move {
+        executor()
+            .with_host_policy(pinning(&[PolicyCheck::Privileged]), "control-plane")
+            .check_report(ComposeCheckRequest {
+                project_name: "temps-host-policy-check".to_string(),
+                compose_file: "compose.yaml".to_string(),
+                content: content.to_string(),
+                policy: exceptions(&[PolicyCheck::Extends, PolicyCheck::LifecycleHooks]),
+                ..Default::default()
+            })
+            .await
+    };
+    let names_it = |notes: &[String]| notes.iter().any(|note| note.contains("`lifecycle_hooks`"));
+
+    let extends = report(
+        "services:\n  base:\n    image: example/web:1\n  web:\n    extends:\n      service: base\n",
+    )
+    .await;
+    assert!(extends.passed, "{:?}", extends.error);
+    assert!(names_it(&extends.notes), "{:?}", extends.notes);
+
+    let plain = report("services:\n  web:\n    image: example/web:1\n").await;
+    assert!(plain.passed, "{:?}", plain.error);
+    assert!(!names_it(&plain.notes), "{:?}", plain.notes);
 }

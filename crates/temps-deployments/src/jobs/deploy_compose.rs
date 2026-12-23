@@ -1227,22 +1227,9 @@ impl DeployComposeJob {
             return self.host.clone();
         }
         if let Some(ref log_id) = self.log_id {
-            let names = withheld
-                .iter()
-                .map(|check| format!("`{}`", check.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = self
-                .log_service
-                .log_warning(
-                    log_id,
-                    &format!(
-                        "This server has no Docker Compose to merge the files ({}), so it cannot check the merged result against its host policy. The project's exception(s) for {names} are not applied to this deployment on {}. Give the server Docker, or put the referenced services in the main Compose file, to have them applied.",
-                        resolution.resolution_reasons.join(", "),
-                        self.host.describe()
-                    ),
-                )
-                .await;
+            let message =
+                ComposeExecutor::withheld_exceptions_message(&withheld, &self.host.describe());
+            let _ = self.log_service.log_warning(log_id, &message).await;
         }
         self.host.withholding(&withheld)
     }

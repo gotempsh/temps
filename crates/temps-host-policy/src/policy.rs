@@ -528,6 +528,9 @@ impl HostPolicy {
     /// refuses them where it reads them, but the policy it hands to another
     /// machine lists checks only, so that machine cannot tell the pin was
     /// there. Without these exceptions it refuses the value on its own.
+    ///
+    /// An exception this host pins outright is not named: it is already gone
+    /// from [`Self::effective_compose_policy`], read or not.
     pub fn exceptions_to_withhold_unread(
         &self,
         project: &ComposeSecurityPolicy,
@@ -536,7 +539,9 @@ impl HostPolicy {
             .iter()
             .filter(|(pin, _)| self.compose_pins.pins(*pin))
             .flat_map(|(_, exceptions)| exceptions.iter().copied())
-            .filter(|check| project.disabled_checks.contains(check))
+            .filter(|check| {
+                project.disabled_checks.contains(check) && !self.compose_pins.pins(*check)
+            })
             .collect();
         withheld.into_iter().collect()
     }
@@ -885,9 +890,13 @@ mod tests {
         // an exception the project does not have is not named.
         assert!(withheld(pin(Check::HostPid)).is_empty());
         assert!(withheld(ComposePins::default()).is_empty());
-        assert!(HostPolicy::from_denials([], ComposePins::All)
-            .exceptions_to_withhold_unread(&policy(&[Check::Extends]))
-            .is_empty());
+        // Nor is one the host pins outright, which applies nowhere anyway.
+        assert!(withheld(ComposePins::All).is_empty());
+        assert!(withheld(ComposePins::Checks(BTreeSet::from([
+            Check::Privileged,
+            Check::LifecycleHooks,
+        ])))
+        .is_empty());
     }
 
     /// Something that grants as much power is a different entry.

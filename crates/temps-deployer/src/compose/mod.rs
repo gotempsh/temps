@@ -667,16 +667,34 @@ impl ComposeExecutor {
     /// The exceptions not to send to the worker that will merge `resolution`,
     /// sorted: those through which the unread files could bring in something
     /// this host's pins refuse. Empty when this host merged the files itself,
-    /// because it then checked all of them.
+    /// because it then checked all of them,
+    /// or when there was nothing it could not read.
     pub fn exceptions_to_withhold(
         &self,
         resolution: &ResolvedComposeConfiguration,
     ) -> Vec<PolicyCheck> {
-        if !resolution.merge_deferred() {
+        if !resolution.unread_here() {
             return Vec::new();
         }
         self.host_policy
             .exceptions_to_withhold_unread(&self.requested_policy)
+    }
+
+    /// What [`Self::exceptions_to_withhold`] means for a deployment on `host`,
+    /// for the deployment log and the check report.
+    pub fn withheld_exceptions_message(withheld: &[PolicyCheck], host: &str) -> String {
+        let names = withheld
+            .iter()
+            .map(|check| format!("`{}`", check.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "This server has no Docker to merge the Compose files, so it cannot check the \
+             merged result against its host policy. A deployment on {host} therefore does not \
+             get the project's exception(s) for {names}. To have them applied, give this server \
+             Docker, or write the stack as one Compose file without include, extends or merge \
+             tags."
+        )
     }
 
     /// Say why a check was enforced when the project has an exception for it.
