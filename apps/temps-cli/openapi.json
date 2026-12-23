@@ -18654,12 +18654,23 @@
             },
             "type": "array"
           },
+          "always_writable": {
+            "description": "Folders a read-only root filesystem always leaves writable.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "can_edit": {
-            "description": "Whether the caller may change the setting.",
+            "description": "Whether the caller may change the allowed capabilities.",
+            "type": "boolean"
+          },
+          "can_edit_read_only_root": {
+            "description": "Whether the caller may change the read-only root filesystem.",
             "type": "boolean"
           },
           "edit_requirement": {
-            "description": "Who may change it, for a caller who cannot.",
+            "description": "Who may change them, for a caller who cannot.",
             "type": "string"
           },
           "options": {
@@ -18668,6 +18679,16 @@
               "$ref": "#/components/schemas/ContainerCapabilityOption"
             },
             "type": "array"
+          },
+          "read_only_root_paths": {
+            "description": "`null` (the default): this project's containers can write to their\nroot filesystem. A list: it is read-only, except for these folders,\n`always_writable` and the volumes of the project. Applies from the\nnext deployment, and to `job` crons from their next run.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -18675,7 +18696,9 @@
           "options",
           "always_enforced",
           "can_edit",
-          "edit_requirement"
+          "edit_requirement",
+          "always_writable",
+          "can_edit_read_only_root"
         ],
         "type": "object"
       },
@@ -23111,6 +23134,62 @@
           "name",
           "provider_type",
           "config"
+        ],
+        "type": "object"
+      },
+      "CreateRegistryLoginRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "description": "Defaults to true",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "When the password stops working, to be warned a week before",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Defaults to the registry host",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "$ref": "#/components/schemas/SecretString",
+            "description": "Password or access token"
+          },
+          "project_ids": {
+            "description": "The projects that may use it; leave it out for every project",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "registry": {
+            "description": "Registry host with an optional port; `http://` in front for a registry\nwithout TLS",
+            "example": "registry.example.com",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "registry",
+          "username",
+          "password"
         ],
         "type": "object"
       },
@@ -36116,6 +36195,30 @@
         },
         "required": [
           "value"
+        ],
+        "type": "object"
+      },
+      "EnvironmentVariableValuesResponse": {
+        "description": "Every regular variable of a project (or of one environment) with its\nplaintext, from one audited reveal.",
+        "properties": {
+          "omitted_secret_keys": {
+            "description": "Keys of the marked secrets in the same scope. Secrets are write-only:\nthey are named here so a copy or a comparison knows they exist, and\ntheir values are never returned.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "variables": {
+            "description": "Regular variables, in the list's order (by key, then ID).",
+            "items": {
+              "$ref": "#/components/schemas/RevealedEnvironmentVariableResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "variables",
+          "omitted_secret_keys"
         ],
         "type": "object"
       },
@@ -76351,6 +76454,153 @@
         ],
         "type": "object"
       },
+      "RegistryLoginList": {
+        "description": "One page of registry logins, newest first.",
+        "properties": {
+          "items": {
+            "description": "The items on this page.",
+            "items": {
+              "$ref": "#/components/schemas/RegistryLoginResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "description": "The page served, starting at 1.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "description": "The page size served (at most 100).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Items across all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "RegistryLoginResponse": {
+        "description": "A login to a container registry. The password is never returned.",
+        "properties": {
+          "checked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from_settings": {
+            "description": "This login was taken over from the Docker registry settings. This\nrelease keeps a copy there, not encrypted, so that the previous\nrelease still pulls private images after a downgrade",
+            "type": "boolean"
+          },
+          "has_password": {
+            "description": "Always true: a login cannot be stored without a password",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "example": "CI robot",
+            "type": "string"
+          },
+          "plain_http": {
+            "description": "The registry is reached over HTTP",
+            "type": "boolean"
+          },
+          "project_ids": {
+            "description": "The projects that may use it; absent when every project may",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "registry": {
+            "description": "Registry host, compared with the one an image names",
+            "example": "registry.example.com",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Send it back with a change to have a newer one refused",
+            "format": "int32",
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RegistryLoginStatus"
+          },
+          "status_detail": {
+            "description": "Why the last check did not succeed",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "registry",
+          "plain_http",
+          "username",
+          "has_password",
+          "enabled",
+          "from_settings",
+          "status",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "RegistryLoginStatus": {
+        "description": "Whether the registry accepts the login",
+        "enum": [
+          "unchecked",
+          "working",
+          "rejected",
+          "unreachable",
+          "blocked"
+        ],
+        "type": "string"
+      },
       "ReinstallGithubWebhookResponse": {
         "description": "Response for `POST /projects/{project_id}/github/reinstall-webhook`",
         "properties": {
@@ -76730,6 +76980,67 @@
           "configured"
         ],
         "type": "object"
+      },
+      "ReleaseImage": {
+        "description": "One image this release downloads on its own account.",
+        "properties": {
+          "digest": {
+            "description": "The digest of the multi-architecture index.",
+            "example": "sha256:a0064fc3182a86180937778e99bf5ba4c26b8e4afd03d3f0fd12ffc0318e63cf",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "What Temps runs it for.",
+            "example": "Redis 8 with WAL-G, the default for new Redis services",
+            "type": "string"
+          },
+          "reference": {
+            "description": "The full reference, ending in the digest Temps runs.",
+            "example": "ghcr.io/gotempsh/redis-walg:8-trixie@sha256:a0064fc3182a86180937778e99bf5ba4c26b8e4afd03d3f0fd12ffc0318e63cf",
+            "type": "string"
+          },
+          "used_as": {
+            "$ref": "#/components/schemas/ReleaseImageUse"
+          }
+        },
+        "required": [
+          "reference",
+          "digest",
+          "used_as",
+          "purpose"
+        ],
+        "type": "object"
+      },
+      "ReleaseImageList": {
+        "description": "The images pinned by the release this server runs.",
+        "properties": {
+          "images": {
+            "items": {
+              "$ref": "#/components/schemas/ReleaseImage"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The release tag, as `GET /platform/version` reports it.",
+            "example": "v0.1.0-beta.68",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "images"
+        ],
+        "type": "object"
+      },
+      "ReleaseImageUse": {
+        "description": "What Temps runs an image for.",
+        "enum": [
+          "service",
+          "helper",
+          "connector",
+          "sandbox"
+        ],
+        "type": "string"
       },
       "ReleaseListResponse": {
         "properties": {
@@ -79061,6 +79372,49 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RevealedEnvironmentVariableResponse": {
+        "description": "A regular environment variable with its plaintext value.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentInfo"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "include_in_preview": {
+            "description": "Include this environment variable in preview environments",
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "value",
+          "created_at",
+          "updated_at",
+          "environments",
+          "include_in_preview"
+        ],
         "type": "object"
       },
       "RevenueAmount": {
@@ -101695,6 +102049,109 @@
         "required": [
           "enabled"
         ],
+        "type": "object"
+      },
+      "UpdateReadOnlyRootRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_writable_paths": {
+            "description": "The value the editor loaded; the save fails with 409 if it changed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "writable_paths": {
+            "description": "`null`: containers can write to their root filesystem. A list\n(possibly empty): it is read-only except for these folders, named\nwith their full path, and `/tmp`. Each is an in-memory folder that\nstarts empty and is gone when the container stops.",
+            "example": [
+              "/var/cache/nginx",
+              "/run"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "writable_paths",
+          "expected_writable_paths"
+        ],
+        "type": "object"
+      },
+      "UpdateRegistryLoginRequest": {
+        "additionalProperties": false,
+        "description": "A field left out keeps its value",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "The revision this change is based on; a newer one is refused with 409",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "`null` removes the date",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_ids": {
+            "description": "`null` gives it to every project",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "registry": {
+            "description": "Moving a login to another registry needs its password again",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UpdateRouteRequest": {
@@ -166420,6 +166877,39 @@
         ]
       }
     },
+    "/platform/images": {
+      "get": {
+        "description": "The databases, helpers, connectors and sandboxes Temps downloads on its\nown account. Each release carries a fixed list, so an operator can review\nit or copy it to a mirror. Images an operator chose for a service, and the\nimages of deployed applications, are not part of it.",
+        "operationId": "list_release_images",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseImageList"
+                }
+              }
+            },
+            "description": "The images pinned by this release"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the images this release runs, by digest",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
     "/platform/private-ip": {
       "get": {
         "operationId": "get_private_ip",
@@ -168806,6 +169296,70 @@
           },
           "428": {
             "description": "Recent MFA verification required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/projects/{id}/container-security/read-only-root": {
+      "put": {
+        "operationId": "update_read_only_root",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateReadOnlyRootRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerSecurityResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A folder that cannot be made writable"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden, or the assistant tried to loosen the setting without the owner's confirmation"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "409": {
+            "description": "The setting changed since it was loaded; refresh before retrying"
           },
           "500": {
             "description": "Internal server error"
@@ -184098,6 +184652,70 @@
           }
         ],
         "summary": "Reveal the plaintext value of a resolved environment variable.",
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/projects/{project_id}/env-vars/values": {
+      "get": {
+        "description": "The list (`GET /projects/{project_id}/env-vars`) masks each regular value\nas `***`. This returns the same rows with their plaintext, for a caller\nthat may already reveal them one at a time\n(`GET /projects/{project_id}/env-vars/{key}/value`): it needs the same\n`secrets:read` or `environments:write` permission and is one audit\nrecord (`ENVIRONMENT_VARIABLE_VALUES_REVEALED`) naming every key, instead\nof one request and one record per key. Marked secrets stay write-only:\ntheir keys are listed in `omitted_secret_keys`, never their values.",
+        "operationId": "get_environment_variable_values",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only the variables of this environment, as the list filters them.",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentVariableValuesResponse"
+                }
+              }
+            },
+            "description": "Regular variables with their plaintext values"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions to reveal values"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error, or the reveal could not be audited"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reveal every regular environment variable value of a project at once",
         "tags": [
           "Projects"
         ]
@@ -212741,6 +213359,326 @@
         ]
       }
     },
+    "/registry-logins": {
+      "get": {
+        "operationId": "list_registry_logins",
+        "parameters": [
+          {
+            "description": "Page number, starting at 1 (default 1).",
+            "example": 1,
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Items per page (default 20, max 100).",
+            "example": 20,
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginList"
+                }
+              }
+            },
+            "description": "Registry logins, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List registry logins",
+        "tags": [
+          "Registry Logins"
+        ]
+      },
+      "post": {
+        "description": "Used from the next pull on, by every project or by those it names, for\nimages of exactly this registry.",
+        "operationId": "create_registry_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRegistryLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "Login stored"
+          },
+          "400": {
+            "description": "Invalid registry, field or project"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The registry already has a login for these projects"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Add a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      }
+    },
+    "/registry-logins/{login_id}": {
+      "delete": {
+        "description": "Running containers are not touched. The next pull from this registry goes\nwithout a login, or with another one that covers the project.",
+        "operationId": "delete_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Login deleted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      },
+      "get": {
+        "operationId": "get_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "The login, without its password"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      },
+      "patch": {
+        "description": "Its stored password is only ever sent to the registry it was saved for:\nmoving a login to another registry needs the password again.",
+        "operationId": "update_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRegistryLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "Login changed"
+          },
+          "400": {
+            "description": "Invalid registry, field or project, or the password is needed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "409": {
+            "description": "It changed since it was read, or the registry already has a login for these projects"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      }
+    },
+    "/registry-logins/{login_id}/check": {
+      "post": {
+        "description": "Asks the registry whether it accepts the stored account, and stores the\nanswer. The same check runs by itself every hour.",
+        "operationId": "check_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "The login with the registry's answer in `status`"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Try a registry login now",
+        "tags": [
+          "Registry Logins"
+        ]
+      }
+    },
     "/repositories": {
       "get": {
         "description": "Lists repositories that have been synced to the database with filtering options.\nThis provides fast access to repository metadata with filtering by connection, search, and other criteria.",
@@ -228996,6 +229934,10 @@
     {
       "description": "Custom domain management for projects",
       "name": "Custom Domains"
+    },
+    {
+      "description": "Accounts used to pull private images from container registries",
+      "name": "Registry Logins"
     },
     {
       "description": "Error tracking data fetching endpoints",

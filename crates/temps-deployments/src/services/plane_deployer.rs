@@ -737,6 +737,7 @@ pub fn deployment_workload_spec(
             // entrypoint under its own kernel without dropping capabilities,
             // so the Firecracker driver has nothing to add and ignores it.
             capabilities: request.allowed_capabilities.clone(),
+            read_only_root: request.read_only_root.clone(),
             ..Default::default()
         },
         env: EnvSpec {
@@ -1522,6 +1523,7 @@ mod tests {
             project_slug: Some("shop".into()),
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         }
     }
@@ -1959,7 +1961,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!handoff.is_finished(), "no report, no handoff");
         let env = plane
-            .instance_env(7, instance.id)
+            .instance_env(7, instance.id, false)
             .await
             .expect("the node can still fetch the staged environment");
         assert!(env.env.contains(&("PORT".into(), "3000".into())));
@@ -1989,7 +1991,7 @@ mod tests {
         assert_eq!(result.container_port, 3000);
         assert_eq!(result.host_port, 40000);
         assert!(
-            plane.instance_env(7, instance.id).await.is_err(),
+            plane.instance_env(7, instance.id, false).await.is_err(),
             "the staged environment is dropped after the handoff"
         );
     }

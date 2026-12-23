@@ -619,8 +619,20 @@ impl ComposeExecutor {
     /// added back. Genuinely risky capabilities are never granted here; an
     /// image that needs one of those must be exempted from the sandbox
     /// entirely via `unsandboxed_services`.
-    pub(super) const RELAXED_CAPABILITIES: [&'static str; 5] =
-        ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"];
+    ///
+    /// `KILL` is what lets such a service stop. The container's init runs as
+    /// root and passes the stop signal on; once the service runs as its own
+    /// user, the kernel refuses that without `KILL`, init exits, and the
+    /// service is killed instead of shut down. It reaches only processes of
+    /// the container's own PID namespace.
+    pub(super) const RELAXED_CAPABILITIES: [&'static str; 6] = [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID",
+        "KILL",
+    ];
 
     pub(super) fn validate_security_exemptions(
         relaxed_capability_services: &[String],

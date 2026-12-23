@@ -498,6 +498,9 @@ struct JobTarget {
     /// is pinned there: its variables are resolved for that node.
     container_node_id: Option<i32>,
     project_slug: String,
+    /// The project's read-only root filesystem opt-in: the run starts from
+    /// the same image as the deployment, so the same rule holds for it.
+    read_only_root: Option<temps_workload::ReadOnlyRoot>,
 }
 
 impl JobTarget {
@@ -2080,7 +2083,10 @@ impl DatabaseCronConfigService {
         let import =
             deployment_container_import(cron.project_id, cron.environment_id, &target.container_id);
         let spec = match job_spec(cron, &image, import, target.container_node_id) {
-            Ok(spec) => spec,
+            Ok(mut spec) => {
+                spec.process.read_only_root = target.read_only_root;
+                spec
+            }
             Err(e) => {
                 warn!(cron_id = cron.id, "job cron run could not start: {e}");
                 return self
@@ -2400,6 +2406,7 @@ impl DatabaseCronConfigService {
             deployment_id,
             container_id: container.container_id,
             container_node_id: container.node_id,
+            read_only_root: project.read_only_root(),
             project_slug: project.slug,
         })
     }

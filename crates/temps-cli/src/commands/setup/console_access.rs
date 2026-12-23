@@ -608,7 +608,7 @@ mod tests {
     /// Without it the console sees every visitor as the local proxy and
     /// refuses them all.
     #[test]
-    fn an_address_list_trusts_the_local_proxys_forwarded_address() {
+    fn an_address_list_trusts_the_address_the_local_proxy_forwards() {
         let settings = to_settings(&args(&["203.0.113.0/24"], &[]).rules().unwrap());
         assert!(settings.trust_forwarded_for);
         let settings = to_settings(&args(&[], &["console.example.com"]).rules().unwrap());
