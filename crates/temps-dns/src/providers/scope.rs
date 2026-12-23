@@ -321,6 +321,10 @@ impl DnsProvider for ScopedDnsProvider {
         self.inner.check_zone_access(domain).await
     }
 
+    fn zone_access_check_confirms_writes(&self) -> bool {
+        self.inner.zone_access_check_confirms_writes()
+    }
+
     async fn list_records(&self, domain: &str) -> Result<Vec<DnsRecord>, DnsError> {
         Ok(self
             .inner

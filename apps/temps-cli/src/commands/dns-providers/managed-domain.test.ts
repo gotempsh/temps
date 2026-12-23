@@ -24,3 +24,29 @@ describe('dns-provider domains add', () => {
     expect(bad.requests).toEqual([])
   })
 })
+
+describe('dns-provider domains verify', () => {
+  const verify = (zone: Record<string, unknown>) =>
+    runWithApi(
+      registerDnsProvidersCommands,
+      ['dns-provider', 'domains', 'verify', '--provider-id', '2', '-d', 'example.com'],
+      { 'POST /dns-providers/2/domains/example.com/verify': { id: 1, domain: 'example.com', ...zone } },
+    )
+
+  test('says that write access is unconfirmed when the provider only showed the zone exists', async () => {
+    const run = await verify({ verified: true, zone_access_ok: null })
+    expect(run.error).toBeUndefined()
+    const output = run.stdout.concat(run.stderr)
+    expect(output).toMatch(/verified successfully/)
+    expect(output).toMatch(/Write access is not confirmed until the first DNS change/)
+  })
+
+  test('says nothing about write access once the provider confirmed it, or when the zone is not verified', async () => {
+    const confirmed = await verify({ verified: true, zone_access_ok: true })
+    expect(confirmed.stdout.concat(confirmed.stderr)).not.toMatch(/Write access is not confirmed/)
+    const failed = await verify({ verified: false, zone_access_ok: null, verification_error: 'zone not found' })
+    const output = failed.stdout.concat(failed.stderr)
+    expect(output).toMatch(/could not be verified/)
+    expect(output).not.toMatch(/Write access is not confirmed/)
+  })
+})

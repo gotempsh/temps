@@ -1698,100 +1698,29 @@ async fn record_operations_refuse_a_zone_that_now_resolves_to_its_parent() {
     );
 }
 
-/// The bulk request that makes deSEC evaluate the token's write policy for
-/// the DNS-01 challenge RRset: an empty `records` list for an RRset that
-/// does not exist changes nothing.
-fn write_probe() -> wiremock::MockBuilder {
-    Mock::given(method("PATCH"))
-        .and(path("/domains/example.com/rrsets/"))
-        .and(body_json(json!([
-            {"subname": "_acme-challenge", "type": "TXT", "records": []}
-        ])))
-}
-
-async fn mount_absent_challenge(server: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
-        .respond_with(ResponseTemplate::new(404))
-        .mount(server)
-        .await;
-}
-
-/// Every deSEC token can read every zone of its account; token policies
-/// limit writes only. A zone check that only reads passes a token that
-/// can never publish a challenge.
+/// Verifying a zone, and the hostname preview that runs the same check,
+/// need only read access to Temps, and deSEC has no request that evaluates a
+/// token's write policy without writing. So the check reads, whatever the
+/// token may write, and says that it confirms nothing about writes.
 #[tokio::test]
-async fn a_token_that_may_not_write_the_challenge_fails_the_zone_access_check() {
-    let server = MockServer::start().await;
-    mount_zone_lookup(&server).await;
-    mount_absent_challenge(&server).await;
-    write_probe()
-        .respond_with(
-            ResponseTemplate::new(403)
-                .set_body_json(json!({"detail": "Insufficient token permissions."})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let error = provider(&server)
-        .check_zone_access("example.com")
-        .await
-        .expect_err("the token's policy forbids the write");
-
-    assert!(
-        matches!(&error, DnsError::PermissionDenied(message)
-            if message.contains("_acme-challenge.example.com")
-                && message.contains("Insufficient token permissions")),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_token_that_may_write_the_challenge_passes_the_zone_access_check() {
-    let server = MockServer::start().await;
-    mount_zone_lookup(&server).await;
-    mount_absent_challenge(&server).await;
-    write_probe()
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    provider(&server)
-        .check_zone_access("example.com")
-        .await
-        .unwrap();
-}
-
-/// For an RRset that exists the same request is a delete, so it is not
-/// sent: a challenge in flight is someone's, and write access stays
-/// unconfirmed. Nor is it sent into a parent zone that answers for the name.
-#[tokio::test]
-async fn the_write_probe_is_never_sent_where_it_could_delete_or_reach_another_zone() {
+async fn the_zone_access_check_only_reads_and_does_not_claim_write_access() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/domains/"))
-        .and(query_param("owns_qname", "example.com"))
         .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/domains/"))
-        .and(query_param("owns_qname", "apps.example.com"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(rrset_json("_acme-challenge", &["\"in-flight\""])),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    refuse_writes(&server).await;
+    // A token whose policy forbids every write: any write is answered 403.
+    for write in ["POST", "PUT", "PATCH", "DELETE"] {
+        Mock::given(method(write))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({"detail": "Insufficient token permissions."})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
     let provider = provider(&server);
 
     provider.check_zone_access("example.com").await.unwrap();
@@ -1799,27 +1728,79 @@ async fn the_write_probe_is_never_sent_where_it_could_delete_or_reach_another_zo
         .check_zone_access("apps.example.com")
         .await
         .unwrap();
+
+    assert!(!provider.zone_access_check_confirms_writes());
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() == "GET"),
+        "{:?}",
+        requests
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.url.path()))
+            .collect::<Vec<_>>()
+    );
 }
 
-/// Only a refusal fails the check. A probe deSEC throttles or cannot
-/// evaluate leaves write access unconfirmed, as it was before the probe.
+/// A deSEC token policy allows or refuses writes per record set. The refusal
+/// says which one and where to allow it, and it is about that record set
+/// only: the same token still writes the ones its policy allows.
 #[tokio::test]
-async fn a_write_probe_without_a_verdict_does_not_fail_the_zone_access_check() {
-    for status in [400, 429, 500] {
-        let server = MockServer::start().await;
-        mount_zone_lookup(&server).await;
-        mount_absent_challenge(&server).await;
-        write_probe()
-            .respond_with(ResponseTemplate::new(status).insert_header("retry-after", "3600"))
-            .expect(1)
-            .mount(&server)
-            .await;
+async fn a_write_the_token_policy_refuses_names_the_record_and_the_policy() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/allowed/TXT/"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/domains/example.com/rrsets/"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"subname": "_acme-challenge"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"detail": "Insufficient token permissions."})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/domains/example.com/rrsets/"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"subname": "allowed"}),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(rrset_json("allowed", &["\"v\""])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = provider(&server);
 
-        provider(&server)
-            .check_zone_access("example.com")
-            .await
-            .unwrap();
-    }
+    let error = provider
+        .create_record("example.com", txt_request("_acme-challenge", "proof"))
+        .await
+        .expect_err("the token's policy forbids the write");
+
+    assert!(
+        matches!(&error, DnsError::PermissionDenied(message)
+            if message.contains("TXT records at _acme-challenge.example.com")
+                && message.contains("token's policies at deSEC")
+                && message.contains("Insufficient token permissions")),
+        "{error:?}"
+    );
+    provider
+        .create_record("example.com", txt_request("allowed", "v"))
+        .await
+        .unwrap();
+    provider.check_zone_access("example.com").await.unwrap();
 }
 
 /// deSEC reports how each domain is delegated. A zone whose parent points

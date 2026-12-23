@@ -1367,6 +1367,13 @@ async function domainsVerifyAction(options: DomainsVerifyOptions): Promise<void>
     if (result.verified_at) {
       info(`Verified at: ${new Date(result.verified_at).toLocaleString()}`)
     }
+    if (result.zone_access_ok == null) {
+      // The provider showed that the zone exists, not that the token may
+      // change it (deSEC limits writes per record set).
+      warning(
+        'Write access is not confirmed until the first DNS change: the token\'s policy must allow writing the records Temps manages in this zone.'
+      )
+    }
   } else {
     warning(`Domain "${options.domain}" could not be verified`)
     if (result?.verification_error) {

@@ -162,6 +162,11 @@ test('the deSEC token step says that token policies limit writes only', async ()
     await view.findByText(/token policies limit writes only/i)
   ).toBeTruthy()
   expect(view.getByText(/can read every zone of its account/i)).toBeTruthy()
+  // Temps sends no write to find out, and must not promise that it checks.
+  expect(
+    view.getByText(/write access is confirmed by the first DNS change/i)
+  ).toBeTruthy()
+  expect(view.queryByText(/asks deSEC whether/i)).toBeNull()
 })
 
 test('Enter pressed again while the provider is being created sends nothing more', async () => {

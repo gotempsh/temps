@@ -86,7 +86,9 @@ pub struct HostnameModeResult {
     /// apply that leaves any unresolved changes nothing, so this is only
     /// filled by a preview.
     pub conflicts: Vec<HostnameConflict>,
-    /// Whether the provider token can manage this zone (None if not checked).
+    /// Whether the provider token can manage this zone. `None` if not
+    /// checked, and when the check passed on a provider that can only show
+    /// that the zone is visible, not that the token may write it.
     pub zone_access_ok: Option<bool>,
 }
 

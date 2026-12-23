@@ -17,7 +17,7 @@ use reqwest::{Client, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::warn;
 use url::Url;
 
 use super::credentials::DeSecCredentials;
@@ -114,16 +114,6 @@ struct DeSecRrsetWrite<'a> {
     record_type: &'a str,
     records: &'a [String],
     ttl: u32,
-}
-
-/// One RRset of a bulk request with no values: a delete of the RRset if it
-/// exists, nothing at all if it does not.
-#[derive(Debug, Serialize)]
-struct DeSecRrsetClear<'a> {
-    subname: &'a str,
-    #[serde(rename = "type")]
-    record_type: &'a str,
-    records: [&'a str; 0],
 }
 
 #[derive(Debug)]
@@ -393,6 +383,28 @@ impl DeSecProvider {
         }
     }
 
+    /// Why deSEC refused a write. Its `403` is the token's policy for this
+    /// record set, not for the zone: the same token may write others, so the
+    /// message names the one it may not.
+    fn write_status_error(
+        context: &str,
+        domain: &str,
+        subname: &str,
+        record_type: &str,
+        status: StatusCode,
+        body: &str,
+    ) -> DnsError {
+        if status != StatusCode::FORBIDDEN {
+            return Self::status_error(context, status, body);
+        }
+        DnsError::PermissionDenied(format!(
+            "the deSEC token may not write {record_type} records at {} (zone {}); allow that record set in the token's policies at deSEC, which limit writes per name and type (deSEC answered HTTP {status} to {context}: {})",
+            Self::fqdn(subname, domain),
+            domain.trim_end_matches('.'),
+            truncate_error_body(body)
+        ))
+    }
+
     async fn read_body_bounded(
         &self,
         mut response: reqwest::Response,
@@ -592,7 +604,14 @@ impl DeSecProvider {
                 truncate_error_body(&body)
             )));
         }
-        Err(Self::status_error(&context, status, &body))
+        Err(Self::write_status_error(
+            &context,
+            domain,
+            subname,
+            record_type,
+            status,
+            &body,
+        ))
     }
 
     async fn delete_rrset(
@@ -613,7 +632,14 @@ impl DeSecProvider {
             return Ok(RrsetWriteOutcome::Written);
         }
         let (status, body) = self.write_error(response, &context).await;
-        Err(Self::status_error(&context, status, &body))
+        Err(Self::write_status_error(
+            &context,
+            domain,
+            subname,
+            record_type,
+            status,
+            &body,
+        ))
     }
 
     /// One read-modify-write of an RRset, under its in-process lock. `plan`
@@ -684,79 +710,6 @@ impl DeSecProvider {
             count => Err(DnsError::ApiError(format!(
                 "deSEC returned {count} responsible zones for DNS name {domain}"
             ))),
-        }
-    }
-
-    /// Asks deSEC whether the token may write the DNS-01 challenge RRset of
-    /// `zone`, without writing it.
-    ///
-    /// Every deSEC token can read every zone of its account; token policies
-    /// limit writes only, per RRset. deSEC runs its permission check on each
-    /// RRset of a bulk request before it applies any of it, and an RRset sent
-    /// with no values that does not exist is left alone: such a request is
-    /// answered `403` when the policy forbids the write and changes nothing
-    /// when it allows it. (A delete of an RRset that does not exist answers
-    /// `204` whatever the policy, so it tells nothing.)
-    ///
-    /// For an RRset that exists the same request is a delete, so it is sent
-    /// only after a read found none, under the RRset's in-process lock, and
-    /// write access stays unconfirmed when there is one. deSEC has no
-    /// conditional write: an ACME client in another process that publishes a
-    /// challenge at this name between that read and the probe loses it, its
-    /// validation fails, and it has to publish again. The probe runs when an
-    /// operator verifies the zone, not during certificate orders, and counts
-    /// as one write against the zone's rate limit.
-    async fn check_challenge_write_access(&self, zone: &DeSecDomain) -> Result<(), DnsError> {
-        const SUBNAME: &str = "_acme-challenge";
-        const RECORD_TYPE: &str = "TXT";
-        let name = Self::fqdn(SUBNAME, &zone.name);
-        let _lock = self.lock_rrset(&zone.name, SUBNAME, RECORD_TYPE).await;
-        if self
-            .get_rrset(&zone.name, SUBNAME, RECORD_TYPE)
-            .await?
-            .is_some()
-        {
-            debug!(
-                zone = %zone.name,
-                "deSEC write access not probed: a TXT record set exists at {name} and the probe would delete it"
-            );
-            return Ok(());
-        }
-        let body = serde_json::to_vec(&[DeSecRrsetClear {
-            subname: SUBNAME,
-            record_type: RECORD_TYPE,
-            records: [],
-        }])
-        .map_err(DnsError::Serialization)?;
-        let context = format!("write permission check for TXT records at {name}");
-        let response = self
-            .send_once(
-                reqwest::Method::PATCH,
-                self.rrsets_endpoint(&zone.name)?,
-                Some(&body),
-            )
-            .await?;
-        if response.status().is_success() {
-            return Ok(());
-        }
-        let (status, body) = self.write_error(response, &context).await;
-        match status {
-            StatusCode::FORBIDDEN => Err(DnsError::PermissionDenied(format!(
-                "the deSEC token can read zone {} but may not write TXT records at {name}, which certificate validation over DNS needs; allow it in the token's policies at deSEC (deSEC answered HTTP {status}: {})",
-                zone.name,
-                truncate_error_body(&body)
-            ))),
-            StatusCode::UNAUTHORIZED => Err(Self::status_error(&context, status, &body)),
-            _ => {
-                // No verdict (throttled, or not evaluated): unconfirmed, as
-                // it would be without the probe.
-                warn!(
-                    zone = %zone.name,
-                    %status,
-                    "deSEC did not answer the write permission check; write access stays unconfirmed until the first write"
-                );
-                Ok(())
-            }
         }
     }
 
@@ -1352,17 +1305,17 @@ impl DnsProvider for DeSecProvider {
         .await
     }
 
+    /// Shows that the zone is visible to the token, nothing more: every deSEC
+    /// token reads every zone of its account, and token policies limit
+    /// writes only, per record set. deSEC has no request that evaluates a
+    /// policy without writing, so none is sent and write access stays
+    /// unconfirmed until the first record change.
     async fn check_zone_access(&self, domain: &str) -> Result<(), DnsError> {
-        Self::operation(async {
-            let zone = self.resolve_zone(domain).await?;
-            // A parent zone that answers for `domain` is not the zone being
-            // verified: nothing is sent into it. The caller compares the apex.
-            if !dns_names_equal(&zone.name, domain.trim()) {
-                return Ok(());
-            }
-            self.check_challenge_write_access(&zone).await
-        })
-        .await
+        Self::operation(async { self.resolve_zone(domain).await.map(|_| ()) }).await
+    }
+
+    fn zone_access_check_confirms_writes(&self) -> bool {
+        false
     }
 
     async fn list_records(&self, domain: &str) -> Result<Vec<DnsRecord>, DnsError> {

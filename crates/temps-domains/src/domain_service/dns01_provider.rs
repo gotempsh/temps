@@ -131,6 +131,10 @@ impl DnsProvider for BoundedDnsProvider {
         self.inner.lossless_per_record_writes()
     }
 
+    fn zone_access_check_confirms_writes(&self) -> bool {
+        self.inner.zone_access_check_confirms_writes()
+    }
+
     async fn test_connection(&self) -> Result<bool, DnsError> {
         self.call("a connection test", "-", true, || {
             self.inner.test_connection()

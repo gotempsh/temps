@@ -59,7 +59,9 @@ pub struct Model {
 
     /// Result of the last token zone-access check: `Some(true)` if the provider
     /// token can manage this zone, `Some(false)` if access was denied, `None`
-    /// if never checked.
+    /// if never checked. A verified zone also has `None` when its provider
+    /// can show that the zone is visible but not that the token may write it:
+    /// write access is then unconfirmed until the first record change.
     pub zone_access_ok: Option<bool>,
 
     /// Detail for a failed zone-access check (e.g. token lacks zone scope).

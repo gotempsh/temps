@@ -109,7 +109,7 @@ Wildcard certificates require DNS-01 validation, which means Temps needs API acc
    - **DigitalOcean** — API token
    - **Azure DNS** — Service principal credentials
    - **Google Cloud DNS** — Service account key
-   - **deSEC** — API token allowed to write the record sets of your zones. Every deSEC token can read all zones of its account; token policies limit writes only
+   - **deSEC** — API token allowed to write the record sets of your zones. Every deSEC token can read all zones of its account; token policies limit writes only. Verifying a zone in Temps therefore shows that the zone exists at deSEC, not that the token may change it: write access is confirmed by the first DNS change, so a token with policies must allow the record sets Temps writes (for certificates, the zone's `_acme-challenge` TXT records)
    - **PowerDNS** — API URL (for example `http://10.0.0.5:8081`) and the server's `api-key`. Add a private API address to **Settings > Security > Trusted private networks** first. The PowerDNS API serves plain HTTP, so the key travels unencrypted: reach it only over a private network or VPN, or put a TLS reverse proxy in front and use its `https://` URL. The domain must also be delegated to this server in public DNS (its NS records point at PowerDNS), because Temps waits for public resolvers to see the challenge record before validation
 
 ### Step 3: Add the wildcard domain

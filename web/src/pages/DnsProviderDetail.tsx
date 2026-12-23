@@ -171,6 +171,21 @@ const addDomainFormSchema = z.object({
 
 type AddDomainFormData = z.infer<typeof addDomainFormSchema>
 
+// What a verified zone says when its provider can show that the zone exists
+// but not that the token may change it (deSEC limits writes per record, and
+// has no way to ask without writing).
+const WRITE_ACCESS_UNCONFIRMED =
+  'Temps found this zone at the provider. Write access is not confirmed until the first DNS change: the token’s policy must allow writing the records Temps manages here.'
+
+// Only a zone that was verified: one that never was has no access result
+// either, and says nothing yet.
+function writeAccessUnconfirmed(zone: {
+  verified: boolean
+  zone_access_ok?: boolean | null
+}) {
+  return zone.verified && zone.zone_access_ok == null
+}
+
 // The record recipe's single verdict, derived from is_active / last_error
 // rather than inventing a new severity ordering: an inactive provider is an
 // intentional off-state (idle), an active one with a recent error is a
@@ -494,7 +509,11 @@ export default function DnsProviderDetail() {
       return result
     },
     onSuccess: (result) => {
-      if (result.verified) {
+      if (result.verified && writeAccessUnconfirmed(result)) {
+        toast.success('Zone found', {
+          description: WRITE_ACCESS_UNCONFIRMED,
+        })
+      } else if (result.verified) {
         toast.success('Zone access verified')
       } else {
         toast.error('Zone access could not be verified', {
@@ -843,7 +862,21 @@ export default function DnsProviderDetail() {
                                 Token lacks zone access
                               </Badge>
                             )}
+                            {writeAccessUnconfirmed(domain) && (
+                              <Badge
+                                variant="outline"
+                                className="flex items-center gap-1"
+                              >
+                                <AlertCircle className="h-3 w-3" />
+                                Write access not confirmed
+                              </Badge>
+                            )}
                           </div>
+                          {writeAccessUnconfirmed(domain) && (
+                            <p className="text-sm text-muted-foreground">
+                              {WRITE_ACCESS_UNCONFIRMED}
+                            </p>
+                          )}
                           {domain.zone_id && (
                             <p className="truncate text-sm text-muted-foreground">
                               Zone ID: {domain.zone_id}
@@ -1075,6 +1108,12 @@ export default function DnsProviderDetail() {
               access to the zone.
             </Callout>
           )}
+          {hostnamePreview?.syncDns &&
+            hostnamePreview.result.zone_access_ok == null && (
+              <Callout tone="warning" title="Write access not confirmed">
+                {WRITE_ACCESS_UNCONFIRMED}
+              </Callout>
+            )}
 
           <div className="max-h-80 space-y-4 overflow-y-auto">
             <div>

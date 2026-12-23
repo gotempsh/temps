@@ -525,7 +525,11 @@ pub struct ManagedDomainResponse {
     pub generated_hostname_mode: String,
     /// Whether generated hostnames are reconciled into the provider's DNS zone.
     pub sync_generated_records: bool,
-    /// Last token zone-access check: `Some(true)`/`Some(false)`/`None` (unchecked).
+    /// Last token zone-access check: `true` when the provider confirmed the
+    /// token can manage the zone, `false` when the check failed. `null` when
+    /// the zone was never checked, and on a verified zone when the provider
+    /// can only show that the zone is visible (deSEC): write access is then
+    /// unconfirmed until the first record change.
     pub zone_access_ok: Option<bool>,
     /// Detail for a failed zone-access check.
     pub zone_access_error: Option<String>,
@@ -627,7 +631,9 @@ pub struct HostnamePreviewResponse {
     /// apply adopts or skips each one. Only a preview reports them: an apply
     /// with any left unresolved changes nothing and fails.
     pub conflicts: Vec<DnsRecordConflict>,
-    /// Whether the provider token can manage this zone (None if not checked).
+    /// Whether the provider token can manage this zone. `null` if not
+    /// checked, and when the check passed on a provider that can only show
+    /// that the zone is visible, not that the token may write it (deSEC).
     pub zone_access_ok: Option<bool>,
     pub total: usize,
 }

@@ -1599,12 +1599,15 @@ export function AddDnsProvider() {
                       Use a token that may write the DNS records Temps should
                       manage. Every deSEC token can read every zone of its
                       account: token policies limit writes only, so a policy
-                      never hides a zone from Temps. When you verify a zone,
-                      Temps asks deSEC whether the token may write the
-                      zone&apos;s <code>_acme-challenge</code> TXT record,
-                      without changing it. Temps encrypts the token before
-                      saving and uses it for DNS records, including automated
-                      DNS-01 certificate renewals.{' '}
+                      never hides a zone from Temps. Verifying a zone therefore
+                      shows that deSEC has it, not that the token may change it:
+                      deSEC has no way to ask without writing, so write access
+                      is confirmed by the first DNS change. If the token has
+                      policies, allow the record sets Temps writes, such as the
+                      zone&apos;s <code>_acme-challenge</code> TXT records for
+                      certificates. Temps encrypts the token before saving and
+                      uses it for DNS records, including automated DNS-01
+                      certificate renewals.{' '}
                       <a
                         href="https://desec.readthedocs.io/en/latest/auth/tokens.html"
                         target="_blank"

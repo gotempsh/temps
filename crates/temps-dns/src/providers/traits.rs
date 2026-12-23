@@ -635,6 +635,17 @@ pub trait DnsProvider: Send + Sync {
         }
     }
 
+    /// Whether a [`check_zone_access`](Self::check_zone_access) that passes
+    /// shows that the credentials may change the zone's records.
+    ///
+    /// `false` for a provider whose credentials can read a zone they may not
+    /// write and whose API has no way to ask without writing: there the check
+    /// only shows that the zone is visible, and write access stays
+    /// unconfirmed until the first record change.
+    fn zone_access_check_confirms_writes(&self) -> bool {
+        true
+    }
+
     /// List all records in a zone
     async fn list_records(&self, domain: &str) -> Result<Vec<DnsRecord>, DnsError>;
 

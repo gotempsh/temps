@@ -1192,7 +1192,7 @@ impl DnsProviderService {
         // absent" so the UI can flag an incorrectly scoped token.
         let access = instance.check_zone_access(&normalized_domain).await;
         let (zone_access_ok, zone_access_error) = match &access {
-            Ok(()) => (Some(true), None),
+            Ok(()) => (Self::passed_zone_access(instance.as_ref()), None),
             Err(DnsError::PermissionDenied(msg)) => (Some(false), Some(msg.clone())),
             Err(e) => (Some(false), Some(e.to_string())),
         };
@@ -1258,6 +1258,15 @@ impl DnsProviderService {
         );
 
         Ok(can_manage)
+    }
+
+    /// What a zone access check that passed says about write access:
+    /// `Some(true)` when the provider's check confirms it, `None` when the
+    /// check only shows that the zone is visible (see
+    /// [`DnsProvider::zone_access_check_confirms_writes`]). The zone is found
+    /// either way; `None` leaves write access to be shown as unconfirmed.
+    fn passed_zone_access(provider: &dyn DnsProvider) -> Option<bool> {
+        provider.zone_access_check_confirms_writes().then_some(true)
     }
 
     /// Returns why verification must fail when `managed_domain` is not the
@@ -1550,7 +1559,7 @@ impl DnsProviderService {
 
             // Verify token zone access before attempting any record changes.
             match instance.check_zone_access(domain).await {
-                Ok(()) => result.zone_access_ok = Some(true),
+                Ok(()) => result.zone_access_ok = Self::passed_zone_access(instance.as_ref()),
                 Err(DnsError::PermissionDenied(msg)) => {
                     result.zone_access_ok = Some(false);
                     if !dry_run {
@@ -2062,6 +2071,30 @@ mod tests {
         assert_eq!(
             DnsProviderService::normalize_domain(" Example.CO.UK. "),
             "example.co.uk"
+        );
+    }
+
+    /// A check that passed is stored as confirmed access only for a
+    /// provider whose check confirms it. deSEC's shows that the zone is
+    /// visible, so its result stays `None`, also behind a record scope.
+    #[test]
+    fn a_passed_check_that_cannot_confirm_writes_is_not_stored_as_confirmed() {
+        use crate::providers::{DeSecCredentials, DeSecProvider};
+
+        let desec = || {
+            DeSecProvider::new(DeSecCredentials {
+                api_token: "test-token".to_string(),
+            })
+            .unwrap()
+        };
+        assert_eq!(DnsProviderService::passed_zone_access(&desec()), None);
+        let scope = RecordScope::parse(&["example.com"]).unwrap().unwrap();
+        let scoped = ScopedDnsProvider::new(Box::new(desec()), scope, "zone".to_string());
+        assert_eq!(DnsProviderService::passed_zone_access(&scoped), None);
+
+        assert_eq!(
+            DnsProviderService::passed_zone_access(&ManualDnsProvider::new()),
+            Some(true)
         );
     }
 }
