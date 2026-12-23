@@ -67,6 +67,12 @@ function AllowedDestinations({ policy }: { policy: EffectivePolicy }) {
         >
           <Badge variant="neutral-subtle">{destination.origin}</Badge>
           <span className="[overflow-wrap:anywhere]">{destination.text}</span>
+          {destination.enforceable ? null : (
+            <span className="text-muted-foreground">
+              Not reachable through this rule: hostname rules need the egress
+              proxy, which no node runs yet, so it opens nothing.
+            </span>
+          )}
         </li>
       ))}
     </ul>

@@ -12,9 +12,8 @@
 //!
 //! 1. reads the node's `network_policy_mode`;
 //! 2. observes the instances on this node and identifies each one
-//!    ([`identify`]) from the plane's labels, the name the control plane
-//!    knows it by, or the legacy `sh.temps.environment` label, and
-//!    publishes the egress-proxy table. In `off` that is all: one
+//!    ([`identify`]) from the labels Temps sets and the name the control
+//!    plane knows it by, and publishes the egress-proxy table. In `off` that is all: one
 //!    container list, **no nftables call, no eBPF change, no host-port
 //!    ruleset, no helper container**, and the DNS view stays open. (With
 //!    no snapshot, from a control plane that predates this, not even
@@ -451,14 +450,21 @@ pub trait PolicySource: Send + Sync {
 /// where Temps sets it itself. In order:
 ///
 /// 1. the name of a sandbox, which Temps picks: its image is the user's;
-/// 2. the environment label, which Temps sets on every replica, Compose
-///    service and scheduled run, whosever image it is. The kind and owner
-///    labels cannot move such a container to another workload;
-/// 3. the name of a managed service or one of its members;
-/// 4. the kind and owner labels the workload plane sets.
+/// 2. the environment label of a container marked as a replica, which Temps
+///    marks every replica and Compose service as. A replica is named after
+///    its project, so its name can be that of a service on another node and
+///    must not decide;
+/// 3. the name of a managed service or one of its members. A service
+///    created before Temps set the environment label itself keeps running
+///    with the one its image may carry, so that label alone does not decide
+///    before the name;
+/// 4. the environment label of any other container: a scheduled run, or a
+///    replica created before Temps marked them. The kind and owner labels
+///    cannot move it to another workload;
+/// 5. the kind and owner labels the workload plane sets.
 ///
-/// Every container Temps creates sets all three labels (empty where it has
-/// no value, see [`labels::pin_identity`]), so an image adds none.
+/// Every container Temps creates now sets all three labels (empty where it
+/// has no value, see [`labels::pin_identity`]), so an image adds none.
 pub fn identify(
     container: &ObservedContainer,
     container_names: &HashMap<String, WorkloadRef>,
@@ -470,11 +476,17 @@ pub fn identify(
     }
     // Policy subjects `deployment/N` name environment N, while the plane
     // stamps a replica's owner with its *deployment* id.
-    if let Some(id) = label(ENVIRONMENT_LABEL).and_then(|id| id.parse::<i64>().ok()) {
-        return Some(WorkloadRef::new(WorkloadKind::Deployment, id));
-    }
-    if named.is_some() {
-        return named;
+    let environment = label(ENVIRONMENT_LABEL)
+        .and_then(|id| id.parse::<i64>().ok())
+        .map(|id| WorkloadRef::new(WorkloadKind::Deployment, id));
+    let replica = label(labels::KIND) == Some(WorkloadKind::Deployment.as_str());
+    let identity = if replica {
+        environment.or(named)
+    } else {
+        named.or(environment)
+    };
+    if identity.is_some() {
+        return identity;
     }
     if let (Some(kind), Some(owner)) = (label(labels::KIND), label(labels::OWNER_ID)) {
         if let (Ok(kind), Ok(id)) = (kind.parse::<WorkloadKind>(), owner.parse::<i64>()) {
@@ -2221,7 +2233,7 @@ mod tests {
     }
 
     #[test]
-    fn containers_are_identified_by_environment_then_name_then_plane_labels() {
+    fn containers_are_identified_by_name_then_environment_then_plane_labels() {
         let names = HashMap::from([("app-2".to_string(), service(5))]);
         let plane = container(
             1,
@@ -2297,6 +2309,47 @@ mod tests {
             "10.0.0.3",
         );
         assert_eq!(identify(&claimed, &names), Some(service(9)));
+    }
+
+    /// A service created before Temps set the environment label itself is
+    /// kept while its image and ports match, with whatever its image says.
+    #[test]
+    fn an_existing_service_keeps_its_identity_over_its_images_environment_label() {
+        let names = HashMap::from([("app-3".to_string(), service(9))]);
+        for inherited in [
+            &[(ENVIRONMENT_LABEL, "7")][..],
+            &[
+                (ENVIRONMENT_LABEL, "7"),
+                (labels::KIND, "job"),
+                (labels::OWNER_ID, "5"),
+            ],
+        ] {
+            assert_eq!(
+                identify(&container(3, inherited, "10.0.0.3"), &names),
+                Some(service(9)),
+                "{inherited:?}"
+            );
+        }
+    }
+
+    /// A replica is named after its project, so its name can equal that of
+    /// a service on another node. It stays under its environment's policy.
+    #[test]
+    fn a_replica_named_like_a_service_stays_in_its_environment() {
+        let names = HashMap::from([("app-3".to_string(), service(9))]);
+        let replica = container(
+            3,
+            &[
+                (labels::KIND, "deployment"),
+                (labels::OWNER_ID, "42"),
+                (ENVIRONMENT_LABEL, "7"),
+            ],
+            "10.0.0.3",
+        );
+        assert_eq!(
+            identify(&replica, &names),
+            Some(WorkloadRef::new(WorkloadKind::Deployment, 7))
+        );
     }
 
     #[test]

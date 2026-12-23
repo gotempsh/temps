@@ -251,6 +251,38 @@ test('a hostname deny is marked as not enforced rather than as blocking', async 
   api.restore()
 })
 
+test('a hostname allow is marked as opening nothing rather than as reachable', async () => {
+  const api = mockApi({
+    [READ]: () =>
+      jsonResponse(
+        policy({
+          profile: RESTRICTED,
+          enforced: true,
+          enforcement: ENFORCING,
+          rules: [
+            cidrRule(41, 'allow'),
+            cidrRule(42, 'allow', {
+              kind: 'host',
+              ref: 'example.test',
+              enforceable: false,
+            }),
+          ],
+        })
+      ),
+  })
+  const view = renderCard('admin')
+
+  const allowed = await view.findByRole('list', {
+    name: 'Allowed destinations',
+  })
+  const [address, hostname] = Array.from(allowed.querySelectorAll('li'))
+  expect(address.textContent).toContain('cidr 10.20.0.0/16')
+  expect(address.textContent).not.toContain('Not reachable')
+  expect(hostname.textContent).toContain('host example.test')
+  expect(hostname.textContent).toContain('Not reachable through this rule')
+  api.restore()
+})
+
 test('a saved change whose enforcement could not be read says so, not that it is enforced', async () => {
   let stored = policy({ enforced: true, enforcement: ENFORCING })
   let reads = 0
