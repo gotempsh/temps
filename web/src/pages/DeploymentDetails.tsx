@@ -776,8 +776,9 @@ function DeployFailureReport({
                 </TooltipTrigger>
                 {previewQuery.data?.reporting_enabled === false && (
                   <TooltipContent>
-                    Outbound reporting is disabled on this instance
-                    (TEMPS_TELEMETRY).
+                    This server does not send reports: it is private (Settings
+                    &gt; Outgoing connections) or was started with
+                    TEMPS_TELEMETRY off.
                   </TooltipContent>
                 )}
               </Tooltip>
