@@ -76,96 +76,40 @@ ${invoke}
 ${after}`
 }
 
+/** Where the analytics guide explains `identify` and `reset`, with code. */
+const IDENTIFY_GUIDE = 'https://temps.sh/docs/analytics#identify-users'
+
 /**
  * How to identify users. A cookieless project stores no visitor id, so
  * `identify` has nothing to attach the user to and the SDK skips the call.
  * Its prompt says so instead of handing the
  * agent code that records nothing.
  *
- * A persistent project's `identify` is real, so its prompt also carries the
- * sign-out half: without `reset()` the browser stays the signed-out user's
- * visitor, and the next person's `identify` relabels that visitor.
+ * A persistent project's `identify` is real, and wrong without its sign-out
+ * half: the browser stays the signed-out user's visitor, and the next
+ * person's `identify` relabels that visitor. What a correct sign-out takes
+ * depends on the app (how it signs out, whether it reloads) and has a limit
+ * no app code removes, so the prompt states the duties and the limit and
+ * sends the agent to the guide, instead of an example that is safe only in
+ * some apps.
  */
 function identifySection(cookieless: boolean): string {
   if (cookieless) {
     return "This project is cookieless, so do not call `identify`: no visitor id is stored on the device, so there is nothing to attach a user to, and the SDK skips the call. To identify users, the project owner first switches visitor identity to persistent in the project's analytics settings."
   }
-  return `\`identify\` needs \`@temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION}\`, the release installed above. The release npm tags \`latest\` accepts the call and sends nothing.
+  return `Optional. \`identify(userId, traits)\` from \`useTempsAnalytics()\` attaches the app's user to this browser's visitor. \`identify\` needs \`@temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION}\`, the release installed above. The release npm tags \`latest\` accepts the call and sends nothing.
 
-\`\`\`tsx
-'use client';
-import { useTempsAnalytics } from '@temps-sdk/react-analytics';
-import { useEffect } from 'react';
+Add it only together with its sign-out half. Until the visitor is reset at sign-out, this browser stays the signed-out user's: what the next person does on it is recorded as theirs, and their own \`identify\` puts the new name on that same visitor, earlier activity included. At sign-out the app has to:
 
-function UserProfile({ user }) {
-  const { identify } = useTempsAnalytics();
+- call \`reset()\` from \`useTempsAnalytics()\`, and call it again when it rejects, which means Temps did not confirm it;
+- then load a new page from the server, with a full page load and not a client-side route change, because Temps gives the browser its new visitor when it serves a page (until then \`identify\` answers \`visitor_not_found\`);
+- identify nobody else before a reset has been confirmed.
 
-  useEffect(() => {
-    if (user) {
-      identify(user.id, {
-        email: user.email,
-        name: user.name,
-        plan: user.subscription?.plan
-      });
-    }
-  }, [user, identify]);
+One limit no app code removes: while a reset has not reached Temps, the tracking cookie Temps set still names the signed-out visitor, and Temps records every page this browser loads under that visitor, whatever the tracker in the page does. Keep trying \`reset()\` until it is confirmed.
 
-  return <div>Profile</div>;
-}
-\`\`\`
+The guide has the code and the details: ${IDENTIFY_GUIDE}
 
-When the user signs out, call \`reset()\` and then load a new page from the server. Until a reset is confirmed, this browser is still that user's visitor: what the next person does on it is recorded as theirs, and the next \`identify\` puts the new user's name on that same visitor, earlier activity included.
-
-Three rules, all of them needed on a browser more than one person uses:
-
-1. Sign the user out of the app first. Never keep someone signed in because analytics could not be reached.
-2. After \`reset()\`, leave with a full page load (\`window.location.assign\`), not a client-side route change. Temps gives the browser its new, anonymous visitor when it serves a page. Without one, \`identify\` answers \`visitor_not_found\` and the next user is never identified.
-3. \`reset()\` rejects when Temps did not confirm it (the device was offline, or the request failed): the tracking cookie Temps set still names the signed-out visitor. Try again. If it still fails, turn tracking off in this browser. Do not put the reset off to a later page load: until it ran, the tracker would send the next person's page views under that cookie.
-
-\`\`\`tsx
-'use client';
-import { useTempsAnalytics } from '@temps-sdk/react-analytics';
-
-// Set when a sign-out could not reset the visitor.
-export const ANALYTICS_OFF_KEY = 'analytics-reset-unconfirmed';
-
-function SignOutButton({ signOut }) {
-  const { reset } = useTempsAnalytics();
-
-  async function resetAnalytics() {
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      try {
-        await reset();
-        return true;
-      } catch {
-        // Temps did not confirm: the visitor is still the signed-out user's.
-        if (attempt < 3) {
-          await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
-        }
-      }
-    }
-    return false;
-  }
-
-  return (
-    <button
-      onClick={async () => {
-        // The app's own sign-out, without navigating away yet.
-        await signOut();
-        if (!(await resetAnalytics())) {
-          localStorage.setItem(ANALYTICS_OFF_KEY, '1');
-        }
-        // A full page load: Temps issues the new visitor with the page.
-        window.location.assign('/');
-      }}
-    >
-      Sign out
-    </button>
-  );
-}
-\`\`\`
-
-While that key is set, render \`<TempsAnalyticsProvider disabled>\`: nothing is sent under the signed-out user's visitor, and \`identify\` does nothing. Read the key before the provider first renders (in a server-rendered app, keep it in a cookie the server reads instead), because the provider sends its first page view as soon as it mounts. Tracking then stays off in that browser. \`reset()\` is skipped too while the provider is disabled, so do not clear the key to try again.`
+If the app has no sign-out to hook into, or you cannot make the reset and the page load happen, leave \`identify\` out and say so.`
 }
 
 /**

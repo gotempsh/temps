@@ -50,9 +50,7 @@ describe('the analytics hand-off prompt and identity mode', () => {
 
   test('a persistent project’s examples leave the prop out', () => {
     const tags = providerTags(prompt(false))
-    // The setup, the "Provider Configuration" example, and the disabled
-    // provider of a browser whose sign-out could not reset the visitor.
-    expect(tags).toHaveLength(3)
+    expect(tags).toHaveLength(2)
     for (const tag of tags) expect(hasCookielessProp(tag)).toBe(false)
   })
 })
@@ -108,7 +106,9 @@ describe('the analytics hand-off prompt matches the React SDK', () => {
 
   test('every hook it calls without arguments takes none', () => {
     const text = prompt(false)
-    const called = [...text.matchAll(/= (use[A-Za-z]+)\(\)/g)].map((m) => m[1])
+    // In the code examples and in the text: `useTempsAnalytics()` is only
+    // named in the text.
+    const called = [...text.matchAll(/\b(use[A-Za-z]+)\(\)/g)].map((m) => m[1])
     expect(called).toContain('useTempsAnalytics')
     for (const hook of called) {
       const signature = sdkSource.match(
@@ -128,16 +128,16 @@ describe('the analytics hand-off prompt matches the React SDK', () => {
     }
   })
 
-  test('everything it takes from useTempsAnalytics is in the SDK context', () => {
+  test('what it names on useTempsAnalytics is in the SDK context', () => {
     const start = sdkSource.indexOf('export interface AnalyticsContextValue')
     expect(start).toBeGreaterThan(-1)
     const context = sdkSource.slice(start, sdkSource.indexOf('\n}', start))
-    const taken = [
-      ...prompt(false).matchAll(/const \{([^}]*)\} = useTempsAnalytics\(\)/g),
-    ].flatMap((m) => m[1].split(',').map((name) => name.trim()))
-    expect(taken).toContain('identify')
-    expect(taken).toContain('reset')
-    for (const name of taken) {
+    const text = prompt(false)
+    expect(text).toContain(
+      '`identify(userId, traits)` from `useTempsAnalytics()`'
+    )
+    expect(text).toContain('`reset()` from `useTempsAnalytics()`')
+    for (const name of ['identify', 'reset']) {
       expect({
         name,
         known: new RegExp(`^\\s*${name}\\??:`, 'm').test(context),
@@ -193,53 +193,47 @@ describe('identifying users and identity mode', () => {
     expect(section).toContain('switches visitor identity to persistent')
   })
 
-  test('a persistent project keeps the identify example', () => {
-    const section = identifySection(prompt(false))
-    expect(section).toContain('identify(user.id, {')
-    expect(section).not.toContain('cookieless')
-  })
-
   // The pinned release's `identify` is real. On a shared browser the
   // signed-out user stays the visitor until `reset()`, and the next person's
-  // `identify` relabels that visitor.
-  test('a persistent project signs out of the app, resets the visitor, then loads a new page', () => {
+  // `identify` relabels that visitor. An example safe in one app (one that
+  // reloads at sign-out, say) is not in the next, so the prompt gives the
+  // duties and the guide, and no code to paste.
+  test('a persistent project is given the sign-out duties of identify, not code to paste', () => {
     const section = identifySection(prompt(false))
-    expect(section).toContain('const { reset } = useTempsAnalytics();')
-    const signOut = section.indexOf('await signOut();')
-    const reset = section.indexOf('await resetAnalytics()')
-    const load = section.indexOf("window.location.assign('/');")
-    // The app's sign-out never waits on analytics.
-    expect(signOut).toBeGreaterThan(-1)
-    expect(reset).toBeGreaterThan(signOut)
-    // Temps issues the next visitor with a page it serves: after a reset in
-    // the same document, `identify` answers `visitor_not_found`.
-    expect(load).toBeGreaterThan(reset)
-    expect(section).toContain('not a client-side route change')
-    expect(section).toContain('`identify` answers `visitor_not_found`')
+    expect(section).not.toContain('cookieless')
+    expect(section).not.toContain('```')
+    expect(section).not.toContain('identify(user.id')
+    expect(section).toContain('Add it only together with its sign-out half')
+    expect(section).toContain('https://temps.sh/docs/analytics#identify-users')
   })
 
-  // `reset()` rejects when the server did not confirm it; its cookie still
-  // names the signed-out visitor, so one silent attempt is not enough.
-  test('a persistent project is told to retry a reset Temps did not confirm', () => {
+  // `reset()` rejects when the server did not confirm it, and after a
+  // confirmed one the browser has no visitor until Temps serves it a page.
+  test('the duties are: reset and retry, a full page load, nobody identified before', () => {
     const section = identifySection(prompt(false))
-    expect(section).toContain('`reset()` rejects when Temps did not confirm it')
-    expect(section).toMatch(/attempt <= 3[\s\S]*await reset\(\);[\s\S]*catch/)
-  })
-
-  // A reset put off to a later page load would let the provider send the
-  // next person's page views under the signed-out user's cookie first.
-  test('a reset that stays unconfirmed turns tracking off, and is not put off', () => {
-    const section = identifySection(prompt(false))
-    expect(section).toMatch(
-      /if \(!\(await resetAnalytics\(\)\)\) \{\s*localStorage\.setItem\(ANALYTICS_OFF_KEY, '1'\);/
+    const duties = section.split('\n').filter((line) => line.startsWith('- '))
+    expect(duties).toHaveLength(3)
+    expect(duties[0]).toContain('call `reset()` from `useTempsAnalytics()`')
+    expect(duties[0]).toContain('call it again when it rejects')
+    expect(duties[1]).toContain(
+      'a full page load and not a client-side route change'
     )
+    expect(duties[1]).toContain('`identify` answers `visitor_not_found`')
+    expect(duties[2]).toContain(
+      'identify nobody else before a reset has been confirmed'
+    )
+  })
+
+  // Nothing in the page stops the proxy: it records page loads under the
+  // cookie it set until a reset reaches it. The prompt must not promise more.
+  test('it says what no app code removes while a reset is unconfirmed', () => {
+    const section = identifySection(prompt(false))
+    expect(section).toContain('One limit no app code removes')
     expect(section).toContain(
-      'While that key is set, render `<TempsAnalyticsProvider disabled>`'
+      'Temps records every page this browser loads under that visitor, whatever the tracker in the page does'
     )
-    expect(section).toContain('Do not put the reset off to a later page load')
-    expect(section).toContain('before the provider first renders')
-    expect(section).not.toContain('reset is owed')
-    expect(section).not.toContain('on the next page load, before any')
+    expect(section).not.toContain('TempsAnalyticsProvider disabled')
+    expect(section).toContain('leave `identify` out and say so')
   })
 
   test('a cookieless project gets no sign-out code: it has no visitor to forget', () => {
