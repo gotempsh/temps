@@ -442,6 +442,7 @@ async fn receive_build(
     let request = BuildRequest {
         // Validated with the spec: `sh.temps.image.*` ownership labels only.
         labels: spec.labels.into_iter().collect(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: spec.image_name,
@@ -1315,6 +1316,7 @@ mod tests {
                         ("sh.temps.image.project_id".to_string(), "7".to_string()),
                         ("maintainer".to_string(), "not-forwarded".to_string()),
                     ]),
+                    registry_credentials: Default::default(),
                     build_secrets: Default::default(),
                     cache_from: Vec::new(),
                     image_name: "web:worker".into(),
@@ -1558,6 +1560,7 @@ mod tests {
         .with_build_limits_version(19);
         let request = || BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             context_path: source.path().into(),
             dockerfile_path: None,
@@ -2124,6 +2127,7 @@ mod tests {
                 let remote = temps_deployer::remote::RemoteNodeDeployer::new(format!("http://{address}"), "node-token".into(), "real-worker".into()).unwrap();
                 let result = remote.build_image(BuildRequest {
                     labels: Default::default(),
+                    registry_credentials: Default::default(),
                     build_secrets: Default::default(),
                     context_path: source.path().into(), dockerfile_path: None,
                     image_name: image_name.clone(), build_args: Default::default(),

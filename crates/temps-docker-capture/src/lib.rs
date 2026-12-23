@@ -14,7 +14,8 @@
 //! - Every request is logged ([`FakeDocker::calls`]). Answers come from
 //!   rules ([`FakeDocker::respond`]), then from defaults that let a create
 //!   flow proceed: empty lists, "not found" for inspects, success for
-//!   network and volume creates and image pulls.
+//!   network and volume creates and image pulls. An image that was pulled or
+//!   tagged is found by an inspect afterwards.
 //! - `POST /containers/create` is recorded ([`FakeDocker::creates`]) and
 //!   answered with a 500 by default, so the flow under test stops right
 //!   after building its request.
@@ -54,12 +55,16 @@ pub struct CapturedCreate {
     pub body: Value,
 }
 
-/// One recorded request: method, path without the `/v1.xx` prefix, query.
+/// One recorded request: method, path without the `/v1.xx` prefix, query,
+/// and the registry credentials it carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub method: String,
     pub path: String,
     pub query: String,
+    /// The `X-Registry-Config` header (a build's registry credentials, by
+    /// registry), decoded; `None` when the request had none.
+    pub registry_config: Option<Value>,
 }
 
 impl std::fmt::Display for Call {
@@ -86,6 +91,41 @@ struct State {
     calls: Vec<Call>,
     creates: Vec<CapturedCreate>,
     rules: Vec<Rule>,
+    /// References pulled (`fromImage`) or tagged so far: an inspect finds
+    /// them, as on a real daemon.
+    images: Vec<String>,
+}
+
+/// The reference a pull or a tag call puts on the host.
+fn added_image(method: &Method, path: &str, query: &str) -> Option<String> {
+    let rest = path.strip_prefix("/images/")?;
+    if method != Method::POST {
+        return None;
+    }
+    let tag = query_param(query, "tag").filter(|tag| !tag.is_empty());
+    let name = if rest == "create" {
+        query_param(query, "fromImage")?
+    } else if rest.ends_with("/tag") {
+        query_param(query, "repo")?
+    } else {
+        return None;
+    };
+    Some(match tag {
+        Some(tag) => format!("{name}:{tag}"),
+        None => name,
+    })
+}
+
+/// The inspect of an image that was added.
+fn image_answer(images: &[String], method: &Method, path: &str) -> Option<(StatusCode, Value)> {
+    let name = path.strip_prefix("/images/")?.strip_suffix("/json")?;
+    let name = percent_decode(name);
+    (method == Method::GET && images.contains(&name)).then(|| {
+        (
+            StatusCode::OK,
+            json!({ "Id": format!("sha256:fake-{name}") }),
+        )
+    })
 }
 
 /// A running fake Engine API. Stops when dropped.
@@ -263,6 +303,17 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A registry header as Docker reads it: base64-encoded JSON. Kept as a string
+/// when it is not, so a test sees what was sent.
+fn decode_registry_header(value: &[u8]) -> Value {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_else(|| Value::String(String::from_utf8_lossy(value).into_owned()))
+}
+
 fn not_found(path: &str) -> (StatusCode, Value) {
     (
         StatusCode::NOT_FOUND,
@@ -306,6 +357,9 @@ fn default_answer(method: &Method, path: &str) -> (StatusCode, Value) {
         // A pull is a JSON-lines progress stream; one status line is a
         // complete, successful one.
         ("POST", "/images/create") => (StatusCode::OK, json!({ "status": "Downloaded" })),
+        ("POST", path) if path.starts_with("/images/") && path.ends_with("/tag") => {
+            (StatusCode::CREATED, Value::Null)
+        }
         ("POST", "/containers/create") => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "message": CAPTURED_MESSAGE }),
@@ -318,6 +372,10 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
     let method = request.method().clone();
     let path = unversioned(request.uri().path()).to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
+    let registry_config = request
+        .headers()
+        .get("X-Registry-Config")
+        .map(|value| decode_registry_header(value.as_bytes()));
     let body = to_bytes(request.into_body(), 16 * 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -328,6 +386,7 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
             method: method.to_string(),
             path: path.clone(),
             query: query.clone(),
+            registry_config,
         });
         if method == Method::POST && path == "/containers/create" {
             let parsed = serde_json::from_slice(&body)
@@ -350,10 +409,15 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
                         .is_none_or(|part| query.contains(part))
             })
             .cloned();
-        match rule {
+        let (status, answer) = match rule {
             Some(rule) => (rule.status, rule.body),
-            None => default_answer(&method, &path),
+            None => image_answer(&state.images, &method, &path)
+                .unwrap_or_else(|| default_answer(&method, &path)),
+        };
+        if status.is_success() {
+            state.images.extend(added_image(&method, &path, &query));
         }
+        (status, answer)
     };
 
     let mut response = match answer {

@@ -21,8 +21,20 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 /// Operations withheld from the assistant, grouped by the reason they are.
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
+        "registry logins decide which account pulls every private image; an administrator types the password and changes them directly",
+        &[
+            "check_registry_login",
+            "create_registry_login",
+            "delete_registry_login",
+            "update_registry_login",
+        ],
+    ),
+    (
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
-        &["get_project_postgres_login", "set_project_postgres_login"],
+        &[
+            "get_project_postgres_login", "preview_project_postgres_login",
+            "set_project_postgres_login",
+        ],
     ),
     (
         "vault configuration is managed by instance administrators; general sessions have a separate human confirmation path",
@@ -515,6 +527,9 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "sandbox_set_public_port_rule",
             "set_egress_policy",
             "set_profile",
+            // Decides what every new environment may reach; widening it is
+            // an operator decision, not something a prompt may make.
+            "update_network_policy_settings",
             "update_compose_security",
             "update_direct_access",
             "update_ingress_settings",
@@ -871,6 +886,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "get_challenge_token",
             "get_container_environment_variable",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_or_create_dsn",
             "get_provider_key",
             "get_resolved_environment_variable_value",

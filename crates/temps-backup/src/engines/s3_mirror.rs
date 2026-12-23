@@ -73,8 +73,7 @@ use temps_providers::externalsvc::SensitiveValues;
 pub(crate) const ENGINE_KEY: &str = "s3_mirror";
 /// RustFS S3 CLI (`rc`), multi-arch, pinned by tag *and* index digest so a
 /// re-pushed tag can never run with these credentials.
-const RC_IMAGE: &str =
-    "rustfs/rc:v0.1.36@sha256:ab024bfebee49a750ce886b4c70963ccd9ddaa03f491704a90710641d7a26699";
+const RC_IMAGE: &str = temps_image_pins::RUSTFS_CLIENT.reference;
 /// Env var carrying the destination session token into the one-shot
 /// container for the two-step mirror, so the token never appears in the
 /// container's `Cmd` (`docker inspect`) or logs. `sh` expands it into the

@@ -743,7 +743,7 @@ const settingsNavItems: NavigationItem[] = [
     title: 'Docker registry',
     url: '/settings/docker-registry',
     icon: Boxes,
-    keywords: ['docker', 'registry', 'container', 'image'],
+    keywords: ['docker', 'registry', 'container', 'image', 'login', 'ghcr'],
   },
   {
     title: 'Build limits',
