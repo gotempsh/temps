@@ -259,6 +259,19 @@ answers anything else, is a `502`, and one that does not answer in time a
 `504`, neither carrying the worker's address. If the caller leaves before its
 upgrade completes, the connection to the worker is closed with it.
 
+An environment keeps its "Container exec" setting on a control plane that
+denies `container_exec`: the file refuses, it does not rewrite what people
+configured, and the setting applies again when the denial is lifted. A setting
+that says "allowed" while every session is refused would mislead, so
+`GET /projects/{project_id}/environments/{environment_id}/container-exec`
+tells anyone who can read the environment whether this control plane's file
+denies the capability, and why. It answers that and nothing else: which
+machine denies what stays behind `GET /host-policy` and `settings:read`. The
+console's setting and `temps environments container-exec` show it next to the
+saved value, when it is read and when it is changed, and neither stops anyone
+turning the setting off. A worker's own denial is not part of the answer: it
+is reported by the request that reaches that worker.
+
 The worker refuses every agent route that runs a command in a container, not
 only the two a person opens: the deployment probe route runs whatever command
 it is sent, so it is behind the same check. A worker that denies

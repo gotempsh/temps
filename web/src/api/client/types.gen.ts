@@ -8792,6 +8792,41 @@ export type ContainerEnvironmentVariableValueResponse = {
 };
 
 /**
+ * Whether container exec can work on this server at all, for the people who
+ * see an environment's "Container exec" setting. Only that: which machines
+ * deny what is `GET /host-policy`, for `settings:read`.
+ */
+export type ContainerExecAvailabilityResponse = {
+    /**
+     * `true` when this server's host policy file denies `container_exec`:
+     * every exec and terminal request is refused, whatever the environment's
+     * setting says. The setting is kept and can still be changed.
+     */
+    denied_by_host_policy: boolean;
+    /**
+     * Why, and how an operator changes it. Absent when it is not denied.
+     */
+    reason?: string | null;
+};
+
+export type ContainerExecRequest = {
+    /**
+     * Command to execute (e.g. ["sh", "-c", "ls -la"])
+     */
+    command: Array<string>;
+    /**
+     * Timeout in seconds (default: 30, max: 300)
+     */
+    timeout_seconds?: number | null;
+};
+
+export type ContainerExecResponse = {
+    exit_code?: number | null;
+    stderr: string;
+    stdout: string;
+};
+
+/**
  * One container that has ever run for an environment — current or replaced
  * by a later redeploy. `id` is the internal row ID to pass as the
  * `container_id` path segment when calling the metrics/history endpoint for
@@ -98876,6 +98911,50 @@ export type MoveComposeStackResponses = {
 
 export type MoveComposeStackResponse = MoveComposeStackResponses[keyof MoveComposeStackResponses];
 
+export type GetContainerExecAvailabilityData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/container-exec';
+};
+
+export type GetContainerExecAvailabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * The environment could not be read
+     */
+    500: unknown;
+};
+
+export type GetContainerExecAvailabilityResponses = {
+    /**
+     * Whether this server's host policy refuses container exec
+     */
+    200: ContainerExecAvailabilityResponse;
+};
+
+export type GetContainerExecAvailabilityResponse = GetContainerExecAvailabilityResponses[keyof GetContainerExecAvailabilityResponses];
+
 export type ListContainerHistoryData = {
     body?: never;
     path: {
@@ -99123,6 +99202,58 @@ export type GetContainerEnvironmentVariableResponses = {
 };
 
 export type GetContainerEnvironmentVariableResponse = GetContainerEnvironmentVariableResponses[keyof GetContainerEnvironmentVariableResponses];
+
+export type ExecCommandData = {
+    body: ContainerExecRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec';
+};
+
+export type ExecCommandErrors = {
+    /**
+     * Exec not enabled for this project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * Exec failed
+     */
+    500: unknown;
+};
+
+export type ExecCommandResponses = {
+    /**
+     * Command executed
+     */
+    200: ContainerExecResponse;
+};
+
+export type ExecCommandResponse = ExecCommandResponses[keyof ExecCommandResponses];
 
 export type GetContainerLogsByIdData = {
     body?: never;
@@ -99468,6 +99599,57 @@ export type StopContainerResponses = {
 };
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
+
+export type ContainerTerminalData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal';
+};
+
+export type ContainerTerminalErrors = {
+    /**
+     * Exec not enabled
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * The terminal could not be opened
+     */
+    500: unknown;
+    /**
+     * The container's node did not open the terminal
+     */
+    502: unknown;
+    /**
+     * The container's node did not answer in time
+     */
+    504: unknown;
+};
 
 export type DeployFromImageData = {
     body: DeployFromImageRequest;

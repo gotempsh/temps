@@ -24,6 +24,24 @@ use utoipa::ToSchema;
 
 use super::types::AppState;
 
+/// Container exec and terminal, and whether this server refuses them.
+pub(super) fn routes() -> axum::Router<Arc<AppState>> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/container-exec",
+            get(get_container_exec_availability),
+        )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec",
+            post(exec_command),
+        )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",
+            get(container_terminal),
+        )
+}
+
 async fn verify_container_exec_access(
     state: &AppState,
     auth: &temps_auth::AuthContext,
@@ -136,7 +154,7 @@ async fn verify_container_exec_access(
 }
 
 #[derive(Deserialize, ToSchema)]
-pub struct ExecRequest {
+pub struct ContainerExecRequest {
     /// Command to execute (e.g. ["sh", "-c", "ls -la"])
     pub command: Vec<String>,
     /// Timeout in seconds (default: 30, max: 300)
@@ -144,10 +162,76 @@ pub struct ExecRequest {
 }
 
 #[derive(Serialize, ToSchema)]
-pub struct ExecResponse {
+pub struct ContainerExecResponse {
     pub exit_code: Option<i64>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Whether container exec can work on this server at all, for the people who
+/// see an environment's "Container exec" setting. Only that: which machines
+/// deny what is `GET /host-policy`, for `settings:read`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ContainerExecAvailabilityResponse {
+    /// `true` when this server's host policy file denies `container_exec`:
+    /// every exec and terminal request is refused, whatever the environment's
+    /// setting says. The setting is kept and can still be changed.
+    pub denied_by_host_policy: bool,
+    /// Why, and how an operator changes it. Absent when it is not denied.
+    #[schema(
+        example = "Host policy on control-plane denies `container_exec` (opening an exec session or terminal in a workload)."
+    )]
+    pub reason: Option<String>,
+}
+
+/// Whether this server refuses container exec whatever an environment's
+/// setting says
+///
+/// An environment keeps its "Container exec" setting when the host policy
+/// file of this server denies `container_exec` (ADR-135), but the setting
+/// then has no effect. This says so, to anyone who can read the environment.
+#[utoipa::path(
+    tag = "Containers",
+    get,
+    path = "/projects/{project_id}/environments/{environment_id}/container-exec",
+    operation_id = "get_container_exec_availability",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("environment_id" = i32, Path, description = "Environment ID"),
+    ),
+    responses(
+        (status = 200, description = "Whether this server's host policy refuses container exec", body = ContainerExecAvailabilityResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Environment not found in this project"),
+        (status = 500, description = "The environment could not be read")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_container_exec_availability(
+    State(state): State<Arc<AppState>>,
+    Path((project_id, environment_id)): Path<(i32, i32)>,
+    RequireAuth(auth): RequireAuth,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, EnvironmentsRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+
+    state
+        .deployment_service
+        .ensure_environment_in_project(project_id, environment_id)
+        .await
+        .map_err(Problem::from)?;
+
+    let reason = state
+        .deployment_service
+        .ensure_container_exec_allowed()
+        .err()
+        .map(|denied| denied.to_string());
+    Ok(Json(ContainerExecAvailabilityResponse {
+        denied_by_host_policy: reason.is_some(),
+        reason,
+    }))
 }
 
 /// One-shot command execution in a container
@@ -160,9 +244,9 @@ pub struct ExecResponse {
         ("environment_id" = i32, Path, description = "Environment ID"),
         ("container_id" = String, Path, description = "Container ID"),
     ),
-    request_body = ExecRequest,
+    request_body = ContainerExecRequest,
     responses(
-        (status = 200, description = "Command executed", body = ExecResponse),
+        (status = 200, description = "Command executed", body = ContainerExecResponse),
         (status = 400, description = "Exec not enabled for this project"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"),
@@ -175,7 +259,7 @@ pub async fn exec_command(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id, container_id)): Path<(i32, i32, String)>,
     RequireAuth(auth): RequireAuth,
-    Json(request): Json<ExecRequest>,
+    Json(request): Json<ContainerExecRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ContainersExec);
 
@@ -213,7 +297,7 @@ pub async fn exec_command(
         "Container exec completed"
     );
 
-    Ok(Json(ExecResponse {
+    Ok(Json(ContainerExecResponse {
         exit_code: result.exit_code,
         stdout: result.stdout,
         stderr: result.stderr,
@@ -241,7 +325,10 @@ pub async fn exec_command(
         (status = 400, description = "Exec not enabled"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"),
-        (status = 500, description = "The container's node could not open the terminal"),
+        (status = 404, description = "Container not found"),
+        (status = 500, description = "The terminal could not be opened"),
+        (status = 502, description = "The container's node did not open the terminal"),
+        (status = 504, description = "The container's node did not answer in time"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -293,6 +380,9 @@ pub async fn container_terminal(
 }
 
 #[cfg(test)]
+mod availability_tests;
+
+#[cfg(test)]
 mod terminal_tests;
 
 #[cfg(test)]
@@ -318,6 +408,50 @@ mod tests {
             check < first_await,
             "{name} must validate the Origin before its first await"
         );
+    }
+
+    /// The exec routes are part of the published API, so generated clients
+    /// have them. Their request and response are named for containers: the
+    /// sandbox API publishes its own `ExecResponse`, with another shape, and
+    /// two schemas of one name would silently become one.
+    #[test]
+    fn the_exec_routes_and_their_schemas_are_in_the_api_document() {
+        use utoipa::OpenApi;
+        let document =
+            serde_json::to_value(crate::handlers::deployments::DeploymentsApiDoc::openapi())
+                .expect("the document serializes");
+        let base = "/projects/{project_id}/environments/{environment_id}";
+        for (path, method) in [
+            (format!("{base}/container-exec"), "get"),
+            (format!("{base}/containers/{{container_id}}/exec"), "post"),
+            (
+                format!("{base}/containers/{{container_id}}/terminal"),
+                "get",
+            ),
+        ] {
+            assert!(
+                document["paths"][&path][method].is_object(),
+                "{method} {path} is not documented"
+            );
+        }
+        let schemas = document["components"]["schemas"]
+            .as_object()
+            .expect("schemas");
+        for schema in [
+            "ContainerExecAvailabilityResponse",
+            "ContainerExecRequest",
+            "ContainerExecResponse",
+        ] {
+            assert!(schemas.contains_key(schema), "{schema}");
+        }
+        assert!(!schemas.contains_key("ExecResponse"));
+        assert!(!schemas.contains_key("ExecRequest"));
+        // A terminal the worker refuses or cannot open is an HTTP answer.
+        let terminal = &document["paths"][format!("{base}/containers/{{container_id}}/terminal")]
+            ["get"]["responses"];
+        for status in ["101", "403", "502", "504"] {
+            assert!(terminal[status].is_object(), "{status}");
+        }
     }
 
     /// POST an exec request as an administrator to a server with

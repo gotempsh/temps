@@ -679,6 +679,27 @@ impl DeploymentService {
     /// Check whether container exec/terminal access is enabled for an
     /// environment after applying project-level defaults and environment-level
     /// overrides.
+    /// Fail unless `environment_id` is an environment of `project_id`.
+    pub async fn ensure_environment_in_project(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), DeploymentError> {
+        environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .select_only()
+            .column(environments::Column::Id)
+            .into_tuple::<i32>()
+            .one(self.db.as_ref())
+            .await?
+            .map(|_| ())
+            .ok_or_else(|| {
+                DeploymentError::NotFound(format!(
+                    "Environment {environment_id} was not found in project {project_id}"
+                ))
+            })
+    }
+
     pub async fn is_container_exec_enabled(
         &self,
         project_id: i32,
