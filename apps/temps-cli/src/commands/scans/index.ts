@@ -18,7 +18,7 @@ import type { ScanResponse, VulnerabilityResponse } from '../../api/types.gen.js
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, keyValue, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, formatDate, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions {
   projectId: string
@@ -189,6 +189,7 @@ async function listScans(options: ListOptions): Promise<void> {
     { header: 'Medium', accessor: (s) => String(s.medium_count), color: (v) => parseInt(v, 10) > 0 ? colors.warning(v) : colors.muted(v) },
     { header: 'Low', accessor: (s) => String(s.low_count), color: (v) => colors.muted(v) },
     { header: 'Total', accessor: (s) => String(s.total_count) },
+    { header: 'Database', accessor: (s) => scanDatabaseCell(s), color: (v) => v === DATABASE_NOT_REFRESHED ? colors.warning(v) : colors.muted(v) },
     { header: 'Started', accessor: (s) => formatRelativeTime(s.started_at), color: (v) => colors.muted(v) },
   ]
 
@@ -309,6 +310,7 @@ async function environmentsScans(options: EnvironmentsOptions): Promise<void> {
     { header: 'Medium', accessor: (s) => String(s.medium_count), color: (v) => parseInt(v, 10) > 0 ? colors.warning(v) : colors.muted(v) },
     { header: 'Low', accessor: (s) => String(s.low_count), color: (v) => colors.muted(v) },
     { header: 'Total', accessor: (s) => String(s.total_count) },
+    { header: 'Database', accessor: (s) => scanDatabaseCell(s), color: (v) => v === DATABASE_NOT_REFRESHED ? colors.warning(v) : colors.muted(v) },
     { header: 'Started', accessor: (s) => formatRelativeTime(s.started_at), color: (v) => colors.muted(v) },
   ]
 
@@ -488,6 +490,9 @@ function displayScanDetails(scan: ScanResponse): void {
   if (scan.scanner_version) {
     keyValue('Scanner Version', scan.scanner_version)
   }
+  for (const [label, value, stale] of scanDatabaseFacts(scan)) {
+    keyValue(label, stale ? colors.warning(value) : value)
+  }
   if (scan.branch) {
     keyValue('Branch', scan.branch)
   }
@@ -512,6 +517,43 @@ function displayScanDetails(scan: ScanResponse): void {
   keyValue('Created', formatRelativeTime(scan.created_at))
   keyValue('Updated', formatRelativeTime(scan.updated_at))
   newline()
+}
+
+type ScanDatabaseState = Pick<ScanResponse, 'status' | 'database_updated_at' | 'database_refresh_error'>
+
+/** Table cell for a completed scan that ran with a database it could not refresh. */
+export const DATABASE_NOT_REFRESHED = 'not refreshed'
+
+/**
+ * Why a completed scan's vulnerability database could not be refreshed. Such a
+ * scan misses the advisories published since, so zero findings is not a clean
+ * result.
+ */
+function staleDatabaseReason(scan: ScanDatabaseState): string | undefined {
+  if (scan.status.toLowerCase() !== 'completed') return undefined
+  return scan.database_refresh_error || undefined
+}
+
+/** One table cell: that the database was not refreshed, else how old it is. */
+export function scanDatabaseCell(scan: ScanDatabaseState): string {
+  if (staleDatabaseReason(scan)) return DATABASE_NOT_REFRESHED
+  return scan.database_updated_at ? formatRelativeTime(scan.database_updated_at) : '-'
+}
+
+/**
+ * What a scan's details say about the database it used, as label, value and
+ * whether the line is a warning.
+ */
+export function scanDatabaseFacts(scan: ScanDatabaseState): Array<[string, string, boolean]> {
+  const facts: Array<[string, string, boolean]> = []
+  if (scan.database_updated_at) {
+    facts.push(['Database Published', formatDate(scan.database_updated_at), false])
+  }
+  const reason = staleDatabaseReason(scan)
+  if (reason) {
+    facts.push(['Database Refresh', `failed, so newer advisories are missing: ${reason}`, true])
+  }
+  return facts
 }
 
 export function scanStatusColor(status: string): string {

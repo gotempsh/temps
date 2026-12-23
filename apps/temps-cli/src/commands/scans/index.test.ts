@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { scanStatusColor, severityColor, truncate } from './index.js'
+import { formatDate, formatRelativeTime } from '../../ui/output.js'
+import { DATABASE_NOT_REFRESHED, scanDatabaseCell, scanDatabaseFacts, scanStatusColor, severityColor, truncate } from './index.js'
 
 describe('scanStatusColor', () => {
   test('maps known statuses to their badge text', () => {
@@ -25,6 +26,43 @@ describe('scanStatusColor', () => {
     // original (un-lowercased) string, so callers see exactly what the
     // server sent rather than a normalized/badged version.
     expect(scanStatusColor('Weird')).toBe('Weird')
+  })
+})
+
+describe('the database a scan used', () => {
+  const published = '2026-12-20T08:00:00Z'
+  const reason = 'failed to download vulnerability DB: timeout'
+
+  test('a completed scan that could not refresh its database is marked in tables', () => {
+    expect(scanDatabaseCell({ status: 'completed', database_updated_at: published, database_refresh_error: reason }))
+      .toBe(DATABASE_NOT_REFRESHED)
+    expect(scanDatabaseCell({ status: 'completed', database_refresh_error: reason })).toBe(DATABASE_NOT_REFRESHED)
+  })
+
+  test('a scan with a refreshed database shows how old that database is', () => {
+    expect(scanDatabaseCell({ status: 'completed', database_updated_at: published }))
+      .toBe(formatRelativeTime(published))
+  })
+
+  test('a scan that knows nothing about its database shows a dash', () => {
+    expect(scanDatabaseCell({ status: 'completed' })).toBe('-')
+    expect(scanDatabaseCell({ status: 'completed', database_updated_at: null, database_refresh_error: null })).toBe('-')
+    expect(scanDatabaseFacts({ status: 'completed' })).toEqual([])
+  })
+
+  test('details give the date, and warn with the reason when the refresh failed', () => {
+    expect(scanDatabaseFacts({ status: 'completed', database_updated_at: published })).toEqual([
+      ['Database Published', formatDate(published), false],
+    ])
+    expect(scanDatabaseFacts({ status: 'completed', database_updated_at: published, database_refresh_error: reason })).toEqual([
+      ['Database Published', formatDate(published), false],
+      ['Database Refresh', `failed, so newer advisories are missing: ${reason}`, true],
+    ])
+  })
+
+  test('a failed scan is not described as one that ran with an old database', () => {
+    expect(scanDatabaseCell({ status: 'failed', database_refresh_error: reason })).toBe('-')
+    expect(scanDatabaseFacts({ status: 'failed', database_refresh_error: reason })).toEqual([])
   })
 })
 
