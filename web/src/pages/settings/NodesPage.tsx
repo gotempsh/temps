@@ -151,6 +151,7 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { isForbiddenRead, isVerifiedNotFound } from '@/lib/read-failure'
+import { NODE_LIST_REFRESH_MS } from '@/lib/node-list-refresh'
 import { refetchUnlessRefused } from '@/lib/query-retry'
 import {
   AlertDialog,
@@ -1879,7 +1880,7 @@ export function NodesPage() {
   } = useQuery({
     ...adminListNodesOptions(),
     // A refused read (a role without settings:read) is not asked again.
-    refetchInterval: refetchUnlessRefused(30_000),
+    refetchInterval: refetchUnlessRefused(NODE_LIST_REFRESH_MS),
   })
   const { data: capability } = useNodeCapability()
   const {
