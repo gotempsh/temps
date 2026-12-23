@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-22
+> Generated on: 2026-12-23
 
 ## Installation
 
@@ -2387,6 +2387,44 @@ Remove a notification route
 | `--id <id>` | Route ID | - | Yes |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+## `security-notifications` (alias: `security-alerts`)
+
+Notify administrators when security-relevant changes happen
+
+**Subcommands:**
+
+- `show` (`get`) - List security notifications, whether each is sent and which destinations receive them
+- `enable` - Send the given security notifications (keys from `show`)
+- `disable` - Stop sending the given security notifications (keys from `show`)
+- `approve` - Send security notifications to the given destinations (keys from `show`)
+- `remove` - Stop sending security notifications to the given destinations (keys from `show`)
+
+### `security-notifications show` (alias: `get`)
+
+List security notifications, whether each is sent and which destinations receive them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `security-notifications enable <keys...>`
+
+Send the given security notifications (keys from `show`)
+
+### `security-notifications disable <keys...>`
+
+Stop sending the given security notifications (keys from `show`)
+
+### `security-notifications approve <destinations...>`
+
+Send security notifications to the given destinations (keys from `show`)
+
+### `security-notifications remove <destinations...>`
+
+Stop sending security notifications to the given destinations (keys from `show`)
 
 ## `dns`
 
