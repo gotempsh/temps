@@ -482,13 +482,13 @@ fn template_spec_changes(
 
 async fn require_storage_services_access(
     state: &AppState,
-    auth: &AuthContext,
+    authority: temps_auth::RequestAuthority<'_>,
     service_ids: &[i32],
 ) -> Result<Vec<i32>, Problem> {
     crate::template_creation::authorize_storage_services(
         &state.external_service_manager,
         state.project_access_checker.as_deref(),
-        auth,
+        authority,
         service_ids,
     )
     .await
@@ -1183,7 +1183,10 @@ pub async fn create_project(
     require_project_creation_permissions(&auth, &project, ai_call.is_some())?;
     let storage_service_claim_ids = if !project.storage_service_ids.is_empty() {
         permission_guard!(auth, ExternalServicesWrite);
-        require_storage_services_access(state.as_ref(), &auth, &project.storage_service_ids).await?
+        // An approved creation links what its requester may use now.
+        let authority = temps_auth::RequestAuthority::of(&auth, approved.as_deref());
+        require_storage_services_access(state.as_ref(), authority, &project.storage_service_ids)
+            .await?
     } else {
         Vec::new()
     };
@@ -1244,7 +1247,7 @@ pub async fn create_project(
         storage_service_ids: project.storage_service_ids,
         storage_service_env_aliases: project.storage_service_env_aliases,
         storage_service_claim_ids,
-        storage_service_claim_user_id: Some(auth.user_id()),
+        storage_service_claim_user_id: owner_user_id,
         is_public_repo: project.is_public_repo,
         git_url: project.git_url,
         git_provider_connection_id: project.git_provider_connection_id,
@@ -3689,6 +3692,7 @@ pub async fn trigger_project_pipeline(
     }
 
     // Trigger the pipeline
+    let authority = temps_auth::RequestAuthority::of(&auth, approved.as_deref());
     let (project_id, triggered_env_id, branch, tag, commit) = state
         .project_service
         // ADR 045: deploying a project that holds host Docker access runs the
@@ -3703,8 +3707,11 @@ pub async fn trigger_project_pipeline(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
-            auth.has_permission(&Permission::GitRepositoriesRead)
-                .then(|| auth.user_id_opt())
+            // Whoever asked, not whoever approved: only the requester's own
+            // Git account may be used to read the repository.
+            authority
+                .has_permission(&Permission::GitRepositoriesRead)
+                .then(|| authority.user_id())
                 .flatten(),
         )
         .await
@@ -4076,7 +4083,10 @@ pub async fn create_project_from_template(
     require_template_creation_permissions(&auth)?;
     let storage_service_claim_ids = if !request.storage_service_ids.is_empty() {
         permission_guard!(auth, ExternalServicesWrite);
-        require_storage_services_access(state.as_ref(), &auth, &request.storage_service_ids).await?
+        // An approved creation links what its requester may use now.
+        let authority = temps_auth::RequestAuthority::of(&auth, approved.as_deref());
+        require_storage_services_access(state.as_ref(), authority, &request.storage_service_ids)
+            .await?
     } else {
         Vec::new()
     };
@@ -5321,6 +5331,80 @@ mod tests {
         assert!(authorize_storage_service_scopes(&auth, None, &scopes)
             .await
             .is_ok());
+    }
+
+    /// The approver administers the instance and may link any database. That
+    /// is not what they were asked: the request links what its requester may
+    /// use when it runs, so one removed from the database's project since
+    /// they asked is refused.
+    #[tokio::test]
+    async fn an_approved_creation_links_only_what_its_requester_may_use() {
+        let mut approver = custom_api_key(vec![Permission::ExternalServicesWrite]);
+        approver.effective_role = temps_auth::Role::Admin;
+        let nobody_on_the_team = StorageAccessChecker {
+            permissions: BTreeMap::new(),
+            coarse_access: BTreeMap::new(),
+        };
+        let on_the_team = StorageAccessChecker {
+            permissions: BTreeMap::from([(
+                7,
+                Some(vec![Permission::ExternalServicesWrite.to_string()]),
+            )]),
+            coarse_access: BTreeMap::new(),
+        };
+        let approved = temps_core::ApprovedChange::new(41, "create_project")
+            .with_requested_by(Some(404))
+            .with_requester_rights(temps_core::RequesterRights {
+                administers: false,
+                permissions: vec![Permission::ExternalServicesWrite.to_string()],
+            });
+        let linked = [service_scope(1, vec![7])];
+        let requester = temps_auth::RequestAuthority::of(&approver, Some(&approved));
+
+        let denied =
+            authorize_storage_service_scopes(requester, Some(&nobody_on_the_team), &linked)
+                .await
+                .expect_err("the approver's role must not stand in for the requester's");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
+        authorize_storage_service_scopes(requester, Some(&on_the_team), &linked)
+            .await
+            .expect("a requester still on the team links it");
+        authorize_storage_service_scopes(&approver, Some(&nobody_on_the_team), &linked)
+            .await
+            .expect("the approver may link it in a request of their own");
+
+        // An unlinked database is claimed by whoever created it, and the
+        // approval does not lend that claim to anyone else.
+        let created_by = |user_id| ExternalServiceProjectScope {
+            service_id: 1,
+            project_ids: Vec::new(),
+            created_by_user_id: Some(user_id),
+        };
+        let claims = authorize_storage_service_scopes(
+            requester,
+            Some(&nobody_on_the_team),
+            &[created_by(404)],
+        )
+        .await
+        .expect("the requester created it");
+        assert_eq!(claims, vec![1]);
+        authorize_storage_service_scopes(
+            requester,
+            Some(&nobody_on_the_team),
+            &[created_by(approver.user_id())],
+        )
+        .await
+        .expect_err("the approver's own database is not the requester's to link");
+
+        // Nobody is recorded behind the request: nobody has a claim.
+        let unnamed = temps_core::ApprovedChange::new(41, "create_project");
+        authorize_storage_service_scopes(
+            temps_auth::RequestAuthority::of(&approver, Some(&unnamed)),
+            Some(&nobody_on_the_team),
+            &[service_scope(1, Vec::new())],
+        )
+        .await
+        .expect_err("a request without an account links nothing of anyone's");
     }
 
     #[test]

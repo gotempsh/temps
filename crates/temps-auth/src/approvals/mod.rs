@@ -9,6 +9,7 @@
 //! to the console, verifies a second factor enrolled in Temps and approves;
 //! the stored request then runs unchanged.
 //!
+//! - [`authority`]: whose rights a handler applies to an approved change.
 //! - [`gate`]: what a handler calls ([`ApprovalGate::require`]) and the
 //!   extractors that keep the request for replay.
 //! - [`service`]: the request record, the approver rules and the replay.
@@ -21,6 +22,7 @@
 //! - [`withdraw`]: dropping what an account asked for when its access ends.
 
 pub mod audit;
+mod authority;
 pub(crate) mod disclosure;
 pub mod error;
 pub mod gate;
@@ -34,6 +36,7 @@ pub(crate) mod test_support;
 pub mod types;
 pub(crate) mod withdraw;
 
+pub use authority::RequestAuthority;
 pub use disclosure::RequestField;
 pub use error::ApprovalError;
 pub use gate::{approval_required_problem, ApprovalGate, ApprovalSubmission, HeldJson, HeldTarget};

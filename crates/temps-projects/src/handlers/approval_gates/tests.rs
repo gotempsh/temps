@@ -1253,6 +1253,51 @@ fn an_approved_creation_belongs_to_whoever_asked() {
     }
 }
 
+/// The approved request runs as the approver, who is an administrator. What
+/// the handlers decide beyond the gated change (which databases may be
+/// linked, whose one-time claim is used, whose Git account reads the
+/// repository) is decided for whoever asked.
+#[test]
+fn an_approved_request_uses_its_requesters_databases_and_git_account() {
+    let handlers = include_str!("../handlers.rs");
+    let body_of = |name: &str| {
+        let start = handlers
+            .find(&format!("pub async fn {name}("))
+            .unwrap_or_else(|| panic!("{name}"));
+        let body = &handlers[start..];
+        body[..body.find("\n}\n").expect("the handler ends")]
+            .split_whitespace()
+            .collect::<String>()
+    };
+    let authority = "letauthority=temps_auth::RequestAuthority::of(&auth,approved.as_deref());";
+    for (handler, uses) in [
+        (
+            "create_project",
+            &[
+                "require_storage_services_access(state.as_ref(),authority,",
+                "storage_service_claim_user_id:owner_user_id,",
+            ][..],
+        ),
+        (
+            "create_project_from_template",
+            &["require_storage_services_access(state.as_ref(),authority,"][..],
+        ),
+        (
+            "trigger_project_pipeline",
+            &["authority.has_permission(&Permission::GitRepositoriesRead)\
+               .then(||authority.user_id())"][..],
+        ),
+    ] {
+        let body = body_of(handler);
+        assert!(body.contains(authority), "{handler}");
+        for used in uses {
+            assert!(body.contains(used), "{handler}: {used}");
+        }
+    }
+    let templates = include_str!("../../template_creation.rs");
+    assert!(!templates.contains("storage_service_claim_user_id: Some(caller.auth.user_id())"));
+}
+
 fn pipeline_environment(protected: bool) -> temps_entities::environments::Model {
     serde_json::from_value(serde_json::json!({
         "id": 9, "project_id": PROJECT, "name": "production", "slug": "production",

@@ -312,6 +312,38 @@ async fn deciding_requests_and_changing_the_settings_take_the_write_permission()
     }
 }
 
+#[tokio::test]
+async fn the_assistant_cannot_decide_a_request_or_change_the_settings_with_its_persons_session() {
+    // The call carries the administrator's own verified session, so every
+    // other rule sees somebody who may decide.
+    for (method, uri, body) in endpoints().into_iter().filter(|(method, uri, _)| {
+        *method == Method::PUT || uri.ends_with("/approve") || uri.ends_with("/reject")
+    }) {
+        let app = app(mock());
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .expect("a valid request");
+        request.extensions_mut().insert(admin());
+        request.extensions_mut().insert(AiToolCall);
+        let response = app
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+
+        let (status, problem) = crate::approvals::test_support::read_json(response).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        assert_eq!(problem["error_code"], "HUMAN_CALLER_REQUIRED", "{problem}");
+        assert!(app.replayed.lock().expect("replay lock").is_empty());
+        assert!(app.audit.events().is_empty(), "{method} {uri}");
+        assert_eq!(app.statements(), "", "{method} {uri}");
+    }
+}
+
 // -- status and settings -------------------------------------------------------
 
 #[tokio::test]

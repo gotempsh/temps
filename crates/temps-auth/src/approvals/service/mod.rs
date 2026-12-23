@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use temps_core::{
     ApprovalDetail, ApprovedChange, AuditContext, AuditLogger, ChangeApprovalError,
     ChangeApprovals, ChangeRequestTicket, ChangeRequesterKind, EncryptionService, IssuedCredential,
-    NewChangeRequest, ProjectAccessChecker, ReplayableRequest, MAX_HELD_REQUEST_BYTES,
+    NewChangeRequest, ProjectAccessChecker, ReplayableRequest, RequesterRights,
+    MAX_HELD_REQUEST_BYTES,
 };
 use temps_entities::types::RoleType;
 use temps_entities::{
@@ -690,10 +691,13 @@ impl ApprovalService {
         }
         // Checked again now that nobody else can decide the request, right
         // before it runs: a role removed since the check above stops it.
-        if let Err(error) = self.ensure_requester_still_permitted(&row).await {
-            self.withdraw_claimed(request_id, &error).await?;
-            return Err(error);
-        }
+        let rights = match self.ensure_requester_still_permitted(&row).await {
+            Ok(rights) => rights,
+            Err(error) => {
+                self.withdraw_claimed(request_id, &error).await?;
+                return Err(error);
+            }
+        };
         tracing::info!(
             request_id,
             action = %row.action,
@@ -704,7 +708,8 @@ impl ApprovalService {
 
         let approved = ApprovedChange::new(request_id, row.action.clone())
             .with_precondition(row.precondition.clone())
-            .with_requested_by(row.requested_by);
+            .with_requested_by(row.requested_by)
+            .with_requester_rights(rights);
         let mut outcome = match tokio::time::timeout(
             RUN_TIMEOUT,
             run_approved_request(router, &stored, approver.clone(), approved),
@@ -1126,15 +1131,16 @@ impl ApprovalService {
     /// The requester still holds the permission the request needs, by the
     /// role their account has now and, for an API key, what the key grants
     /// under it; may still do everything they could when they asked; and
-    /// still reaches the project it is about.
+    /// still reaches the project it is about. Answers what they may do now.
     async fn ensure_requester_still_permitted(
         &self,
         row: &approval_requests::Model,
-    ) -> Result<(), ApprovalError> {
+    ) -> Result<RequesterRights, ApprovalError> {
         let Some(user_id) = row.requested_by else {
             // No account to ask about; who may ask that way is decided when
-            // the request is made.
-            return Ok(());
+            // the request is made. Nothing beyond the approved action is
+            // theirs to do.
+            return Ok(RequesterRights::default());
         };
         let lost = || ApprovalError::RequesterLostPermission {
             request_id: row.id,
@@ -1162,10 +1168,10 @@ impl ApprovalService {
         }
         // An administrator is not restricted by team membership.
         let (Some(project_id), Some(checker)) = (row.project_id, self.project_access.get()) else {
-            return Ok(());
+            return Ok(now.rights());
         };
         if role == Role::Admin {
-            return Ok(());
+            return Ok(now.rights());
         }
         let unavailable =
             |error: Box<dyn std::error::Error + Send + Sync>| ApprovalError::ProjectAccessCheck {
@@ -1185,7 +1191,7 @@ impl ApprovalService {
                 .map_err(unavailable)?,
         };
         if allowed {
-            Ok(())
+            Ok(now.rights())
         } else {
             Err(lost())
         }

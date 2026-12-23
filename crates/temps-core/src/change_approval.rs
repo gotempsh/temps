@@ -288,6 +288,18 @@ impl std::fmt::Debug for IssuedCredential {
     }
 }
 
+/// What the person who asked for a change may do when it runs. The change runs
+/// with the approver's authority; a handler that decides on more than the gated
+/// action asks these instead (`temps_auth::RequestAuthority`). Empty, nothing
+/// is allowed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequesterRights {
+    /// They run the instance: team membership does not restrict them.
+    pub administers: bool,
+    /// Permissions they hold, in their `domain:verb` form.
+    pub permissions: Vec<String>,
+}
+
 /// In-process evidence that this request is an approved change being run.
 ///
 /// Inserted into the request's extensions by the approvals service when it
@@ -300,6 +312,7 @@ pub struct ApprovedChange {
     action: String,
     precondition: Option<String>,
     requested_by: Option<i32>,
+    requester_rights: RequesterRights,
     claimed: Arc<AtomicBool>,
 }
 
@@ -310,6 +323,7 @@ impl ApprovedChange {
             action: action.into(),
             precondition: None,
             requested_by: None,
+            requester_rights: RequesterRights::default(),
             claimed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -324,6 +338,16 @@ impl ApprovedChange {
     pub fn with_requested_by(mut self, user_id: Option<i32>) -> Self {
         self.requested_by = user_id;
         self
+    }
+
+    /// What that account may still do, checked just before the change runs.
+    pub fn with_requester_rights(mut self, rights: RequesterRights) -> Self {
+        self.requester_rights = rights;
+        self
+    }
+
+    pub fn requester_rights(&self) -> &RequesterRights {
+        &self.requester_rights
     }
 
     /// Whose change this is. It runs with the approver's authority, but what

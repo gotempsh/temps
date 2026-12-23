@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use temps_core::ai_tool_call::AiToolCall;
+use temps_core::ai_tool_call::{require_human_caller, AiToolCall};
 use temps_core::problemdetails::Problem;
 use temps_core::{ApprovalDetail, ApprovedChange, RequestMetadata, SensitiveAction};
 use tracing::error;
@@ -370,6 +370,7 @@ pub async fn update_approval_settings(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ApprovalsState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<AiToolCall>>,
     approved: Option<Extension<ApprovedChange>>,
     HeldJson {
         value: request,
@@ -377,6 +378,7 @@ pub async fn update_approval_settings(
     }: HeldJson<UpdateApprovalSettingsRequest>,
 ) -> Result<Json<ApprovalSettingsResponse>, Problem> {
     permission_guard!(auth, ApprovalsWrite);
+    require_human_caller(ai_call.as_ref().map(|e| &e.0), "update_approval_settings")?;
     let wanted = ApprovalSettings::from(request);
     wanted.validate()?;
     let current = state.settings.get().await?;
@@ -580,9 +582,13 @@ pub async fn approve_approval_request(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ApprovalsState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<AiToolCall>>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ApprovalsWrite);
+    // The assistant works with the session of the person it helps, so the
+    // approver rules see that person: only this tells the two apart.
+    require_human_caller(ai_call.as_ref().map(|e| &e.0), "approve_approval_request")?;
     let viewer = ApprovalViewer::from_auth(&auth);
     let context = audit_context(&auth, &metadata);
     let view = run_to_completion("approval", id, async move {
@@ -623,10 +629,12 @@ pub async fn reject_approval_request(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ApprovalsState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<AiToolCall>>,
     Path(id): Path<i32>,
     Json(request): Json<RejectApprovalRequest>,
 ) -> Result<Json<ApprovalRequestResponse>, Problem> {
     permission_guard!(auth, ApprovalsWrite);
+    require_human_caller(ai_call.as_ref().map(|e| &e.0), "reject_approval_request")?;
     let viewer = ApprovalViewer::from_auth(&auth);
     let view = state.approvals.reject(id, &auth, request.note).await?;
     state

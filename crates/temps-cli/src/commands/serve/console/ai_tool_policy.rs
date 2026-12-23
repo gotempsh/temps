@@ -1307,6 +1307,8 @@ mod tests {
         const HANDLERS: &str = concat!(
             include_str!("../../../../../temps-ai-chat/src/handlers/permissions.rs"),
             include_str!("../../../../../temps-ai-chat/src/handlers/pending_actions.rs"),
+            // The second person of ADR-136 is a person.
+            include_str!("../../../../../temps-auth/src/approvals/handlers/mod.rs"),
         );
         const HUMAN_ONLY: &[&str] = &[
             "confirm_pending_action",
@@ -1317,6 +1319,9 @@ mod tests {
             "update_user_permission_mode",
             "resolve_permission",
             "resolve_user_permission",
+            "approve_approval_request",
+            "reject_approval_request",
+            "update_approval_settings",
         ];
         const SECRET_HANDLERS: &str =
             include_str!("../../../../../temps-ai-chat/src/secret_slot_handlers.rs");

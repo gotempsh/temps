@@ -173,7 +173,7 @@ pub use audit::*;
 pub use change_approval::{
     state_fingerprint, ApprovalDetail, ApprovedChange, ChangeApprovalError, ChangeApprovals,
     ChangeRequestTicket, ChangeRequester, ChangeRequesterKind, IssuedCredential, NewChangeRequest,
-    NoChangeApprovals, ReplayableRequest, MAX_HELD_REQUEST_BYTES,
+    NoChangeApprovals, ReplayableRequest, RequesterRights, MAX_HELD_REQUEST_BYTES,
 };
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
 pub use client_ip::resolve_client_ip;

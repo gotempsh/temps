@@ -641,6 +641,59 @@ async fn an_approval_runs_the_stored_request_unchanged_as_the_approver() {
     assert!(log.contains("executed"), "{log}");
 }
 
+/// The rights a replayed handler is given for a requester whose role is read
+/// as an administrator's `admin_grants` times.
+async fn rights_handed_to_the_handler(admin_grants: i64) -> temps_core::RequesterRights {
+    let handed = Arc::new(Mutex::new(None));
+    let router = {
+        let handed = handed.clone();
+        Router::new().fallback(move |request: Request<axum::body::Body>| {
+            let handed = handed.clone();
+            async move {
+                *handed.lock().expect("rights lock") = request
+                    .extensions()
+                    .get::<ApprovedChange>()
+                    .map(|approved| approved.requester_rights().clone());
+                StatusCode::OK
+            }
+        })
+    };
+    let mut executed = pending(41);
+    executed.status = ApprovalStatus::Executed.as_str().to_string();
+    let db = mock()
+        .append_query_results([vec![pending(41)]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(admin_grants)]);
+    let db = qualified_approver(db, 48, settings_row(true, 24, 24))
+        .append_exec_results([updated(1), updated(1)])
+        .append_query_results([count_row(admin_grants)])
+        .append_query_results([vec![executed]])
+        .append_query_results([vec![user(REQUESTER, false), user(APPROVER, true)]]);
+    let (service, _db) = service_with(db, Some(router));
+
+    service.approve(41, &approver()).await.expect("approved");
+
+    let rights = handed.lock().expect("rights lock").take();
+    rights.expect("the handler ran with an approval")
+}
+
+#[tokio::test]
+async fn an_approval_hands_the_handler_the_requesters_rights_not_the_approvers() {
+    // The approver administers the instance; an ordinary user asked.
+    let settings_write = Permission::SettingsWrite.to_string();
+    let user_rights = rights_handed_to_the_handler(0).await;
+    assert!(!user_rights.administers);
+    assert!(user_rights
+        .permissions
+        .contains(&Permission::ProjectsCreate.to_string()));
+    assert!(!user_rights.permissions.contains(&settings_write));
+
+    let admin_rights = rights_handed_to_the_handler(1).await;
+    assert!(admin_rights.administers);
+    assert!(admin_rights.permissions.contains(&settings_write));
+}
+
 #[tokio::test]
 async fn an_approval_hands_the_handler_the_state_the_request_was_held_against() {
     // The replayed handler compares it with the target as it is now and

@@ -55,7 +55,7 @@ pub use temps_core::resolve_client_ip;
 
 pub use approvals::{
     approval_required_problem, ApprovalGate, ApprovalReplayHandle, ApprovalService,
-    ApprovalSettingsService, ApprovalSubmission, HeldJson, HeldTarget,
+    ApprovalSettingsService, ApprovalSubmission, HeldJson, HeldTarget, RequestAuthority,
 };
 pub use sensitive_action::{
     require_sensitive_action, DefaultSensitiveActionAuthorizer, StepUpError, StepUpService,

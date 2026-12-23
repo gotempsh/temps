@@ -10,6 +10,7 @@
 //! been demoted since. Keeping the whole grant and refusing the approval once
 //! it has shrunk covers every such check, a future one included.
 
+use temps_core::RequesterRights;
 use temps_entities::api_keys;
 
 use crate::context::AuthContext;
@@ -79,6 +80,20 @@ impl RequesterGrant {
         match &self.permissions {
             Some(permissions) => permissions.contains(permission),
             None => self.role.has_permission(permission),
+        }
+    }
+
+    /// What a handler of the approved change is told about the requester.
+    pub(super) fn rights(&self) -> RequesterRights {
+        RequesterRights {
+            administers: matches!(self.role, Role::Admin | Role::PlatformAdmin),
+            permissions: self
+                .permissions
+                .as_deref()
+                .unwrap_or_else(|| self.role.permissions())
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 

@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use temps_auth::permissions::{Permission, Role};
-use temps_auth::{permission_guard, AuthContext};
+use temps_auth::{permission_guard, AuthContext, RequestAuthority};
 use temps_core::problemdetails::{self, Problem};
 use tracing::error;
 use utoipa::ToSchema;
@@ -91,12 +91,13 @@ impl From<&crate::handlers::templates::CreateProjectFromTemplateRequest>
     }
 }
 
-/// Which of `service_ids` the caller may link to a new service. Returns the
+/// Which of `service_ids` may be linked to a new service, for `authority`: the
+/// caller or, for an approved change, the person who asked for it. Returns the
 /// services authorized only by their one-time creator claim.
 pub async fn authorize_storage_services(
     external_service_manager: &temps_providers::ExternalServiceManager,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
-    auth: &AuthContext,
+    authority: impl Into<RequestAuthority<'_>>,
     service_ids: &[i32],
 ) -> Result<Vec<i32>, Problem> {
     if service_ids.is_empty() {
@@ -118,7 +119,7 @@ pub async fn authorize_storage_services(
             }
         })?;
 
-    authorize_storage_service_scopes(auth, checker, &scopes).await
+    authorize_storage_service_scopes(authority, checker, &scopes).await
 }
 
 pub fn storage_service_access_denied() -> Problem {
@@ -128,17 +129,20 @@ pub fn storage_service_access_denied() -> Problem {
 }
 
 pub async fn authorize_storage_service_scopes(
-    auth: &AuthContext,
+    authority: impl Into<RequestAuthority<'_>>,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
     scopes: &[temps_providers::ExternalServiceProjectScope],
 ) -> Result<Vec<i32>, Problem> {
-    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+    let authority = authority.into();
+    if authority.administers() {
         return Ok(Vec::new());
     }
     let Some(checker) = checker else {
         // Plain OSS has no team boundary.
         return Ok(Vec::new());
     };
+    // 0 is no account: it is in no team and created nothing.
+    let user_id = authority.user_id().unwrap_or_default();
 
     let project_ids: Vec<i32> = scopes
         .iter()
@@ -147,11 +151,11 @@ pub async fn authorize_storage_service_scopes(
         .into_iter()
         .collect();
     let permissions = checker
-        .effective_project_permissions_batch(auth.user_id(), &project_ids)
+        .effective_project_permissions_batch(user_id, &project_ids)
         .await
         .map_err(|checker_error| {
             error!(
-                user_id = auth.user_id(),
+                user_id,
                 ?project_ids,
                 error = %checker_error,
                 "selected database permission resolution failed closed"
@@ -165,7 +169,7 @@ pub async fn authorize_storage_service_scopes(
         .any(|project_id| !permissions.contains_key(project_id))
     {
         error!(
-            user_id = auth.user_id(),
+            user_id,
             ?project_ids,
             "selected database permission result omitted a project"
         );
@@ -180,11 +184,11 @@ pub async fn authorize_storage_service_scopes(
         .filter(|project_id| matches!(permissions.get(project_id), Some(None)))
         .collect();
     let coarse_access = checker
-        .user_can_access_projects(auth.user_id(), &fallback_ids)
+        .user_can_access_projects(user_id, &fallback_ids)
         .await
         .map_err(|checker_error| {
             error!(
-                user_id = auth.user_id(),
+                user_id,
                 ?fallback_ids,
                 error = %checker_error,
                 "selected database membership resolution failed closed"
@@ -210,7 +214,7 @@ pub async fn authorize_storage_service_scopes(
     };
     let mut creator_claims = Vec::new();
     for scope in scopes {
-        if scope.project_ids.is_empty() && scope.created_by_user_id == Some(auth.user_id()) {
+        if scope.project_ids.is_empty() && scope.created_by_user_id == Some(user_id) {
             creator_claims.push(scope.service_id);
         } else if scope.project_ids.is_empty() || !scope.project_ids.iter().any(can_access_project)
         {
@@ -905,6 +909,16 @@ pub struct TemplateCreationCaller<'a> {
     pub user_agent: String,
 }
 
+impl TemplateCreationCaller<'_> {
+    /// Whose one-time claims on services they created are used: the person
+    /// the project belongs to, also when somebody else approved it.
+    fn claim_user_id(&self) -> Option<i32> {
+        self.slug_claim
+            .creator_user_id
+            .or_else(|| self.auth.user_id_opt())
+    }
+}
+
 /// Creates services from templates; shared by the single-service endpoint
 /// and the instantiation engine so both follow the same rules.
 #[derive(Clone)]
@@ -981,7 +995,7 @@ impl TemplateServiceCreator {
                     storage_service_ids: request.storage_service_ids.clone(),
                     storage_service_env_aliases: Default::default(),
                     storage_service_claim_ids: request.storage_service_claim_ids.clone(),
-                    storage_service_claim_user_id: Some(caller.auth.user_id()),
+                    storage_service_claim_user_id: caller.claim_user_id(),
                     is_public_repo: None,
                     git_url: None,
                     git_provider_connection_id: None,
@@ -1015,7 +1029,7 @@ impl TemplateServiceCreator {
                     storage_service_ids: request.storage_service_ids.clone(),
                     storage_service_env_aliases: Default::default(),
                     storage_service_claim_ids: request.storage_service_claim_ids.clone(),
-                    storage_service_claim_user_id: Some(caller.auth.user_id()),
+                    storage_service_claim_user_id: caller.claim_user_id(),
                     is_public_repo: Some(repository.is_public),
                     git_url: repository.git_url.clone(),
                     git_provider_connection_id: repository.git_provider_connection_id,

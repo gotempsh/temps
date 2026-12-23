@@ -1771,9 +1771,12 @@ pub async fn update_environment_settings(
             env_id,
             settings.clone(),
             // An operator who can edit the instance-wide ceilings is not
-            // meaningfully constrained by them.
+            // meaningfully constrained by them. An approved save is held to
+            // the limits of whoever asked: its approver was asked about the
+            // branch or the protection, not about these.
             temps_config::CeilingEnforcement::from_has_settings_write(
-                auth.has_permission(&temps_auth::Permission::SettingsWrite),
+                temps_auth::RequestAuthority::of(&auth, approved.as_deref())
+                    .has_permission(&temps_auth::Permission::SettingsWrite),
             ),
             &checked_state,
         )
@@ -3215,6 +3218,22 @@ mod tests {
 
         assert!(handler.contains("project_permission_guard!("));
         assert!(!handler.contains("project_access_guard!("));
+    }
+
+    #[test]
+    fn an_environment_save_asks_the_requester_whether_the_ceilings_bind() {
+        let handler: String = include_str!("handler.rs")
+            .split("pub async fn update_environment_settings(")
+            .nth(1)
+            .and_then(|tail| tail.split("\n}\n").next())
+            .expect("update_environment_settings source is present")
+            .split_whitespace()
+            .collect();
+        assert!(handler.contains(
+            "CeilingEnforcement::from_has_settings_write(\
+             temps_auth::RequestAuthority::of(&auth,approved.as_deref())\
+             .has_permission(&temps_auth::Permission::SettingsWrite)"
+        ));
     }
 
     struct RequireDeletionVerification;
@@ -4852,6 +4871,77 @@ mod tests {
                 recorded,
                 vec![serde_json::json!(true), serde_json::json!(false)]
             );
+        }
+
+        /// An approved save runs as the approver, who may edit the instance's
+        /// ceilings. They were asked about the branch, so the memory limit
+        /// sent along stays under the ceiling the requester is held to.
+        #[tokio::test]
+        async fn an_approved_save_stays_under_the_ceilings_of_whoever_asked() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            temps_entities::settings::ActiveModel {
+                id: Set(1),
+                data: Set(serde_json::to_value(temps_config::AppSettings {
+                    tenant_resource_ceilings: temps_config::TenantResourceCeilings {
+                        max_memory_limit_mb: 512,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap()),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+            }
+            .insert(test_db.connection())
+            .await
+            .unwrap();
+
+            for (permissions, expected, branch) in [
+                (
+                    vec![temps_auth::Permission::EnvironmentsWrite],
+                    StatusCode::BAD_REQUEST,
+                    None,
+                ),
+                (
+                    vec![
+                        temps_auth::Permission::EnvironmentsWrite,
+                        temps_auth::Permission::SettingsWrite,
+                    ],
+                    StatusCode::OK,
+                    Some("release"),
+                ),
+            ] {
+                let approved = temps_core::ApprovedChange::new(41, "change_project_source")
+                    .with_requested_by(Some(404))
+                    .with_requester_rights(temps_core::RequesterRights {
+                        administers: false,
+                        permissions: permissions.iter().map(ToString::to_string).collect(),
+                    });
+                let (status, _, body) = put_settings(
+                    app(
+                        test_db.connection_arc(),
+                        Arc::new(RecordingAuditLogger::default()),
+                        None,
+                    )
+                    .layer(axum::Extension(approved)),
+                    project_id,
+                    env_id,
+                    serde_json::json!({ "branch": "release", "memory_limit": 4096 }),
+                    Some(test_auth_context(temps_auth::Role::Admin)),
+                )
+                .await;
+                assert_eq!(status, expected, "{body}");
+                let stored = environments::Entity::find_by_id(env_id)
+                    .one(test_db.connection())
+                    .await
+                    .unwrap()
+                    .expect("environment row");
+                assert_eq!(stored.branch.as_deref(), branch);
+            }
         }
 
         /// A settings save that does not mention exec leaves it as it was and

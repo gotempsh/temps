@@ -194,6 +194,15 @@ the change theirs: a project created this way, and the databases created with
 it, belong to the requester, and a template is forked with the requester's own
 Git connection.
 
+Nor does it let through what else the request does. The approver was asked
+about the gated change, and an administrator passes checks that are not about
+it. So the marker also carries what the requester may do when the change runs,
+and a handler that decides on more than its guards asks that instead of the
+approver (`RequestAuthority`): which existing databases a new project may be
+linked to and whose one-time claim on an unlinked one is used, whether an
+environment's resource limits may exceed the instance's ceilings, and whose Git
+account reads the repository a pipeline builds.
+
 Nothing the requester sends after the request was held changes what runs. A
 later, different request is a new pending request with its own decision.
 
@@ -257,7 +266,9 @@ All of these hold at the moment of approval, checked against the database
 and not against the session's cached copy:
 
 1. The approver is signed in with a browser session. API keys and CLI tokens
-   can request; they can never approve or reject.
+   can request; they can never approve or reject. Nor can the AI assistant,
+   which works with the session of the person it helps: the handlers that
+   approve, reject and change the settings refuse its calls.
 2. The approver is not the requester, did not create the credential that
    asked, is not the account the request changes, and never approved a
    password reset of anyone who stands behind the request, which showed them
@@ -288,8 +299,11 @@ and not against the session's cached copy:
    they asked (`requester_grant` keeps their role, or the permissions it was
    narrowed to, because a handler can ask for more than the permission a
    request names, and the replay runs as the approver, who has all of it); and
-   the browser session or API key that asked is still active and unexpired. This is checked at approval and again once
-   the request is claimed, just before it runs. Ending the credential
+   the browser session or API key that asked is still active and unexpired.
+   This is checked at approval and again once the request is claimed, just
+   before it runs. A requester who may do less than when they asked is refused
+   (`409 APPROVAL_REQUESTER_LOST_PERMISSION`), also when what they lost has
+   nothing to do with the change; they ask again. Ending the credential
    withdraws what it asked for, as signing out does. Ending every session of
    an account withdraws everything the account asked for, with any credential:
    an administrator ending someone's sessions, a password or second-factor
@@ -316,7 +330,7 @@ what it asks. The gate refuses it with `403 APPROVAL_NOT_AVAILABLE`, naming
 an API key or the console instead; a request recorded from one anyway can be
 rejected but never approved (`409 APPROVAL_REQUESTER_UNATTRIBUTED`).
 
-An unattended caller (a plugin's call) has no account behind it and binds
+A plugin's call that names no account has nobody behind it and binds
 nobody; the approver is shown the kind of credential that asked. The list
 offers a decision only to someone these rules allow, and Approve only when
 the credential that asked still stands.
@@ -418,9 +432,22 @@ later reset, whoever approves it: it ends the account's sessions, but not a key
 that was made, rotated or issued while somebody else could sign in, nor an
 email address that was changed. `user_password_recipients` records everyone
 who was shown a password of an account, in the transaction that writes it, and
-nothing removes a record except deleting one of the two accounts for good. An
-installation whose administrators have approved resets for each other until
-nobody is left to approve gives the person a new account.
+nothing removes a record except deleting one of the two accounts for good.
+
+The exclusion is permanent and covers one pair of accounts. It matters when
+that pair is all there is: after a third administrator left, or when an account
+whose password was reset is made an administrator later. Then neither can
+approve for the other, and a third administrator would have to be created or
+promoted, which itself waits for an approval neither can give. With only two
+administrators, neither can reset the other's password from the console in the
+first place: whoever asks cannot approve, and nor can the account it is about.
+
+The way out of both is on the host (D3): `temps approvals disable`. Then reset
+the password, or create an account for a person who takes the place of one of
+the two, make it an administrator and have them enrol a second factor; turn
+approvals on again once that account is old enough to approve. An installation
+that resets administrators' passwords needs three administrators before it does
+so, and still needs two of them that never did it for each other.
 
 #### Protected environments
 
@@ -517,8 +544,11 @@ asks through `ApprovalGate::require`.
   be held), whatever the environment. Imports,
   multi-service templates, AI application workspaces and plugin-provisioned
   services cannot create projects while approvals are on.
-- The approver's permissions are the ones that count when the change runs,
-  so a requester cannot use an approval to do what neither could do alone.
+- Both people's permissions count when the change runs: the approver's for the
+  gated change, the requester's for everything else it does. An approval does
+  not do what neither, or only the approver, was asked about.
+- Lowering a requester's role or narrowing their API key stops their pending
+  requests, even when the permission taken away has nothing to do with them.
 - A change approved late runs against the present state. It can fail; it
   cannot apply a stale read, and a request that writes a whole record is
   refused with `409 APPROVED_CHANGE_STALE` when that record changed while it
