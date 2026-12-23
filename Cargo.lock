@@ -13377,6 +13377,7 @@ dependencies = [
  "temps-providers",
  "temps-proxy",
  "temps-queue",
+ "temps-registry-logins",
  "temps-revenue",
  "temps-routes",
  "temps-sandbox",
@@ -13809,6 +13810,7 @@ dependencies = [
  "temps-presets",
  "temps-providers",
  "temps-queue",
+ "temps-registry-logins",
  "temps-runtime-health",
  "temps-screenshots",
  "temps-test-utils",
@@ -14530,6 +14532,7 @@ dependencies = [
  "temps-import-types",
  "temps-projects",
  "temps-providers",
+ "temps-registry-logins",
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
@@ -15947,6 +15950,31 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "temps-registry-logins"
+version = "0.1.0-beta.68"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "reqwest 0.12.28",
+ "sea-orm 1.1.20",
+ "serde",
+ "serde_json",
+ "temps-authz",
+ "temps-config",
+ "temps-core",
+ "temps-docker-util",
+ "temps-entities",
+ "temps-test-utils",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "utoipa",
 ]
 
 [[package]]
