@@ -44,6 +44,7 @@ use sea_orm::{DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use temps_config::settings_guard::{store_settings_document, StoreSettingsError};
 use temps_config::PreviewGatewaySettings;
 use temps_sandbox_providers::preview_gateway::PREVIEW_GATEWAY_LABEL;
 pub use temps_sandbox_providers::preview_gateway::{GatewayName, PREVIEW_GATEWAY_CONTAINER};
@@ -448,11 +449,7 @@ impl PreviewGatewaySpec {
             container_name: container_name(settings),
             network: PREVIEW_GATEWAY_NETWORK.to_string(),
             host_port: settings.effective_host_port(),
-            shared_secret: if settings.shared_secret.is_empty() {
-                UNSTORED_SECRET.get().cloned().unwrap_or_default()
-            } else {
-                settings.shared_secret.clone()
-            },
+            shared_secret: own_shared_secret(settings).to_string(),
         }
     }
 }
@@ -685,7 +682,7 @@ async fn remove_own_gateway(
     if existing.is_some_and(|existing| {
         created_by_another_instance(
             existing.shared_secret_env.as_deref(),
-            &settings.shared_secret,
+            own_shared_secret(settings),
         )
     }) {
         info!(
@@ -2024,10 +2021,10 @@ pub async fn ensure_shared_secret_db(
             );
             ensure_shared_secret(data_dir).unwrap_or_default()
         }
-        Err(SharedSecretError::NotStored { secret, reason }) => {
+        Err(SharedSecretError::NotStored { secret, source }) => {
             warn!(
-                "failed to persist preview-gateway secret to DB: {} — continuing with in-memory value",
-                reason
+                error = %source,
+                "failed to persist preview-gateway secret to DB — continuing with in-memory value"
             );
             let secret = UNSTORED_SECRET.get_or_init(|| secret).clone();
             export_env(&secret);
@@ -2037,17 +2034,37 @@ pub async fn ensure_shared_secret_db(
 }
 
 /// The secret this process runs the gateway with because it could not be
-/// stored. A gateway made without it does not start, so
-/// [`PreviewGatewaySpec::from_settings`] uses it while the settings have none.
+/// stored. See [`own_shared_secret`].
 static UNSTORED_SECRET: OnceLock<String> = OnceLock::new();
+
+/// The secret of this instance's gateway: the stored one, or the one this
+/// process could not store. A gateway made without it does not start, and
+/// without it another instance's gateway looks like this one's.
+fn own_shared_secret(settings: &PreviewGatewaySettings) -> &str {
+    if settings.shared_secret.is_empty() {
+        UNSTORED_SECRET.get().map_or("", String::as_str)
+    } else {
+        &settings.shared_secret
+    }
+}
 
 enum SharedSecretError {
     NotRead(sea_orm::DbErr),
     /// The secret was made or adopted, and is only known to this process.
     NotStored {
         secret: String,
-        reason: String,
+        source: StoreSecretError,
     },
+}
+
+#[derive(Debug, thiserror::Error)]
+enum StoreSecretError {
+    #[error("the preview_gateway section could not be written as JSON: {0}")]
+    Serialize(#[from] serde_json::Error),
+    #[error(transparent)]
+    Store(#[from] StoreSettingsError),
+    #[error("the settings could not be committed: {0}")]
+    Commit(#[source] sea_orm::DbErr),
 }
 
 /// The stored secret, or a new one that is stored under the settings-row lock:
@@ -2078,21 +2095,21 @@ async fn stored_or_new_shared_secret(
 
     let secret = legacy_file_secret(data_dir).unwrap_or_else(generate_secret);
     gateway.shared_secret = secret.clone();
-    let not_stored = |reason: String| SharedSecretError::NotStored {
+    let not_stored = |source: StoreSecretError| SharedSecretError::NotStored {
         secret: secret.clone(),
-        reason,
+        source,
     };
-    let section = serde_json::to_value(&gateway).map_err(|e| not_stored(e.to_string()))?;
+    let section = serde_json::to_value(&gateway).map_err(|e| not_stored(e.into()))?;
     if let Some(document) = document.as_object_mut() {
         document.insert("preview_gateway".into(), section);
     }
-    temps_config::settings_guard::store_settings_document(&transaction, row, document)
+    store_settings_document(&transaction, row, document)
         .await
-        .map_err(|e| not_stored(e.to_string()))?;
+        .map_err(|e| not_stored(e.into()))?;
     transaction
         .commit()
         .await
-        .map_err(|e| not_stored(e.to_string()))?;
+        .map_err(|e| not_stored(StoreSecretError::Commit(e)))?;
     Ok(secret)
 }
 

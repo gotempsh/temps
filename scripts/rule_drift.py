@@ -415,9 +415,11 @@ _SETTINGS_ROW_WRITE = re.compile(
     r"|(?<![\w])settings::\{[^}]*\bActiveModel\b"
 )
 _SETTINGS_ROW_WRITE_SQL = re.compile(
-    r"\b(?:(?:UPDATE|INSERT\s+INTO)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|DEFAULT\b)"
-    r"|DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
-    re.IGNORECASE,
+    r"(?:\b(?:UPDATE|INSERT\s+INTO)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|DEFAULT\b)"
+    # Without a word that only SQL has, `DELETE` counts where a statement starts:
+    # "Failed to delete from settings" is a message.
+    r"|(?:(?<=[\"');])|^)\s*DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 

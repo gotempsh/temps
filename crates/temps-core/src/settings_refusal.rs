@@ -51,8 +51,8 @@ impl SettingsWriteRefusal {
                     .with_type("https://temps.sh/probs/settings-check-unavailable")
                     .with_title("Settings Not Changed")
                     .with_detail(
-                        "The check that has to allow this change could not be completed, so \
-                         nothing was changed. Try again, and see the server logs if it keeps \
+                        "The check that has to allow this settings change could not be completed, \
+                         so the change was not made. Try again, and see the server logs if it keeps \
                          failing.",
                     )
             }
@@ -99,7 +99,7 @@ mod tests {
             let problem = refusal.to_problem();
             assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
             let detail = problem.body["detail"].to_string();
-            assert!(detail.contains("nothing was changed"), "{detail}");
+            assert!(detail.contains("the change was not made"), "{detail}");
             assert!(!detail.contains("10.0.0.1"), "{detail}");
         }
     }

@@ -6,8 +6,8 @@
 //!
 //! Temps has no rule of its own here. A plugin (e.g. one that keeps certain
 //! settings within limits) registers a [`SettingsWriteGuard`], and from then on
-//! every write of the settings document in that process asks it first, whichever
-//! endpoint or background task makes the write. [`SettingsWriteGuard`] says how
+//! every change to the settings document in that process asks it first, whichever
+//! endpoint or background task makes it. [`SettingsWriteGuard`] says how
 //! to cover host commands and what the server stores before its plugins load.
 //!
 //! Everything that changes `settings` row 1 calls [`store_settings_document`].
@@ -55,7 +55,8 @@ pub enum SettingsWriteDecision {
 /// Most writes change something other than the setting a rule is about, and some
 /// are made by Temps itself while it starts. Compare `stored` with `proposed`
 /// and refuse only what this write makes worse; otherwise an unrelated change
-/// is refused for a value that was there before it.
+/// is refused for a value that was there before it. A write that stores the
+/// same document again is not checked.
 ///
 /// The check runs inside the write's transaction, which holds the lock on the
 /// settings row. Use `transaction` for reads, not another connection, and do
@@ -93,7 +94,7 @@ pub enum StoreSettingsError {
 /// the document without one (onboarding, the admin gate, `temps setup`).
 static GUARD: RwLock<Option<Arc<dyn SettingsWriteGuard>>> = RwLock::new(None);
 
-/// Ask `guard` before every settings write this process makes from now on. It
+/// Ask `guard` before every settings change this process makes from now on. It
 /// takes the place of one installed earlier.
 ///
 /// The config plugin calls this with the registered [`SettingsWriteGuard`]
@@ -107,6 +108,8 @@ fn installed_guard() -> Option<Arc<dyn SettingsWriteGuard>> {
 }
 
 /// Store `proposed` as the settings document, if the installed guard allows it.
+/// Without a change there is nothing to allow, and a request that is repeated to
+/// finish what came after the first write does not depend on the guard.
 ///
 /// `stored` is the row as `transaction` read it, `FOR UPDATE` on PostgreSQL. On
 /// any error the caller must not commit; dropping the transaction is enough.
@@ -115,7 +118,8 @@ pub async fn store_settings_document(
     stored: Option<settings::Model>,
     proposed: Value,
 ) -> Result<(), StoreSettingsError> {
-    if let Some(guard) = installed_guard() {
+    let unchanged = stored.as_ref().is_some_and(|row| row.data == proposed);
+    if let Some(guard) = installed_guard().filter(|_| !unchanged) {
         let write = SettingsWrite {
             stored: stored.as_ref().map(|row| &row.data),
             proposed: &proposed,

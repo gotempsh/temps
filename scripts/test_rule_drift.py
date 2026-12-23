@@ -364,12 +364,14 @@ class ProviderBoundaryTests(unittest.TestCase):
                     "fn b() { settings::Entity::update_many(); }\n"
                     'fn c() { db.execute("UPDATE settings SET data = $1 WHERE id = 1"); }\n'
                     'fn i() { db.execute("DELETE FROM settings"); }\n'
+                    'fn m() { db.execute(r#"\n    WITH old AS (SELECT 1)\n    DELETE FROM settings"#); }\n'
                     'fn j() { db.execute(r#"update "settings" set data = $1"#); }\n'
                     # Another table, a read, a sentence and comments.
                     "fn d() { project_settings::ActiveModel { id: Set(1) }; }\n"
                     "fn e() { settings::Entity::find_by_id(1); }\n"
                     'fn f() { error!("Failed to update settings: {}", e); }\n'
                     'fn k() { db.execute("DELETE FROM settings_history"); }\n'
+                    'fn l() { error!("Failed to delete from settings: {}", e); }\n'
                     "// UPDATE settings SET data = $1 WHERE id = 1\n"
                     "/* DELETE FROM settings */\n"
                     "#[cfg(test)]\nmod tests { fn g() { settings::ActiveModel::new(); } }\n"
@@ -377,7 +379,7 @@ class ProviderBoundaryTests(unittest.TestCase):
             },
         )
         found = counts(self.root)
-        self.assertEqual(found["temps-demo"].get("settings_row_written_directly"), 5)
+        self.assertEqual(found["temps-demo"].get("settings_row_written_directly"), 6)
         self.assertNotIn("settings_row_written_directly", found.get("temps-config", {}))
 
 

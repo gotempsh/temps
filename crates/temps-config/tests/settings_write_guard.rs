@@ -297,6 +297,35 @@ async fn every_write_is_refused_and_leaves_the_settings_alone() {
     }
 }
 
+/// Switching Cloud console access off again finishes an interrupted sign-out:
+/// a guard that is out of order has nothing to refuse in it.
+#[tokio::test]
+async fn a_write_that_changes_nothing_does_not_wait_for_the_guard() {
+    let Some(database) = test_database("unchanged settings write test").await else {
+        return;
+    };
+    let db = database.db.clone();
+    let service = config_service(&db);
+    let off = || service.update_cloud_features(None, None, None, Some(false));
+    for answer in ["refuse", "fail"] {
+        let mut before = document("allow");
+        before["cloud"]["console_access_enabled"] = json!(true);
+        store_directly(&db, before).await;
+        off().await.expect("an allowed change");
+        let mut before = stored(&db).await.expect("settings row");
+        before[ANSWER] = json!(answer);
+        store_directly(&db, before.clone()).await;
+        off().await.expect("nothing changes");
+        assert_eq!(stored(&db).await, Some(before), "{answer}");
+
+        let on = service.update_cloud_features(None, None, None, Some(true));
+        assert!(
+            matches!(on.await, Err(ConfigServiceError::ChangeRefused(_))),
+            "{answer}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_first_cluster_ca_is_checked_too() {
     let Some(database) = test_database("refused cluster CA test").await else {

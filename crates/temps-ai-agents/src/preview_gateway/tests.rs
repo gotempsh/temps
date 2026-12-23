@@ -742,10 +742,18 @@ async fn disable_removes_the_gateway_and_its_ingress_companion() {
         shared_secret: "this-instance".to_string(),
         ..settings.clone()
     };
+    // The same for an instance whose secret could not be stored.
+    UNSTORED_SECRET.get_or_init(|| "this-instance-unstored".to_string());
+    let unstored = PreviewGatewaySettings {
+        shared_secret: String::new(),
+        ..settings.clone()
+    };
     let kept = match foreign {
-        Ok(_) => disable(&held, &docker, &own)
-            .await
-            .map_err(anyhow::Error::from),
+        Ok(_) => match disable(&held, &docker, &own).await {
+            Ok(()) => disable(&held, &docker, &unstored).await,
+            Err(error) => Err(error),
+        }
+        .map_err(anyhow::Error::from),
         Err(error) => Err(error.into()),
     };
     let still_present = inspect(&docker, &gateway_name)
