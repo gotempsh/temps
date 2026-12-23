@@ -47563,17 +47563,17 @@ export type UpdatePreviewAccessBody = {
 };
 
 /**
- * The setting to store.
+ * What to change. A field left out stays as it is stored.
  */
 export type UpdatePrivateServerRequest = {
     /**
      * Stop the calls Temps makes on its own.
      */
-    enabled: boolean;
+    enabled?: boolean | null;
     /**
-     * The IPv4 or IPv6 address DNS records should point at. Left out or
-     * `null`, no address is stored: a private server then has to be told it
-     * wherever it is needed.
+     * The IPv4 or IPv6 address DNS records should point at. `null` forgets
+     * the stored one: a private server then has to be told it wherever it is
+     * needed.
      */
     public_address?: string | null;
 };

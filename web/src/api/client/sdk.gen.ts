@@ -16670,16 +16670,17 @@ export const putPrivateIngress = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Switch the private server setting on or off.
+ * Change the private server setting or the address entered for this server.
  *
  * While it is on, Temps does not check for updates, send usage statistics,
  * download lists and databases, or ask a third party for its own address.
  * It applies at once in the process that answers. Other control-plane
  * processes apply it when they hear of the change, normally within a second,
- * and a worker with its next heartbeat. A request already sent is not
- * cancelled. What an operator connected keeps working.
+ * and a worker with its next heartbeat. No new check or download starts
+ * after that; one already under way may finish, within its own time limit.
+ * What an operator connected keeps working.
  */
-export const updatePrivateServer = <ThrowOnError extends boolean = false>(options: Options<UpdatePrivateServerData, ThrowOnError>): RequestResult<UpdatePrivateServerResponses, UpdatePrivateServerErrors, ThrowOnError> => (options.client ?? client).put<UpdatePrivateServerResponses, UpdatePrivateServerErrors, ThrowOnError>({
+export const updatePrivateServer = <ThrowOnError extends boolean = false>(options: Options<UpdatePrivateServerData, ThrowOnError>): RequestResult<UpdatePrivateServerResponses, UpdatePrivateServerErrors, ThrowOnError> => (options.client ?? client).patch<UpdatePrivateServerResponses, UpdatePrivateServerErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/settings/private-server',
     ...options,
