@@ -38,6 +38,8 @@ import { registerFlagsCommands } from '../src/commands/flags/index.js'
 import { registerDataCommands } from '../src/commands/data/index.js'
 import { registerAnalyticsCommands } from '../src/commands/analytics/index.js'
 import { registerPluginCommands } from '../src/commands/plugin/index.js'
+import { registerRunCommand } from '../src/commands/run/index.js'
+import { registerSandboxCommands } from '../src/commands/sandbox/index.js'
 
 interface CommandInfo {
   name: string
@@ -382,6 +384,8 @@ registerProjectsCommands(program)
   registerDataCommands(program)
   registerAnalyticsCommands(program)
   registerPluginCommands(program)
+  registerSandboxCommands(program)
+  registerRunCommand(program)
 
   // Guard: this file keeps its own hand-maintained registration list rather
   // than auto-discovering, so a new command group is silently absent from the
