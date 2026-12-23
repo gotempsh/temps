@@ -1692,3 +1692,127 @@ async fn record_operations_refuse_a_zone_that_now_resolves_to_its_parent() {
         "example.com"
     );
 }
+
+/// The bulk request that makes deSEC evaluate the token's write policy for
+/// the DNS-01 challenge RRset: an empty `records` list for an RRset that
+/// does not exist changes nothing.
+fn write_probe() -> wiremock::MockBuilder {
+    Mock::given(method("PATCH"))
+        .and(path("/domains/example.com/rrsets/"))
+        .and(body_json(json!([
+            {"subname": "_acme-challenge", "type": "TXT", "records": []}
+        ])))
+}
+
+async fn mount_absent_challenge(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(server)
+        .await;
+}
+
+/// Every deSEC token can read every zone of its account; token policies
+/// limit writes only. A zone check that only reads passes a token that
+/// can never publish a challenge.
+#[tokio::test]
+async fn a_token_that_may_not_write_the_challenge_fails_the_zone_access_check() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    mount_absent_challenge(&server).await;
+    write_probe()
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"detail": "Insufficient token permissions."})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = provider(&server)
+        .check_zone_access("example.com")
+        .await
+        .expect_err("the token's policy forbids the write");
+
+    assert!(
+        matches!(&error, DnsError::PermissionDenied(message)
+            if message.contains("_acme-challenge.example.com")
+                && message.contains("Insufficient token permissions")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_token_that_may_write_the_challenge_passes_the_zone_access_check() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    mount_absent_challenge(&server).await;
+    write_probe()
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    provider(&server)
+        .check_zone_access("example.com")
+        .await
+        .unwrap();
+}
+
+/// For an RRset that exists the same request is a delete, so it is not
+/// sent: a challenge in flight is someone's, and write access stays
+/// unconfirmed. Nor is it sent into a parent zone that answers for the name.
+#[tokio::test]
+async fn the_write_probe_is_never_sent_where_it_could_delete_or_reach_another_zone() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .and(query_param("owns_qname", "example.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .and(query_param("owns_qname", "apps.example.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(rrset_json("_acme-challenge", &["\"in-flight\""])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    refuse_writes(&server).await;
+    let provider = provider(&server);
+
+    provider.check_zone_access("example.com").await.unwrap();
+    provider
+        .check_zone_access("apps.example.com")
+        .await
+        .unwrap();
+}
+
+/// Only a refusal fails the check. A probe deSEC throttles or cannot
+/// evaluate leaves write access unconfirmed, as it was before the probe.
+#[tokio::test]
+async fn a_write_probe_without_a_verdict_does_not_fail_the_zone_access_check() {
+    for status in [400, 429, 500] {
+        let server = MockServer::start().await;
+        mount_zone_lookup(&server).await;
+        mount_absent_challenge(&server).await;
+        write_probe()
+            .respond_with(ResponseTemplate::new(status).insert_header("retry-after", "3600"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        provider(&server)
+            .check_zone_access("example.com")
+            .await
+            .unwrap();
+    }
+}
