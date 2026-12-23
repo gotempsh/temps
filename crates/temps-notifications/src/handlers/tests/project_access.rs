@@ -88,6 +88,28 @@ impl SharedInstance {
             .with_project_access_checker(Some(Arc::new(checker)));
         (Arc::new(state), asked)
     }
+
+    /// The state for a member the checker hides exactly `hidden` from: it
+    /// names them, and grants every other project.
+    fn member_hidden_from(&self, hidden: Vec<i32>) -> Arc<NotificationState> {
+        let checker = RecordingAccess {
+            allowed: self
+                .own
+                .iter()
+                .chain(&self.other)
+                .copied()
+                .filter(|project_id| !hidden.contains(project_id))
+                .collect(),
+            hidden: Some(hidden),
+            asked: Arc::new(Mutex::new(Vec::new())),
+        };
+        Arc::new(
+            self.state
+                .as_ref()
+                .clone()
+                .with_project_access_checker(Some(Arc::new(checker))),
+        )
+    }
 }
 
 /// The projects asked about since the last call, sorted, each once.
@@ -202,7 +224,7 @@ async fn hidden_routes_stay_hidden_whatever_the_checker_can_name() {
 
     // Access is decided per project on the page read, so a list of hidden
     // projects that misses one does not show its route.
-    let (state, _) = instance.member(Some(Vec::new()));
+    let (state, _) = instance.member(Some(vec![instance.other[0]]));
     let page = list_page(&state, member_auth_context(), 1, 100).await;
     assert_eq!(listed_ids(&page), vec![first, shared, last], "{page}");
     for other in instance.other {
@@ -542,6 +564,292 @@ async fn deleting_a_provider_keeps_a_starting_route_given_to_another_project() {
     give(vec![whole(own_project)]).await;
     let (status, body) = act_on_provider(&member, provider, ProviderAction::Delete).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+async fn create_webhook_as_member(
+    state: &Arc<NotificationState>,
+    name: &str,
+) -> (StatusCode, serde_json::Value) {
+    let request: CreateWebhookProviderRequest = serde_json::from_value(serde_json::json!({
+        "name": name,
+        "config": {"url": format!("https://hooks.example.com/{name}")},
+    }))
+    .expect("create request should parse");
+    outcome(
+        create_webhook_provider(
+            State(state.clone()),
+            RequireAuth(member_auth_context()),
+            Extension(test_request_metadata()),
+            Json(request),
+        )
+        .await,
+    )
+    .await
+}
+
+/// A registered access checker alone confines nobody. A member no project is
+/// hidden from acts on the routes and providers of every project, as an
+/// administrator does and as every member did before a route could name
+/// projects; with one project hidden from them they are confined again.
+#[tokio::test]
+async fn a_member_no_project_is_hidden_from_is_confined_to_nothing() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let instance = SharedInstance::new(&test_db, state).await;
+    let (_, global) = create_webhook(
+        &instance.state,
+        serde_json::json!({"name": "everyone", "config": {"url": "https://hooks.example.com/e"}}),
+    )
+    .await;
+    let global = global["id"].as_i64().expect("an id") as i32;
+    let every_project = |name: &str, provider_id: i32| {
+        serde_json::json!({
+            "name": name,
+            "min_severity": "debug",
+            "max_severity": "emergency",
+            "provider_ids": [provider_id],
+        })
+    };
+    let starting_route = |provider_id: i32| {
+        let routing = instance.state.notification_routing_service.clone();
+        async move {
+            routing
+                .routes_using_provider(provider_id)
+                .await
+                .expect("routes load")
+        }
+    };
+
+    let free = instance.member_hidden_from(Vec::new());
+    let page = list_page(&free, member_auth_context(), 1, 100).await;
+    assert_eq!(page["total"], 5, "{page}");
+    assert!(
+        listed_ids(&page).contains(&i64::from(instance.routes[2])),
+        "{page}"
+    );
+    let (status, body) = create_webhook_as_member(&free, "free-hook").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.get("route_notice").is_none(), "{body}");
+    let own_provider = body["id"].as_i64().expect("an id") as i32;
+    let routes = starting_route(own_provider).await;
+    assert_eq!(routes.len(), 1);
+    assert!(
+        !routes[0].project_filter,
+        "their provider starts with a route for every notification"
+    );
+    let (status, body) = create_route(
+        &free,
+        member_auth_context(),
+        every_project("Everything", global),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let route_id = body["id"].as_i64().expect("an id") as i32;
+    let (status, body) = outcome(
+        update_notification_route(
+            State(free.clone()),
+            Path(route_id),
+            RequireAuth(member_auth_context()),
+            Extension(test_request_metadata()),
+            Json(
+                serde_json::from_value(serde_json::json!({"name": "Everything, renamed"}))
+                    .expect("update request should parse"),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for action in [ProviderAction::Repoint, ProviderAction::Disable] {
+        let (status, body) = act_on_provider(&free, global, action).await;
+        assert_eq!(status, StatusCode::OK, "{action:?}: {body}");
+    }
+    let (status, body) = act_on_provider(&free, own_provider, ProviderAction::Delete).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // One hidden project confines them to the others.
+    let hidden = instance.other[1];
+    let confined = instance.member_hidden_from(vec![hidden]);
+    let page = list_page(&confined, member_auth_context(), 1, 100).await;
+    assert_eq!(
+        page["total"], 5,
+        "the hidden project's route is gone: {page}"
+    );
+    assert!(
+        !listed_ids(&page).contains(&i64::from(instance.routes[2])),
+        "{page}"
+    );
+    let (status, problem) = create_route(
+        &confined,
+        member_auth_context(),
+        every_project("Everything again", global),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(
+        problem["type"],
+        "https://temps.sh/probs/project-access-denied"
+    );
+    let (status, problem) = act_on_provider(&confined, global, ProviderAction::Repoint).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    let (status, body) = create_webhook_as_member(&confined, "confined-hook").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["route_notice"],
+        "Its route forwards only the notifications of the 3 projects you can access"
+    );
+    let routes = starting_route(body["id"].as_i64().expect("an id") as i32).await;
+    assert!(routes[0].project_filter);
+    assert!(!routes[0].project_ids.contains(&hidden), "{routes:?}");
+    assert_eq!(routes[0].project_ids.len(), 3);
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// A route whose projects were all deleted forwards nothing, and a route
+/// without a project filter forwards every project; both list no project. A
+/// caller checked against the first must not change, test or delete the
+/// second, so the filter is compared under the route's lock too.
+#[tokio::test]
+async fn a_route_that_lost_its_project_filter_after_the_check_is_refused() {
+    use sea_orm::EntityTrait;
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let (project, _) = crate::routing::tests::insert_project(test_db.db.as_ref(), "emptied").await;
+    let provider = routeless_provider(&state, "emptied-hook").await;
+    let route = admin_route(&state, "Emptied route", provider, vec![whole(project)]).await;
+    temps_entities::projects::Entity::delete_by_id(project)
+        .exec(test_db.db.as_ref())
+        .await
+        .expect("project should delete");
+    let routing = &state.notification_routing_service;
+    let checked = crate::routing::AuthorizedRouteProjects::of(
+        &routing.get(route).await.expect("the emptied route loads"),
+    );
+    assert_eq!(
+        checked,
+        crate::routing::AuthorizedRouteProjects::new(true, Vec::new())
+    );
+    let rename = |name: &str| UpdateNotificationRoute {
+        name: Some(name.to_string()),
+        ..Default::default()
+    };
+    routing
+        .update_authorized(route, rename("Still emptied"), &checked)
+        .await
+        .expect("a save checked for what it forwards goes through");
+
+    // An administrator makes it a route for every project.
+    let widened = routing
+        .update(
+            route,
+            UpdateNotificationRoute {
+                projects: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the administrator's save");
+    assert!(!widened.project_filter);
+
+    let changed = |result: Result<(), NotificationRouteError>| {
+        assert!(
+            matches!(result, Err(NotificationRouteError::ProjectsChanged { route_id }) if route_id == route),
+            "{result:?}"
+        );
+    };
+    changed(
+        routing
+            .update_authorized(route, rename("Taken over"), &checked)
+            .await
+            .map(|_| ()),
+    );
+    changed(
+        state
+            .notification_service
+            .test_route_authorized(route, &checked)
+            .await
+            .map(|_| ()),
+    );
+    changed(routing.delete_authorized(route, &checked).await);
+    let kept = routing.get(route).await.expect("the route survives");
+    assert_eq!(kept.name, "Still emptied");
+    assert!(!kept.project_filter);
+
+    // Checked for what it forwards now, it goes.
+    routing
+        .delete_authorized(route, &crate::routing::AuthorizedRouteProjects::of(&kept))
+        .await
+        .expect("a delete checked for every project goes through");
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// A member's starting route names the projects they can access, and a route
+/// names at most `MAX_PROJECTS`: with more, none is created and the response
+/// says why.
+#[tokio::test]
+async fn a_starting_route_never_names_more_projects_than_a_route_may() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let max = NotificationRoutingService::MAX_PROJECTS;
+    let mut projects = Vec::with_capacity(max + 1);
+    for number in 0..max {
+        projects.push(
+            crate::routing::tests::insert_project(test_db.db.as_ref(), &format!("many-{number}"))
+                .await
+                .0,
+        );
+    }
+    let member_of = |projects: Vec<i32>| {
+        Arc::new(
+            state
+                .as_ref()
+                .clone()
+                .with_project_access_checker(Some(Arc::new(AllowedProjects(projects)))),
+        )
+    };
+    let routes_of = |body: &serde_json::Value| {
+        let routing = state.notification_routing_service.clone();
+        let provider_id = body["id"].as_i64().expect("an id") as i32;
+        async move {
+            routing
+                .routes_using_provider(provider_id)
+                .await
+                .expect("routes load")
+        }
+    };
+
+    let (status, body) = create_webhook_as_member(&member_of(projects.clone()), "at-limit").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["route_notice"],
+        format!("Its route forwards only the notifications of the {max} projects you can access")
+    );
+    let routes = routes_of(&body).await;
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].project_ids.len(), max);
+
+    projects.push(
+        crate::routing::tests::insert_project(test_db.db.as_ref(), "many-more")
+            .await
+            .0,
+    );
+    let (status, body) = create_webhook_as_member(&member_of(projects), "over-limit").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["route_notice"],
+        format!(
+            "No route was created for this provider: you can access {} projects and a route names at most {max}, so it receives no notifications until a route sends it some",
+            max + 1
+        )
+    );
+    assert!(routes_of(&body).await.is_empty());
 
     test_db.cleanup_all_tables().await.ok();
 }

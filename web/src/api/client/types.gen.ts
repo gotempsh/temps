@@ -28912,8 +28912,9 @@ export type NotificationProviderResponse = {
     name: string;
     provider_type: string;
     /**
-     * Set only when creating a provider gave it no route: what it would
-     * receive, and why nothing does yet.
+     * Set only when creating a provider did not give it a route for every
+     * notification: which projects its route forwards instead, or why it
+     * has no route yet.
      */
     route_notice?: string | null;
     updated_at: string;

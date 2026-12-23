@@ -57,8 +57,44 @@ pub struct NotificationRoute {
 pub enum CatchAllScope {
     /// Every notification: the provider's creator may act on every project.
     Global,
-    /// Only these projects' notifications, each whole; none creates no route.
+    /// Only these projects' notifications, each whole; none, or more than a
+    /// route may name, creates no route.
     Projects(Vec<i32>),
+}
+
+/// What a route forwarded when a caller's access to it was checked: whether it
+/// had a project filter, and its projects. A filtered route whose projects
+/// were all deleted forwards nothing and an unfiltered one forwards every
+/// project, yet both list none, so the filter is part of what is compared
+/// again under the route's lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRouteProjects {
+    project_filter: bool,
+    project_ids: Vec<i32>,
+}
+
+impl AuthorizedRouteProjects {
+    pub fn new(project_filter: bool, mut project_ids: Vec<i32>) -> Self {
+        project_ids.sort_unstable();
+        project_ids.dedup();
+        Self {
+            project_filter,
+            project_ids,
+        }
+    }
+
+    /// What `route` forwards as it was read.
+    pub fn of(route: &NotificationRoute) -> Self {
+        Self::new(
+            route.project_filter,
+            route.projects.iter().map(|row| row.project_id).collect(),
+        )
+    }
+
+    /// The projects the route forwarded, sorted, each once.
+    pub fn project_ids(&self) -> &[i32] {
+        &self.project_ids
+    }
 }
 
 /// A route a change to a provider acts on (one delivering to it, or the route
@@ -595,7 +631,9 @@ impl NotificationRoutingService {
 
     /// Creates the route a new provider starts with, forwarding what `scope`
     /// allows. Returns whether one was created: none for a scope of no
-    /// projects, which would forward nothing.
+    /// projects, which would forward nothing, and none for more projects
+    /// than a route may name ([`Self::MAX_PROJECTS`]), which no save through
+    /// the API could have produced.
     pub(crate) async fn create_catch_all_route_for_provider<C>(
         db: &C,
         provider_id: i32,
@@ -612,6 +650,9 @@ impl NotificationRoutingService {
                 let mut project_ids = project_ids.clone();
                 project_ids.sort_unstable();
                 project_ids.dedup();
+                if project_ids.len() > Self::MAX_PROJECTS {
+                    return Ok(false);
+                }
                 project_ids
                     .into_iter()
                     .map(|project_id| NotificationRouteProject {
@@ -745,7 +786,7 @@ impl NotificationRoutingService {
     }
 
     /// Bounds the rows one route can hold, and so the work of matching it.
-    const MAX_PROJECTS: usize = 100;
+    pub(crate) const MAX_PROJECTS: usize = 100;
 
     /// Parses source names; `None` (stored as NULL) when there are none, so
     /// an empty filter cannot be stored as a route that matches nothing.
@@ -1500,50 +1541,44 @@ impl NotificationRoutingService {
         self.update_checked(route_id, input, None).await
     }
 
-    /// Updates the route only if it still forwards exactly
-    /// `authorized_projects`, the projects the caller's access was checked
-    /// against. Compared under the row lock the update holds, so a route
-    /// moved to other projects after the check is refused
+    /// Updates the route only if it still forwards exactly what `authorized`
+    /// records, the projects the caller's access was checked against.
+    /// Compared under the row lock the update holds, so a route moved to
+    /// other projects, or to every project, after the check is refused
     /// ([`NotificationRouteError::ProjectsChanged`]), never saved.
     pub async fn update_authorized(
         &self,
         route_id: i32,
         input: UpdateNotificationRoute,
-        authorized_projects: &[i32],
+        authorized: &AuthorizedRouteProjects,
     ) -> Result<NotificationRoute, NotificationRouteError> {
-        self.update_checked(route_id, input, Some(authorized_projects))
-            .await
+        self.update_checked(route_id, input, Some(authorized)).await
     }
 
-    /// Refuses when the route's stored projects, read under its row lock,
-    /// are not `authorized_projects`.
+    /// Refuses when what `route` forwards, read under its row lock, is not
+    /// what `authorized` records.
     async fn ensure_projects_unchanged<C>(
         db: &C,
-        route_id: i32,
-        authorized_projects: Option<&[i32]>,
+        route: &notification_routes::Model,
+        authorized: Option<&AuthorizedRouteProjects>,
     ) -> Result<(), NotificationRouteError>
     where
         C: sea_orm::ConnectionTrait,
     {
-        let Some(authorized) = authorized_projects else {
+        let Some(authorized) = authorized else {
             return Ok(());
         };
-        let mut authorized = authorized.to_vec();
-        authorized.sort_unstable();
-        authorized.dedup();
-        let mut stored: Vec<i32> = Self::load_projects(db, &[route_id], Some(route_id))
+        let stored = Self::load_projects(db, &[route.id], Some(route.id))
             .await?
-            .remove(&route_id)
+            .remove(&route.id)
             .unwrap_or_default()
             .into_iter()
             .map(|row| row.project_id)
             .collect();
-        stored.sort_unstable();
-        stored.dedup();
-        if stored == authorized {
+        if AuthorizedRouteProjects::new(route.project_filter, stored) == *authorized {
             Ok(())
         } else {
-            Err(NotificationRouteError::ProjectsChanged { route_id })
+            Err(NotificationRouteError::ProjectsChanged { route_id: route.id })
         }
     }
 
@@ -1551,7 +1586,7 @@ impl NotificationRoutingService {
         &self,
         route_id: i32,
         input: UpdateNotificationRoute,
-        authorized_projects: Option<&[i32]>,
+        authorized_projects: Option<&AuthorizedRouteProjects>,
     ) -> Result<NotificationRoute, NotificationRouteError> {
         let name = input.name.map(Self::normalize_name).transpose()?;
         let min_severity = input
@@ -1599,7 +1634,7 @@ impl NotificationRoutingService {
                 source,
             })?
             .ok_or(NotificationRouteError::RouteNotFound { route_id })?;
-        Self::ensure_projects_unchanged(&transaction, route_id, authorized_projects).await?;
+        Self::ensure_projects_unchanged(&transaction, &route, authorized_projects).await?;
         Self::validate_severity_range(
             min_severity.as_deref().unwrap_or(&route.min_severity),
             max_severity.as_deref().unwrap_or(&route.max_severity),
@@ -1725,21 +1760,20 @@ impl NotificationRoutingService {
         self.delete_checked(route_id, None).await
     }
 
-    /// Deletes the route only if it still forwards exactly
-    /// `authorized_projects`, as [`Self::update_authorized`] does.
+    /// Deletes the route only if it still forwards exactly what `authorized`
+    /// records, as [`Self::update_authorized`] does.
     pub async fn delete_authorized(
         &self,
         route_id: i32,
-        authorized_projects: &[i32],
+        authorized: &AuthorizedRouteProjects,
     ) -> Result<(), NotificationRouteError> {
-        self.delete_checked(route_id, Some(authorized_projects))
-            .await
+        self.delete_checked(route_id, Some(authorized)).await
     }
 
     async fn delete_checked(
         &self,
         route_id: i32,
-        authorized_projects: Option<&[i32]>,
+        authorized_projects: Option<&AuthorizedRouteProjects>,
     ) -> Result<(), NotificationRouteError> {
         let transaction =
             self.db
@@ -1752,7 +1786,7 @@ impl NotificationRoutingService {
                 })?;
         // Locked, as an update is, so the projects compared below are the
         // ones the route forwards when it is deleted.
-        notification_routes::Entity::find_by_id(route_id)
+        let route = notification_routes::Entity::find_by_id(route_id)
             .lock_exclusive()
             .one(&transaction)
             .await
@@ -1762,7 +1796,7 @@ impl NotificationRoutingService {
                 source,
             })?
             .ok_or(NotificationRouteError::RouteNotFound { route_id })?;
-        Self::ensure_projects_unchanged(&transaction, route_id, authorized_projects).await?;
+        Self::ensure_projects_unchanged(&transaction, &route, authorized_projects).await?;
         let result = notification_routes::Entity::delete_by_id(route_id)
             .exec(&transaction)
             .await

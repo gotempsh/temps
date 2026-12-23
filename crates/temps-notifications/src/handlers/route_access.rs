@@ -6,16 +6,18 @@
 //!
 //! A route forwards its projects' notifications to its providers, so a caller
 //! confined to some projects (a project-scoped credential, a plugin's grant,
-//! a team membership) must never read, test, redirect or create delivery for
-//! a route whose projects they cannot all access. A route without a project
-//! filter forwards every project's notifications, and platform ones, so only
-//! a caller confined to nothing may change it. Every route and provider
-//! handler decides through this module.
+//! a team membership that hides some project) must never read, test, redirect
+//! or create delivery for a route whose projects they cannot all access. A
+//! route without a project filter forwards every project's notifications, and
+//! platform ones, so only a caller confined to nothing may change it: an
+//! administrator, or a member no project is hidden from. Every route and
+//! provider handler decides through this module.
 
 use super::notification_route_problem;
 use crate::routing::{
-    CatchAllScope, NotificationRoute, NotificationRouteError, NotificationRoutePage,
-    NotificationRouteProject, NotificationRoutingService, RouteListFilter, RouteVisibility,
+    AuthorizedRouteProjects, CatchAllScope, NotificationRoute, NotificationRouteError,
+    NotificationRoutePage, NotificationRouteProject, NotificationRoutingService, RouteListFilter,
+    RouteVisibility,
 };
 use crate::services::ProviderChangeApproval;
 use axum::http::StatusCode;
@@ -39,30 +41,58 @@ const ACCESS_CHECK_BATCH: u64 = 500;
 pub(super) struct Restriction {
     credential_project: Option<i32>,
     granted: Option<Vec<i32>>,
-    membership: Option<(Arc<dyn ProjectAccessChecker>, i32)>,
+    membership: Option<Membership>,
 }
 
-/// The limits the project guards apply to `auth`, or `None` when none does
-/// (an administrator, or no team membership to check).
-pub(super) fn restriction(auth: &AuthContext, checker: &Checker) -> Option<Restriction> {
+/// A member whose projects an access checker decides, with the projects it
+/// names as hidden from them: `None` when it cannot name them.
+struct Membership {
+    checker: Arc<dyn ProjectAccessChecker>,
+    user_id: i32,
+    hidden: Option<Vec<i32>>,
+}
+
+/// The limits the project guards apply to `auth`, or `None` when none does:
+/// an administrator, no team membership to check, or a member the access
+/// checker hides no project from. That member may access every project, so
+/// they are confined to nothing, as before routes had a project filter; a
+/// registered checker alone confines nobody. A checker that cannot name the
+/// projects it hides is asked about each project instead, so its members stay
+/// confined. Fails closed (500) when the checker cannot be asked.
+pub(super) async fn restriction(
+    auth: &AuthContext,
+    checker: &Checker,
+) -> Result<Option<Restriction>, Problem> {
     let credential_project = auth.project_id();
     let granted = auth.delegated_project_filter(&Permission::NotificationProvidersRead);
     let membership = match (checker, auth.user_id_opt()) {
         (Some(checker), Some(user_id))
             if !auth.is_deployment_token() && !auth.bypasses_project_membership() =>
         {
-            Some((checker.clone(), user_id))
+            let hidden = checker
+                .hidden_project_ids(user_id)
+                .await
+                .map_err(|error| access_check_failed(user_id, error.as_ref()))?;
+            if hidden.as_ref().is_some_and(Vec::is_empty) {
+                None
+            } else {
+                Some(Membership {
+                    checker: checker.clone(),
+                    user_id,
+                    hidden,
+                })
+            }
         }
         _ => None,
     };
     if credential_project.is_none() && granted.is_none() && membership.is_none() {
-        None
+        Ok(None)
     } else {
-        Some(Restriction {
+        Ok(Some(Restriction {
             credential_project,
             granted,
             membership,
-        })
+        }))
     }
 }
 
@@ -79,11 +109,12 @@ impl Restriction {
                     .as_ref()
                     .is_none_or(|granted| granted.contains(project_id))
         });
-        if let Some((checker, user_id)) = &self.membership {
-            let access = checker
-                .user_can_access_projects(*user_id, &project_ids)
+        if let Some(membership) = &self.membership {
+            let access = membership
+                .checker
+                .user_can_access_projects(membership.user_id, &project_ids)
                 .await
-                .map_err(|error| access_check_failed(*user_id, error.as_ref()))?;
+                .map_err(|error| access_check_failed(membership.user_id, error.as_ref()))?;
             project_ids.retain(|project_id| access.get(project_id).copied().unwrap_or(false));
         }
         Ok(project_ids)
@@ -112,15 +143,11 @@ impl Restriction {
         if let Some(named) = self.named_projects() {
             return Ok(RouteListFilter::Only(self.accessible(named).await?));
         }
-        let Some((checker, user_id)) = &self.membership else {
+        let Some(membership) = &self.membership else {
             return Ok(RouteListFilter::All);
         };
-        let hidden = checker
-            .hidden_project_ids(*user_id)
-            .await
-            .map_err(|error| access_check_failed(*user_id, error.as_ref()))?;
-        if let Some(hidden) = hidden {
-            return Ok(RouteListFilter::Hiding(hidden));
+        if let Some(hidden) = &membership.hidden {
+            return Ok(RouteListFilter::Hiding(hidden.clone()));
         }
         // A checker that decides single projects but cannot name the hidden
         // ones: counting every route would tell the caller how many exist.
@@ -202,7 +229,7 @@ pub(super) async fn authorize_requested_projects(
     checker: &Checker,
     requested: &[NotificationRouteProject],
 ) -> Result<(), Problem> {
-    if requested.is_empty() && restriction(auth, checker).is_some() {
+    if requested.is_empty() && restriction(auth, checker).await?.is_some() {
         return Err(every_project_refused(
             "A route without projects".to_string(),
         ));
@@ -220,7 +247,7 @@ pub(super) async fn list_routes(
     page: u64,
     page_size: u64,
 ) -> Result<NotificationRoutePage, Problem> {
-    let Some(restriction) = restriction(auth, checker) else {
+    let Some(restriction) = restriction(auth, checker).await? else {
         return routing
             .list(page, page_size)
             .await
@@ -248,39 +275,32 @@ pub(super) async fn read_route(
         .read_route(route_id)
         .await
         .map_err(notification_route_problem)?;
-    let visibility = match restriction(auth, checker) {
+    let visibility = match restriction(auth, checker).await? {
         Some(restriction) => restriction.visible(read.project_ids()).await?,
         None => RouteVisibility::All,
     };
     read.show(&visibility).map_err(notification_route_problem)
 }
 
-/// The projects a route forwards now.
-pub(super) fn route_project_ids(route: &NotificationRoute) -> Vec<i32> {
-    let mut project_ids: Vec<i32> = route.projects.iter().map(|row| row.project_id).collect();
-    project_ids.sort_unstable();
-    project_ids.dedup();
-    project_ids
-}
-
 /// Authorizes changing, deleting or testing route `route_id`, and returns
-/// the projects it forwards, which the service compares again under its
-/// lock. A route forwarding only projects the caller cannot see is not found
-/// (as its detail is); one also forwarding such a project, or every project,
-/// is refused.
+/// what it forwards (its projects, and whether it has a project filter),
+/// which the service compares again under its lock. A route forwarding only
+/// projects the caller cannot see is not found (as its detail is); one also
+/// forwarding such a project, or every project, is refused.
 pub(super) async fn authorize_route(
     auth: &AuthContext,
     checker: &Checker,
     routing: &NotificationRoutingService,
     route_id: i32,
-) -> Result<Vec<i32>, Problem> {
+) -> Result<AuthorizedRouteProjects, Problem> {
     let route = routing
         .get(route_id)
         .await
         .map_err(notification_route_problem)?;
-    let project_ids = route_project_ids(&route);
-    let Some(restriction) = restriction(auth, checker) else {
-        return Ok(project_ids);
+    let authorized = AuthorizedRouteProjects::of(&route);
+    let project_ids = authorized.project_ids().to_vec();
+    let Some(restriction) = restriction(auth, checker).await? else {
+        return Ok(authorized);
     };
     if !route.project_filter {
         return Err(every_project_refused(format!(
@@ -294,7 +314,7 @@ pub(super) async fn authorize_route(
         ));
     }
     authorize_route_projects(auth, checker, project_ids.iter().copied()).await?;
-    Ok(project_ids)
+    Ok(authorized)
 }
 
 /// Authorizes changing or deleting provider `provider_id` (its destination,
@@ -311,7 +331,7 @@ pub(super) async fn authorize_provider_change(
     routing: &NotificationRoutingService,
     provider_id: i32,
 ) -> Result<ProviderChangeApproval, Problem> {
-    let Some(restriction) = restriction(auth, checker) else {
+    let Some(restriction) = restriction(auth, checker).await? else {
         return Ok(ProviderChangeApproval::EveryProject);
     };
     let routes = routing
@@ -352,7 +372,7 @@ pub(super) async fn catch_all_scope(
     checker: &Checker,
     routing: &NotificationRoutingService,
 ) -> Result<CatchAllScope, Problem> {
-    let Some(restriction) = restriction(auth, checker) else {
+    let Some(restriction) = restriction(auth, checker).await? else {
         return Ok(CatchAllScope::Global);
     };
     let projects = routing

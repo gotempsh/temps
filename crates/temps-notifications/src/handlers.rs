@@ -82,16 +82,26 @@ impl NotificationState {
 }
 
 /// What the response to a new provider says about its starting route: nothing
-/// when it got one, and why it got none when the creator may access no
-/// project.
+/// when it forwards every notification, which projects it forwards when the
+/// creator is confined to some, and why there is none when they can access no
+/// project or more than one route may name.
 fn catch_all_notice(scope: &crate::routing::CatchAllScope, route_created: bool) -> Option<String> {
-    match (scope, route_created) {
-        (_, true) | (crate::routing::CatchAllScope::Global, false) => None,
-        (crate::routing::CatchAllScope::Projects(_), false) => Some(
-            "No route was created for this provider: you can access no project, so it receives no notifications until a route sends it some"
-                .to_string(),
+    let crate::routing::CatchAllScope::Projects(projects) = scope else {
+        return None;
+    };
+    let max = NotificationRoutingService::MAX_PROJECTS;
+    Some(match (route_created, projects.len()) {
+        (true, 1) => {
+            "Its route forwards only the notifications of the 1 project you can access".to_string()
+        }
+        (true, count) => format!(
+            "Its route forwards only the notifications of the {count} projects you can access"
         ),
-    }
+        (false, 0) => "No route was created for this provider: you can access no project, so it receives no notifications until a route sends it some".to_string(),
+        (false, count) => format!(
+            "No route was created for this provider: you can access {count} projects and a route names at most {max}, so it receives no notifications until a route sends it some"
+        ),
+    })
 }
 
 // ── Audit types ──────────────────────────────────────────────────────────────
@@ -298,8 +308,9 @@ pub struct NotificationProviderResponse {
     pub enabled: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
-    /// Set only when creating a provider gave it no route: what it would
-    /// receive, and why nothing does yet.
+    /// Set only when creating a provider did not give it a route for every
+    /// notification: which projects its route forwards instead, or why it
+    /// has no route yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_notice: Option<String>,
 }
@@ -5041,7 +5052,10 @@ mod tests {
         };
         let (status, body) = create(state.clone(), "member-hook").await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert!(body.get("route_notice").is_none(), "{body}");
+        assert_eq!(
+            body["route_notice"],
+            "Its route forwards only the notifications of the 1 project you can access"
+        );
         let provider_id = body["id"].as_i64().expect("an id") as i32;
         let routes = state
             .notification_routing_service

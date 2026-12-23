@@ -1251,14 +1251,21 @@ async fn a_save_authorized_for_projects_the_route_no_longer_forwards_is_refused(
         ..Default::default()
     };
     let refused = service
-        .update_authorized(route.id, redirect.clone(), &[checked_project])
+        .update_authorized(
+            route.id,
+            redirect.clone(),
+            &AuthorizedRouteProjects::new(true, vec![checked_project]),
+        )
         .await;
     assert!(
         matches!(refused, Err(NotificationRouteError::ProjectsChanged { route_id }) if route_id == route.id),
         "{refused:?}"
     );
     let refused = service
-        .delete_authorized(route.id, &[checked_project])
+        .delete_authorized(
+            route.id,
+            &AuthorizedRouteProjects::new(true, vec![checked_project]),
+        )
         .await;
     assert!(
         matches!(refused, Err(NotificationRouteError::ProjectsChanged { route_id }) if route_id == route.id),
@@ -1270,12 +1277,19 @@ async fn a_save_authorized_for_projects_the_route_no_longer_forwards_is_refused(
 
     // Checked for what it forwards now, both go through.
     let saved = service
-        .update_authorized(route.id, redirect, &[moved_to_project])
+        .update_authorized(
+            route.id,
+            redirect,
+            &AuthorizedRouteProjects::new(true, vec![moved_to_project]),
+        )
         .await
         .expect("a save checked for the current projects goes through");
     assert_eq!(saved.provider_ids, vec![member_hook.id]);
     service
-        .delete_authorized(route.id, &[moved_to_project])
+        .delete_authorized(
+            route.id,
+            &AuthorizedRouteProjects::new(true, vec![moved_to_project]),
+        )
         .await
         .expect("a delete checked for the current projects goes through");
 

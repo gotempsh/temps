@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::error::{config_parse_reason, webhook_url_display, NotificationError, Result};
+use crate::routing::AuthorizedRouteProjects;
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
 use crate::types::{
     Notification, NotificationPriority, NotificationSeverity, NotificationSource, NotificationType,
@@ -3777,35 +3778,27 @@ impl NotificationService {
         self.test_route_checked(route_id, None).await
     }
 
-    /// [`Self::test_route`] only if the route still forwards exactly
-    /// `authorized_projects`, the projects the caller's access was checked
-    /// against: a route moved to other projects since is refused
-    /// ([`NotificationRouteError::ProjectsChanged`]) before anything is sent.
+    /// [`Self::test_route`] only if the route still forwards exactly what
+    /// `authorized` records, the projects the caller's access was checked
+    /// against: a route moved to other projects, or to every project, since
+    /// is refused ([`NotificationRouteError::ProjectsChanged`]) before
+    /// anything is sent.
     pub async fn test_route_authorized(
         &self,
         route_id: i32,
-        authorized_projects: &[i32],
+        authorized: &AuthorizedRouteProjects,
     ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
-        self.test_route_checked(route_id, Some(authorized_projects))
-            .await
+        self.test_route_checked(route_id, Some(authorized)).await
     }
 
     async fn test_route_checked(
         &self,
         route_id: i32,
-        authorized_projects: Option<&[i32]>,
+        authorized: Option<&AuthorizedRouteProjects>,
     ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
         let (route, providers) = self.routing_service.route_with_providers(route_id).await?;
-        if let Some(authorized) = authorized_projects {
-            let mut authorized = authorized.to_vec();
-            authorized.sort_unstable();
-            authorized.dedup();
-            let mut current: Vec<i32> = route.projects.iter().map(|row| row.project_id).collect();
-            current.sort_unstable();
-            current.dedup();
-            if current != authorized {
-                return Err(NotificationRouteError::ProjectsChanged { route_id });
-            }
+        if authorized.is_some_and(|authorized| AuthorizedRouteProjects::of(&route) != *authorized) {
+            return Err(NotificationRouteError::ProjectsChanged { route_id });
         }
         let severity = NotificationRoutingService::parse_severity(&route.min_severity)?;
         let notification = Notification::new(

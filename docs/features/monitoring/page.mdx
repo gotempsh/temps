@@ -395,7 +395,7 @@ The header file holds one `Name: value` per line, so secrets stay out of your sh
 
 Alerts reach people through two instance-wide pieces and one per-project piece:
 
-- **Providers** (Settings → Notifications → Providers) are destinations: email, Slack, webhook, or Cloudflare Email. They apply to **all projects**. Adding a provider also creates a route that sends it every notification.
+- **Providers** (Settings → Notifications → Providers) are destinations: email, Slack, webhook, or Cloudflare Email. They apply to **all projects**. Adding a provider also creates a route that sends it every notification. If some projects are hidden from you (team access), that route forwards only the projects you can access and the console and CLI say so; with more than 100 of them, or none, no route is created until you add one.
 - **Routes** (Settings → Notifications → Routes) decide which severities go to which providers. A route applies to **all projects** and every kind of notification unless you narrow it:
   - **Projects**: only the selected projects, each optionally narrowed to some of its environments. Notifications that belong to no project (TLS, disk, nodes, backups) skip a route narrowed to projects. If every selected project is deleted, the route forwards nothing until you edit it.
   - **Notification types**: only uptime, HTTP checks, cron monitors, error tracking, metric alerts, deployments or platform notifications, as selected.

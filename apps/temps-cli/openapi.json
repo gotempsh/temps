@@ -61293,7 +61293,7 @@
             "type": "string"
           },
           "route_notice": {
-            "description": "Set only when creating a provider gave it no route: what it would\nreceive, and why nothing does yet.",
+            "description": "Set only when creating a provider did not give it a route for every\nnotification: which projects its route forwards instead, or why it\nhas no route yet.",
             "type": [
               "string",
               "null"
