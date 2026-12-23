@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use bollard::Docker;
 use temps_docker_util::image_user::{
-    fetch_container_path, read_identity_files, IdentityFilesNeeded, ImageFileError, ImageIdentity,
+    fetch_container_path, read_identity_files, resolve_image_user, IdentityFilesNeeded,
+    ImageFileError, ImageIdentity, ImageUserError,
 };
 use tracing::warn;
 
@@ -303,12 +304,17 @@ pub enum ImageOwnerError {
         source: Box<AccountFilesError>,
     },
     #[error(
-        "image '{image}' runs as USER '{user}', which its /etc/passwd and /etc/group do not \
-         name, so the owner of its secret files cannot be set and Docker could not start it \
-         as that user. Add the user to the image or use a numeric USER (for example USER \
-         1000:1000)"
+        "image '{image}' runs as USER '{user}', which its own account files do not resolve, so \
+         the owner of its secret files cannot be set and Docker could not start it as that \
+         user: {source}. Add the user or group to the image or use a numeric USER (for \
+         example USER 1000:1000)"
     )]
-    UnknownUser { image: String, user: String },
+    UnknownUser {
+        image: String,
+        user: String,
+        #[source]
+        source: ImageUserError,
+    },
 }
 
 /// Why an image's `/etc/passwd` and `/etc/group` could not be read.
@@ -321,8 +327,6 @@ pub enum AccountFilesError {
         #[source]
         source: bollard::errors::Error,
     },
-    #[error("image '{image}' has no /etc/passwd")]
-    NoPasswd { image: String },
     #[error("reading the account files of image '{image}' failed: {source}")]
     Read {
         image: String,
@@ -343,9 +347,10 @@ pub enum AccountFilesError {
 /// so its secret files can be owned by that user.
 ///
 /// A numeric `USER` (or none, root) is used as it is. A named user or group
-/// (`USER node`, `USER app:staff`) is resolved from the image's own
-/// `/etc/passwd` and `/etc/group` ([`image_account_files`]). When that is
-/// not possible the container is refused with the reason
+/// (`USER node`, `USER 1000:staff`) is resolved from the image's own
+/// `/etc/passwd` or `/etc/group`, reading only the file that part needs
+/// ([`account_files_needed`]): an image without the other one is as valid
+/// here as it is to Docker. When that is not possible the container is refused with the reason
 /// ([`ImageOwnerError`]), never given files its user cannot read.
 pub async fn image_owner(docker: &Docker, image: &str) -> Result<(u32, u32), ImageOwnerError> {
     let inspect = docker
@@ -363,7 +368,19 @@ pub async fn image_owner(docker: &Docker, image: &str) -> Result<(u32, u32), Ima
     if let Some(pair) = parse_numeric_user_spec(user_spec) {
         return Ok(pair);
     }
-    owner_from_account_files(image, user_spec, image_account_files(docker, image).await)
+    let files = image_account_files(docker, image, account_files_needed(user_spec)).await;
+    owner_from_account_files(image, user_spec, files)
+}
+
+/// The account files that decide the uid and gid of `spec`: `/etc/passwd`
+/// for a user given by name, `/etc/group` for a group given by name.
+fn account_files_needed(spec: &str) -> IdentityFilesNeeded {
+    let (user, group) = spec.trim().split_once(':').unwrap_or((spec.trim(), ""));
+    let named = |part: &str| !part.is_empty() && part.parse::<u32>().is_err();
+    IdentityFilesNeeded {
+        passwd: named(user),
+        group: named(group),
+    }
 }
 
 /// The owner of image `image`'s secret files for its named `user_spec`,
@@ -371,26 +388,18 @@ pub async fn image_owner(docker: &Docker, image: &str) -> Result<(u32, u32), Ima
 pub fn owner_from_account_files(
     image: &str,
     user_spec: &str,
-    files: Result<ImageAccountFiles, AccountFilesError>,
+    files: Result<ImageIdentity, AccountFilesError>,
 ) -> Result<(u32, u32), ImageOwnerError> {
     let files = files.map_err(|source| ImageOwnerError::AccountFiles {
         image: image.to_string(),
         user: user_spec.to_string(),
         source: Box::new(source),
     })?;
-    resolve_user_spec(user_spec, &files.passwd, files.group.as_deref()).ok_or_else(|| {
-        ImageOwnerError::UnknownUser {
-            image: image.to_string(),
-            user: user_spec.to_string(),
-        }
+    resolve_user_spec(user_spec, &files).map_err(|source| ImageOwnerError::UnknownUser {
+        image: image.to_string(),
+        user: user_spec.to_string(),
+        source,
     })
-}
-
-/// An image's `/etc/passwd`, and its `/etc/group` when it has one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageAccountFiles {
-    pub passwd: String,
-    pub group: Option<String>,
 }
 
 /// How long reading an image's account files may take in all.
@@ -407,8 +416,8 @@ fn helper_remove_options() -> bollard::query_parameters::RemoveContainerOptions 
         .build()
 }
 
-/// Read `/etc/passwd` and `/etc/group` from image `image`, through a
-/// container created from it and never started, removed on every path
+/// Read the `needed` ones of `/etc/passwd` and `/etc/group` from image
+/// `image` (`None` for one the image does not have), through a container created from it and never started, removed on every path
 /// together with its anonymous volumes.
 ///
 /// It runs as its own task, bounded by [`ACCOUNT_FILES_TIMEOUT`]: a caller
@@ -417,9 +426,10 @@ fn helper_remove_options() -> bollard::query_parameters::RemoveContainerOptions 
 pub async fn image_account_files(
     docker: &Docker,
     image: &str,
-) -> Result<ImageAccountFiles, AccountFilesError> {
+    needed: IdentityFilesNeeded,
+) -> Result<ImageIdentity, AccountFilesError> {
     let (docker, name) = (docker.clone(), image.to_string());
-    tokio::spawn(async move { read_and_remove_helper(&docker, &name).await })
+    tokio::spawn(async move { read_and_remove_helper(&docker, &name, needed).await })
         .await
         .map_err(|source| AccountFilesError::Interrupted {
             image: image.to_string(),
@@ -430,7 +440,8 @@ pub async fn image_account_files(
 async fn read_and_remove_helper(
     docker: &Docker,
     image: &str,
-) -> Result<ImageAccountFiles, AccountFilesError> {
+    needed: IdentityFilesNeeded,
+) -> Result<ImageIdentity, AccountFilesError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = format!(
@@ -466,19 +477,14 @@ async fn read_and_remove_helper(
             })?;
         // Follows symbolic links: an image may keep its account files
         // elsewhere and link to them (a Nix image links into its store).
-        let ImageIdentity { passwd, group } =
-            read_identity_files(image, IdentityFilesNeeded::ALL, |path| {
-                fetch_container_path(docker, &name, image, path)
-            })
-            .await
-            .map_err(|source| AccountFilesError::Read {
-                image: image.to_string(),
-                source,
-            })?;
-        let passwd = passwd.ok_or_else(|| AccountFilesError::NoPasswd {
+        read_identity_files(image, needed, |path| {
+            fetch_container_path(docker, &name, image, path)
+        })
+        .await
+        .map_err(|source| AccountFilesError::Read {
             image: image.to_string(),
-        })?;
-        Ok(ImageAccountFiles { passwd, group })
+            source,
+        })
     };
     let result = match tokio::time::timeout(ACCOUNT_FILES_TIMEOUT, read).await {
         Ok(result) => result,
@@ -502,60 +508,19 @@ async fn read_and_remove_helper(
     result
 }
 
-/// Resolve a `USER` spec whose user or group is a name, against an image's
-/// `/etc/passwd` and `/etc/group`. A named user's group defaults to its
-/// primary group, as Docker does. `None` when a name is not found.
-pub fn resolve_user_spec(spec: &str, passwd: &str, group: Option<&str>) -> Option<(u32, u32)> {
+/// Resolve a `USER` spec whose user or group is a name against an image's
+/// account files, with the lookup the microVM driver uses
+/// ([`resolve_image_user`]). An empty user (`:staff`) is root and an empty
+/// group (`app:`) is the user's own, as in [`parse_numeric_user_spec`].
+pub fn resolve_user_spec(spec: &str, files: &ImageIdentity) -> Result<(u32, u32), ImageUserError> {
     let spec = spec.trim();
-    let (user_part, group_part) = match spec.split_once(':') {
-        Some((user, group)) => (user, Some(group)),
-        None => (spec, None),
+    let spec = match spec.split_once(':') {
+        Some(("", group)) => format!("0:{group}"),
+        Some((user, "")) => user.to_string(),
+        _ => spec.to_string(),
     };
-    let account = |name: &str| {
-        passwd.lines().find_map(|line| {
-            let mut fields = line.split(':');
-            if fields.next()? != name {
-                return None;
-            }
-            let _password = fields.next()?;
-            let uid = fields.next()?.parse::<u32>().ok()?;
-            let gid = fields.next()?.parse::<u32>().ok()?;
-            Some((uid, gid))
-        })
-    };
-    let (uid, primary_gid) = if user_part.is_empty() {
-        (0, 0)
-    } else if let Ok(uid) = user_part.parse::<u32>() {
-        // A numeric uid's group defaults to the same number unless its
-        // passwd entry says otherwise.
-        let primary = passwd
-            .lines()
-            .find_map(|line| {
-                let fields: Vec<&str> = line.split(':').collect();
-                (fields.get(2)?.parse::<u32>().ok()? == uid)
-                    .then(|| fields.get(3)?.parse::<u32>().ok())
-                    .flatten()
-            })
-            .unwrap_or(uid);
-        (uid, primary)
-    } else {
-        account(user_part)?
-    };
-    let gid = match group_part {
-        None | Some("") => primary_gid,
-        Some(name) => match name.parse::<u32>() {
-            Ok(gid) => gid,
-            Err(_) => group?.lines().find_map(|line| {
-                let mut fields = line.split(':');
-                if fields.next()? != name {
-                    return None;
-                }
-                let _password = fields.next()?;
-                fields.next()?.parse::<u32>().ok()
-            })?,
-        },
-    };
-    Some((uid, gid))
+    resolve_image_user(&spec, files.passwd.as_deref(), files.group.as_deref())
+        .map(|user| (user.uid, user.gid))
 }
 
 /// The bind that mounts `dir` read-only at `/run/secrets`.
@@ -713,39 +678,78 @@ mod tests {
                           app:x:10001:10002::/app:/sbin/nologin\n";
     const GROUP: &str = "root:x:0:\nstaff:x:50:\nnode:x:1000:\napp:x:10002:\n";
 
+    fn account_files(passwd: Option<&str>, group: Option<&str>) -> ImageIdentity {
+        ImageIdentity {
+            passwd: passwd.map(str::to_string),
+            group: group.map(str::to_string),
+        }
+    }
+
     #[test]
     fn a_named_user_resolves_from_the_images_account_files() {
+        let both = account_files(Some(PASSWD), Some(GROUP));
+        let passwd_only = account_files(Some(PASSWD), None);
+        let group_only = account_files(None, Some(GROUP));
+        for (spec, files, owner) in [
+            ("node", &both, (1000, 1000)),
+            // The primary group from passwd, not the uid.
+            ("app", &both, (10001, 10002)),
+            ("app:", &both, (10001, 10002)),
+            (" node:staff ", &both, (1000, 50)),
+            ("node:4242", &passwd_only, (1000, 4242)),
+            ("10001:staff", &both, (10001, 50)),
+            (":staff", &both, (0, 50)),
+            // Only the file the named part is in has to exist.
+            ("1000:staff", &group_only, (1000, 50)),
+            (":staff", &group_only, (0, 50)),
+            ("root:staff", &group_only, (0, 50)),
+        ] {
+            assert_eq!(resolve_user_spec(spec, files), Ok(owner), "{spec}");
+        }
+        // A name the files do not hold is not guessed, and a prefix of a
+        // name is not the name.
+        for (spec, files) in [
+            ("ghost", &both),
+            ("node:ghosts", &both),
+            ("node:staff", &passwd_only),
+            ("node:staff", &group_only),
+            ("nod", &both),
+        ] {
+            assert!(resolve_user_spec(spec, files).is_err(), "{spec}");
+        }
+    }
+
+    /// `USER 1000:staff` needs `/etc/group` alone: an image without
+    /// `/etc/passwd` starts under Docker, so it gets its secret files too.
+    #[tokio::test]
+    async fn a_numeric_user_with_a_named_group_needs_no_passwd() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        fake.respond_archive("path=%2Fetc%2Fgroup", file_archive("group", GROUP));
+        let spec = "1000:staff";
+        let files = image_account_files(&fake.docker(), "app:1", account_files_needed(spec)).await;
         assert_eq!(
-            resolve_user_spec("node", PASSWD, Some(GROUP)),
-            Some((1000, 1000))
+            owner_from_account_files("app:1", spec, files).unwrap(),
+            (1000, 50)
         );
-        // The primary group from passwd, not the uid.
-        assert_eq!(
-            resolve_user_spec("app", PASSWD, Some(GROUP)),
-            Some((10001, 10002))
-        );
-        assert_eq!(
-            resolve_user_spec(" node:staff ", PASSWD, Some(GROUP)),
-            Some((1000, 50))
-        );
-        assert_eq!(
-            resolve_user_spec("node:4242", PASSWD, None),
-            Some((1000, 4242))
-        );
-        assert_eq!(
-            resolve_user_spec("10001:staff", PASSWD, Some(GROUP)),
-            Some((10001, 50))
-        );
-        assert_eq!(
-            resolve_user_spec(":staff", PASSWD, Some(GROUP)),
-            Some((0, 50))
-        );
-        // A name the files do not hold is not guessed.
-        assert_eq!(resolve_user_spec("ghost", PASSWD, Some(GROUP)), None);
-        assert_eq!(resolve_user_spec("node:ghosts", PASSWD, Some(GROUP)), None);
-        assert_eq!(resolve_user_spec("node:staff", PASSWD, None), None);
-        // A prefix of a name is not the name.
-        assert_eq!(resolve_user_spec("nod", PASSWD, Some(GROUP)), None);
+    }
+
+    #[test]
+    fn only_the_account_files_a_user_needs_are_read() {
+        for (spec, passwd, group) in [
+            ("node", true, false),
+            ("node:4242", true, false),
+            ("node:staff", true, true),
+            ("1000:staff", false, true),
+            ("0:staff", false, true),
+            (" :staff ", false, true),
+        ] {
+            assert_eq!(
+                account_files_needed(spec),
+                IdentityFilesNeeded { passwd, group },
+                "{spec}"
+            );
+        }
     }
 
     /// A tar archive holding one symbolic link, as Docker returns for one.
@@ -789,8 +793,10 @@ mod tests {
         ] {
             fake.respond_archive(&format!("path={path}"), archive);
         }
-        let files = image_account_files(&fake.docker(), "app:1").await.unwrap();
-        assert_eq!(files.passwd, PASSWD);
+        let files = image_account_files(&fake.docker(), "app:1", IdentityFilesNeeded::ALL)
+            .await
+            .unwrap();
+        assert_eq!(files.passwd.as_deref(), Some(PASSWD));
         assert_eq!(files.group.as_deref(), Some(GROUP));
     }
 
@@ -802,7 +808,7 @@ mod tests {
         fake.allow_create("temps-account-files-");
         fake.respond_archive("path=%2Fetc%2Fpasswd", link_archive("passwd", "passwd"));
         assert!(matches!(
-            image_account_files(&fake.docker(), "app:1").await,
+            image_account_files(&fake.docker(), "app:1", account_files_needed("node")).await,
             Err(AccountFilesError::Read {
                 source: ImageFileError::SymlinkLoop { path, .. },
                 ..
@@ -810,22 +816,21 @@ mod tests {
         ));
 
         fake.respond_archive("path=%2Fetc%2Fpasswd", link_archive("passwd", "/gone"));
-        assert!(matches!(
-            image_account_files(&fake.docker(), "app:1").await,
-            Err(AccountFilesError::NoPasswd { .. })
-        ));
+        let files =
+            image_account_files(&fake.docker(), "app:1", account_files_needed("node")).await;
+        assert_eq!(files.as_ref().unwrap(), &ImageIdentity::default());
+        let error = owner_from_account_files("app:1", "node", files).unwrap_err();
+        assert!(
+            error.to_string().contains("the image has no such file"),
+            "{error}"
+        );
     }
 
     /// A named user that cannot be resolved refuses the container with the
     /// reason, never root: root-owned 0400 files are unreadable to it.
     #[test]
     fn a_named_user_that_cannot_be_resolved_is_refused_not_given_root() {
-        let files = || {
-            Ok(ImageAccountFiles {
-                passwd: PASSWD.to_string(),
-                group: Some(GROUP.to_string()),
-            })
-        };
+        let files = || Ok(account_files(Some(PASSWD), Some(GROUP)));
         assert_eq!(
             owner_from_account_files("app:1", "node", files()).unwrap(),
             (1000, 1000)
@@ -833,7 +838,7 @@ mod tests {
 
         let error = owner_from_account_files("app:1", "ghost", files()).unwrap_err();
         assert!(
-            matches!(&error, ImageOwnerError::UnknownUser { image, user }
+            matches!(&error, ImageOwnerError::UnknownUser { image, user, .. }
                 if image == "app:1" && user == "ghost"),
             "{error:?}"
         );
@@ -855,15 +860,6 @@ mod tests {
         // The underlying error stays reachable, not only as text.
         assert!(std::error::Error::source(&error).is_some());
         assert!(error.to_string().contains("timed out after 20s"), "{error}");
-
-        let no_passwd = Err(AccountFilesError::NoPasswd {
-            image: "app:1".to_string(),
-        });
-        assert!(matches!(
-            owner_from_account_files("app:1", "node", no_passwd),
-            Err(ImageOwnerError::AccountFiles { source, .. })
-                if matches!(*source, AccountFilesError::NoPasswd { .. })
-        ));
     }
 
     /// The helper container is removed with its anonymous volumes, which an
@@ -889,7 +885,7 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
             } => {}
-            _ = image_account_files(&docker, "app:1") => panic!("finished before it was cancelled"),
+            _ = image_account_files(&docker, "app:1", IdentityFilesNeeded::ALL) => panic!("finished before it was cancelled"),
         }
         let helper = fake.creates()[0].name.clone().expect("the helper's name");
         let removal = async {
