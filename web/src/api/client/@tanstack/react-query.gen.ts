@@ -7802,6 +7802,24 @@ export const getOnDemandCertStatusOptions = (options: Options<GetOnDemandCertSta
     queryKey: getOnDemandCertStatusQueryKey(options)
 });
 
+/**
+ * Delete a domain by id: the way to remove a duplicate set aside for
+ * another domain of the same name, which no name reaches.
+ */
+export const deleteDomainByIdMutation = (options?: Partial<Options<DeleteDomainByIdData>>): UseMutationOptions<DeleteDomainByIdResponse, DefaultError, Options<DeleteDomainByIdData>> => {
+    const mutationOptions: UseMutationOptions<DeleteDomainByIdResponse, DefaultError, Options<DeleteDomainByIdData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await deleteDomainById({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
 export const listOnDemandCertsQueryKey = (options?: Options<ListOnDemandCertsData>) => createQueryKey('listOnDemandCerts', options);
 
 /**
@@ -38140,24 +38158,6 @@ export const ingestSentryEventMutation = (options?: Partial<Options<IngestSentry
     const mutationOptions: UseMutationOptions<IngestSentryEventResponse, DefaultError, Options<IngestSentryEventData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await ingestSentryEvent({
-                ...options,
-                ...fnOptions,
-                throwOnError: true
-            });
-            return data;
-        }
-    };
-    return mutationOptions;
-};
-
-/**
- * Delete a domain by id: the way to remove a duplicate set aside for
- * another domain of the same name, which no name reaches.
- */
-export const deleteDomainByIdMutation = (options?: Partial<Options<DeleteDomainByIdData>>): UseMutationOptions<DeleteDomainByIdResponse, DefaultError, Options<DeleteDomainByIdData>> => {
-    const mutationOptions: UseMutationOptions<DeleteDomainByIdResponse, DefaultError, Options<DeleteDomainByIdData>> = {
-        mutationFn: async (fnOptions) => {
-            const { data } = await deleteDomainById({
                 ...options,
                 ...fnOptions,
                 throwOnError: true

@@ -118,12 +118,15 @@ impl ApprovalSettingsService {
         count_other_eligible_approvers(self.db.as_ref(), user_id, settings).await
     }
 
-    /// Save the settings as `actor_id`, over the settings `checked_against`.
+    /// Save the settings as `actor_id`, over the settings `checked_against`,
+    /// for `requester_id`: the person who asked, when `actor_id` approved it.
     ///
     /// A save that leaves approvals on is refused when nobody else could
     /// approve under the settings being saved: a minimum age no other
     /// administrator meets would hold every change, turning approvals back
-    /// off included, until one does. Turning them off is never refused here.
+    /// off included, until one does. "Else" is other than the requester:
+    /// whoever approved this change could approve the next one too. Turning
+    /// them off is never refused here.
     /// Turning them off, or changing them while on, is a gated action; the
     /// handler asks the authorizer before calling this, deciding from
     /// `checked_against`. The write is refused when the settings are no
@@ -132,6 +135,7 @@ impl ApprovalSettingsService {
     pub async fn update(
         &self,
         actor_id: i32,
+        requester_id: i32,
         checked_against: ApprovalSettings,
         wanted: ApprovalSettings,
     ) -> Result<ApprovalSettingsChange, ApprovalError> {
@@ -145,9 +149,10 @@ impl ApprovalSettingsService {
                 current: previous,
             });
         }
-        if wanted.enabled && count_other_eligible_approvers(&txn, actor_id, wanted).await? == 0 {
+        if wanted.enabled && count_other_eligible_approvers(&txn, requester_id, wanted).await? == 0
+        {
             return Err(ApprovalError::NoEligibleApprover {
-                user_id: actor_id,
+                user_id: requester_id,
                 min_age_hours: wanted.approver_mfa_min_age_hours,
             });
         }

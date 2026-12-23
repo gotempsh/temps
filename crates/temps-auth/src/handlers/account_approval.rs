@@ -128,6 +128,31 @@ pub(super) async fn require_if_gated(
     require_second_person(call, action, &user, summary, more).await
 }
 
+/// Hold giving `role` to `user`, and taking the others away when it is to be
+/// the only one.
+pub(super) async fn require_for_role(
+    call: Call<'_>,
+    user: &users::Model,
+    role: &RoleType,
+    replaces_others: bool,
+) -> Result<(), Problem> {
+    let mut details = vec![ApprovalDetail::new("Role", role.to_string())];
+    if replaces_others {
+        details.push(ApprovalDetail::new(
+            "Other roles",
+            "Taken away: this becomes the only role of the account",
+        ));
+    }
+    require_second_person(
+        call,
+        SensitiveAction::AssignRole { user_id: user.id },
+        user,
+        format!("Give {} the {role} role", user.name),
+        details,
+    )
+    .await
+}
+
 /// Hold a change of the email address of `user_id`, whom `load` reads, to `email`.
 ///
 /// Answers whether the address is to be written. The console sends the

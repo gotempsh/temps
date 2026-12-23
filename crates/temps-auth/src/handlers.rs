@@ -2065,7 +2065,7 @@ async fn assign_role(
         .get_user_by_id(target_user_id)
         .await?;
 
-    account_approval::require_second_person(
+    account_approval::require_for_role(
         account_approval::Call {
             gate: &app_state.approval_gate,
             auth: &auth,
@@ -2073,21 +2073,26 @@ async fn assign_role(
             approved: approved.as_deref(),
             held,
         },
-        temps_core::SensitiveAction::AssignRole {
-            user_id: target_user_id,
-        },
         &user_to_update,
-        format!("Give {} the {role_type} role", user_to_update.name),
-        vec![ApprovalDetail::new("Role", role_type.to_string())],
+        &role_type,
+        assign_req.replace_other_roles,
     )
     .await?;
 
     // The grant and the read-back of the user's roles commit together, so
     // the response, the stored roles and the audit record agree.
-    let updated = app_state
-        .user_service
-        .assign_role_returning_user(target_user_id, role_type)
-        .await?;
+    let (updated, removed_roles) = if assign_req.replace_other_roles {
+        app_state
+            .user_service
+            .replace_roles_returning_user(target_user_id, role_type)
+            .await?
+    } else {
+        let updated = app_state
+            .user_service
+            .assign_role_returning_user(target_user_id, role_type)
+            .await?;
+        (updated, Vec::new())
+    };
 
     info!("Role successfully assigned to user {}", target_user_id);
 
@@ -2097,6 +2102,22 @@ async fn assign_role(
         ip_address: Some(metadata.ip_address.to_string()),
         user_agent: metadata.user_agent.as_str().to_string(),
     };
+
+    for role in removed_roles {
+        let removed_audit = RoleRemovedAudit {
+            context: audit_context.clone(),
+            target_user_id,
+            role,
+            username: user_to_update.name.clone(),
+        };
+        if let Err(e) = app_state
+            .audit_service
+            .create_audit_log(&removed_audit)
+            .await
+        {
+            error!("Failed to create audit log: {}", e);
+        }
+    }
 
     let role_audit = RoleAssignedAudit {
         context: audit_context,
@@ -3903,6 +3924,7 @@ mod tests {
             held_json(AssignRoleRequest {
                 user_id: None,
                 role_type: "admin".to_string(),
+                replace_other_roles: false,
             }),
         )
         .await;
@@ -3924,6 +3946,7 @@ mod tests {
             held_json(AssignRoleRequest {
                 user_id: None,
                 role_type: "admin".to_string(),
+                replace_other_roles: false,
             }),
         )
         .await;
@@ -3945,6 +3968,7 @@ mod tests {
             held_json(AssignRoleRequest {
                 user_id: Some(3),
                 role_type: "user".to_string(),
+                replace_other_roles: false,
             }),
         )
         .await;

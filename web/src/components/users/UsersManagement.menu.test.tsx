@@ -8,6 +8,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import type { UserResponse } from '@/api/client/types.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { UsersManagement } from './UsersManagement'
 
 installBrowserWindow()
@@ -127,4 +128,67 @@ test('the MFA reset stays visible but disabled when nothing is enrolled', async 
     name: 'Reset MFA (not enrolled)',
   })
   expect(item.getAttribute('aria-disabled')).toBe('true')
+})
+
+async function makeAdministrator(answer: () => Response) {
+  const bodies: unknown[] = []
+  const api = mockApi({
+    'POST /users/9/roles': async (request) => {
+      bodies.push(await request.json())
+      return answer()
+    },
+  })
+  const view = render(
+    page('admin', {
+      ...listedUser,
+      roles: [{ id: 2, name: 'user', created_at: '', updated_at: '' }] as never,
+    })
+  )
+  await openMenu(view)
+  await act(async () => {
+    fireEvent.click(await view.findByText('Manage roles'))
+  })
+  const chosen = () =>
+    view
+      .getAllByRole('radio')
+      .map((radio) => `${radio.id}:${radio.getAttribute('aria-checked')}`)
+      .sort()
+  expect(chosen()).toEqual(['admin:false', 'user:true'])
+  await act(async () => {
+    fireEvent.click(view.getByRole('radio', { name: /admin/i }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  })
+  const sent = api.calls
+    .filter((call) => call.method !== 'GET')
+    .map((call) => `${call.method} ${call.path}`)
+  api.restore()
+  return { bodies, sent, chosen }
+}
+
+test('a role that waits for a second person leaves the current one in place', async () => {
+  const { bodies, sent, chosen } = await makeAdministrator(() =>
+    jsonResponse(
+      {
+        title: 'Approval Required',
+        error_code: 'APPROVAL_REQUIRED',
+        approval_request_id: 41,
+      },
+      403
+    )
+  )
+  // Nothing is removed on its own: the one request carries the whole change.
+  expect(sent).toEqual(['POST /users/9/roles'])
+  expect(bodies).toEqual([{ role_type: 'admin', replace_other_roles: true }])
+  expect(chosen()).toEqual(['admin:false', 'user:true'])
+})
+
+test('a changed role is shown as the server answers it', async () => {
+  const { sent, chosen } = await makeAdministrator(() =>
+    jsonResponse({
+      ...listedUser,
+      roles: [{ id: 1, name: 'admin', created_at: '', updated_at: '' }],
+    })
+  )
+  expect(sent).toEqual(['POST /users/9/roles'])
+  expect(chosen()).toEqual(['admin:true', 'user:false'])
 })

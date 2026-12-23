@@ -743,6 +743,79 @@ impl UserService {
         Ok(updated)
     }
 
+    /// Make `role_type` the only role of `user_id`, in one transaction.
+    ///
+    /// Answers the user with that role and the roles taken away. A role the
+    /// user already has is left as it is, with the date it was given: an
+    /// approver's role has to be old enough.
+    pub async fn replace_roles_returning_user(
+        &self,
+        user_id: i32,
+        role_type: RoleType,
+    ) -> Result<(UserWithRoles, Vec<String>), UserServiceError> {
+        let role = self
+            .get_role_by_type(role_type.clone())
+            .await
+            .map_err(|_| {
+                UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
+            })?;
+        let txn = self.db.begin().await?;
+        temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        let held = temps_entities::user_roles::Entity::find()
+            .find_also_related(temps_entities::roles::Entity)
+            .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+            .all(&txn)
+            .await?;
+        if !held.iter().any(|(entry, _)| entry.role_id == role.id) {
+            let now = Utc::now();
+            temps_entities::user_roles::ActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role.id),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
+        }
+        let removed: std::collections::BTreeSet<String> = held
+            .into_iter()
+            .filter(|(entry, _)| entry.role_id != role.id)
+            .map(|(entry, held_role)| {
+                held_role.map_or_else(|| entry.role_id.to_string(), |held_role| held_role.name)
+            })
+            .collect();
+        if !removed.is_empty() {
+            temps_entities::user_roles::Entity::delete_many()
+                .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+                .filter(temps_entities::user_roles::Column::RoleId.ne(role.id))
+                .exec(&txn)
+                .await?;
+            // As in `remove_role_from_user`: an ingress grant may rest on a
+            // role that is gone now.
+            crate::ingress_grants::revoke_for_user(&txn, user_id)
+                .await
+                .map_err(|e| UserServiceError::IngressGrantRevocation {
+                    user_id,
+                    operation: "replacing a role",
+                    reason: e.to_string(),
+                })?;
+        }
+        let updated = user_with_roles_in(&txn, user_id).await?;
+        txn.commit().await?;
+        info!(
+            user_id,
+            role = role_type.as_str(),
+            ?removed,
+            "Replaced the roles of a user"
+        );
+        Ok((updated, removed.into_iter().collect()))
+    }
+
     pub async fn assign_default_role(&self, user_id: i32) -> Result<(), UserServiceError> {
         // Get the user role
         let user_role = temps_entities::roles::Entity::find()
@@ -2004,6 +2077,85 @@ mod tests {
         assert_eq!(updated.user.id, 7);
         assert_eq!(updated.roles.len(), 1);
         assert_eq!(updated.roles[0].id, 1);
+    }
+
+    fn held_role(id: i32, role_type: RoleType) -> temps_entities::user_roles::Model {
+        let given = Utc::now() - chrono::Duration::days(90);
+        temps_entities::user_roles::Model {
+            id,
+            user_id: 7,
+            role_id: role(role_type).id,
+            created_at: given,
+            updated_at: given,
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_role_gives_the_new_one_and_takes_the_others_in_one_transaction() {
+        let deleted = MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let new = held_role(12, RoleType::Admin);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![(
+                held_role(11, RoleType::User),
+                Some(role(RoleType::User)),
+            )]])
+            .append_query_results([vec![new.clone()]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![new]])
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_exec_results([deleted.clone(), deleted])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+
+        let (updated, removed) = service
+            .replace_roles_returning_user(7, RoleType::Admin)
+            .await
+            .expect("replaced");
+        assert_eq!(updated.roles.len(), 1);
+        assert_eq!(removed, ["user"]);
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service was the only other owner");
+        let log = format!("{:?}", db.into_transaction_log());
+        let inserted = log.find("INSERT INTO").expect("the new role is given");
+        let taken = log.find("DELETE FROM").expect("the old role is taken");
+        assert!(inserted < taken, "{log}");
+        assert_eq!(log.matches("COMMIT").count(), 1, "{log}");
+        assert!(log.contains("FOR UPDATE"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn replacing_a_role_with_itself_keeps_the_date_it_was_given() {
+        // How long an administrator has been one decides whether they may
+        // approve, so the row must not be written again.
+        let kept = held_role(11, RoleType::Admin);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![(kept.clone(), Some(role(RoleType::Admin)))]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![kept]])
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+
+        let (_, removed) = service
+            .replace_roles_returning_user(7, RoleType::Admin)
+            .await
+            .expect("nothing to do");
+        assert!(removed.is_empty());
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service was the only other owner");
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(!log.contains("INSERT") && !log.contains("DELETE"), "{log}");
     }
 
     #[test]

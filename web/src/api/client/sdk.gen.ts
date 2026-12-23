@@ -3868,6 +3868,16 @@ export const getOnDemandCertStatus = <ThrowOnError extends boolean = false>(opti
 });
 
 /**
+ * Delete a domain by id: the way to remove a duplicate set aside for
+ * another domain of the same name, which no name reaches.
+ */
+export const deleteDomainById = <ThrowOnError extends boolean = false>(options: Options<DeleteDomainByIdData, ThrowOnError>): RequestResult<DeleteDomainByIdResponses, DeleteDomainByIdErrors, ThrowOnError> => (options.client ?? client).delete<DeleteDomainByIdResponses, DeleteDomainByIdErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/domains/by-id/{domain_id}',
+    ...options
+});
+
+/**
  * List on-demand TLS certificate attempts
  *
  * Returns rows from the append-only `on_demand_cert_attempts` audit log
@@ -19245,14 +19255,4 @@ export const ingestSentryEvent = <ThrowOnError extends boolean = false>(options:
         'Content-Type': 'application/json',
         ...options.headers
     }
-});
-
-/**
- * Delete a domain by id: the way to remove a duplicate set aside for
- * another domain of the same name, which no name reaches.
- */
-export const deleteDomainById = <ThrowOnError extends boolean = false>(options: Options<DeleteDomainByIdData, ThrowOnError>): RequestResult<DeleteDomainByIdResponses, DeleteDomainByIdErrors, ThrowOnError> => (options.client ?? client).delete<DeleteDomainByIdResponses, DeleteDomainByIdErrors, ThrowOnError>({
-    security: [{ scheme: 'bearer', type: 'http' }],
-    url: '/domains/by-id/{domain_id}',
-    ...options
 });

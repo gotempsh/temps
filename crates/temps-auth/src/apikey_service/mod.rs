@@ -358,6 +358,17 @@ pub enum ApiKeyServiceError {
     #[error("A key for user {owner_user_id} must use role_type custom with explicit permissions")]
     OwnerRequiresCustomRole { owner_user_id: i32 },
 
+    #[error(
+        "API key {calling_key_id} was issued by user {key_creator_id}, so a key made with it for \
+         user {owner_user_id} would have two people behind it besides its owner, and a key \
+         records one; use your session or a key you made yourself"
+    )]
+    CallingKeyIssuedByAnother {
+        calling_key_id: i32,
+        key_creator_id: i32,
+        owner_user_id: i32,
+    },
+
     #[error("Cannot grant permission '{permission}': API key owner user {owner_user_id} does not hold it")]
     OwnerPermissionExceeded {
         owner_user_id: i32,
@@ -470,6 +481,13 @@ impl ApiKeyServiceError {
                 ErrorBuilder::new(StatusCode::BAD_REQUEST)
                     .type_("https://temps.sh/probs/api-key-owner-requires-custom-role")
                     .title("Custom Role Required")
+                    .detail(self.to_string())
+                    .build()
+            }
+            ApiKeyServiceError::CallingKeyIssuedByAnother { .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/api-key-issued-by-another-user")
+                    .title("Use A Key You Made Yourself")
                     .detail(self.to_string())
                     .build()
             }
@@ -654,6 +672,11 @@ impl ApiKeyService {
     }
 
     /// Issue a custom key for another user after the caller passes the instance admin guard.
+    ///
+    /// The key records the caller, who receives its secret. A caller using a
+    /// key a third person issued is refused: that person may be the one
+    /// asking, the key has room for one of the two, and the one left out
+    /// could approve what the new key asks for (ADR-136).
     pub(crate) async fn create_api_key_for_user(
         &self,
         owner_user_id: i32,
@@ -664,11 +687,19 @@ impl ApiKeyService {
         if request.role_type != "custom" {
             return Err(ApiKeyServiceError::OwnerRequiresCustomRole { owner_user_id });
         }
-        let created_by = self
-            .creator_of_calling_key(calling_key_id)
-            .await?
-            .unwrap_or(creator_user_id);
-        self.create_key(owner_user_id, Some(created_by), request)
+        if let Some(calling_key_id) = calling_key_id {
+            let issued_by = self.creator_of_calling_key(Some(calling_key_id)).await?;
+            if let Some(key_creator_id) =
+                issued_by.filter(|id| *id != creator_user_id && *id != owner_user_id)
+            {
+                return Err(ApiKeyServiceError::CallingKeyIssuedByAnother {
+                    calling_key_id,
+                    key_creator_id,
+                    owner_user_id,
+                });
+            }
+        }
+        self.create_key(owner_user_id, Some(creator_user_id), request)
             .await
     }
 

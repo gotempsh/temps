@@ -257,13 +257,14 @@ and not against the session's cached copy:
    asked, is not the account the request changes, and did not approve the
    latest password reset of anyone who stands behind the request, which showed
    them that account's new password (D8). Nor did anyone behind the request
-   approve the latest reset of the approver. An API
-   key issued for another user records who issued it, and that person stands
-   behind the request as much as its owner does. A key made with a key records
-   the person behind the key that made it. Rotating a key keeps the person it
-   records, unless it is rotated with a key somebody else issued: then that
-   person has seen the new key, and is recorded. A plugin's call carries the
-   key it was made with, and is covered the same way.
+   approve the latest reset of the approver. An API key issued for another
+   user records who issued it, and that person stands behind the request as
+   much as its owner does. A key made with a key records the person behind the
+   key that made it; made for a third account, it would have two people behind
+   it and could record one, so that is refused. Rotating a key keeps the
+   person it records, unless it is rotated with a key somebody else issued:
+   then that person has seen the new key, and is recorded. A plugin's call
+   carries the key it was made with, and is covered the same way.
 3. The approver holds `approvals:write` and the permission the action itself
    needs.
 4. The approver has a Temps-local second factor and the administrator role,
@@ -355,7 +356,8 @@ Held and replayed:
 Refused, because the path cannot be held: importing a workload, creating a
 multi-service project group from a template, importing services into one,
 retrying such an instantiation, and writing a group's repository through to
-its projects.
+its projects. Leaving a group's repository, or taking it away from the group,
+keeps every project's source as it is and asks nobody.
 
 A project whose containers get the host's Docker socket (ADR-045) is deployed
 and changed by administrators only. The replayed request has the approver's
@@ -386,7 +388,11 @@ credential asks:
 
 Taking access away is not held, so that an account can be contained at once:
 deleting a user, removing a role, ending sessions, deleting an identity
-provider, turning Cloud sign-in off.
+provider, turning Cloud sign-in off. The console (and `temps users role
+--set`) changes a role by replacing it in one request (`replace_other_roles`),
+which waits whole: the account keeps the role it has until somebody approves
+the new one. To take an administrator's access away at once, remove the role
+(`temps users role --id <id> --remove admin`) or delete the user.
 
 No password is ever part of a held request. Creating a user with one is
 refused (`403 APPROVAL_NOT_AVAILABLE`); without one, the owner sets it from

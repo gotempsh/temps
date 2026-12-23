@@ -4293,6 +4293,12 @@ export type AssetCachePurgeResponse = {
  * path; the body names only the role.
  */
 export type AssignRoleRequest = {
+    /**
+     * Take every other role away in the same step, so that this is the only
+     * one the user has. A change that waits for a second person's approval
+     * then waits whole: the user keeps the roles they have until it runs.
+     */
+    replace_other_roles?: boolean;
     role_type: string;
     /**
      * Deprecated: the target is the path's `user_id`. Still accepted for

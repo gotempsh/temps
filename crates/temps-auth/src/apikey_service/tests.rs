@@ -2465,3 +2465,85 @@ async fn a_key_is_not_made_with_a_calling_key_that_is_gone() {
         "{error:?}"
     );
 }
+
+/// Two people know a key somebody else issued: whoever asks with it, and the
+/// one who issued it. A key made with it for a third person records one, so
+/// the other could approve what it asks for.
+#[tokio::test]
+async fn a_key_for_somebody_else_is_not_made_with_a_key_a_third_person_issued() {
+    const ISSUER: i32 = 1;
+    const CALLER: i32 = 2;
+    const OWNER: i32 = 3;
+    let made_with_key_issued_by = |created_by_user_id: Option<i32>| async move {
+        let now = Utc::now();
+        let key = api_keys::Model {
+            id: 41,
+            name: "calling".to_string(),
+            key_hash: "hash".to_string(),
+            key_prefix: "tk_abcde".to_string(),
+            user_id: CALLER,
+            created_by_user_id,
+            role_type: "admin".to_string(),
+            permissions: None,
+            is_active: true,
+            expires_at: None,
+            last_used_at: None,
+            created_at: now,
+            updated_at: now,
+            service_id: None,
+            project_id: None,
+            environment_id: None,
+            bundle_id: None,
+        };
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![key]])
+            // The owner's row, which a key that may be made looks up next.
+            .append_query_results([Vec::<users::Model>::new()])
+            .into_connection();
+        ApiKeyService::new(Arc::new(db))
+            .create_api_key_for_user(
+                OWNER,
+                CALLER,
+                Some(41),
+                CreateApiKeyRequest {
+                    project_id: None,
+                    environment_id: None,
+                    name: "for the owner".to_string(),
+                    role_type: "custom".to_string(),
+                    permissions: Some(vec!["projects:create".to_string()]),
+                    expires_at: None,
+                },
+            )
+            .await
+            .expect_err("refused, or the owner is not found")
+    };
+
+    let error = made_with_key_issued_by(Some(ISSUER)).await;
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::CallingKeyIssuedByAnother {
+                calling_key_id: 41,
+                key_creator_id: ISSUER,
+                owner_user_id: OWNER,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.to_problem().status_code, StatusCode::FORBIDDEN);
+
+    // Nobody is left out when the caller made the key, or its issuer is the
+    // account the new key is for: these go on to look the owner up.
+    for created_by in [None, Some(CALLER), Some(OWNER)] {
+        let error = made_with_key_issued_by(created_by).await;
+        assert!(
+            matches!(
+                error,
+                ApiKeyServiceError::OwnerNotFound {
+                    owner_user_id: OWNER
+                }
+            ),
+            "{created_by:?}: {error:?}"
+        );
+    }
+}

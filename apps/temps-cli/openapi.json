@@ -9020,6 +9020,10 @@
         "additionalProperties": false,
         "description": "Body of `POST /users/{user_id}/roles`. The target user comes from the\npath; the body names only the role.",
         "properties": {
+          "replace_other_roles": {
+            "description": "Take every other role away in the same step, so that this is the only\none the user has. A change that waits for a second person's approval\nthen waits whole: the user keeps the roles they have until it runs.",
+            "type": "boolean"
+          },
           "role_type": {
             "example": "admin",
             "type": "string"

@@ -4413,6 +4413,12 @@ export type AssetCachePurgeResponse = {
  * path; the body names only the role.
  */
 export type AssignRoleRequest = {
+    /**
+     * Take every other role away in the same step, so that this is the only
+     * one the user has. A change that waits for a second person's approval
+     * then waits whole: the user keeps the roles they have until it runs.
+     */
+    replace_other_roles?: boolean;
     role_type: string;
     /**
      * Deprecated: the target is the path's `user_id`. Still accepted for
@@ -14175,18 +14181,6 @@ export type DeploymentTokenListResponse = {
 };
 
 export type DeploymentTokenResponse = {
-    created_at: string;
-    created_by?: number | null;
-    deployment_id?: number | null;
-    environment_id?: number | null;
-    expires_at?: string | null;
-    id: number;
-    is_active: boolean;
-    last_used_at?: string | null;
-    name: string;
-    permissions?: Array<string> | null;
-    project_id: number;
-    token_prefix: string;
     /**
      * Whether this is the token Temps minted and injects into this
      * project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
@@ -14203,6 +14197,18 @@ export type DeploymentTokenResponse = {
      * it.
      */
     auto_injected: boolean;
+    created_at: string;
+    created_by?: number | null;
+    deployment_id?: number | null;
+    environment_id?: number | null;
+    expires_at?: string | null;
+    id: number;
+    is_active: boolean;
+    last_used_at?: string | null;
+    name: string;
+    permissions?: Array<string> | null;
+    project_id: number;
+    token_prefix: string;
 };
 
 /**
@@ -15829,6 +15835,17 @@ export type DomainResponse = {
     dns_challenge_token?: string | null;
     dns_challenge_value?: string | null;
     domain: string;
+    /**
+     * Set when this domain duplicates another of the same name (they differ
+     * only in case, from before names were stored lowercase): the name it
+     * duplicates, the one that is used. A duplicate is never served,
+     * renewed or issued for; delete it by id. `None` for a domain in use.
+     */
+    duplicate_of?: string | null;
+    /**
+     * The id of the domain this one duplicates, while it exists.
+     */
+    duplicate_of_id?: number | null;
     expiration_time?: string | null;
     failure_cause?: CertFailureCause | null;
     id: number;
@@ -15842,29 +15859,18 @@ export type DomainResponse = {
      * `None` means no active backoff.
      */
     on_demand_backoff_until?: string | null;
-    status: string;
-    updated_at: string;
-    verification_method: string;
-    /**
-     * Set when this domain duplicates another of the same name (they differ
-     * only in case, from before names were stored lowercase): the name it
-     * duplicates, the one that is used. A duplicate is never served,
-     * renewed or issued for; delete it by id. `None` for a domain in use.
-     */
-    duplicate_of?: string | null;
-    /**
-     * The id of the domain this one duplicates, while it exists.
-     */
-    duplicate_of_id?: number | null;
     /**
      * The spelling this domain had before it was stored lowercase, when it
      * had another.
      */
     original_domain?: string | null;
+    status: string;
     /**
      * When this domain was set aside as a duplicate.
      */
     superseded_at?: string | null;
+    updated_at: string;
+    verification_method: string;
 };
 
 export type DrainNodeResponse = {
@@ -46769,17 +46775,17 @@ export type UnavailableSource = {
  */
 export type UndoResult = {
     error?: string | null;
+    /**
+     * Set when undo left the resource in place on purpose, with why and
+     * what the user can do about it; it was not removed.
+     */
+    kept?: string | null;
     label: string;
     /**
      * The resource is settled: removed, put back, or kept on purpose.
      */
     ok: boolean;
     resource: RunResource;
-    /**
-     * Set when undo left the resource in place on purpose, with why and
-     * what the user can do about it; it was not removed.
-     */
-    kept?: string | null;
 };
 
 /**
@@ -66773,6 +66779,46 @@ export type GetOnDemandCertStatusResponses = {
 };
 
 export type GetOnDemandCertStatusResponse = GetOnDemandCertStatusResponses[keyof GetOnDemandCertStatusResponses];
+
+export type DeleteDomainByIdData = {
+    body?: never;
+    path: {
+        /**
+         * Domain id
+         */
+        domain_id: number;
+    };
+    query?: never;
+    url: '/domains/by-id/{domain_id}';
+};
+
+export type DeleteDomainByIdErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Domain not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteDomainByIdResponses = {
+    /**
+     * Domain deleted successfully
+     */
+    204: void;
+};
+
+export type DeleteDomainByIdResponse = DeleteDomainByIdResponses[keyof DeleteDomainByIdResponses];
 
 export type ListOnDemandCertsData = {
     body?: never;
@@ -126382,43 +126428,3 @@ export type IngestSentryEventResponses = {
 };
 
 export type IngestSentryEventResponse = IngestSentryEventResponses[keyof IngestSentryEventResponses];
-
-export type DeleteDomainByIdData = {
-    body?: never;
-    path: {
-        /**
-         * Domain id
-         */
-        domain_id: number;
-    };
-    query?: never;
-    url: '/domains/by-id/{domain_id}';
-};
-
-export type DeleteDomainByIdErrors = {
-    /**
-     * Unauthorized
-     */
-    401: unknown;
-    /**
-     * Insufficient permissions
-     */
-    403: unknown;
-    /**
-     * Domain not found
-     */
-    404: unknown;
-    /**
-     * Internal server error
-     */
-    500: unknown;
-};
-
-export type DeleteDomainByIdResponses = {
-    /**
-     * Domain deleted successfully
-     */
-    204: void;
-};
-
-export type DeleteDomainByIdResponse = DeleteDomainByIdResponses[keyof DeleteDomainByIdResponses];

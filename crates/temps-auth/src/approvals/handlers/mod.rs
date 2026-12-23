@@ -430,9 +430,15 @@ pub async fn update_approval_settings(
             .await?;
     }
 
+    // A replay runs as the approver; somebody else has to be able to approve
+    // what the person who asked asks for next.
+    let requester_id = approved
+        .as_deref()
+        .and_then(|approved| approved.requested_by())
+        .unwrap_or_else(|| auth.user_id());
     let change = state
         .settings
-        .update(auth.user_id(), current, wanted)
+        .update(auth.user_id(), requester_id, current, wanted)
         .await?;
     let audit = ApprovalSettingsUpdatedAudit {
         context: audit_context(&auth, &metadata),

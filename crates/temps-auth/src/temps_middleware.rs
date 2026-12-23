@@ -489,6 +489,7 @@ fn classify_api_key_lookup<T>(
             | E::OwnerNotFound { .. }
             | E::OwnerInactive { .. }
             | E::OwnerRequiresCustomRole { .. }
+            | E::CallingKeyIssuedByAnother { .. }
             | E::OwnerPermissionExceeded { .. }
             | E::AgentKeyIssuedFromVault { .. }
             | E::AgentKeyExpiryTooLate { .. }

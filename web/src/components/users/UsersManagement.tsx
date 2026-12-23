@@ -8,7 +8,6 @@ import { PageHeader } from '@/components/layout/PageContainer'
 import {
   assignRoleMutation,
   deleteUserMutation,
-  removeRoleMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { RouteUserWithRoles } from '@/api/client/types.gen'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
@@ -129,25 +128,12 @@ export function UsersManagement({
     meta: {
       errorTitle: 'Failed to assign role',
     },
-    onSuccess: (_, variables) => {
+    onSuccess: (updated) => {
       toast.success('Role updated successfully')
-      // Update local state to reflect the change
-      if (userToManageRoles) {
-        setUserToManageRoles((prev) => {
-          if (!prev) return null
-          return {
-            ...prev,
-            roles: [
-              {
-                id: Date.now(),
-                created_at: new Date().toISOString(),
-                updated_at: new Date().toISOString(),
-                name: variables.body.role_type,
-              },
-            ],
-          }
-        })
-      }
+      // The dialog shows the roles the server says the user has now.
+      setUserToManageRoles((prev) =>
+        prev ? { ...prev, roles: updated.roles } : null
+      )
       queryClient.invalidateQueries({ queryKey: ['listUsers'] })
       reloadUsers()
     },
@@ -162,66 +148,13 @@ export function UsersManagement({
     },
   })
 
-  const removeRole = useMutation({
-    ...removeRoleMutation(),
-    meta: {
-      errorTitle: 'Failed to remove role',
-    },
-    onSuccess: (_, variables) => {
-      // Update local state to reflect the change
-      if (userToManageRoles) {
-        setUserToManageRoles((prev) => {
-          if (!prev) return null
-          return {
-            ...prev,
-            roles: prev.roles.filter(
-              (r) => r.name !== variables.path.role_type
-            ),
-          }
-        })
-      }
-      queryClient.invalidateQueries({ queryKey: ['listUsers'] })
-      reloadUsers()
-    },
-  })
-
-  const handleRoleChange = async (
-    userId: number,
-    roleType: string,
-    currentRoles: string[]
-  ) => {
-    // Remove all existing roles first (since only one role can be active)
-    // confirm-delete-guard: ignore -- part of switching a user's role, which the role dialog confirms
-    for (const existingRole of currentRoles) {
-      if (existingRole !== roleType) {
-        await removeRole.mutateAsync({
-          path: {
-            user_id: userId,
-            role_type: existingRole,
-          },
-        })
-      }
-    }
-
-    // Check if the user already has this role
-    const hasRole = currentRoles.includes(roleType)
-
-    if (!hasRole) {
-      // Assign the new role
-      await assignRole.mutateAsync({
-        path: {
-          user_id: userId,
-        },
-        // The target user is the path's user_id.
-        body: {
-          role_type: roleType,
-        },
-      })
-    }
-
-    // Keep the dialog open - don't close it
-    // The user list will be refreshed automatically via onSuccess callbacks
-  }
+  // Only one role can be active. One request replaces the others, so a change
+  // that is refused, or waits for a second person, leaves the user as they are.
+  const handleRoleChange = (userId: number, roleType: string) =>
+    assignRole.mutate({
+      path: { user_id: userId },
+      body: { role_type: roleType, replace_other_roles: true },
+    })
 
   return (
     <div className="space-y-4">
@@ -304,19 +237,10 @@ export function UsersManagement({
                     ).values()
                   )[0]?.name || 'user'
                 }
-                onValueChange={(value) => {
-                  const currentRoles = Array.from(
-                    new Map(
-                      userToManageRoles.roles.map((r) => [r.name, r])
-                    ).values()
-                  ).map((r) => r.name)
-                  handleRoleChange(
-                    userToManageRoles.user.id,
-                    value,
-                    currentRoles
-                  )
-                }}
-                disabled={assignRole.isPending || removeRole.isPending}
+                onValueChange={(value) =>
+                  handleRoleChange(userToManageRoles.user.id, value)
+                }
+                disabled={assignRole.isPending}
                 className="space-y-3"
               >
                 {availableRoles.map((role) => {
@@ -375,11 +299,9 @@ export function UsersManagement({
             <Button
               variant="secondary"
               onClick={() => setUserToManageRoles(null)}
-              disabled={assignRole.isPending || removeRole.isPending}
+              disabled={assignRole.isPending}
             >
-              {assignRole.isPending || removeRole.isPending
-                ? 'Updating...'
-                : 'Close'}
+              {assignRole.isPending ? 'Updating...' : 'Close'}
             </Button>
           </DialogFooter>
         </DialogContent>

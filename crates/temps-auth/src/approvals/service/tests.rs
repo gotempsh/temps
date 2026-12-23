@@ -121,6 +121,7 @@ fn deployment_token(
         updated_at: now,
         created_by,
         sandbox_id: None,
+        auto_injected: false,
     }
 }
 
@@ -2985,19 +2986,22 @@ async fn approvals_stay_on_only_under_settings_somebody_else_meets() {
         );
     };
 
-    refused(settings.update(actor, off, wanted(24)).await, 24);
+    refused(settings.update(actor, actor, off, wanted(24)).await, 24);
     assert_eq!(settings.get().await.expect("read settings"), off);
 
     real_administrator(db.as_ref(), "settled@example.test", 48, 48).await;
     settings
-        .update(actor, off, wanted(24))
+        .update(actor, actor, off, wanted(24))
         .await
         .expect("one other administrator meets 24 hours");
     // Raised while on: nobody else is that old, so it is refused too.
-    refused(settings.update(actor, wanted(24), wanted(72)).await, 72);
+    refused(
+        settings.update(actor, actor, wanted(24), wanted(72)).await,
+        72,
+    );
     // Turning them off is never refused for want of an approver.
     settings
-        .update(actor, wanted(24), off)
+        .update(actor, actor, wanted(24), off)
         .await
         .expect("turned off");
 }
@@ -3072,6 +3076,7 @@ async fn turning_approvals_on_needs_only_one_pooled_connection() {
     let change = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         settings.update(
+            actor,
             actor,
             current,
             crate::approvals::ApprovalSettings {

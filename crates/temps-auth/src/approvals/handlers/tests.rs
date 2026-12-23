@@ -645,6 +645,45 @@ async fn an_approved_settings_change_is_saved() {
 }
 
 #[tokio::test]
+async fn an_approved_settings_change_needs_an_approver_for_who_asked_not_for_who_approved() {
+    // The only administrator who can approve just did. That person can also
+    // approve what the requester asks for next, so the change is saved.
+    const REQUESTER: i32 = 9001;
+    let db = mock()
+        .append_query_results([vec![settings_row(true)]])
+        .append_query_results([vec![settings_row(true)]])
+        .append_exec_results([wrote(1), wrote(1)])
+        .append_query_results([count(1)])
+        .append_query_results([count(0)]);
+    let app = app_with(db, SensitiveActionDecision::RequireApproval);
+    let approved = ApprovedChange::new(1, "change_approval_settings".to_string())
+        .with_requested_by(Some(REQUESTER));
+    let mut request = Request::builder()
+        .method(Method::PUT)
+        .uri("/approvals/settings")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(settings_body(true, 24, 48).to_string()))
+        .expect("a valid request");
+    request.extensions_mut().insert(admin());
+    request.extensions_mut().insert(approved);
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router answers");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let statements = app.statements();
+    let counted = statements
+        .lines()
+        .find(|line| line.contains("num_items"))
+        .expect("the save counts who could approve");
+    assert!(counted.contains("Int(Some(9001))"), "{counted}");
+}
+
+#[tokio::test]
 async fn an_approved_settings_change_over_settings_changed_since_is_refused() {
     // Asked while the enrolment age was 1 hour; it is 24 now. Saving the
     // stored body would quietly set it back.

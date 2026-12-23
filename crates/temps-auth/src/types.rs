@@ -108,6 +108,11 @@ pub struct AssignRoleRequest {
     pub user_id: Option<i32>,
     #[schema(example = "admin")]
     pub role_type: String,
+    /// Take every other role away in the same step, so that this is the only
+    /// one the user has. A change that waits for a second person's approval
+    /// then waits whole: the user keeps the roles they have until it runs.
+    #[serde(default)]
+    pub replace_other_roles: bool,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

@@ -199,6 +199,35 @@ async fn a_rename_that_repeats_the_address_asks_nobody_and_writes_no_address() {
     }
 }
 
+#[tokio::test]
+async fn a_replaced_role_waits_whole_and_the_approver_reads_what_is_taken() {
+    // The console used to remove the old role first; held, that left the
+    // account with none.
+    let app = gated(knows_target(), SensitiveActionDecision::RequireApproval);
+    let (status, body) = read_json(
+        app.send(
+            "POST",
+            "/users/8/roles",
+            administrator(),
+            None,
+            Some(json!({ "role_type": "admin", "replace_other_roles": true })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error_code"], "APPROVAL_REQUIRED");
+    let held = app.held.recorded();
+    let shown = &held.first().expect("one request").details;
+    assert!(
+        shown.iter().any(|detail| detail.label == "Other roles"),
+        "{shown:?}"
+    );
+    let statements = app.statements();
+    assert!(!statements.contains("DELETE"), "{statements}");
+    assert!(!statements.contains("INSERT"), "{statements}");
+}
+
 fn wrote() -> MockExecResult {
     MockExecResult {
         last_insert_id: 0,
