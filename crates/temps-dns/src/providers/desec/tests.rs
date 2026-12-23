@@ -1442,3 +1442,199 @@ async fn a_throttled_delete_rereads_the_rrset_and_keeps_a_value_added_meanwhile(
         .await
         .expect("only this value is removed");
 }
+
+fn stateful_txt(name: &str, value: &str) -> DnsRecordRequest {
+    DnsRecordRequest {
+        ttl: Some(300),
+        ..txt_request(name, value)
+    }
+}
+
+/// Mail setup calls `set_record` with no record ID for SPF, DKIM and MX. A
+/// TXT value that is already at the name belongs to whoever put it there (a
+/// site verification, say), and is never the value to replace.
+#[tokio::test]
+async fn set_record_adds_a_txt_value_next_to_an_unrelated_one() {
+    let server = MockServer::start().await;
+    let state = zone_state(&[("", "TXT", &["\"site-verification=abc\""], 3600)]);
+    mount_stateful_zone(&server, "example.com", state.clone()).await;
+
+    let record = provider(&server)
+        .set_record(
+            "example.com",
+            stateful_txt("@", "v=spf1 include:mail.example.net -all"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(record.ttl, 3600, "the RRset keeps its TTL");
+    assert_eq!(
+        state.lock().unwrap()[&(String::new(), "TXT".to_string())],
+        (
+            vec![
+                "\"site-verification=abc\"".to_string(),
+                "\"v=spf1 include:mail.example.net -all\"".to_string(),
+            ],
+            3600
+        )
+    );
+}
+
+#[tokio::test]
+async fn set_record_of_a_value_that_is_already_there_writes_nothing() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/@/TXT/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "domain": "example.com", "subname": "", "type": "TXT",
+            "records": ["\"other\"", "\"v=spf1 -all\""], "ttl": 3600
+        })))
+        .mount(&server)
+        .await;
+    refuse_writes(&server).await;
+
+    let record = provider(&server)
+        .set_record("example.com", stateful_txt("@", "v=spf1 -all"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        record.id,
+        Some(DeSecProvider::record_id("", "TXT", "\"v=spf1 -all\""))
+    );
+    assert_eq!(record.ttl, 3600);
+}
+
+/// A name has one SPF policy, one DKIM key, one DMARC policy. A second one
+/// would break mail for the domain, and replacing the one there would drop a
+/// policy Temps was not told to replace.
+#[tokio::test]
+async fn set_record_never_replaces_or_doubles_a_different_policy_of_the_same_kind() {
+    for (held, requested) in [
+        (
+            "\"v=spf1 include:old.example.net ~all\"",
+            "v=spf1 include:mail.example.net -all",
+        ),
+        ("\"V=SPF1 -all\"", "v=spf1 include:mail.example.net -all"),
+        ("\"v=DMARC1; p=none\"", "v=DMARC1; p=reject"),
+    ] {
+        let server = MockServer::start().await;
+        let state = zone_state(&[("mail", "TXT", &[held], 3600)]);
+        let before = state.lock().unwrap().clone();
+        mount_stateful_zone(&server, "example.com", state.clone()).await;
+
+        let error = provider(&server)
+            .set_record("example.com", stateful_txt("mail", requested))
+            .await
+            .expect_err("a different policy of the same kind is there");
+
+        assert!(
+            matches!(&error, DnsError::RecordConflict { name, record_type, reason, .. }
+                if name == "mail" && record_type == "TXT" && reason.contains(held)),
+            "{error:?}"
+        );
+        assert_eq!(*state.lock().unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn set_record_of_an_mx_next_to_other_mx_values_is_a_conflict_that_names_them() {
+    let server = MockServer::start().await;
+    let state = zone_state(&[("", "MX", &["10 mx.other.example."], 3600)]);
+    let before = state.lock().unwrap().clone();
+    mount_stateful_zone(&server, "example.com", state.clone()).await;
+    let mx = |target: &str| DnsRecordRequest {
+        name: "@".into(),
+        content: DnsRecordContent::MX {
+            priority: 10,
+            target: target.into(),
+        },
+        ttl: Some(300),
+        proxied: false,
+    };
+
+    let error = provider(&server)
+        .set_record("example.com", mx("feedback.mail.example.net"))
+        .await
+        .expect_err("another MX is there");
+    assert!(
+        matches!(&error, DnsError::RecordConflict { record_type, reason, .. }
+            if record_type == "MX" && reason.contains("10 mx.other.example.")),
+        "{error:?}"
+    );
+    assert_eq!(*state.lock().unwrap(), before);
+
+    // The same MX, spelled the way the caller has it, is already set.
+    provider(&server)
+        .set_record("example.com", mx("MX.other.example"))
+        .await
+        .unwrap();
+    assert_eq!(*state.lock().unwrap(), before);
+}
+
+/// Managed records own exactly one address or CNAME per name and change it
+/// through `set_record` after their own ownership check.
+#[tokio::test]
+async fn set_record_replaces_a_lone_address_and_refuses_one_of_several() {
+    let server = MockServer::start().await;
+    let state = zone_state(&[
+        ("app", "A", &["192.0.2.10"], 3600),
+        ("pool", "A", &["192.0.2.10", "192.0.2.11"], 3600),
+    ]);
+    mount_stateful_zone(&server, "example.com", state.clone()).await;
+    let provider = provider(&server);
+
+    let record = provider
+        .set_record("example.com", a_request("app", "192.0.2.20"))
+        .await
+        .unwrap();
+    assert_eq!(record.ttl, 300);
+    assert_eq!(
+        state.lock().unwrap()[&("app".to_string(), "A".to_string())],
+        (vec!["192.0.2.20".to_string()], 300)
+    );
+
+    // The same address with another TTL: the TTL of its own lone value.
+    let mut slower = a_request("app", "192.0.2.20");
+    slower.ttl = Some(600);
+    assert_eq!(
+        provider
+            .set_record("example.com", slower)
+            .await
+            .unwrap()
+            .ttl,
+        600
+    );
+    assert_eq!(
+        state.lock().unwrap()[&("app".to_string(), "A".to_string())],
+        (vec!["192.0.2.20".to_string()], 600)
+    );
+
+    let error = provider
+        .set_record("example.com", a_request("pool", "192.0.2.20"))
+        .await
+        .expect_err("which of the two would it replace?");
+    assert!(
+        matches!(&error, DnsError::RecordConflict { reason, .. }
+            if reason.contains("192.0.2.10") && reason.contains("192.0.2.11")),
+        "{error:?}"
+    );
+    assert_eq!(
+        state.lock().unwrap()[&("pool".to_string(), "A".to_string())],
+        (
+            vec!["192.0.2.10".to_string(), "192.0.2.11".to_string()],
+            3600
+        )
+    );
+
+    // A name with no value of the type yet is created.
+    provider
+        .set_record("example.com", a_request("fresh", "192.0.2.30"))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap()[&("fresh".to_string(), "A".to_string())],
+        (vec!["192.0.2.30".to_string()], 300)
+    );
+}

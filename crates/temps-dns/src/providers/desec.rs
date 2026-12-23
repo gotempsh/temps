@@ -1017,6 +1017,132 @@ impl DeSecProvider {
             metadata: HashMap::new(),
         })
     }
+
+    /// The kind of policy a TXT value declares with its leading `v=` tag
+    /// (`spf1`, `dkim1`, `dmarc1`, ...), lowercased. A name holds one policy
+    /// of a kind: a second SPF or DMARC record makes receivers ignore both.
+    fn txt_policy_kind(content: &str) -> Option<String> {
+        let content = content.trim_start();
+        let tagged = content
+            .get(..2)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("v="))
+            .and_then(|_| content.get(2..))?;
+        let kind: String = tagged
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != ';')
+            .collect();
+        (!kind.is_empty()).then(|| kind.to_ascii_lowercase())
+    }
+
+    /// Sets a value by name and type, with no record ID to say which value
+    /// it replaces. It therefore never drops a value it was not told to
+    /// replace: see [`DnsProvider::set_record`] below for the rules.
+    async fn set_record_in_zone(
+        &self,
+        zone: &DeSecDomain,
+        request: DnsRecordRequest,
+    ) -> Result<DnsRecord, DnsError> {
+        let subname = Self::to_subname(&request.name, &zone.name)?;
+        let record_type = request.content.record_type();
+        let type_name = record_type.to_string().to_ascii_uppercase();
+        let value = Self::format_content(&request.content);
+        let canonical_value = Self::canonical_value(&type_name, &value);
+        let policy_kind = match &request.content {
+            DnsRecordContent::TXT { content } => Self::txt_policy_kind(content),
+            _ => None,
+        };
+        let conflict = |reason: String| DnsError::RecordConflict {
+            domain: zone.name.clone(),
+            name: Self::display_name(&subname),
+            record_type: type_name.clone(),
+            reason,
+        };
+        let ttl = self
+            .change_rrset(&zone.name, &subname, &type_name, |existing| {
+                let Some(rrset) = existing.filter(|rrset| !rrset.records.is_empty()) else {
+                    let ttl = Self::requested_ttl(zone, request.ttl, None);
+                    return Ok(RrsetChange::Write {
+                        records: vec![value.clone()],
+                        ttl,
+                        done: ttl,
+                    });
+                };
+                // The one address or CNAME of a name is the caller's to
+                // change: managed records own exactly one per name and set
+                // it here after their own ownership check.
+                let sole_routing_value = rrset.records.len() == 1
+                    && matches!(
+                        record_type,
+                        DnsRecordType::A | DnsRecordType::AAAA | DnsRecordType::CNAME
+                    );
+                if rrset
+                    .records
+                    .iter()
+                    .any(|record| Self::canonical_value(&type_name, record) == canonical_value)
+                {
+                    // Already set. Only the TTL of a sole routing value is
+                    // still the caller's to change; any other TTL belongs to
+                    // values that are not.
+                    let ttl = if sole_routing_value {
+                        Self::requested_ttl(zone, request.ttl, Some(rrset.ttl))
+                    } else {
+                        rrset.ttl
+                    };
+                    if ttl == rrset.ttl {
+                        return Ok(RrsetChange::Keep(ttl));
+                    }
+                    return Ok(RrsetChange::Write {
+                        records: rrset.records.clone(),
+                        ttl,
+                        done: ttl,
+                    });
+                }
+                if record_type == DnsRecordType::TXT {
+                    let same_kind = policy_kind.as_ref().and_then(|kind| {
+                        rrset.records.iter().find(|record| {
+                            Self::txt_policy_kind(&decode_txt_presentation(record)).as_ref()
+                                == Some(kind)
+                        })
+                    });
+                    if let Some(other) = same_kind {
+                        return Err(conflict(format!(
+                            "the name already has a different policy of the same kind ({other}) and can hold only one; it is replaced only by its record ID, so change or remove it at deSEC first"
+                        )));
+                    }
+                    let mut records = rrset.records.clone();
+                    records.push(value.clone());
+                    let ttl = Self::kept_ttl(zone, rrset);
+                    return Ok(RrsetChange::Write {
+                        records,
+                        ttl,
+                        done: ttl,
+                    });
+                }
+                if sole_routing_value {
+                    let ttl = Self::requested_ttl(zone, request.ttl, Some(rrset.ttl));
+                    return Ok(RrsetChange::Write {
+                        records: vec![value.clone()],
+                        ttl,
+                        done: ttl,
+                    });
+                }
+                Err(conflict(format!(
+                    "deSEC holds other values at this name and type ({}); a set without a record ID neither replaces nor joins them, so update the one to change by its ID or remove them at deSEC first",
+                    Self::describe_values(&rrset.records)
+                )))
+            })
+            .await?;
+        Ok(DnsRecord {
+            id: Some(Self::record_id(&subname, &type_name, &canonical_value)),
+            zone: zone.name.clone(),
+            name: Self::display_name(&subname),
+            fqdn: Self::fqdn(&subname, &zone.name),
+            content: request.content,
+            ttl,
+            proxied: false,
+            metadata: HashMap::new(),
+        })
+    }
 }
 
 fn next_link(link_header: &str) -> Option<&str> {
@@ -1255,6 +1381,33 @@ impl DnsProvider for DeSecProvider {
                 proxied: false,
                 metadata: HashMap::new(),
             })
+        })
+        .await
+    }
+
+    /// Sets a value by name and type. The trait's default updates whichever
+    /// value `get_record` returns first, which in an RRset of several is
+    /// someone else's as likely as not. Without a record ID this one never
+    /// drops a value it was not told to replace:
+    ///
+    /// - the exact value is already there: success, nothing is written;
+    /// - TXT: the value is added next to the ones there, unless one of them
+    ///   is a different policy of the same kind (a second `v=spf1`), which
+    ///   is a conflict;
+    /// - A, AAAA, CNAME: a single existing value is replaced, several are a
+    ///   conflict;
+    /// - any other type with other values there: a conflict naming them.
+    ///
+    /// A caller that means to replace a value passes its ID to
+    /// `update_record`.
+    async fn set_record(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<DnsRecord, DnsError> {
+        Self::operation(async {
+            let zone = self.resolve_zone(domain).await?;
+            self.set_record_in_zone(&zone, request).await
         })
         .await
     }
