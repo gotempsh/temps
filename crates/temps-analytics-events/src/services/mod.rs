@@ -32,4 +32,7 @@ pub use queries::{
 };
 pub use traits::AnalyticsEvents;
 pub use user_agent::*;
-pub use visitor_creation_cap::{VisitorCreationCap, MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE};
+pub use visitor_creation_cap::{
+    VisitorBudget, VisitorCreationCap, MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE,
+    MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE,
+};

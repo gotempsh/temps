@@ -1,9 +1,18 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! One per-project budget for creating `visitor` rows from client-supplied
-//! ids, shared by every ingest path that creates them on a lookup miss
-//! (events and Speed samples), so no path is a way around it.
+//! The per-project budgets for creating `visitor` rows on a lookup miss,
+//! shared by every ingest path that creates them (events and Speed samples),
+//! so no path is a way around them.
+//!
+//! There are two ([`VisitorBudget`]): a small one for ids a client can
+//! choose freely, and a second one, as large as the ingest rate limit, for
+//! the ids the server derives for a cookieless project reached on its own
+//! host. Nothing else creates that project's visitors (the proxy sets no
+//! cookie and writes no row for it), so the small budget would leave every
+//! first visit beyond it out of the visitor counts.
+//!
+//! The rest of this describes the client budget.
 //!
 //! A budget slot is charged once per visitor id within the window. A first
 //! page view and its Speed sample usually miss the same visitor at the same
@@ -25,6 +34,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use temps_analytics::ingest_keys::IngestBranch;
 
 /// Cap on new `visitor` rows created per project per minute via a lookup
 /// miss. Before ADR-040, `visitor_id` only ever came from a server-issued
@@ -36,6 +46,54 @@ use std::time::Instant;
 /// cardinality) rather than by key or IP, so it caps total storage growth per
 /// project regardless of how many ingest keys or paths target it.
 pub const MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE: i32 = 120;
+
+/// Cap on new `visitor` rows created per project per minute from ids the
+/// server derived for a request on the project's own host
+/// ([`VisitorBudget::DerivedOnOwnHost`]).
+///
+/// Such an id is a hash of the request's address and user agent, so a client
+/// cannot pick it, but one sender can still get a new one per request by
+/// changing its user agent. This bounds that at the rate the Host-resolved
+/// event ingest already accepts writes for a project
+/// (`HOST_RESOLVED_INGEST_RATE_LIMIT_PER_MINUTE`), so no accepted page view of
+/// a new visitor is refused its row, and Speed ingest, which has no rate
+/// limit of its own on that branch, cannot create rows faster than events
+/// can. For comparison, a persistent project's rows come from the proxy, one
+/// per visitor it serves, with no cap.
+///
+/// Counted per creation, not per visitor id: a first page view and its Speed
+/// sample that both miss the row are charged twice. With a budget this far
+/// above real traffic that only matters under a flood, where it leaves room
+/// for at least half as many visitors.
+pub const MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE: u32 = 6_000;
+
+/// The budget a `visitor` row created on a lookup miss is charged to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VisitorBudget {
+    /// [`MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`]: the visitor id came from
+    /// the client (sent, or presented in a cookie), or the request carried
+    /// an ingest key. Keyed traffic stays here whatever the project's
+    /// identity mode: this is the budget that has always bounded it.
+    #[default]
+    Client,
+    /// [`MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE`]: the server
+    /// derived the id from the request (address, user agent and the day's
+    /// salt) for a cookieless project reached on its own host, where ingest
+    /// is the only creator of visitor rows.
+    DerivedOnOwnHost,
+}
+
+impl VisitorBudget {
+    /// The budget for the id the server derived for a cookieless project's
+    /// request on `branch`.
+    pub fn for_derived_id(branch: IngestBranch) -> Self {
+        if branch.is_keyed() {
+            Self::Client
+        } else {
+            Self::DerivedOnOwnHost
+        }
+    }
+}
 
 const SLOTS: usize = MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE as usize;
 
@@ -49,14 +107,19 @@ type RefusalHook = Arc<dyn Fn(i32) -> Pin<Box<dyn Future<Output = ()> + Send>> +
 /// One project's window: each slot is empty (0) or an admission packed as
 /// `(second it was admitted, counted from 1) << 32 | 32-bit visitor-id hash`.
 /// A slot whose second is a full window old is free again.
+///
+/// `derived` is the other budget's fixed-window counter, packed as
+/// `(minute since start) << 32 | rows admitted in that minute`.
 struct Window {
     slots: [AtomicU64; SLOTS],
+    derived: AtomicU64,
 }
 
 impl Window {
     fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            derived: AtomicU64::new(0),
         }
     }
 }
@@ -71,13 +134,14 @@ fn live_key(slot: u64, now: u32) -> Option<u32> {
     (second != 0 && now.saturating_sub(second) < WINDOW_SECS).then_some(slot as u32)
 }
 
-/// The shared budget behind [`MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`].
-/// Cloning shares the budget: every clone counts against the same window.
+/// The shared budgets behind [`MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`] and
+/// [`MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE`].
+/// Cloning shares them: every clone counts against the same windows.
 ///
 /// Memory: one fixed window of `MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE`
-/// 8-byte slots (960 bytes) per project that has had a visitor lookup miss
-/// since start, allocated on its first miss. Admissions beyond the window's
-/// room are refused, never queued, so it cannot grow with traffic.
+/// 8-byte slots plus one 8-byte counter (968 bytes) per project that has had
+/// a visitor lookup miss since start, allocated on its first miss. Admissions
+/// beyond a budget are refused, never queued, so it cannot grow with traffic.
 ///
 /// A visitor id is identified by a 32-bit keyed hash. Two ids that collide
 /// within one window share a slot; with at most 120 live admissions that
@@ -125,7 +189,23 @@ impl VisitorCreationCap {
     /// within the window (another ingest path racing the same first visit)
     /// is admitted without spending another slot.
     pub async fn allow(&self, project_id: i32, visitor_id: &str) -> bool {
-        let allowed = self.admit(project_id, visitor_id, self.now());
+        self.allow_within(VisitorBudget::Client, project_id, visitor_id)
+            .await
+    }
+
+    /// [`Self::allow`] against `budget`. The derived-id budget counts each
+    /// creation in a fixed one-minute window; see
+    /// [`MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE`].
+    pub async fn allow_within(
+        &self,
+        budget: VisitorBudget,
+        project_id: i32,
+        visitor_id: &str,
+    ) -> bool {
+        let allowed = match budget {
+            VisitorBudget::Client => self.admit(project_id, visitor_id, self.now()),
+            VisitorBudget::DerivedOnOwnHost => self.admit_derived(project_id, self.now()),
+        };
         if !allowed {
             if let Some(hook) = &self.refusal_hook {
                 hook(project_id).await;
@@ -173,6 +253,35 @@ impl VisitorCreationCap {
             }
         });
         previous.get(&project_id).map_or(fresh, Arc::clone)
+    }
+
+    /// Count one more row against the derived-id budget of the minute `now`
+    /// is in, unless that minute is full. Lock-free: a lost compare-and-swap
+    /// is another request's admission, so the loop ends within the budget.
+    fn admit_derived(&self, project_id: i32, now: u32) -> bool {
+        let minute = now / WINDOW_SECS;
+        let window = self.window(project_id);
+        let counter = &window.derived;
+        let mut current = counter.load(Ordering::SeqCst);
+        loop {
+            let admitted = if (current >> 32) as u32 == minute {
+                current as u32
+            } else {
+                0
+            };
+            if admitted >= MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE {
+                return false;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                pack(minute, admitted + 1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn admit(&self, project_id: i32, visitor_id: &str, now: u32) -> bool {
@@ -491,5 +600,125 @@ mod tests {
                 "admitted {id} holds a slot"
             );
         }
+    }
+
+    const DERIVED: VisitorBudget = VisitorBudget::DerivedOnOwnHost;
+
+    /// A cookieless project's visitors on its own host are created by ingest
+    /// alone, so they must not share the small budget for ids a client picks:
+    /// a spike of first visits would be left out of the visitor counts.
+    #[tokio::test]
+    async fn derived_ids_are_not_charged_to_the_client_budget() {
+        let cap = VisitorCreationCap::new();
+        for n in 0..MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE {
+            assert!(cap.allow(1, &format!("client-{n}")).await);
+        }
+        assert!(!cap.allow(1, "one-more-client").await);
+        for n in 0..(MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE * 3) {
+            assert!(
+                cap.allow_within(DERIVED, 1, &format!("derived-{n}")).await,
+                "derived visitor {n} of a minute's spike"
+            );
+        }
+        // And the other way round: derived rows leave the client budget alone.
+        let other = VisitorCreationCap::new();
+        for n in 0..(MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE * 3) {
+            assert!(
+                other
+                    .allow_within(DERIVED, 1, &format!("derived-{n}"))
+                    .await
+            );
+        }
+        assert!(other.allow(1, "client").await);
+        assert_eq!(charged(&other, 1, other.now()), 1);
+    }
+
+    #[test]
+    fn the_derived_budget_is_bounded_per_project_and_minute() {
+        let cap = VisitorCreationCap::new();
+        for n in 0..MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE {
+            assert!(cap.admit_derived(1, 1), "derived row {n}");
+        }
+        assert!(!cap.admit_derived(1, 1), "the minute is full");
+        assert!(
+            !cap.admit_derived(1, WINDOW_SECS - 1),
+            "still the same minute"
+        );
+        assert!(
+            cap.admit_derived(2, 1),
+            "another project has its own budget"
+        );
+        assert!(cap.admit_derived(1, WINDOW_SECS), "the next minute");
+        // A clone is the other ingest path: it sees the same count.
+        let speed = cap.clone();
+        for _ in 1..MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE {
+            assert!(speed.admit_derived(1, WINDOW_SECS));
+        }
+        assert!(!cap.admit_derived(1, WINDOW_SECS));
+    }
+
+    /// Every page view the Host-resolved ingest accepts can be a new
+    /// visitor's first; a smaller budget would refuse rows to accepted events.
+    #[test]
+    fn the_derived_budget_covers_every_event_host_ingest_accepts_in_a_minute() {
+        assert_eq!(
+            MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE,
+            crate::handlers::HOST_RESOLVED_INGEST_RATE_LIMIT_PER_MINUTE
+        );
+    }
+
+    /// Keyed traffic keeps the budget that always bounded it, also when the
+    /// project is cookieless and the server derives its ids.
+    #[test]
+    fn a_derived_id_is_charged_by_the_branch_it_arrived_on() {
+        assert_eq!(
+            VisitorBudget::for_derived_id(IngestBranch::HostResolved),
+            VisitorBudget::DerivedOnOwnHost
+        );
+        for cross_origin in [false, true] {
+            assert_eq!(
+                VisitorBudget::for_derived_id(IngestBranch::Keyed { cross_origin }),
+                VisitorBudget::Client
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_derived_id_runs_the_refusal_hook() {
+        let (seen, refusals) = mpsc::channel();
+        let cap = VisitorCreationCap::new().with_refusal_hook(move |project_id| {
+            let seen = seen.clone();
+            async move {
+                let _ = seen.send(project_id);
+            }
+        });
+        for _ in 0..MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE {
+            assert!(cap.allow_within(DERIVED, 4, "derived").await);
+        }
+        assert!(refusals.try_recv().is_err(), "nothing was refused yet");
+        assert!(!cap.allow_within(DERIVED, 4, "derived").await);
+        assert_eq!(refusals.try_recv(), Ok(4));
+    }
+
+    #[test]
+    fn concurrent_derived_admissions_never_exceed_the_budget() {
+        let cap = VisitorCreationCap::new();
+        let per_thread = MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE / 4;
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let cap = cap.clone();
+                std::thread::spawn(move || {
+                    (0..per_thread).filter(|_| cap.admit_derived(1, 1)).count()
+                })
+            })
+            .collect();
+        let admitted: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("admissions"))
+            .sum();
+        assert_eq!(
+            admitted, MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE as usize,
+            "eight threads asked for twice the budget"
+        );
     }
 }

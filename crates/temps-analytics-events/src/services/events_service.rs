@@ -28,9 +28,9 @@ pub enum EventsError {
     Validation(String),
 }
 
-use super::visitor_creation_cap::VisitorCreationCap;
 #[cfg(test)]
 use super::visitor_creation_cap::MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE;
+use super::visitor_creation_cap::{VisitorBudget, VisitorCreationCap};
 
 /// `crawler_name` recorded on events excluded because their IP belongs to a
 /// hosting/cloud/VPS network. A fixed value (never the ASN organization) so the
@@ -1495,6 +1495,9 @@ WHERE project_id = $1
         deployment_id: Option<i32>,
         session_id: Option<String>,
         visitor_id: Option<String>,
+        // The budget a `visitor` row created for `visitor_id` on a lookup
+        // miss is charged to.
+        visitor_budget: VisitorBudget,
         event_name: &str,
         event_data: serde_json::Value,
         request_path: &str,
@@ -1780,7 +1783,7 @@ WHERE project_id = $1
                     }
                     None if !self
                         .visitor_creation_cap
-                        .allow(project_id, visitor_id)
+                        .allow_within(visitor_budget, project_id, visitor_id)
                         .await =>
                     {
                         refused = true;
@@ -4748,6 +4751,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("bot-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/blog/bot-test",
@@ -4790,6 +4794,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("human-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/blog/human-test",
@@ -4845,6 +4850,7 @@ pub(crate) mod tests {
                     Some(deployment_id),
                     Some(session.to_string()),
                     None,
+                    VisitorBudget::Client,
                     "page_view",
                     serde_json::json!({}),
                     "/blog/datacenter-test",
@@ -5183,6 +5189,7 @@ pub(crate) mod tests {
                 Some(d),
                 Some("rule-ip-bot-visitor-session".to_string()),
                 Some("bot-from-banned-ip".to_string()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/blog/datacenter-test",
@@ -5292,6 +5299,7 @@ pub(crate) mod tests {
                 Some(d),
                 Some(session.to_string()),
                 Some(visitor.to_string()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/blog/returning",
@@ -5626,6 +5634,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("self-ref-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
@@ -5672,6 +5681,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("ext-ref-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
@@ -5840,6 +5850,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("race-session".to_string()),
                 Some(fresh_visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -5906,6 +5917,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("race-session".to_string()),
                 Some(fresh_visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
@@ -5944,6 +5956,7 @@ pub(crate) mod tests {
                 None,
                 Some("envless-session".to_string()),
                 Some(envless_visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -6079,6 +6092,7 @@ pub(crate) mod tests {
                 None,
                 Some("backfill-session".to_string()),
                 Some(visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -6141,6 +6155,7 @@ pub(crate) mod tests {
                 None,
                 Some("backfill-session-2".to_string()),
                 Some(visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
@@ -6271,6 +6286,7 @@ pub(crate) mod tests {
                     None,
                     Some(uuid::Uuid::new_v4().to_string()),
                     Some(uuid::Uuid::new_v4().to_string()),
+                    VisitorBudget::Client,
                     "page_view",
                     serde_json::json!({}),
                     "/",
@@ -6317,6 +6333,7 @@ pub(crate) mod tests {
                 None,
                 Some(uuid::Uuid::new_v4().to_string()),
                 Some(uuid::Uuid::new_v4().to_string()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -6440,6 +6457,7 @@ pub(crate) mod tests {
                 None,
                 Some("raced-session".to_string()),
                 Some("raced-visitor".to_string()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -6616,6 +6634,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some(fresh_session_id.clone()),
                 Some(fresh_visitor_id.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -6706,6 +6725,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some(null_session_id.clone()),
                 Some(null_visitor_id.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/about",
@@ -6772,6 +6792,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some(fresh_session_id.clone()),
                 Some(fresh_visitor_id.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 path,
@@ -7375,6 +7396,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("real-visitor-session".to_string()),
                 Some(visitor_uuid),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -7413,6 +7435,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("spam-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -7588,6 +7611,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("human-session".to_string()),
                 Some(human_visitor.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -7623,6 +7647,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("bot-session".to_string()),
                 Some(bot_visitor.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
@@ -7659,6 +7684,7 @@ pub(crate) mod tests {
                 Some(deployment.id),
                 Some("api-only-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "api_request",
                 serde_json::json!({}),
                 "/v1/orders",
@@ -8726,6 +8752,7 @@ pub(crate) mod tests {
                     None,
                     Some("exposure-session".to_string()),
                     visitor,
+                    VisitorBudget::Client,
                     name,
                     data,
                     "/",
@@ -8941,6 +8968,7 @@ pub(crate) mod tests {
                     None,
                     Some(format!("{visitor_id}-session")),
                     Some(visitor_id.to_string()),
+                    VisitorBudget::Client,
                     "page_view",
                     serde_json::json!({}),
                     "/",
@@ -9074,6 +9102,7 @@ pub(crate) mod tests {
                 None,
                 Some("speed-created-visitor-session".to_string()),
                 Some("speed-created-visitor".to_string()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",

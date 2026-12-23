@@ -23,6 +23,7 @@ use temps_analytics::ingest_keys::{
     stamp_retry_after_on_rate_limited, wildcard_ingest_cors, IngestBranch, IngestJson,
     KeyedIngestCors,
 };
+use temps_analytics_events::VisitorBudget;
 use temps_authz::{project_access_guard, AuthContext, Permission, RequireAuth};
 use temps_core::problemdetails::Problem;
 use temps_core::DateTime;
@@ -585,7 +586,8 @@ impl From<temps_analytics::ResolvedIngestScope> for MetricScope {
 /// its page view was recorded under, so the referrer-exclusion lookup finds
 /// that page view's decision, and a late update finds the visitor's own
 /// sample. `route_mode` is the mode on the routed project row; the keyed
-/// path has none and reads the cached mode instead.
+/// path has none and reads the cached mode instead. The third value is the
+/// budget a visitor row created for the sample is charged to.
 #[allow(
     clippy::too_many_arguments,
     reason = "both speed handlers pass the same request parts; a struct would only rename them"
@@ -599,8 +601,10 @@ async fn sample_identity(
     payload_session: Option<String>,
     payload_visitor: Option<String>,
     branch: IngestBranch,
-) -> Result<(Option<String>, Option<String>), temps_analytics::cookieless::CookielessIdentityError>
-{
+) -> Result<
+    (Option<String>, Option<String>, VisitorBudget),
+    temps_analytics::cookieless::CookielessIdentityError,
+> {
     let mode = match route_mode {
         Some(mode) => mode,
         None => state.cookieless_identity.identity_mode(project_id).await?,
@@ -614,11 +618,16 @@ async fn sample_identity(
                 user_agent.unwrap_or_default(),
             )
             .await?;
-        return Ok((Some(visit.session_id), Some(visit.visitor_id)));
+        return Ok((
+            Some(visit.session_id),
+            Some(visit.visitor_id),
+            VisitorBudget::for_derived_id(branch),
+        ));
     }
     Ok((
         resolve_client_identity(metadata.session_id_cookie.clone(), payload_session, branch),
         resolve_client_identity(metadata.visitor_id_cookie.clone(), payload_visitor, branch),
+        VisitorBudget::Client,
     ))
 }
 
@@ -836,7 +845,7 @@ pub async fn record_speed_metrics(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let (session_id, visitor_id) = match sample_identity(
+    let (session_id, visitor_id, visitor_budget) = match sample_identity(
         &state,
         scope.project_id,
         route_mode,
@@ -896,6 +905,7 @@ pub async fn record_speed_metrics(
             excluded,
             referrer_checked: payload.referrer.is_some(),
             datacenter_excluded,
+            visitor_budget,
         })
         .await
     {
@@ -1038,7 +1048,8 @@ pub async fn update_speed_metrics(
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok());
-    let (session_id, visitor_id) = match sample_identity(
+    // An update creates no visitor row, so it has no budget to charge.
+    let (session_id, visitor_id, _) = match sample_identity(
         &state,
         scope.project_id,
         route_mode,
@@ -1820,6 +1831,67 @@ mod tests {
             2,
             "both samples are stored; reports drop the datacenter one at read time"
         );
+        test_db.cleanup().await;
+    }
+
+    /// On a cookieless project's own host the visitors are created by ingest
+    /// alone, so a spike of first visits whose Speed samples arrive before
+    /// their page views must not stop at the budget for ids a client can
+    /// choose: a sample beyond it would be stored with no visitor and take
+    /// no late update.
+    #[tokio::test]
+    async fn a_cookieless_projects_own_host_links_every_first_sample_of_a_spike() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        let project_id = project.id;
+        let state = build_state(db.clone());
+        insert_test_route(&state.route_table, "app.example.test", Some(project));
+
+        let spike = temps_analytics_events::MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE + 5;
+        let app = setup_public_app(state.clone());
+        for n in 0..spike {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/_temps/speed")
+                        .header("host", "app.example.test")
+                        .header("content-type", "application/json")
+                        .header("user-agent", "Mozilla/5.0 (cookieless speed test)")
+                        // Each address is another first visit.
+                        .header("x-test-client-ip", format!("198.51.100.{}", n + 1))
+                        .body(Body::from(speed_payload().to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "sample {n}");
+        }
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        assert_eq!(metrics.len(), spike as usize);
+        assert_eq!(
+            metrics
+                .iter()
+                .filter(|metric| metric.visitor_id.is_none())
+                .count(),
+            0,
+            "a first sample beyond the client budget was stored without its visitor"
+        );
+        let visitors = temps_entities::visitor::Entity::find()
+            .filter(temps_entities::visitor::Column::ProjectId.eq(project_id))
+            .all(db.as_ref())
+            .await
+            .expect("visitors");
+        assert_eq!(visitors.len(), spike as usize);
         test_db.cleanup().await;
     }
 

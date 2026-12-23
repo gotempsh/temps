@@ -412,6 +412,16 @@ they come last.
   so an old tracker cannot bring stored ids back. Keyed events from a
   backend are counted by the address that sent them; the docs say to send
   cookieless events from the browser.
+- **New visitor rows.** Because the proxy writes none, ingest is the only
+  creator of a cookieless project's visitor rows. The 120 new rows a project
+  a minute that bound ids a client chooses (ADR 076) would leave every first
+  visit of a spike beyond them out of the visitor counts, so on the
+  project's own host the derived visitors have a budget of their own: 6,000
+  new rows a project a minute, the rate the Host-resolved event ingest
+  accepts writes at. One sender can still get a new derived id per request
+  by changing its user agent, which that budget bounds, for Speed samples
+  too. Requests with an ingest key keep the 120. A row refused by either
+  budget leaves its event or sample stored without a visitor.
 - **The tracker.** `cookieless: true` (`data-cookieless="true"` on the
   script tag, `<TempsAnalyticsProvider cookieless>`) writes nothing to
   `localStorage`, deletes the ids an earlier visit stored, and never starts

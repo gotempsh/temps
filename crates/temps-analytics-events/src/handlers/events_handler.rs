@@ -1247,7 +1247,9 @@ pub async fn record_event_metrics(
     // ADR 109 D3: a cookieless project's visitor and session come from the
     // request alone. Any id the browser sends, cookie or payload, is ignored,
     // so a tracker left in persistent mode cannot bring stored ids back.
-    let (session_id, visitor_id) = if identity_mode.is_cookieless() {
+    // On its own host ingest is also the only creator of that project's
+    // visitor rows, so they have a budget of their own.
+    let (session_id, visitor_id, visitor_budget) = if identity_mode.is_cookieless() {
         match state
             .cookieless_identity
             .visit(
@@ -1257,7 +1259,11 @@ pub async fn record_event_metrics(
             )
             .await
         {
-            Ok(visit) => (Some(visit.session_id), Some(visit.visitor_id)),
+            Ok(visit) => (
+                Some(visit.session_id),
+                Some(visit.visitor_id),
+                crate::services::VisitorBudget::for_derived_id(branch),
+            ),
             Err(e) => {
                 error!("{}", e);
                 return identity_unavailable_response(project_id, &e);
@@ -1275,6 +1281,7 @@ pub async fn record_event_metrics(
                 payload.visitor_id.clone(),
                 branch,
             ),
+            crate::services::VisitorBudget::Client,
         )
     };
 
@@ -1298,6 +1305,7 @@ pub async fn record_event_metrics(
             deployment_id,
             session_id,
             visitor_id,
+            visitor_budget,
             &payload.event_name,
             event_data,
             &payload.request_path,
@@ -1454,6 +1462,7 @@ pub async fn record_console_event(
             Some(payload.deployment_id),
             session_id,
             visitor_id,
+            crate::services::VisitorBudget::Client,
             &payload.event_name,
             payload.event_data,
             &payload.request_path,
@@ -4132,6 +4141,105 @@ mod tests {
                 visitor.visitor_id
             );
         }
+
+        test_db.cleanup().await;
+    }
+
+    /// A cookieless project's visitor rows are created by ingest alone: the
+    /// proxy sets no cookie and writes no row for it. On the project's own
+    /// host a spike of first visits therefore must not stop at the budget for
+    /// ids a client can choose, or every visit beyond it is stored without a
+    /// visitor and left out of the visitor counts. A request with an ingest
+    /// key keeps that budget, as before.
+    #[tokio::test]
+    async fn a_cookieless_projects_own_host_links_every_first_visit_of_a_spike() {
+        use crate::services::MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE;
+        use sea_orm::{ConnectionTrait, PaginatorTrait};
+        let mut test_db: TestDatabase = test_db_or_skip!();
+        let db = test_db.connection_arc();
+        let mut project = insert_test_project(db.as_ref()).await;
+        db.execute_unprepared(&format!(
+            "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = {}",
+            project.id
+        ))
+        .await
+        .expect("switch the project to cookieless");
+        project.analytics_identity_mode =
+            temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Cookieless;
+        let project_id = project.id;
+        let (_app, state, _crypto) = setup_test_app(db.clone()).await;
+        insert_test_route(&state.route_table, "app.example.test", Some(project));
+
+        // Each browser is a first visit: the derived id differs by user agent.
+        let browser = |n: i32| format!("Mozilla/5.0 (X11; Linux x86_64) Firefox/{}.0", 100 + n);
+        let spike = MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE + 5;
+        for n in 0..spike {
+            let response = setup_public_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/_temps/event")
+                        .header("host", "app.example.test")
+                        .header("content-type", "application/json")
+                        .header("user-agent", browser(n))
+                        .body(Body::from(event_payload().to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(response.status().is_success(), "first visit {n}");
+        }
+
+        let events = stored_events(db.as_ref()).await;
+        assert_eq!(events.len(), spike as usize);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.visitor_id.is_none())
+                .count(),
+            0,
+            "a first visit beyond the client budget was stored without its visitor"
+        );
+        let visitors = || async {
+            temps_entities::visitor::Entity::find()
+                .filter(temps_entities::visitor::Column::ProjectId.eq(project_id))
+                .count(db.as_ref())
+                .await
+                .expect("count visitors")
+        };
+        assert_eq!(visitors().await, spike as u64);
+
+        // The same project through an ingest key: the client budget, which
+        // the spike left untouched, admits its full size and then refuses.
+        let key = mint_key(&state, project_id, None).await;
+        for n in 0..=MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE {
+            let mut request = beacon(
+                &key,
+                "application/json",
+                SITE_ORIGIN,
+                event_payload().to_string(),
+            );
+            request.headers_mut().insert(
+                axum::http::header::USER_AGENT,
+                axum::http::HeaderValue::from_str(&browser(1_000 + n)).expect("user agent"),
+            );
+            let response = setup_public_app(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "keyed visit {n}");
+        }
+        assert_eq!(
+            visitors().await,
+            (spike + MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE) as u64,
+            "keyed ingest creates visitors up to the client budget and no further"
+        );
+        let unlinked = stored_events(db.as_ref())
+            .await
+            .iter()
+            .filter(|event| event.visitor_id.is_none())
+            .count();
+        assert_eq!(unlinked, 1, "the keyed visit over the client budget");
 
         test_db.cleanup().await;
     }

@@ -10,7 +10,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     Set,
 };
-use temps_analytics_events::VisitorCreationCap;
+use temps_analytics_events::{VisitorBudget, VisitorCreationCap};
 use temps_entities::{
     analytics_identity_mode::AnalyticsIdentityMode, ip_geolocations, performance_metrics, projects,
     request_sessions, visitor,
@@ -114,6 +114,7 @@ fn sample(
         excluded: false,
         referrer_checked: true,
         datacenter_excluded: false,
+        visitor_budget: VisitorBudget::Client,
     }
 }
 

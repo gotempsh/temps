@@ -8,7 +8,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_analytics_events::VisitorCreationCap;
+use temps_analytics_events::{VisitorBudget, VisitorCreationCap};
 use temps_core::UtcDateTime;
 use temps_entities::{performance_metrics, request_sessions, visitor};
 use tracing::info;
@@ -78,6 +78,10 @@ pub struct RecordPerformanceMetricsConfig {
     /// applies that exclusion when read, so turning it off shows the sample
     /// again) but creates no visitor row, as no excluded sample does.
     pub datacenter_excluded: bool,
+    /// The budget a visitor row this sample creates is charged to: shared
+    /// with event ingest, and its own for a cookieless project's derived
+    /// visitors on the project's host, which only ingest creates.
+    pub visitor_budget: VisitorBudget,
 }
 
 /// Whether a traffic filter (not a bot user agent) hid this visitor, in a
@@ -1224,7 +1228,7 @@ impl PerformanceService {
             (None, Some(vis_id)) if !excluded && !config.datacenter_excluded => {
                 if self
                     .visitor_creation_cap
-                    .allow(config.project_id, vis_id)
+                    .allow_within(config.visitor_budget, config.project_id, vis_id)
                     .await
                 {
                     Some(
@@ -1580,6 +1584,7 @@ mod tests {
             excluded: false,
             referrer_checked: true,
             datacenter_excluded: false,
+            visitor_budget: VisitorBudget::Client,
         }
     }
 
