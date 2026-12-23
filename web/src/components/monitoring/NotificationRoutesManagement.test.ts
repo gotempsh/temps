@@ -4,13 +4,14 @@
 import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { describe, expect, it } from 'bun:test'
 import {
-  WAL_ALARM_COVERAGE_QUERY,
   applyDraftEdit,
   applyProviderToggles,
   applyRouteProjectEdits,
+  applySourceToggles,
+  recordSourceChange,
+  routeFilterLifted,
   cronAlarmCoverageQuery,
   providerAddedMessage,
-  walAlarmCoverageTargets,
   noRouteProjectEdits,
   recordRouteProjectChange,
   routeProjectsEdited,
@@ -450,55 +451,43 @@ describe('alarm coverage queries', () => {
     })
   })
 
-  it('asks about a WAL archiving alarm for each project the database is linked to', () => {
-    const link = (id: number, slug: string) => ({ project: { id, slug } })
-    expect(
-      walAlarmCoverageTargets([
-        link(3, 'shop'),
-        link(4, 'blog'),
-        link(3, 'shop'),
-      ])
-    ).toEqual({
-      projectKnown: true,
-      targets: [
-        {
-          projectSlug: 'shop',
-          query: {
-            severity: 'critical',
-            project_id: 3,
-            without_environment: true,
-            source: 'metric_alert',
-          },
-        },
-        {
-          projectSlug: 'blog',
-          query: {
-            severity: 'critical',
-            project_id: 4,
-            without_environment: true,
-            source: 'metric_alert',
-          },
-        },
-      ],
+  it('keeps the notification types as ticks on top of the saved ones', () => {
+    const saved = ['uptime', 'platform']
+    let toggles = recordSourceChange(saved, {}, saved, [...saved, 'cron_monitor'])
+    expect(toggles).toEqual({ cron_monitor: true })
+    // Another operator removed Platform meanwhile: it is not put back.
+    expect(applySourceToggles(['uptime'], toggles)).toEqual([
+      'uptime',
+      'cron_monitor',
+    ])
+    // Unticking it again leaves nothing to send.
+    toggles = recordSourceChange(
+      saved,
+      toggles,
+      applySourceToggles(saved, toggles),
+      saved
+    )
+    expect(toggles).toEqual({})
+    expect(recordSourceChange(saved, {}, saved, ['uptime'])).toEqual({
+      platform: false,
     })
   })
 
-  it('knows a WAL archiving alarm of an unlinked database carries no project', () => {
-    expect(walAlarmCoverageTargets([])).toEqual({
-      projectKnown: true,
-      targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
-    })
-    // The links could not be read: its project is unknown, not absent.
-    expect(walAlarmCoverageTargets(undefined)).toEqual({
-      projectKnown: false,
-      targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
-    })
-  })
-
-  it('asks about a WAL archiving alarm as a critical metric alert', () => {
-    expect(WAL_ALARM_COVERAGE_QUERY).toEqual({
-      severity: 'critical',
-      source: 'metric_alert',
-    })
+  it('asks before a route changed by someone else is saved for every project or type', () => {
+    const filtered = {
+      project_filter: true,
+      projects: [{ project_id: 1 }],
+      sources: ['uptime'],
+    }
+    const everyProject = { ...filtered, project_filter: false, projects: [] }
+    const everyType = { ...filtered, sources: [] }
+    expect(routeFilterLifted(true, filtered, everyProject)).toBe(true)
+    expect(routeFilterLifted(true, filtered, everyType)).toBe(true)
+    expect(routeFilterLifted(true, filtered, filtered)).toBe(false)
+    // Chosen on the route as this user saw it: their own decision.
+    expect(routeFilterLifted(false, filtered, everyProject)).toBe(false)
+    expect(routeFilterLifted(false, filtered, everyType)).toBe(false)
+    // Nothing is lifted where the saved route has no filter.
+    expect(routeFilterLifted(true, everyProject, everyProject)).toBe(false)
   })
 })

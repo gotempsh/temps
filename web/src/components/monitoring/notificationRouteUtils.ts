@@ -174,10 +174,17 @@ const sameValue = (a: unknown, b: unknown) => {
   return Object.is(a, b)
 }
 
+// A route names at most this many projects and single environments; the API refuses more.
+export const MAX_ROUTE_PROJECT_ROWS = 100
+
 // An update carries only the fields that differ from the saved route, so a save never writes back
 // a value (enabled, destinations, filters) the user did not change, as it stood when the page
 // loaded: another operator's change made meanwhile stands. Choosing every project on a route whose
 // projects were deleted changes `project_filter` and sends the empty list that lifts it.
+//
+// `saved` must be the route the form shows the draft on top of: the caller sends its `updated_at`
+// as `expected_updated_at`, and the server refuses the update when the route was saved since, so
+// a list computed from an older read never puts back what someone else removed.
 export const routeUpdateBody = <T extends RouteFilterDraft>(
   saved: T,
   draft: T
@@ -212,6 +219,51 @@ export const applyProviderToggles = (
     .filter((id) => !kept.includes(id))
   return [...kept, ...added]
 }
+
+// The notification types a form shows: the saved ones with the user's own ticks and unticks
+// applied, like the destinations. A type another operator removed meanwhile is not put back by a
+// save that changed a different type.
+export const applySourceToggles = (
+  saved: readonly string[],
+  toggles: Readonly<Record<string, boolean>>
+): string[] => {
+  const kept = saved.filter((source) => toggles[source] !== false)
+  const added = Object.entries(toggles)
+    .filter(([source, checked]) => checked && !kept.includes(source))
+    .map(([source]) => source)
+  return [...kept, ...added]
+}
+
+// Records a change of the shown types from `current` to `next`. A tick that puts a type back as
+// it is saved is forgotten, so ticking a type and unticking it again changes nothing.
+export const recordSourceChange = (
+  saved: readonly string[],
+  toggles: Readonly<Record<string, boolean>>,
+  current: readonly string[],
+  next: readonly string[]
+): Record<string, boolean> => {
+  const result = { ...toggles }
+  for (const source of new Set([...current, ...next])) {
+    const checked = next.includes(source)
+    if (checked === current.includes(source)) continue
+    if (checked === saved.includes(source)) delete result[source]
+    else result[source] = checked
+  }
+  return result
+}
+
+// Whether the draft forwards more than the saved route in a way the user may not have chosen:
+// the route was saved by someone else while they edited (`stale`), and their changes applied on
+// top of it leave no project, or no notification type, where the saved route has a filter. The
+// form then asks before it saves a route for every project or every type.
+export const routeFilterLifted = (
+  stale: boolean,
+  saved: RouteFilterDraft,
+  draft: RouteFilterDraft
+) =>
+  stale &&
+  ((saved.project_filter && !draft.project_filter) ||
+    (saved.sources.length > 0 && draft.sources.length === 0))
 
 // The user's own project changes on a route, per project: for each project they changed, the
 // rows they chose for it (none: removed), and whether they chose "All projects", which drops every
@@ -377,46 +429,3 @@ export const cronAlarmCoverageQuery = (
     source: 'cron_monitor',
     environment: monitor ? (monitor.environment_id ?? 'none') : undefined,
   })
-
-// What the WAL archiving alarm of a database linked to no project carries: a critical metric
-// alert without a project, so only routes without a project filter deliver it.
-export const WAL_ALARM_COVERAGE_QUERY = coverageQuery({
-  severity: 'critical',
-  source: 'metric_alert',
-})
-
-// The coverage questions for a database's WAL archiving alarm. The alarm carries one of the
-// projects the database is linked to and no environment, so each linked project is asked about.
-// Linked to none, it carries no project. Without the links (`undefined`) its project is unknown:
-// the same question still tells whether the alarm arrives whatever its project is, but a "no"
-// only means it may not arrive.
-export function walAlarmCoverageTargets(
-  links: readonly { project: { id: number; slug: string } }[] | undefined
-): {
-  projectKnown: boolean
-  targets: {
-    projectSlug?: string
-    query: ReturnType<typeof coverageQuery>
-  }[]
-} {
-  const projects = new Map<number, string>()
-  for (const link of links ?? [])
-    projects.set(link.project.id, link.project.slug)
-  if (projects.size === 0)
-    return {
-      projectKnown: links !== undefined,
-      targets: [{ query: WAL_ALARM_COVERAGE_QUERY }],
-    }
-  return {
-    projectKnown: true,
-    targets: [...projects].map(([projectId, projectSlug]) => ({
-      projectSlug,
-      query: coverageQuery({
-        severity: 'critical',
-        projectId,
-        environment: 'none',
-        source: 'metric_alert',
-      }),
-    })),
-  }
-}

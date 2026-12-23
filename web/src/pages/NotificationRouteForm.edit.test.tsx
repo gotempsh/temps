@@ -102,7 +102,7 @@ test('a rename saved after a refetch keeps the filters another operator added', 
   await waitFor(() =>
     expect(
       view.queryByText(
-        'Only the selected projects. Platform notifications skip this route.'
+        'Only the selected projects. Notifications that belong to no project skip this route.'
       )
     ).not.toBeNull()
   )
@@ -176,7 +176,10 @@ test('a save after a refetch never writes back the enabled state or destinations
 
   fireEvent.click(view.getByRole('button', { name: 'Save' }))
   await waitFor(() => expect(sent).toBeDefined())
-  expect(sent).toEqual({ name: 'Shop on call' })
+  expect(sent).toEqual({
+    name: 'Shop on call',
+    expected_updated_at: '1970-01-01T00:00:00Z',
+  })
   api.restore()
 })
 
@@ -224,6 +227,9 @@ test('edits made on one route do not carry over to the next route opened', async
   fireEvent.change(otherName, { target: { value: 'Billing on call' } })
   fireEvent.click(view.getByRole('button', { name: 'Save' }))
   await waitFor(() => expect(sent).toBeDefined())
-  expect(sent).toEqual({ name: 'Billing on call' })
+  expect(sent).toEqual({
+    name: 'Billing on call',
+    expected_updated_at: '1970-01-01T00:00:00Z',
+  })
   api.restore()
 })

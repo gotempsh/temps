@@ -11,6 +11,7 @@ import type {
   ProjectResponse,
 } from '@/api/client/types.gen'
 import {
+  MAX_ROUTE_PROJECT_ROWS,
   notificationSourceDescriptions,
   notificationSourceLabels,
   notificationSources,
@@ -34,6 +35,12 @@ import { useState } from 'react'
 
 // The projects endpoint pages at 100; a search narrows larger instances.
 const PROJECT_PAGE_SIZE = 20
+
+export const ROUTE_PROJECT_LIMIT_ERROR_ID = 'route-project-limit-error'
+
+// What the picker says, next to the projects, when more are selected than a route may name.
+export const routeProjectLimitMessage = (selected: number) =>
+  `A route names at most ${MAX_ROUTE_PROJECT_ROWS} projects and single environments; ${selected} are selected. Remove ${selected - MAX_ROUTE_PROJECT_ROWS} to save.`
 
 type RouteFilterFieldsProps = {
   projects: NotificationRouteProject[]
@@ -90,8 +97,16 @@ export function RouteFilterFields({
               ? 'No projects: this route forwards nothing.'
               : projects.length === 0
                 ? 'All projects, and notifications that belong to none.'
-                : 'Only the selected projects. Platform notifications skip this route.'}
+                : 'Only the selected projects. Notifications that belong to no project skip this route.'}
           </p>
+          {projects.length > MAX_ROUTE_PROJECT_ROWS && (
+            <p
+              id={ROUTE_PROJECT_LIMIT_ERROR_ID}
+              className="mt-1 text-sm font-medium text-destructive"
+            >
+              {routeProjectLimitMessage(projects.length)}
+            </p>
+          )}
         </div>
         {projectsDeleted && (
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
