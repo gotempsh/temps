@@ -327,6 +327,11 @@ function scanFacts(
                 {scan.low_count} Low
               </Badge>
             )}
+            {scan.unknown_count > 0 && (
+              <Badge variant="outline" className="text-muted-foreground">
+                {scan.unknown_count} Unknown
+              </Badge>
+            )}
           </span>
         ),
     },

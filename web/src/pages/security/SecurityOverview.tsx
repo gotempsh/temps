@@ -40,7 +40,7 @@ import { toast } from 'sonner'
 import { useEffect, type ReactNode } from 'react'
 import { getErrorMessage } from '@/utils/errorHandling'
 import {
-  STALE_DATABASE_LABEL,
+  STALE_DATABASE_SHORT_LABEL,
   scanCompletedToast,
   scanFindingsTotal,
   staleDatabaseReason,
@@ -94,11 +94,12 @@ export function ScanSeverityBadge({ scan }: { scan: ScanResponse }) {
     return (
       <Badge
         variant="outline"
-        title={staleDatabase}
+        title={`Outdated database: ${staleDatabase}`}
         className="bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20"
       >
         <AlertTriangle className="h-3 w-3 mr-1" />
-        {STALE_DATABASE_LABEL}
+        {STALE_DATABASE_SHORT_LABEL}
+        <span className="sr-only"> database</span>
       </Badge>
     )
   }
@@ -275,7 +276,8 @@ export function SecurityOverview({ project }: SecurityOverviewProps) {
 
       {/* Environment Tabs */}
       <Tabs defaultValue={environments[0]?.id.toString()} className="w-full">
-        <TabsList className="w-full justify-start border-b rounded-none h-auto p-0 bg-transparent">
+        {/* A badge beside each name: the tabs wrap instead of scrolling. */}
+        <TabsList className="w-full flex-wrap justify-start gap-y-0 overflow-x-visible border-b rounded-none h-auto p-0 bg-transparent">
           {environments.map((env) => {
             const scan = scansByEnvironment.get(env.id)
             const statusBadge = getScanStatusBadge(scan)

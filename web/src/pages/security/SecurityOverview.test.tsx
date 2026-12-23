@@ -67,9 +67,24 @@ describe('ScanSeverityBadge', () => {
     const html = badge({ database_refresh_error: reason })
     expect(html).not.toContain('Clean')
     expect(html).not.toContain('text-green-700')
-    expect(html).toContain('Outdated database')
     expect(html).toContain('text-amber-700')
-    expect(html).toContain(`title="${reason}"`)
+    expect(html).toContain(`title="Outdated database: ${reason}"`)
+    // Beside a tab's name there is room for one word; the rest is for
+    // screen readers and the tooltip.
+    expect(html).toContain('Outdated<span class="sr-only"> database</span>')
+  })
+
+  test('a scan with only findings of unknown severity is not clean', () => {
+    for (const database_refresh_error of [undefined, 'timeout']) {
+      const html = badge({
+        total_count: 1,
+        unknown_count: 1,
+        database_refresh_error,
+      })
+      expect(html).toContain('1 Vulnerabilities')
+      expect(html).not.toContain('Clean')
+      expect(html).not.toContain('Outdated')
+    }
   })
 
   test('findings outrank the state of the database', () => {

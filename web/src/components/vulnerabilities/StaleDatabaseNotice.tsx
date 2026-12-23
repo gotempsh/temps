@@ -6,6 +6,7 @@ import {
   scanFindingsTotal,
   staleDatabaseLine,
   staleDatabaseReason,
+  staleDatabaseTitle,
   type ScanSummary,
 } from '@/lib/scan-verdict'
 
@@ -16,8 +17,8 @@ interface StaleDatabaseNoticeProps {
 }
 
 /**
- * Shown with a completed scan whose vulnerability database could not be
- * refreshed, in place of a clean verdict. Renders nothing for any other scan.
+ * Shown with a completed scan that ran with a database it could not refresh,
+ * in place of a clean verdict. Renders nothing for any other scan.
  */
 export function StaleDatabaseNotice({
   scan,
@@ -31,7 +32,7 @@ export function StaleDatabaseNotice({
       title={
         scanFindingsTotal(scan) === 0
           ? 'No vulnerabilities found with an outdated database'
-          : 'Outdated vulnerability database'
+          : staleDatabaseTitle(scan)
       }
     >
       <p title={showReason ? undefined : reason}>{staleDatabaseLine(scan)}</p>

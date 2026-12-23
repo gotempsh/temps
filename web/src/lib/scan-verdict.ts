@@ -9,49 +9,103 @@ export interface ScanSummary {
   high_count: number
   medium_count: number
   low_count: number
+  unknown_count: number
   database_updated_at?: string | null
   database_refresh_error?: string | null
-}
-
-/** What the scan counts as found. Findings of unknown severity are not. */
-export function scanFindingsTotal(scan: ScanSummary): number {
-  return (
-    scan.critical_count + scan.high_count + scan.medium_count + scan.low_count
-  )
+  stale_database?: 'vulnerability' | 'java' | null
+  java_database_updated_at?: string | null
 }
 
 /**
- * Why the vulnerability database could not be refreshed, for a completed scan
- * that ran with the one it already had. Such a scan misses the advisories
- * published since, so it is never shown as plainly clean.
+ * How many findings the scan has, of every severity. One the scanner could
+ * not rate is still a finding: a scan that has only those found something.
+ */
+export function scanFindingsTotal(scan: ScanSummary): number {
+  return (
+    scan.critical_count +
+    scan.high_count +
+    scan.medium_count +
+    scan.low_count +
+    scan.unknown_count
+  )
+}
+
+/** The scan's counts by severity, as one line. Unrated ones only if any. */
+export function scanCountsLine(scan: ScanSummary): string {
+  const counts = `${scan.critical_count} critical, ${scan.high_count} high, ${scan.medium_count} medium, ${scan.low_count} low`
+  return scan.unknown_count > 0
+    ? `${counts}, ${scan.unknown_count} unknown`
+    : counts
+}
+
+/**
+ * Why a database of the scanner could not be refreshed, for a completed scan
+ * that ran with the one it already had. Such a scan misses what was added to
+ * that database since, so it is never shown as plainly clean.
  */
 export function staleDatabaseReason(scan: ScanSummary): string | undefined {
   if (scan.status !== 'completed') return undefined
   return scan.database_refresh_error || undefined
 }
 
-/** The one line shown for a scan that ran with a database it could not refresh. */
+/**
+ * The one line shown for a scan that ran with a database it could not
+ * refresh. The scanner keeps two, each with its own date: the date given is
+ * that of the one that is old, and none when the scan does not say which.
+ */
 export function staleDatabaseLine(scan: ScanSummary): string {
-  const database = scan.database_updated_at
-    ? `the database published ${fmtDateTime(scan.database_updated_at)}`
-    : 'an older database'
-  return `Scanned with ${database}. It could not be refreshed, so newer advisories are missing.`
+  if (scan.stale_database === 'java') {
+    const index = scan.java_database_updated_at
+      ? `the Java index published ${fmtDateTime(scan.java_database_updated_at)}`
+      : 'an older Java index'
+    return `Scanned with ${index}. It could not be refreshed, so newer Java libraries may not be recognised.`
+  }
+  if (scan.stale_database === 'vulnerability') {
+    const database = scan.database_updated_at
+      ? `the vulnerability database published ${fmtDateTime(scan.database_updated_at)}`
+      : 'an older vulnerability database'
+    return `Scanned with ${database}. It could not be refreshed, so newer advisories are missing.`
+  }
+  return 'Scanned with a database that could not be refreshed, so what was added to it since is missing.'
+}
+
+/** What the notice of such a scan is headed with when it has findings. */
+export function staleDatabaseTitle(scan: ScanSummary): string {
+  if (scan.stale_database === 'java') return 'Outdated Java index'
+  if (scan.stale_database === 'vulnerability') {
+    return 'Outdated vulnerability database'
+  }
+  return 'Outdated database'
 }
 
 /**
- * The scan detail's fact about the database the scan used: when it was
- * published. Nothing when the scan does not know.
+ * The scan detail's facts about the databases the scan used: when each was
+ * published. Nothing for what the scan does not know.
  */
 export function scanDatabaseFacts(
   scan: ScanSummary
 ): { label: string; value: string }[] {
-  return scan.database_updated_at
-    ? [{ label: 'Database', value: fmtDateTime(scan.database_updated_at) }]
-    : []
+  const facts: { label: string; value: string }[] = []
+  if (scan.database_updated_at) {
+    facts.push({
+      label: 'Database',
+      value: fmtDateTime(scan.database_updated_at),
+    })
+  }
+  if (scan.java_database_updated_at) {
+    facts.push({
+      label: 'Java index',
+      value: fmtDateTime(scan.java_database_updated_at),
+    })
+  }
+  return facts
 }
 
 /** The badge wording for a completed scan with no findings and an old database. */
 export const STALE_DATABASE_LABEL = 'Outdated database'
+
+/** The same where there is little room, as beside the name of a tab. */
+export const STALE_DATABASE_SHORT_LABEL = 'Outdated'
 
 export function scanVerdict(scan: ScanSummary): {
   tone: StatusTone
@@ -84,7 +138,7 @@ export function scanCompletedToast(scan: ScanSummary & { id: number }): {
   const total = scanFindingsTotal(scan)
   const stale = staleDatabaseReason(scan) ? staleDatabaseLine(scan) : undefined
   if (total > 0) {
-    const counts = `${scan.critical_count} critical, ${scan.high_count} high, ${scan.medium_count} medium, ${scan.low_count} low`
+    const counts = scanCountsLine(scan)
     return {
       tone: 'warning',
       title: `Scan #${scan.id} completed with ${total} vulnerabilities found`,
