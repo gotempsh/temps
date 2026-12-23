@@ -433,6 +433,33 @@ fn a_failed_refresh_waits_before_trying_again() {
     assert!(refresh_due(&row, now));
 }
 
+/// The server became private between the recorded attempt and the request:
+/// the earlier failure waits from when the source was last asked, not from now.
+#[test]
+fn a_request_stopped_at_the_last_moment_does_not_postpone_the_retry() {
+    let now = Utc::now();
+    let mut row = default_settings_row();
+    row.last_error = Some("the source timed out".into());
+    row.last_attempt_at = Some(now);
+    let previous = at(-2, now);
+
+    let blocked = ModelCatalogError::PrivateServer(temps_core::outbound::OutboundBlocked {
+        call: OutboundCall::ModelCatalog,
+    });
+    let stored = after_failed_attempt(row.clone(), &blocked, previous).expect("restored");
+    assert_eq!(stored.last_attempt_at, Set(previous));
+    assert!(!stored.last_error.is_set(), "the earlier error is kept");
+
+    // Any other failure keeps the new time and says what went wrong.
+    let failed = ModelCatalogError::Empty {
+        url: "https://example.com/api.json".into(),
+        skipped: 0,
+    };
+    let stored = after_failed_attempt(row, &failed, previous).expect("recorded");
+    assert!(!stored.last_attempt_at.is_set());
+    assert!(stored.last_error.is_set());
+}
+
 #[test]
 fn provider_discovery_follows_the_interval_from_boot() {
     let now = Utc::now();
