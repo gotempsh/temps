@@ -4148,6 +4148,14 @@ pub async fn create_project_from_template(
                 storage_service_ids: request.storage_service_ids.clone(),
                 storage_service_claim_ids,
                 repository,
+                // Creating the fork needed write access rather than the
+                // permission to read, so only the sharing is checked again.
+                git_source: crate::services::project::GitSourceGrant::reader(
+                    temps_git::ConnectionCaller::with_checked_permission(
+                        auth.user_id(),
+                        temps_git::ConnectionAccess::Read,
+                    ),
+                ),
                 runtime_overrides,
                 defer_initial_deployment: false,
                 instantiation_token: None,

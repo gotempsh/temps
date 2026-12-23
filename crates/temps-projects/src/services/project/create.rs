@@ -237,6 +237,10 @@ impl ProjectService {
     /// environment, variables and service links exist, so it proves a
     /// complete project. `None` for every creation that is not part of an
     /// instantiation.
+    ///
+    /// `git_source` covers the connection of a source-built service. Creating
+    /// a fork's repository and pushing the template to it takes a while, and
+    /// its connection may be taken back meanwhile.
     pub async fn create_template_service_as(
         &self,
         request: CreateProjectRequest,
@@ -244,6 +248,7 @@ impl ProjectService {
         caller: &SlugClaimCaller<'_>,
         defer_initial_deployment: bool,
         instantiation_token: Option<String>,
+        git_source: GitSourceGrant,
     ) -> Result<Project, ProjectError> {
         if let Some(release) = release.as_ref() {
             Self::check_service_release(&request, release)?;
@@ -255,9 +260,7 @@ impl ProjectService {
                 service_template: release,
                 defer_initial_deployment,
                 instantiation_token,
-                // The repository was created through its connection by this
-                // same request, or is the one the project group already uses.
-                ..ProjectCreation::on(GitSourceGrant::trusted())
+                ..ProjectCreation::on(git_source)
             },
         )
         .await

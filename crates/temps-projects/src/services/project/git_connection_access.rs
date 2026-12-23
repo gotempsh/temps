@@ -164,7 +164,9 @@ impl ProjectService {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{create_test_services, migrated_test_database, MockJobQueue};
+    use super::super::tests::{
+        create_test_services, migrated_test_database, template_service_request, MockJobQueue,
+    };
     use super::*;
     use crate::services::types::{SlugClaimCaller, UpdateProjectSettingsParams};
     use sea_orm::{ActiveModelTrait, Set};
@@ -600,6 +602,50 @@ mod tests {
             stored().await,
             (Some(own), "example-repository".to_string())
         );
+    }
+
+    /// Forking a template takes a while: the repository is created and the
+    /// template pushed to it. The connection is taken back meanwhile, so the
+    /// service is not created on it.
+    #[tokio::test]
+    async fn a_template_service_is_not_created_on_a_connection_taken_back() {
+        let Some(test_db) = migrated_test_database().await else {
+            return;
+        };
+        let db = test_db.db.clone();
+        let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+        let owner = insert_user(db.as_ref(), OWNER).await;
+        let teammate = insert_user(db.as_ref(), TEAMMATE).await;
+        let shared = insert_connection(db.as_ref(), owner, GitConnectionScope::Team).await;
+        let caller = SlugClaimCaller::project_writer();
+        let create = |slug: &'static str| {
+            let request = crate::services::types::CreateProjectRequest {
+                git_provider_connection_id: Some(shared),
+                ..template_service_request(slug, slug)
+            };
+            service.create_template_service_as(
+                request,
+                None,
+                &caller,
+                true,
+                None,
+                GitSourceGrant::reader(reader(teammate)),
+            )
+        };
+
+        create("while-shared")
+            .await
+            .expect("the connection is shared");
+        set_scope(db.as_ref(), shared, GitConnectionScope::Personal).await;
+        assert!(not_shared(create("taken-back").await));
+        let slugs: Vec<String> = projects::Entity::find()
+            .all(db.as_ref())
+            .await
+            .expect("projects read")
+            .into_iter()
+            .map(|project| project.slug)
+            .collect();
+        assert_eq!(slugs, ["while-shared"]);
     }
 
     /// The owner takes a shared connection back after a teammate's request

@@ -459,6 +459,9 @@ impl GitProviderManager {
 
         info!("Extracted {} files from template", files.len());
 
+        // Downloading the template takes a while.
+        self.still_usable(caller, &connection).await?;
+
         // Step 4: Push template files to the new repository using native git
         info!("Step 4: Pushing template files to new repository using native git");
         let commit_message = format!("Initial commit from template: {}", template_url);
@@ -854,6 +857,97 @@ mod tests {
             assert!(refused(&error, was_replaced), "{error:?}");
             lookup.assert_async().await;
         }
+    }
+
+    /// The owner takes the connection back while the template is downloaded:
+    /// its files are not pushed with the owner's token.
+    #[tokio::test]
+    async fn a_connection_taken_back_during_the_template_download_pushes_nothing() {
+        let mut shared = connection_fixture(11, Some(5));
+        shared.scope = GitConnectionScope::Team;
+        let mut taken_back = shared.clone();
+        taken_back.scope = GitConnectionScope::Personal;
+        let (manager, mut server, _) = manager_with_repository(
+            "https://8.8.8.8/owner/copy.git",
+            shared,
+            |database, provider| {
+                database
+                    .append_query_results([[provider]])
+                    .append_query_results([[taken_back]])
+                    .append_query_results([Vec::<temps_entities::users::Model>::new()])
+            },
+        )
+        .await;
+        let created = server
+            .mock("POST", "/user/repos")
+            .with_status(201)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "id": 2, "name": "copy", "full_name": "owner/copy",
+                    "owner": {"login": "owner"}, "private": true,
+                    "default_branch": "main",
+                    "clone_url": "https://8.8.8.8/owner/copy.git",
+                    "ssh_url": "", "html_url": "https://example.com/owner/copy",
+                    "size": 0, "stargazers_count": 0, "forks_count": 0,
+                    "created_at": "2026-09-11T00:00:00Z",
+                    "updated_at": "2026-09-11T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let archive = {
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let content = b"# Template";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "template-main/README.md", &content[..])
+                .expect("the file is archived");
+            builder
+                .into_inner()
+                .and_then(|encoder| encoder.finish())
+                .expect("the archive is written")
+        };
+        let downloaded = server
+            .mock("GET", "/repos/example/template/tarball/main")
+            .with_status(200)
+            .with_body(archive)
+            .create_async()
+            .await;
+
+        let error = manager
+            .create_repository_and_push_template(
+                11,
+                &writer(8),
+                "copy",
+                None,
+                None,
+                true,
+                "https://github.com/example/template",
+                "main",
+                None,
+            )
+            .await
+            .expect_err("the connection is no longer the caller's to use");
+        assert!(
+            matches!(
+                error,
+                GitProviderManagerError::ConnectionAccess(
+                    crate::services::git_provider_manager::ConnectionAccessError::NotShared {
+                        connection_id: 11,
+                        ..
+                    }
+                )
+            ),
+            "{error:?}"
+        );
+        created.assert_async().await;
+        downloaded.assert_async().await;
     }
 
     #[tokio::test]

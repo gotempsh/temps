@@ -33,6 +33,7 @@ use temps_presets::templates::{
     EnvVarTemplate, GitRef, ProjectTemplate, ServiceTemplateInstance, TemplateKind,
     TemplateServiceSpec, SERVICE_TEMPLATE_SCHEMA_VERSION,
 };
+use temps_projects::services::project::GitSourceGrant;
 use temps_projects::services::types::SlugClaimCaller;
 use temps_projects::template_creation::{
     EnvVarInput, RepositoryTarget, TemplateCreationCaller, TemplateRuntimeOverrides,
@@ -2602,6 +2603,19 @@ impl InstantiationEngine {
                     storage_service_ids,
                     storage_service_claim_ids,
                     repository,
+                    // A fork's connection was named by whoever runs this. An
+                    // import's is the one the group already uses, which its
+                    // services join whoever it is shared with.
+                    git_source: if plan.fork.is_some() {
+                        GitSourceGrant::reader(
+                            temps_git::ConnectionCaller::with_checked_permission(
+                                auth.user_id(),
+                                temps_git::ConnectionAccess::Read,
+                            ),
+                        )
+                    } else {
+                        GitSourceGrant::trusted()
+                    },
                     runtime_overrides: planned.runtime_overrides.clone(),
                     // Deploys wait until the project is assembled.
                     defer_initial_deployment: true,

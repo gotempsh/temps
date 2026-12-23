@@ -15265,7 +15265,7 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
 /// rollback) is personal, and `down` removes both columns.
 #[tokio::test]
 async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()> {
-    const MIGRATION: &str = "m20261222_000001_git_connection_scope";
+    const MIGRATION: &str = "m20261223_000004_git_connection_scope";
     if external_db_configured() {
         return Ok(());
     }

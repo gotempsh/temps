@@ -1264,7 +1264,7 @@ async fn deferred_git_deployment_preserves_admin_authority_without_granting_it_b
     assert_eq!(callers, vec![DeployCaller::InstanceAdmin]);
 }
 
-fn template_service_request(name: &str, slug: &str) -> CreateProjectRequest {
+pub(super) fn template_service_request(name: &str, slug: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
@@ -1318,6 +1318,7 @@ async fn a_template_service_takes_its_instantiation_token_once_initialized() {
             &caller,
             true,
             Some(token.clone()),
+            GitSourceGrant::trusted(),
         )
         .await
         .unwrap();
@@ -1345,6 +1346,7 @@ async fn a_template_service_takes_its_instantiation_token_once_initialized() {
             &caller,
             true,
             None,
+            GitSourceGrant::trusted(),
         )
         .await
         .unwrap();
@@ -1369,6 +1371,7 @@ async fn a_template_service_takes_its_instantiation_token_once_initialized() {
             &caller,
             true,
             Some(token.clone()),
+            GitSourceGrant::trusted(),
         )
         .await
         .err()
@@ -1448,7 +1451,14 @@ async fn a_failed_initialization_leaves_no_tokened_project_behind() {
         is_secret: false,
     }]);
     let error = service
-        .create_template_service_as(request, None, &caller, true, Some(token.clone()))
+        .create_template_service_as(
+            request,
+            None,
+            &caller,
+            true,
+            Some(token.clone()),
+            GitSourceGrant::trusted(),
+        )
         .await
         .err()
         .expect("linking two services of one engine fails initialization");
@@ -1490,6 +1500,7 @@ async fn a_failed_initialization_leaves_no_tokened_project_behind() {
             &caller,
             true,
             Some(token.clone()),
+            GitSourceGrant::trusted(),
         )
         .await
         .unwrap();
@@ -1553,6 +1564,7 @@ async fn an_unfinished_instantiation_project_is_discarded_not_adopted() {
             &caller,
             true,
             Some(token.clone()),
+            GitSourceGrant::trusted(),
         )
         .await
         .err()
@@ -1598,6 +1610,7 @@ async fn an_unfinished_instantiation_project_is_discarded_not_adopted() {
             &caller,
             true,
             Some(token.clone()),
+            GitSourceGrant::trusted(),
         )
         .await
         .unwrap();
@@ -3157,6 +3170,7 @@ fn stack_app_service_request(
         storage_service_ids: Vec::new(),
         storage_service_claim_ids: Vec::new(),
         repository,
+        git_source: GitSourceGrant::trusted(),
         runtime_overrides: Default::default(),
         defer_initial_deployment: true,
         instantiation_token: Some(temps_entities::projects::instantiation_token(
@@ -3340,6 +3354,7 @@ async fn a_release_without_template_provenance_is_refused_before_it_is_stored() 
             &SlugClaimCaller::project_writer(),
             true,
             None,
+            GitSourceGrant::trusted(),
         )
         .await;
     assert!(
