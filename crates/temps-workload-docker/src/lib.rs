@@ -51,7 +51,8 @@ use temps_workload::{
     Artifact, ArtifactKinds, AttachmentKind, Attachments, ContainerCapability, DriverCapabilities,
     DriverError, InstanceHandle, InstanceSpec, InstanceState, InstanceStats, InstanceStatus,
     Isolation, LimitSupport, ListedInstance, LogLine, LogQuery, LogRotation, LogStream,
-    PortProtocol, PreparedArtifact, RestartPolicy, RuntimeDriver, SecurityProfile, VolumeKinds,
+    PortProtocol, PreparedArtifact, ReadOnlyRoot, RestartPolicy, RuntimeDriver, SecurityProfile,
+    VolumeKinds,
 };
 
 /// The driver's name in handles, capabilities and errors.
@@ -104,6 +105,32 @@ pub fn hardened_host_config_with_capabilities(
         binds: (!binds.is_empty()).then_some(binds),
         ..Default::default()
     }
+}
+
+/// How each writable folder of a read-only root filesystem is mounted: in
+/// memory, usable by whatever user the image runs as, and bounded, so a
+/// container without a memory limit cannot fill the host's memory. What it
+/// holds counts towards the container's memory limit.
+const WRITABLE_FOLDER: &str = "rw,nosuid,nodev,mode=1777,size=1g";
+
+/// Make the container's root filesystem read-only, except for the folders in
+/// `root`. A folder a volume is mounted on already is one.
+fn make_root_read_only(root: &ReadOnlyRoot, host: &mut HostConfig) {
+    // `source:target[:options]`; Docker's targets are absolute paths.
+    let mounted: Vec<&str> = host
+        .binds
+        .iter()
+        .flatten()
+        .filter_map(|bind| bind.split(':').nth(1))
+        .map(|target| target.trim_end_matches('/'))
+        .collect();
+    let folders = root
+        .writable()
+        .filter(|path| !mounted.contains(path))
+        .map(|path| (path.to_string(), WRITABLE_FOLDER.to_string()))
+        .collect();
+    host.readonly_rootfs = Some(true);
+    host.tmpfs = Some(folders);
 }
 
 pub fn restart_policy_name(policy: RestartPolicy) -> RestartPolicyNameEnum {
@@ -221,6 +248,9 @@ pub fn container_create_body(
     };
     if let Some(pids) = spec.limits.pids {
         hardened.pids_limit = Some(pids);
+    }
+    if let Some(root) = &spec.read_only_root {
+        make_root_read_only(root, &mut hardened);
     }
     let host_config = HostConfig {
         port_bindings: Some(port_bindings),
@@ -1069,6 +1099,7 @@ mod tests {
             labels: BTreeMap::from([("sh.temps.deploy_id".into(), "31".into())]),
             security: SecurityProfile::Trusted,
             capabilities: vec![],
+            read_only_root: None,
         }
     }
 
@@ -1250,6 +1281,27 @@ mod tests {
         assert_eq!(host.cap_add, None);
         assert_eq!(host.privileged, None);
         assert_eq!(hardened_host_config(vec![]).cap_add, None);
+    }
+
+    #[test]
+    fn a_read_only_root_keeps_only_the_named_folders_writable() {
+        let mut s = spec();
+        let host = |s: &InstanceSpec, binds: Vec<String>| {
+            container_create_body(s, &attach(), binds)
+                .host_config
+                .expect("a host config")
+        };
+        let before = host(&s, vec![]);
+        assert_eq!((before.readonly_rootfs, before.tmpfs), (None, None));
+
+        s.read_only_root = ReadOnlyRoot::parse(&["/var/cache/nginx", "/data"]).ok();
+        let after = host(&s, vec!["uploads:/data/:rw".to_string()]);
+        assert_eq!(after.readonly_rootfs, Some(true));
+        let mut folders: Vec<String> = after.tmpfs.expect("folders").into_keys().collect();
+        folders.sort();
+        assert_eq!(folders, ["/tmp", "/var/cache/nginx"], "/data is a volume");
+        assert_eq!(after.cap_drop, before.cap_drop);
+        assert_eq!(after.security_opt, before.security_opt);
     }
 
     #[test]

@@ -25,12 +25,13 @@ import { problemDetail } from '@/lib/api-problem'
 import { ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { ReadOnlyRootSetting } from './ReadOnlyRootSetting'
 
 export const CONTAINER_SECURITY_SECTION_ID = 'container-security'
 
 const TITLE = 'Container security'
 const DESCRIPTION =
-  'Linux capabilities this service’s deployment containers get back; Compose services and microVMs are not affected. Everything else stays dropped. Applies from the next deployment.'
+  'What this service’s deployment containers may do. Compose services and microVMs are not affected. Applies from the next deployment.'
 
 /**
  * The project's container security section. Keyed by project, so a
@@ -156,6 +157,7 @@ function ProjectContainerSecurity({ projectId }: { projectId: number }) {
               )
             })}
           </div>
+          <ReadOnlyRootSetting projectId={projectId} data={data} />
           <div className="space-y-1">
             <p className="text-xs font-medium text-muted-foreground">
               Always enforced

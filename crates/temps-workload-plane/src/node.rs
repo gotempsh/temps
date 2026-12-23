@@ -399,6 +399,7 @@ impl WorkloadPlane {
             // every kind but a deployment, and the driver honours it only
             // for the deployment profiles.
             capabilities: spec.process.capabilities.clone(),
+            read_only_root: spec.process.read_only_root.clone(),
         }
     }
 

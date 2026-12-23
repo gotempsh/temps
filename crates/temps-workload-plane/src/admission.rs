@@ -356,6 +356,13 @@ fn validate(spec: &WorkloadSpec, name: &str) -> Result<(), String> {
                     spec.network.extra_networks
                 ));
             }
+            if spec.process.read_only_root.is_some() {
+                return Err(
+                    "a micro_vm replica cannot have a read-only root filesystem: turn that \
+                     container security setting off, or run the replica as a container"
+                        .to_string(),
+                );
+            }
         }
         other => {
             return Err(format!(
@@ -907,6 +914,18 @@ mod tests {
         assert_eq!(refused.rule, AdmissionRule::Validation);
         assert!(
             refused.message.contains("shop_default"),
+            "{}",
+            refused.message
+        );
+
+        // A guest would start with a writable root: refused, not ignored.
+        let mut read_only = deployment_spec();
+        read_only.isolation = Isolation::MicroVm;
+        read_only.process.read_only_root = Some(temps_workload::ReadOnlyRoot::default());
+        let refused =
+            admit(&AdmissionPolicy::default(), input(read_only, &owner, None)).unwrap_err();
+        assert!(
+            refused.message.contains("read-only root filesystem"),
             "{}",
             refused.message
         );

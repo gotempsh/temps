@@ -34,7 +34,8 @@ use temps_deployer::{
 use temps_entities::deployment_config::DeploymentConfig;
 use temps_entities::{environments, nodes, projects};
 use temps_workload::stream::{
-    InstanceEnv, InstanceReport, StateAck, StateResponse, STATE_STREAM_CAPABILITY,
+    InstanceEnv, InstanceReport, StateAck, StateResponse, READ_ONLY_ROOT_CAPABILITY,
+    STATE_STREAM_CAPABILITY,
 };
 use temps_workload::{
     Artifact, ArtifactKinds, AttachmentKind, Attachments, DriverCapabilities, DriverError,
@@ -269,14 +270,23 @@ impl NodeStateService {
 /// Whether a node's last heartbeat advertised the `state_stream`
 /// capability (`capacity.node_capabilities`).
 pub fn advertises_state_stream(capacity: &serde_json::Value) -> bool {
+    advertises(capacity, STATE_STREAM_CAPABILITY)
+}
+
+fn advertises(capacity: &serde_json::Value, name: &str) -> bool {
     capacity
         .get("node_capabilities")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|capabilities| {
-            capabilities
-                .iter()
-                .any(|c| c.as_str() == Some(STATE_STREAM_CAPABILITY))
-        })
+        .is_some_and(|capabilities| capabilities.iter().any(|c| c.as_str() == Some(name)))
+}
+
+/// Whether the node's stream can carry `process`. A read-only root
+/// filesystem goes through it only to an agent that advertises it: an older
+/// one would create the container with a writable root. The `/agent/*` call
+/// used instead fails clearly on such an agent.
+fn streams(capacity: &serde_json::Value, process: &temps_workload::Process) -> bool {
+    advertises_state_stream(capacity)
+        && (process.read_only_root.is_none() || advertises(capacity, READ_ONLY_ROOT_CAPABILITY))
 }
 
 fn agent_capabilities() -> DriverCapabilities {
@@ -459,6 +469,7 @@ impl AgentApiDriver {
                 }
                 SecurityProfile::Data | SecurityProfile::Untrusted => Vec::new(),
             },
+            read_only_root: spec.read_only_root.clone(),
             cluster_dns_hosts: Vec::new(),
         })
     }
@@ -888,7 +899,7 @@ impl AttemptPlacement for NodeWorkloadPlacement {
                 // its own grant, which only its `/agent/*` deploy call
                 // carries: a socket workload never goes through the stream.
                 let privileged = workload.spec.security == Some(SecurityProfile::HostPrivileged);
-                let driver = if advertises_state_stream(&node.capacity) && !privileged {
+                let driver = if streams(&node.capacity, &workload.spec.process) && !privileged {
                     STREAM_DRIVER
                 } else {
                     AGENT_API_DRIVER
@@ -916,7 +927,7 @@ impl AttemptPlacement for NodeWorkloadPlacement {
         let targets = self.targets(workload).await?;
         let node = self.node(node_id).await?;
         let privileged = workload.spec.security == Some(SecurityProfile::HostPrivileged);
-        let driver = if advertises_state_stream(&node.capacity) && !privileged {
+        let driver = if streams(&node.capacity, &workload.spec.process) && !privileged {
             STREAM_DRIVER
         } else {
             AGENT_API_DRIVER
@@ -999,6 +1010,7 @@ mod tests {
             labels: BTreeMap::from([("sh.temps.project_id".into(), "4".into())]),
             security: SecurityProfile::Trusted,
             capabilities: Vec::new(),
+            read_only_root: None,
         }
     }
 
@@ -1104,6 +1116,20 @@ mod tests {
         assert!(!advertises_state_stream(&serde_json::json!({
             "node_capabilities": "state_stream"
         })));
+    }
+
+    /// An older agent would ignore the setting and start the container with a
+    /// writable root filesystem.
+    #[test]
+    fn a_read_only_root_is_streamed_only_to_a_node_that_applies_it() {
+        let older = serde_json::json!({ "node_capabilities": ["state_stream"] });
+        let current = serde_json::json!({
+            "node_capabilities": ["state_stream", "read_only_root"]
+        });
+        let mut process = temps_workload::Process::default();
+        assert!(streams(&older, &process) && streams(&current, &process));
+        process.read_only_root = Some(temps_workload::ReadOnlyRoot::default());
+        assert!(!streams(&older, &process) && streams(&current, &process));
     }
 
     #[test]

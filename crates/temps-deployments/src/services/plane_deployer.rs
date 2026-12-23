@@ -737,6 +737,7 @@ pub fn deployment_workload_spec(
             // entrypoint under its own kernel without dropping capabilities,
             // so the Firecracker driver has nothing to add and ignores it.
             capabilities: request.allowed_capabilities.clone(),
+            read_only_root: request.read_only_root.clone(),
             ..Default::default()
         },
         env: EnvSpec {
@@ -1522,6 +1523,7 @@ mod tests {
             project_slug: Some("shop".into()),
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         }
     }

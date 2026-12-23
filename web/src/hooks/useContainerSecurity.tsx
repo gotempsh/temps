@@ -3,6 +3,7 @@
 
 import {
   updateContainerSecurity,
+  updateReadOnlyRoot,
   type ContainerCapability,
   type ContainerSecurityResponse,
 } from '@/api/client'
@@ -75,4 +76,43 @@ export function useContainerSecurity(projectId: number) {
     },
   })
   return { query, save, handleSensitiveActionError, verificationDialog }
+}
+
+export interface ReadOnlyRootChange {
+  /** Folders that stay writable; `null` is a writable root filesystem. */
+  paths: string[] | null
+  /** The value the editor loaded; the save fails with 409 if it changed. */
+  expected: string[] | null
+}
+
+/** Saves the read-only root filesystem and keeps the answer in the cache. */
+export function useSaveReadOnlyRoot(projectId: number) {
+  const queryClient = useQueryClient()
+  const { queryKey } = getContainerSecurityOptions({ path: { id: projectId } })
+  const save = useMutation({
+    retry: false,
+    mutationFn: async (
+      change: ReadOnlyRootChange
+    ): Promise<ContainerSecurityResponse> => {
+      const { data } = await updateReadOnlyRoot({
+        path: { id: projectId },
+        body: {
+          writable_paths: change.paths,
+          expected_writable_paths: change.expected,
+        },
+        throwOnError: true,
+      })
+      return data
+    },
+    onSuccess: async (data) => {
+      await queryClient.cancelQueries({ queryKey })
+      queryClient.setQueryData(queryKey, data)
+    },
+  })
+  /** The setting as the server has it now, after a save it refused. */
+  const reload = async () => {
+    await queryClient.refetchQueries({ queryKey, exact: true })
+    return queryClient.getQueryData(queryKey)
+  }
+  return { save, reload }
 }

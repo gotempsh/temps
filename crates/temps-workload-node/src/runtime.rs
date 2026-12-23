@@ -1094,6 +1094,7 @@ mod tests {
                 attachments: Attachments::default(),
                 long_running: false,
                 capabilities: Vec::new(),
+                read_only_root: None,
             },
         }
     }

@@ -273,6 +273,7 @@ async fn test_container_lifecycle() {
                 project_slug: None,
                 control_plane_grants_socket: false,
                 allowed_capabilities: Vec::new(),
+                read_only_root: None,
                 cluster_dns_hosts: Vec::new(),
             };
 
@@ -367,6 +368,7 @@ async fn test_resource_limits_none_means_uncapped() {
         project_slug: None,
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        read_only_root: None,
         cluster_dns_hosts: Vec::new(),
     };
 
@@ -465,6 +467,7 @@ fn labelled_request(container_name: &str, deploy_id: Option<&str>) -> DeployRequ
         project_slug: None,
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        read_only_root: None,
         cluster_dns_hosts: Vec::new(),
     }
 }
@@ -1367,4 +1370,86 @@ async fn file_capabilities_follow_dotdot_through_a_directory_symlink() {
         None
     );
     assert!(lexical.is_err(), "/app/real must not exist: {lexical:?}");
+}
+
+/// What the setting promises, on a real container: its own files cannot
+/// change, while the named folder, which the image does not have, and `/tmp`
+/// can be written by any user.
+#[tokio::test]
+#[serial]
+async fn a_read_only_root_leaves_only_the_named_folders_writable() {
+    let runtime = match create_test_docker_runtime().await {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            println!("Docker not available, skipping: {error}");
+            return;
+        }
+    };
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(docker) if docker.ping().await.is_ok() => docker,
+        _ => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    let name = "temps-read-only-root-test";
+    let _ = runtime.remove_container(name).await;
+    // The container's root user owns /var, so only the read-only root
+    // filesystem can refuse that write. The mode is what lets any other user
+    // of an image write to a folder.
+    let script = "try() { echo x 2>/dev/null > $1/f && echo \"$1 written $(stat -c %a $1)\" \
+        || echo \"$1 refused\"; }; try /tmp; try /srv/cache; try /var; echo done; sleep 60";
+    let info = runtime
+        .deploy_container(DeployRequest {
+            image_name: "alpine:latest".to_string(),
+            container_name: name.to_string(),
+            environment_vars: HashMap::new(),
+            secrets: HashMap::new(),
+            port_mappings: vec![],
+            network_name: None,
+            extra_networks: Vec::new(),
+            resource_limits: ResourceLimits {
+                cpu_limit: None,
+                memory_limit_mb: Some(64),
+                disk_limit_mb: None,
+            },
+            restart_policy: RestartPolicy::Never,
+            log_path: PathBuf::from(format!("/tmp/{name}.log")),
+            command: Some(vec!["sh".into(), "-c".into(), script.into()]),
+            entrypoint: None,
+            log_config: Some(ContainerLogConfig::app_default()),
+            labels: HashMap::new(),
+            project_slug: None,
+            control_plane_grants_socket: false,
+            allowed_capabilities: Vec::new(),
+            read_only_root: temps_workload::ReadOnlyRoot::parse(&["/srv/cache"]).ok(),
+            cluster_dns_hosts: Vec::new(),
+        })
+        .await
+        .expect("a container with a read-only root starts");
+    let mut logs = String::new();
+    for _ in 0..40 {
+        logs = runtime
+            .get_container_logs(&info.container_id)
+            .await
+            .unwrap_or_default();
+        if logs.contains("done") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let read_only = docker
+        .inspect_container(
+            &info.container_id,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+        .ok()
+        .and_then(|container| container.host_config?.readonly_rootfs);
+    let _ = runtime.remove_container(&info.container_id).await;
+    assert_eq!(read_only, Some(true));
+    assert!(logs.contains("done"), "{logs}");
+    assert!(logs.contains("/var refused"), "{logs}");
+    assert!(logs.contains("/tmp written 1777"), "{logs}");
+    assert!(logs.contains("/srv/cache written 1777"), "{logs}");
 }
