@@ -10,8 +10,9 @@ use chrono::{DateTime, TimeZone as _, Timelike as _, Utc};
 use cron::Schedule;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Select, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+    Set, Statement, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -134,6 +135,19 @@ pub enum CronServiceError {
         deployment_id: i32,
         env_id: i32,
     },
+
+    /// Another scheduler held the cron's turn
+    /// ([`DatabaseCronConfigService::lock_job_decision`]) for the whole wait.
+    #[error(
+        "Job cron {cron_id}: the run due at {due_at} was not started: after {waited_ms}ms \
+         another Temps server sharing the database was still deciding a run of this cron, so \
+         whether this one may start could not be decided"
+    )]
+    JobDecisionLockTimeout {
+        cron_id: i32,
+        due_at: DateTime<Utc>,
+        waited_ms: u128,
+    },
 }
 
 /// Floor for the cron scheduler's between-tick sleep.
@@ -164,6 +178,19 @@ const CRON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// answer in one of the [`MAX_CONCURRENT_CRON_RUNS`] slots, so it may hold it
 /// no longer than an HTTP call can.
 const JOB_IMAGE_CHECK_TIMEOUT: Duration = CRON_REQUEST_TIMEOUT;
+
+/// Longest a `job` run waits for its cron's turn
+/// ([`DatabaseCronConfigService::lock_job_decision`]). Whoever has the turn
+/// reads the cron's active runs and stores one: a few statements. A wait
+/// this long means it is stuck, and the run fails with
+/// [`CronServiceError::JobDecisionLockTimeout`] instead of waiting on in one
+/// of the [`MAX_CONCURRENT_CRON_RUNS`] slots.
+const JOB_DECISION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Takes the turn of the cron `$1` until the transaction ends: an advisory
+/// lock on that row of this database's `crons` table, which no statement
+/// on the table itself waits for.
+const JOB_DECISION_LOCK: &str = "SELECT pg_advisory_xact_lock('crons'::regclass::oid::integer, $1)";
 
 /// Age past which an HTTP call still recorded as `running` no longer stops
 /// the cron's next occurrence: the server making it stopped before it could
@@ -248,6 +275,9 @@ pub struct DatabaseCronConfigService {
     /// image. Set from `initialize_plugin_services`, and only when a plugin
     /// checks images. Unset means there is nothing to ask.
     image_check: OnceLock<Arc<dyn ImageCheck>>,
+    /// Longest a `job` run waits for its cron's turn:
+    /// [`JOB_DECISION_LOCK_TIMEOUT`].
+    job_decision_lock_timeout: Duration,
     /// Results and alarms of `http` calls the database could not take when
     /// the call ended, written again on every sweep before anything is
     /// claimed ([`pending_completions`]).
@@ -276,6 +306,19 @@ fn is_transient_db_error(error: &sea_orm::DbErr) -> bool {
                 }),
                 _ => false,
             }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a database error is a wait for a lock that ran into the
+/// transaction's `lock_timeout` (`lock_not_available`, SQLSTATE 55P03).
+fn is_lock_timeout(error: &sea_orm::DbErr) -> bool {
+    use sea_orm::{sqlx, DbErr, RuntimeErr};
+    match error {
+        DbErr::Exec(RuntimeErr::SqlxError(sqlx::Error::Database(error)))
+        | DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::Database(error))) => {
+            error.code().as_deref() == Some("55P03")
         }
         _ => false,
     }
@@ -495,6 +538,7 @@ impl DatabaseCronConfigService {
             plane: OnceLock::new(),
             workflows: OnceLock::new(),
             image_check: OnceLock::new(),
+            job_decision_lock_timeout: JOB_DECISION_LOCK_TIMEOUT,
             pending: Arc::new(PendingCompletions::default()),
         })
     }
@@ -568,6 +612,14 @@ impl DatabaseCronConfigService {
     /// Wire in the check on the image of `job` runs.
     pub fn set_image_check(&self, check: Arc<dyn ImageCheck>) {
         let _ = self.image_check.set(check);
+    }
+
+    /// Wait at most `timeout` for a cron's turn, instead of
+    /// [`JOB_DECISION_LOCK_TIMEOUT`].
+    #[cfg(test)]
+    fn with_job_decision_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.job_decision_lock_timeout = timeout;
+        self
     }
 
     /// Wire in the alarm service once every plugin has registered.
@@ -1721,7 +1773,16 @@ impl DatabaseCronConfigService {
     /// Every outcome is in `cron_executions`: a started run as `running`
     /// (its finalizer completes the row), a skipped one as `skipped`, and
     /// one that could not start as `failed` with why. Only a failure to
-    /// reach the plane's own tables is returned as an error.
+    /// reach the plane's own tables, or to have the cron's turn, is
+    /// returned as an error.
+    ///
+    /// Whether the run starts depends on the cron's other runs, and several
+    /// servers sharing the database can each have claimed an occurrence of
+    /// it. So that decision and what follows from it (stopping the runs it
+    /// replaces, storing the new one) are one server's at a time per cron
+    /// ([`Self::lock_job_decision`]). The check on the run's image, which
+    /// can take minutes, comes before and outside that turn: a slow check
+    /// keeps nobody else from deciding.
     async fn dispatch_job(
         &self,
         cron: &crons::Model,
@@ -1746,7 +1807,213 @@ impl DatabaseCronConfigService {
                 )
                 .await;
         };
-        let cron_id = cron.id;
+
+        let mut checked = None;
+        if let Some(check) = self.image_check.get() {
+            // A run that would not start anyway is not checked. Nothing is
+            // stopped or created on this answer: once the image is checked
+            // the question is asked again, in the cron's turn.
+            let before = self.job_decision(plane, cron, due_at, now, None).await?;
+            if let JobDispatch::Skip { reason, message } = before {
+                return self.record_skipped_job(cron, now, reason, message).await;
+            }
+            let checking = time::Instant::now();
+            let Some((target, image)) = self.checked_run(check.as_ref(), cron, due_at, now).await?
+            else {
+                return Ok(());
+            };
+            checked = Some((checking, target, image));
+        }
+
+        let turn = match self.lock_job_decision(cron.id, due_at).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                // The occurrence is claimed: without a record it would be
+                // missing from the cron's history.
+                warn!(
+                    cron_id = cron.id,
+                    project_id = cron.project_id,
+                    due_at = %due_at.to_rfc3339(),
+                    %error,
+                    "job cron run not started: its cron's turn could not be had"
+                );
+                if let Err(unrecorded) = self
+                    .record_job_outcome(
+                        cron,
+                        now,
+                        cron_executions::STATE_FAILED,
+                        format!("NotDecided: {error}"),
+                    )
+                    .await
+                {
+                    error!(
+                        cron_id = cron.id,
+                        due_at = %due_at.to_rfc3339(),
+                        "the run that was not started could not be recorded: {unrecorded}"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let submitted = self
+            .decide_and_submit(plane, cron, due_at, now, checked)
+            .await;
+        // Ended here, whatever happened: dropping a transaction only queues
+        // its rollback, and the turn would be kept until that is sent.
+        if let Err(error) = turn.commit().await {
+            warn!(
+                cron_id = cron.id,
+                %error,
+                "the turn of a job cron was not given back cleanly; the database ends it with \
+                 the connection"
+            );
+        }
+        submitted
+    }
+
+    /// Take the turn of cron `cron_id` to decide about its run due at
+    /// `due_at`: until the returned transaction ends, no other scheduler,
+    /// on this or any other server sharing the database, decides about a
+    /// run of that cron. Crons do not wait for each other.
+    ///
+    /// The turn is a transaction-scoped advisory lock, so it ends with the
+    /// transaction however that ends, the server stopping included. The
+    /// wait for it is bounded by [`JOB_DECISION_LOCK_TIMEOUT`] and fails
+    /// with [`CronServiceError::JobDecisionLockTimeout`].
+    ///
+    /// The transaction keeps one pooled connection while the statements of
+    /// the turn use another: at most [`MAX_CONCURRENT_CRON_RUNS`] turns are
+    /// held at once, each for a few statements.
+    async fn lock_job_decision(
+        &self,
+        cron_id: i32,
+        due_at: DateTime<Utc>,
+    ) -> Result<DatabaseTransaction, CronServiceError> {
+        use sea_orm::ConnectionTrait as _;
+        let timeout = self.job_decision_lock_timeout;
+        let txn = self.db.begin().await?;
+        let locked = async {
+            // `SET` binds no parameter: the value is a number formatted
+            // here. `LOCAL` ends with the transaction, so the limit is not
+            // left on the pooled connection.
+            txn.execute_unprepared(&format!(
+                "SET LOCAL lock_timeout = '{}ms'",
+                timeout.as_millis().max(1)
+            ))
+            .await?;
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                JOB_DECISION_LOCK,
+                [cron_id.into()],
+            ))
+            .await?;
+            Ok::<(), sea_orm::DbErr>(())
+        }
+        .await;
+        let Err(error) = locked else {
+            return Ok(txn);
+        };
+        if let Err(rollback) = txn.rollback().await {
+            debug!(cron_id, %rollback, "could not roll back the wait for a job cron's turn");
+        }
+        Err(if is_lock_timeout(&error) {
+            CronServiceError::JobDecisionLockTimeout {
+                cron_id,
+                due_at,
+                waited_ms: timeout.as_millis(),
+            }
+        } else {
+            CronServiceError::DatabaseError(error)
+        })
+    }
+
+    /// What the run of `cron` due at `due_at` does, given the runs of the
+    /// cron that are active. `checking` is when the check of the run's image
+    /// began, once it is over.
+    async fn job_decision(
+        &self,
+        plane: &WorkloadPlane,
+        cron: &crons::Model,
+        due_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        checking: Option<time::Instant>,
+    ) -> Result<JobDispatch, CronServiceError> {
+        let policy = CronConcurrencyPolicy::from_stored(&cron.concurrency_policy);
+        let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+        let active =
+            plane
+                .list_active(&owner)
+                .await
+                .map_err(|e| CronServiceError::WorkloadPlane {
+                    cron_id: cron.id,
+                    operation: "listing active runs",
+                    message: e.to_string(),
+                })?;
+        let mut now = now;
+        if let Some(checking) = checking {
+            // Another server may have started the next run meanwhile.
+            // `replace` stops earlier runs, never a later one.
+            let later = active.iter().find(|run| is_due_after(&run.name, due_at));
+            if let (CronConcurrencyPolicy::Replace, Some(later)) = (policy, later) {
+                return Ok(JobDispatch::Skip {
+                    reason: "Superseded",
+                    message: format!(
+                        "the run due at {} was skipped: a later run started while its image \
+                         was being checked (workload {})",
+                        due_at.to_rfc3339(),
+                        later.id
+                    ),
+                });
+            }
+            // Read last, so that the wait for the database counts.
+            now += chrono::Duration::from_std(checking.elapsed()).unwrap_or_default();
+        }
+        let active: Vec<i64> = active.iter().map(|run| run.id).collect();
+        Ok(job_dispatch_decision(
+            policy,
+            cron.starting_deadline_seconds,
+            due_at,
+            now,
+            &active,
+        ))
+    }
+
+    /// Record the run of `cron` that [`Self::job_decision`] skipped.
+    async fn record_skipped_job(
+        &self,
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+        reason: &'static str,
+        message: String,
+    ) -> Result<(), CronServiceError> {
+        info!(cron_id = cron.id, reason, "job cron run skipped: {message}");
+        self.record_job_outcome(
+            cron,
+            now,
+            cron_executions::STATE_SKIPPED,
+            format!("{reason}: {message}"),
+        )
+        .await
+    }
+
+    /// Decide about the run of `claimed` due at `due_at` and act on it:
+    /// skip it, or stop the runs it replaces and store it. The caller has
+    /// the cron's turn ([`Self::lock_job_decision`]), so the runs read here
+    /// are every run there is until the new one is stored.
+    ///
+    /// `checked` is the run whose image was checked, with when that check
+    /// began. The check can take minutes: the cron is read again, another
+    /// run may have started, and the time to start this one may have
+    /// passed.
+    async fn decide_and_submit(
+        &self,
+        plane: &WorkloadPlane,
+        claimed: &crons::Model,
+        due_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        checked: Option<(time::Instant, JobTarget, String)>,
+    ) -> Result<(), CronServiceError> {
+        let cron_id = claimed.id;
         let plane_error = |operation: &'static str| {
             move |e: temps_workload_plane::PlaneError| CronServiceError::WorkloadPlane {
                 cron_id,
@@ -1754,80 +2021,28 @@ impl DatabaseCronConfigService {
                 message: e.to_string(),
             }
         };
-
-        let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
-        // `checking` is when the check of the run's image began, once it is
-        // over.
-        let decide = |cron: &crons::Model, checking: Option<time::Instant>| {
-            let owner = &owner;
-            let policy = CronConcurrencyPolicy::from_stored(&cron.concurrency_policy);
-            let starting_deadline = cron.starting_deadline_seconds;
-            async move {
-                let active = plane
-                    .list_active(owner)
-                    .await
-                    .map_err(plane_error("listing active runs"))?;
-                let mut now = now;
-                if let Some(checking) = checking {
-                    // Another server may have started the next run meanwhile.
-                    // `replace` stops earlier runs, never a later one.
-                    let later = active.iter().find(|run| is_due_after(&run.name, due_at));
-                    if let (CronConcurrencyPolicy::Replace, Some(later)) = (policy, later) {
-                        return Ok(JobDispatch::Skip {
-                            reason: "Superseded",
-                            message: format!(
-                                "the run due at {} was skipped: a later run started while its \
-                                 image was being checked (workload {})",
-                                due_at.to_rfc3339(),
-                                later.id
-                            ),
-                        });
-                    }
-                    // Read last, so that the wait for the database counts.
-                    now += chrono::Duration::from_std(checking.elapsed()).unwrap_or_default();
-                }
-                let active: Vec<i64> = active.iter().map(|run| run.id).collect();
-                Ok::<_, CronServiceError>(job_dispatch_decision(
-                    policy,
-                    starting_deadline,
-                    due_at,
-                    now,
-                    &active,
-                ))
+        let current;
+        let (cron, checking, checked) = match checked {
+            Some((checking, target, image)) => {
+                // In the turn, so that what is decided is about the cron
+                // the run is made from.
+                let Some(read_again) = self.cron_after_its_check(claimed, due_at, now).await?
+                else {
+                    return Ok(());
+                };
+                current = read_again;
+                (&current, Some(checking), Some((target, image)))
             }
+            None => (claimed, None, None),
         };
-        let mut decision = decide(cron, None).await?;
-        let mut checked = None;
-        let current_cron;
-        let mut cron = cron;
-        if let (Some(check), JobDispatch::Run | JobDispatch::Replace { .. }) =
-            (self.image_check.get(), &decision)
+
+        match self
+            .job_decision(plane, cron, due_at, now, checking)
+            .await?
         {
-            let checking = time::Instant::now();
-            let Some((read_again, target, image)) =
-                self.checked_run(check.as_ref(), cron, due_at, now).await?
-            else {
-                return Ok(());
-            };
-            checked = Some((target, image));
-            current_cron = read_again;
-            cron = &current_cron;
-            // The check can take minutes: another run may have started
-            // meanwhile, or the time to start this one may have passed.
-            decision = decide(cron, Some(checking)).await?;
-        }
-        match decision {
             JobDispatch::Run => {}
             JobDispatch::Skip { reason, message } => {
-                info!(cron_id = cron.id, reason, "job cron run skipped: {message}");
-                return self
-                    .record_job_outcome(
-                        cron,
-                        now,
-                        cron_executions::STATE_SKIPPED,
-                        format!("{reason}: {message}"),
-                    )
-                    .await;
+                return self.record_skipped_job(cron, now, reason, message).await;
             }
             JobDispatch::Replace { active } => {
                 for workload_id in active {
@@ -1877,7 +2092,7 @@ impl DatabaseCronConfigService {
             }
         };
         let request = ApplyRequest {
-            owner,
+            owner: Owner::new(CRON_OWNER_KIND, i64::from(cron.id)),
             name: run_name(cron.id, due_at),
             spec,
             project_slug: Some(target.project_slug),
@@ -1931,7 +2146,7 @@ impl DatabaseCronConfigService {
         }
     }
 
-    /// The cron, and what its run starts from, once its image was checked, or
+    /// What the run of `cron` starts from, once its image was checked, or
     /// `None` if it must not start; a refusal is recorded. Nothing has been
     /// stopped or created yet.
     ///
@@ -1946,14 +2161,17 @@ impl DatabaseCronConfigService {
     /// as it is after the check, so it starts only while that cron still has
     /// this occurrence ([`Self::occurrence_is_still_scheduled`]): rescheduled
     /// away from it, the occurrence is recorded as skipped and the cron's new
-    /// command waits for its own time.
+    /// command waits for its own time. The cron is read here so that a run
+    /// which is no longer one of its runs waits for nothing more; the cron
+    /// it is made from is read in the cron's turn
+    /// ([`Self::decide_and_submit`]).
     async fn checked_run(
         &self,
         check: &dyn ImageCheck,
         cron: &crons::Model,
         due_at: DateTime<Utc>,
         now: DateTime<Utc>,
-    ) -> Result<Option<(crons::Model, JobTarget, String)>, CronServiceError> {
+    ) -> Result<Option<(JobTarget, String)>, CronServiceError> {
         let deadline = tokio::time::Instant::now() + JOB_IMAGE_CHECK_TIMEOUT;
         let Some(mut target) = self.target_or_failure(cron, now).await? else {
             return Ok(None);
@@ -1975,14 +2193,18 @@ impl DatabaseCronConfigService {
                     return Ok(None);
                 }
             };
-            let Some(current_cron) = self.cron_after_its_check(cron, due_at, now).await? else {
+            if self
+                .cron_after_its_check(cron, due_at, now)
+                .await?
+                .is_none()
+            {
                 return Ok(None);
-            };
+            }
             let Some(current) = self.target_or_failure(cron, now).await? else {
                 return Ok(None);
             };
             if current.image == target.image && current.image_use(cron) == image_use {
-                return Ok(Some((current_cron, current, image)));
+                return Ok(Some((current, image)));
             }
             info!(
                 cron_id = cron.id,
@@ -2683,6 +2905,7 @@ mod tests {
 
     mod concurrency;
     mod deployed_secret;
+    mod job_decision;
 
     /// A migrated test database, or `None` (with the reason printed) when no
     /// container runtime is available. Any other setup failure fails the test.

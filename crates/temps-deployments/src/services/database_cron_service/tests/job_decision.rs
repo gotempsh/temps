@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Whether a `job` run starts is decided, and the run submitted, by one
+//! scheduler at a time per cron, among every server sharing the database.
+
+use super::*;
+
+/// Holds each check until both schedulers wait in theirs, then answers them
+/// at the same instant: what two servers waiting for one scan see.
+struct ReleasedTogether(tokio::sync::Barrier);
+
+#[async_trait]
+impl ImageCheck for ReleasedTogether {
+    async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+        self.0.wait().await;
+        Ok(Some("sha256:checked".to_string()))
+    }
+}
+
+/// A scheduler as another Temps server has it: a service and a plane on a
+/// connection pool of their own, sharing only the database.
+async fn a_server(
+    test_db: &TestDatabase,
+) -> (
+    Arc<DatabaseConnection>,
+    DatabaseCronConfigService,
+    Arc<WorkloadPlane>,
+) {
+    let mut options = sea_orm::ConnectOptions::new(test_db.database_url.clone());
+    options.max_connections(5).sqlx_logging(false);
+    let db = Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("a connection pool of its own"),
+    );
+    let service = cron_service(&db);
+    let plane = nodeless_plane(&db);
+    service.set_workload_plane(plane.clone());
+    (db, service, plane)
+}
+
+/// How many times two schedulers are raced. Without the lock one round
+/// already overlaps almost every time; several make a pass mean something.
+const ROUNDS: usize = 5;
+
+/// Two servers each claimed one of two successive occurrences of `cron` and
+/// their image checks answer at the same instant, [`ROUNDS`] times over.
+/// After each round `settled` is given the round's later due time and the
+/// runs that are active.
+async fn two_checks_answered_together(
+    test_db: &TestDatabase,
+    cron: &crons::Model,
+    settled: impl Fn(DateTime<Utc>, &[temps_workload_plane::WorkloadView]),
+) {
+    let (_db_a, server_a, plane) = a_server(test_db).await;
+    let (_db_b, server_b, _) = a_server(test_db).await;
+    // A barrier is ready for the next pair as soon as it let one through.
+    let check = Arc::new(ReleasedTogether(tokio::sync::Barrier::new(2)));
+    server_a.set_image_check(check.clone());
+    server_b.set_image_check(check);
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let start = Utc::now();
+
+    for round in 0..ROUNDS {
+        // Each is decided at its due time, so neither is late.
+        let earlier =
+            start + chrono::Duration::minutes(2) * i32::try_from(round).expect("a few rounds");
+        let later = earlier + chrono::Duration::minutes(1);
+
+        let (first, second) = tokio::join!(
+            server_a.dispatch_job(cron, earlier, earlier),
+            server_b.dispatch_job(cron, later, later),
+        );
+        first.expect("the earlier occurrence was decided");
+        second.expect("the later occurrence was decided");
+
+        let active = plane.list_active(&owner).await.expect("active");
+        settled(later, &active);
+        for run in active {
+            plane
+                .delete(run.id, "Test", "the next round starts without a run")
+                .await
+                .expect("deleted");
+        }
+    }
+}
+
+/// `forbid`: of two occurrences decided at the same moment by two servers,
+/// one starts and the other is skipped, with why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_servers_deciding_together_start_one_run_of_a_forbid_job() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+
+    two_checks_answered_together(&test_db, &cron, |later, active| {
+        assert_eq!(
+            active.len(),
+            1,
+            "forbid: one run at a time, of the occurrences due up to {later}: {active:?}"
+        );
+    })
+    .await;
+
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let count = |state: &str| {
+        history
+            .iter()
+            .filter(|run| run.state.as_deref() == Some(state))
+            .count()
+    };
+    assert_eq!(count(cron_executions::STATE_RUNNING), ROUNDS, "{history:?}");
+    assert_eq!(count(cron_executions::STATE_SKIPPED), ROUNDS, "{history:?}");
+    assert!(
+        history
+            .iter()
+            .filter(|run| run.state.as_deref() == Some(cron_executions::STATE_SKIPPED))
+            .all(|run| run
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("ConcurrencyForbidden"))),
+        "{history:?}"
+    );
+}
+
+/// `replace`: one run is left, the later occurrence's, whichever server
+/// decided first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_servers_deciding_together_leave_one_run_of_a_replace_job() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Replace).await;
+
+    two_checks_answered_together(&test_db, &cron, |later, active| {
+        assert_eq!(
+            active.len(),
+            1,
+            "replace: one run at a time, of the occurrences due up to {later}: {active:?}"
+        );
+        assert_eq!(
+            active[0].name,
+            run_name(cron.id, later),
+            "the later occurrence is the one left running"
+        );
+    })
+    .await;
+}
+
+/// A second job in the environment of `first`.
+async fn another_job(db: &Arc<DatabaseConnection>, first: &crons::Model) -> crons::Model {
+    let mut second = job_config(0, CronConcurrencyPolicy::Forbid);
+    second.path = "job:hourly-sync".to_string();
+    cron_service(db)
+        .configure_crons(
+            first.project_id,
+            first.environment_id,
+            vec![job_config(0, CronConcurrencyPolicy::Forbid), second],
+        )
+        .await
+        .expect("configured");
+    crons::Entity::find()
+        .filter(crons::Column::Path.eq("job:hourly-sync"))
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("the second job")
+}
+
+/// A turn is one cron's. While another server decides about a run of one
+/// job, a run of another job is decided and started; a run of the first job
+/// waits for that server, and is decided once it is done.
+#[tokio::test]
+async fn deciding_about_one_job_does_not_wait_for_the_turn_of_another() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let first = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let second = another_job(&db, &first).await;
+    let (_other_db, other_server, _) = a_server(&test_db).await;
+    let (_this_db, this_server, plane) = a_server(&test_db).await;
+    let active = |cron: &crons::Model| {
+        let (plane, owner) = (
+            plane.clone(),
+            Owner::new(CRON_OWNER_KIND, i64::from(cron.id)),
+        );
+        async move { plane.list_active(&owner).await.expect("active").len() }
+    };
+    let due = Utc::now();
+
+    // The other server is in the middle of deciding about the first job.
+    let turn = other_server
+        .lock_job_decision(first.id, due)
+        .await
+        .expect("the first job's turn");
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        this_server.dispatch_job(&second, due, due),
+    )
+    .await
+    .expect("the second job does not wait for the first job's turn")
+    .expect("dispatched");
+    assert_eq!(active(&second).await, 1);
+
+    let waiting = this_server.dispatch_job(&first, due, due);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+            .await
+            .is_err(),
+        "a run of the first job was decided beside the other server's decision"
+    );
+    assert_eq!(active(&first).await, 0);
+
+    turn.commit().await.expect("the turn ended");
+    waiting.await.expect("dispatched");
+    assert_eq!(active(&first).await, 1);
+}
+
+/// The wait for a turn is bounded. A run that could not have its turn is an
+/// error that says so, and is in the cron's history: its occurrence is
+/// claimed, so nothing else would show it.
+#[tokio::test]
+async fn a_run_that_cannot_have_its_turn_fails_with_the_reason_and_is_recorded() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let (_other_db, other_server, _) = a_server(&test_db).await;
+    let plane = nodeless_plane(&db);
+    let service = cron_service(&db).with_job_decision_lock_timeout(Duration::from_millis(200));
+    service.set_workload_plane(plane.clone());
+    let due = Utc::now();
+    let turn = other_server
+        .lock_job_decision(cron.id, due)
+        .await
+        .expect("the turn");
+
+    let error = service
+        .dispatch_job(&cron, due, due)
+        .await
+        .expect_err("the turn is taken");
+
+    assert!(
+        matches!(
+            error,
+            CronServiceError::JobDecisionLockTimeout { cron_id, due_at, waited_ms: 200 }
+                if cron_id == cron.id && due_at == due
+        ),
+        "{error:?}"
+    );
+    assert!(plane.list_active(&owner).await.expect("active").is_empty());
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [not_decided] = history.as_slice() else {
+        panic!("the run that was not started is recorded once: {history:?}");
+    };
+    assert_eq!(
+        not_decided.state.as_deref(),
+        Some(cron_executions::STATE_FAILED),
+        "{not_decided:?}"
+    );
+    assert!(
+        not_decided
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("NotDecided: Job cron")),
+        "{not_decided:?}"
+    );
+
+    // The limit on the wait went with the transaction that set it, and the
+    // next occurrence has its turn once the other server is done.
+    turn.commit().await.expect("the turn ended");
+    let next = due + chrono::Duration::minutes(1);
+    service
+        .dispatch_job(&cron, next, next)
+        .await
+        .expect("dispatched");
+    let active = plane.list_active(&owner).await.expect("active");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].name, run_name(cron.id, next));
+}
