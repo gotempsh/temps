@@ -562,6 +562,201 @@ async fn an_upload_is_refused_when_it_needs_a_second_person_by_the_time_it_is_re
     }
 }
 
+/// A daemon that loads whatever it is given and remembers which images it
+/// still has. With a database, somebody protects the environment while it
+/// loads one.
+#[derive(Default)]
+struct ImageStore {
+    protects: Option<Arc<sea_orm::DatabaseConnection>>,
+    /// Every image it loaded, and whether it still has it.
+    images: std::sync::Mutex<std::collections::BTreeMap<String, bool>>,
+}
+
+impl ImageStore {
+    fn images(&self) -> Vec<(String, bool)> {
+        let images = self.images.lock().expect("the images");
+        images.clone().into_iter().collect()
+    }
+}
+
+#[async_trait]
+impl temps_deployer::ImageBuilder for ImageStore {
+    async fn build_image(
+        &self,
+        _request: temps_deployer::BuildRequest,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        unimplemented!("an upload builds nothing")
+    }
+
+    async fn build_image_with_callback(
+        &self,
+        _request: temps_deployer::BuildRequestWithCallback,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        unimplemented!("an upload builds nothing")
+    }
+
+    async fn import_image(
+        &self,
+        _image_path: std::path::PathBuf,
+        tag: &str,
+    ) -> Result<String, temps_deployer::BuilderError> {
+        use sea_orm::ConnectionTrait;
+        if let Some(db) = &self.protects {
+            db.execute_unprepared("UPDATE environments SET protected = true")
+                .await
+                .expect("protect the environment");
+        }
+        let mut images = self.images.lock().expect("the images");
+        images.insert(tag.to_string(), true);
+        Ok(tag.to_string())
+    }
+
+    async fn extract_from_image(
+        &self,
+        _image_name: &str,
+        _source_path: &str,
+        _destination_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        unimplemented!("an upload extracts nothing")
+    }
+
+    async fn list_images(&self) -> Result<Vec<String>, temps_deployer::BuilderError> {
+        Ok(Vec::new())
+    }
+
+    async fn remove_image(&self, image_name: &str) -> Result<(), temps_deployer::BuilderError> {
+        let mut images = self.images.lock().expect("the images");
+        images.insert(image_name.to_string(), false);
+        Ok(())
+    }
+
+    async fn inspect_image(
+        &self,
+        image_name: &str,
+    ) -> Result<temps_deployer::ImageInfo, temps_deployer::BuilderError> {
+        Ok(temps_deployer::ImageInfo {
+            id: "sha256:uploaded".to_string(),
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            platform: "linux/amd64".to_string(),
+            size_bytes: 0,
+            tags: vec![image_name.to_string()],
+            created: None,
+            working_dir: None,
+            config: None,
+        })
+    }
+
+    async fn save_image(
+        &self,
+        _image_name: &str,
+        _output_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        unimplemented!("an upload saves nothing")
+    }
+
+    fn get_native_platform(&self) -> String {
+        "linux/amd64".to_string()
+    }
+}
+
+/// Only an upload refused for a second person certainly has no deployment:
+/// after a database error the row may be there, and its image must be too.
+#[tokio::test]
+async fn only_a_refused_uploads_image_is_removed() {
+    use crate::handlers::protected_environment::uploaded_image_insert_problem;
+    use crate::services::DeploymentInsertError;
+
+    let refused = DeploymentInsertError::NeedsSecondPerson {
+        project_id: 5,
+        environment_id: 9,
+        environment_name: "production".to_string(),
+    };
+    let uncertain = DeploymentInsertError::Database {
+        project_id: 5,
+        environment_id: 9,
+        source: sea_orm::DbErr::Custom("connection reset".to_string()),
+    };
+    for (error, status, kept) in [
+        (refused, StatusCode::FORBIDDEN, false),
+        (uncertain, StatusCode::INTERNAL_SERVER_ERROR, true),
+    ] {
+        let store = ImageStore::default();
+        for tag in ["this-upload", "another-upload"] {
+            temps_deployer::ImageBuilder::import_image(&store, "image.tar".into(), tag)
+                .await
+                .expect("load");
+        }
+        let problem = uploaded_image_insert_problem(&store, "this-upload", error).await;
+        assert_eq!(problem.status_code, status);
+        assert_eq!(
+            store.images(),
+            [
+                ("another-upload".to_string(), true),
+                ("this-upload".to_string(), kept)
+            ]
+        );
+    }
+}
+
+/// An environment protected while the daemon loads an uploaded image: the
+/// deployment is refused, and the image nothing names any more is not left
+/// in the daemon.
+#[tokio::test]
+async fn an_image_upload_refused_after_it_was_loaded_leaves_no_image_behind() {
+    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+    let mut store = None;
+    let Some(api) = Api::start_with(|state| {
+        let images = Arc::new(ImageStore {
+            protects: Some(state.db.clone()),
+            ..Default::default()
+        });
+        state.image_builder = images.clone();
+        store = Some(images);
+    })
+    .await
+    else {
+        return;
+    };
+    let store = store.expect("the image store");
+    let db = api.state.db.clone();
+    for setup in [
+        "UPDATE projects SET source_type = 'docker_image'",
+        "INSERT INTO approval_settings (id, enabled) VALUES (1, true) \
+         ON CONFLICT (id) DO UPDATE SET enabled = true",
+    ] {
+        db.execute_unprepared(setup).await.expect("set up");
+    }
+
+    let upload = Request::post(format!(
+        "/projects/{}/environments/{}/deploy/image-upload?upload_request_id=image-checked-early",
+        api.project_id, api.environment_id
+    ))
+    .header(
+        header::CONTENT_TYPE,
+        "multipart/form-data; boundary=upload-boundary",
+    )
+    .body(Body::from(
+        "--upload-boundary\r\nContent-Disposition: form-data; name=\"file\"; \
+         filename=\"image.tar\"\r\n\r\nlayers\r\n--upload-boundary--\r\n",
+    ))
+    .expect("request");
+    let (status, body) = api.send(Some(member(READING_MEMBER)), upload).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("APPROVAL_NOT_AVAILABLE"), "{body}");
+    let created = deployments::Entity::find()
+        .filter(deployments::Column::UploadRequestId.eq("image-checked-early"))
+        .count(db.as_ref())
+        .await
+        .expect("count deployments");
+    assert_eq!(created, 0);
+    let images = store.images();
+    assert_eq!(images.len(), 1, "one image was loaded: {images:?}");
+    assert!(!images[0].1, "the image was left behind: {images:?}");
+}
+
 /// Astra on #2572: a client that disconnects after its upload's deployment
 /// is committed, while the deployment is being planned, drops the handler.
 /// Planning and what follows it must still run: otherwise the deployment

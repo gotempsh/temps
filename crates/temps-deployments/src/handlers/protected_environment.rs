@@ -222,6 +222,28 @@ pub(crate) fn insert_problem(error: DeploymentInsertError, upload: Option<Upload
     }
 }
 
+/// The answer when an uploaded image's deployment could not be created, as
+/// [`insert_problem`]. The image was loaded under `image_tag`, which Temps
+/// made up for this upload: once the deployment is refused nothing names it,
+/// so no clean-up would ever find it, and it is removed here. It is kept after
+/// a database error, which can also be a commit whose answer was lost.
+pub(crate) async fn uploaded_image_insert_problem(
+    image_builder: &dyn temps_deployer::ImageBuilder,
+    image_tag: &str,
+    error: DeploymentInsertError,
+) -> Problem {
+    if matches!(error, DeploymentInsertError::NeedsSecondPerson { .. }) {
+        if let Err(remove_error) = image_builder.remove_image(image_tag).await {
+            tracing::warn!(
+                image = %image_tag,
+                error = %remove_error,
+                "Failed to remove the image of a refused upload"
+            );
+        }
+    }
+    insert_problem(error, Some(Upload::ImageTarball))
+}
+
 /// 409 for a request that can be held, and did not need to be when it was
 /// checked.
 pub(crate) fn became_protected_problem(detail: String) -> Problem {

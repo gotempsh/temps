@@ -2210,10 +2210,12 @@ pub async fn deploy_from_image_upload(
             ));
         }
         Err(error) => {
-            return Err(protected_environment::insert_problem(
+            return Err(protected_environment::uploaded_image_insert_problem(
+                state.image_builder.as_ref(),
+                &image_tag,
                 error,
-                Some(Upload::ImageTarball),
-            ));
+            )
+            .await);
         }
     };
 
