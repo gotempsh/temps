@@ -2774,6 +2774,68 @@ fn worker_disk_health_points(
     report.points(&config, chrono::Utc::now())
 }
 
+/// ADR-135 §9: a worker that refuses something different now. Not a
+/// guarantee (whoever edits the file can edit this too), but it puts the
+/// change in front of the other administrators. Marked as recorded only once
+/// the row exists: a write that fails is retried by the next heartbeat. If
+/// only the mark fails, that heartbeat records it twice; the policy stored as
+/// being recorded before the row is what still shows a node that went back
+/// to the recorded one meanwhile.
+async fn record_host_policy_change(
+    app_state: &NodeAppState,
+    node_id: i32,
+    addr: std::net::SocketAddr,
+    change: crate::services::node_service::NodeHostPolicyChange,
+) {
+    info!(
+        node_id,
+        node_name = %change.node_name,
+        added = ?change.changes.added_capabilities,
+        removed = ?change.changes.removed_capabilities,
+        "Node's host policy changed"
+    );
+    let back_at_recorded = change.back_at_recorded;
+    let audit = crate::handlers::audit::NodeHostPolicyChangedAudit {
+        context: AuditContext {
+            user_id: 0,
+            ip_address: Some(addr.ip().to_string()),
+            user_agent: format!("temps-agent/node-{}", change.node_id),
+        },
+        node_id: change.node_id,
+        node_name: change.node_name,
+        current: change.current,
+        changes: change.changes,
+    };
+    // A node back at the recorded policy keeps the one being recorded as it
+    // is: that is the one this event is measured from, until the event is
+    // stored.
+    if !back_at_recorded {
+        if let Err(error) = app_state
+            .node_service
+            .mark_host_policy_recording(node_id, &audit.current)
+            .await
+        {
+            warn!(node_id, %error, "Could not prepare the record of the node's host policy change; its next heartbeat retries");
+            return;
+        }
+    }
+    if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
+        error!(
+            node_id,
+            %error,
+            "Could not record the node's host policy change in the audit log; its next heartbeat retries"
+        );
+        return;
+    }
+    if let Err(error) = app_state
+        .node_service
+        .mark_host_policy_recorded(node_id, &audit.current)
+        .await
+    {
+        warn!(node_id, %error, "Could not mark the node's host policy change as recorded; its next heartbeat records it again");
+    }
+}
+
 /// Receive a heartbeat from a worker node
 #[utoipa::path(
     tag = "Nodes",
@@ -2954,46 +3016,8 @@ async fn node_heartbeat(
         }
     }
 
-    // ADR-135 §9: a worker that refuses something different now. Not a
-    // guarantee (whoever edits the file can edit this too), but it puts the
-    // change in front of the other administrators. Marked as recorded only
-    // once the row exists: a write that fails is retried by the next
-    // heartbeat. If only the mark fails, that heartbeat records it twice.
     if let Some(change) = changes.host_policy {
-        info!(
-            node_id,
-            node_name = %change.node_name,
-            added = ?change.changes.added_capabilities,
-            removed = ?change.changes.removed_capabilities,
-            "Node's host policy changed"
-        );
-        let audit = crate::handlers::audit::NodeHostPolicyChangedAudit {
-            context: AuditContext {
-                user_id: 0,
-                ip_address: Some(addr.ip().to_string()),
-                user_agent: format!("temps-agent/node-{}", change.node_id),
-            },
-            node_id: change.node_id,
-            node_name: change.node_name,
-            current: change.current,
-            changes: change.changes,
-        };
-        match app_state.audit_service.create_audit_log(&audit).await {
-            Ok(()) => {
-                if let Err(error) = app_state
-                    .node_service
-                    .mark_host_policy_recorded(node_id, &audit.current)
-                    .await
-                {
-                    warn!(node_id, %error, "Could not mark the node's host policy change as recorded; its next heartbeat records it again");
-                }
-            }
-            Err(error) => error!(
-                node_id,
-                %error,
-                "Could not record the node's host policy change in the audit log; its next heartbeat retries"
-            ),
-        }
+        record_host_policy_change(&app_state, node_id, addr, change).await;
     }
 
     // Labels decide placement, so other labels are only a request (ADR-124).

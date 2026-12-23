@@ -36,6 +36,7 @@ pub use temps_entities::compose_security::{ComposeSecurityCheck, ComposeSecurity
 
 pub use advertisement::{
     HostPolicyAdvertisement, HostPolicyDiff, NODE_CAPACITY_KEY, NODE_RECORDED_CAPACITY_KEY,
+    NODE_RECORDING_CAPACITY_KEY,
 };
 pub use error::{
     HostPolicyDenialBody, HostPolicyDenied, HostPolicyError, PinnedComposeException,

@@ -113,10 +113,11 @@ async fn statements_after_a_change(failures: usize) -> String {
         mock_db()
             // The token check, the heartbeat's read and its write.
             .append_query_results((0..3).map(|_| vec![stored.clone()]))
-            .append_exec_results([sea_orm::MockExecResult {
+            // The policy stored as being recorded, then as recorded.
+            .append_exec_results((0..2).map(|_| sea_orm::MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
-            }])
+            }))
             .into_connection(),
     );
     let audit = FlakyAudit::new(failures, Accepting);
@@ -136,11 +137,19 @@ async fn a_policy_change_counts_as_recorded_only_once_its_audit_row_is_written()
         recorded.contains("jsonb_build_object($1::text, $2::jsonb)"),
         "{recorded}"
     );
-    assert!(recorded.contains("host_policy_recorded"), "{recorded}");
+    // Stored as being recorded before the row, as recorded after it.
+    let recording = recorded
+        .find("host_policy_recording")
+        .expect("stored as being recorded");
+    let marked = recorded
+        .find("host_policy_recorded")
+        .expect("marked as recorded");
+    assert!(recording < marked, "{recorded}");
 
     // The heartbeat still succeeds, but the change stays unrecorded.
     let failed = statements_after_a_change(1).await;
-    assert!(!failed.contains("jsonb_build_object"), "{failed}");
+    assert!(failed.contains("host_policy_recording"), "{failed}");
+    assert!(!failed.contains("host_policy_recorded"), "{failed}");
 }
 
 /// On a real schema with the real audit service: `audit_logs.user_id`
@@ -215,6 +224,71 @@ async fn host_policy_changes_become_audit_rows_without_a_user_and_survive_a_fail
         serde_json::json!(["container_exec"])
     );
 
+    // The overview selects the host policy out of each capacity in SQL.
+    let overview = HostPolicyOverviewService::new(
+        db.clone(),
+        LocalHostPolicy::unrestricted(),
+        Arc::new(real()),
+    )
+    .overview()
+    .await
+    .unwrap();
+    assert_eq!(overview.nodes.len(), 1);
+    assert!(overview.nodes[0].reported);
+    assert_eq!(
+        overview.nodes[0].policy.denied_capabilities,
+        ["container_exec"]
+    );
+
+    // Regression: the row above was stored, and marking it as recorded
+    // failed. The node then goes back to denying nothing, which is what the
+    // record still says. The audit log ends with the denial, so lifting it
+    // is recorded, once.
+    let mut unmarked = nodes::Entity::find_by_id(node_id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let recorded = unmarked.capacity["host_policy_recorded"].clone();
+    assert_eq!(
+        recorded["denied_capabilities"],
+        serde_json::json!(["container_exec"])
+    );
+    assert!(unmarked.capacity.get("host_policy_recording").is_none());
+    let mut capacity = unmarked.capacity.clone();
+    capacity
+        .as_object_mut()
+        .unwrap()
+        .remove("host_policy_recorded");
+    capacity["host_policy_recording"] = recorded;
+    unmarked.capacity = capacity.clone();
+    let mut unmarked = unmarked.into_active_model();
+    unmarked.capacity = sea_orm::ActiveValue::Set(capacity);
+    unmarked.update(db.as_ref()).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            heartbeat(db.clone(), flaky.clone(), node_id, &[]).await,
+            StatusCode::OK
+        );
+    }
+    let written = rows().await;
+    assert_eq!(written.len(), 2, "{written:?}");
+    let data: serde_json::Value = serde_json::from_str(&written[1].data).unwrap();
+    assert_eq!(
+        data["removed_capabilities"],
+        serde_json::json!(["container_exec"])
+    );
+    let settled = nodes::Entity::find_by_id(node_id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(settled.capacity.get("host_policy_recording").is_none());
+    assert_eq!(
+        settled.capacity["host_policy_recorded"]["denied_capabilities"],
+        serde_json::json!([])
+    );
+
     // The control plane's own event, twice: once written, once unchanged.
     let policy = LocalHostPolicy::control_plane(Arc::new(HostPolicy::from_denials(
         [HostCapability::SelfUpdate],
@@ -232,7 +306,7 @@ async fn host_policy_changes_become_audit_rows_without_a_user_and_survive_a_fail
         .unwrap()
         .is_empty());
     let written = rows().await;
-    assert_eq!(written.len(), 2, "{written:?}");
-    assert_eq!(written[1].operation_type, CONTROL_PLANE_HOST_POLICY_CHANGED);
-    assert_eq!(written[1].user_id, None);
+    assert_eq!(written.len(), 3, "{written:?}");
+    assert_eq!(written[2].operation_type, CONTROL_PLANE_HOST_POLICY_CHANGED);
+    assert_eq!(written[2].user_id, None);
 }

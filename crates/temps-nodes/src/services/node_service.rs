@@ -916,27 +916,41 @@ pub struct NodeHostPolicyChange {
     /// What the node advertises now.
     pub current: temps_host_policy::HostPolicyAdvertisement,
     pub changes: temps_host_policy::HostPolicyDiff,
+    /// The node is back at the recorded policy, after another whose audit
+    /// row may have been written without being marked as recorded. The
+    /// changes are measured from that one.
+    pub back_at_recorded: bool,
 }
 
 /// The change from the host policy last recorded in the audit log (kept in
 /// the `stored` capacity) to the one in the `current` capacity, or `None`
 /// when they are the same or the node does not report one. With nothing
 /// recorded yet, the node's policy is compared with "denies nothing".
+///
+/// The recorded policy is only marked after its audit row is stored, so the
+/// audit log may end with a later one: the policy stored as being recorded
+/// (`mark_host_policy_recording`). A node back at the recorded policy while
+/// that one is there has changed from it.
 pub fn host_policy_change(
     node_id: i32,
     node_name: &str,
     stored: &serde_json::Value,
     current: &serde_json::Value,
 ) -> Option<NodeHostPolicyChange> {
-    let now = temps_host_policy::HostPolicyAdvertisement::from_capacity(current)?;
-    let before = temps_host_policy::HostPolicyAdvertisement::recorded_in_capacity(stored)
-        .unwrap_or_default();
-    let changes = now.changes_since(&before);
+    use temps_host_policy::HostPolicyAdvertisement;
+    let now = HostPolicyAdvertisement::from_capacity(current)?;
+    let recorded = HostPolicyAdvertisement::recorded_in_capacity(stored).unwrap_or_default();
+    let mut changes = now.changes_since(&recorded);
+    let back_at_recorded = changes.is_empty();
+    if back_at_recorded {
+        changes = now.changes_since(&HostPolicyAdvertisement::recording_in_capacity(stored)?);
+    }
     (!changes.is_empty()).then(|| NodeHostPolicyChange {
         node_id,
         node_name: node_name.to_string(),
         current: now,
         changes,
+        back_at_recorded,
     })
 }
 
@@ -2447,6 +2461,34 @@ impl NodeService {
         })
     }
 
+    /// Remember that the audit log is about to hold `advertisement` for this
+    /// node. Called before the event is written: if the event is stored and
+    /// [`Self::mark_host_policy_recorded`] then fails, this is what tells a
+    /// later heartbeat that the audit log ends with `advertisement`, so a
+    /// node that went back to the recorded policy is still a change.
+    pub async fn mark_host_policy_recording(
+        &self,
+        node_id: i32,
+        advertisement: &temps_host_policy::HostPolicyAdvertisement,
+    ) -> Result<(), NodeError> {
+        // Only this key: a heartbeat may have replaced the rest meanwhile.
+        nodes::Entity::update_many()
+            .col_expr(
+                nodes::Column::Capacity,
+                Expr::cust_with_values(
+                    "capacity || jsonb_build_object($1::text, $2::jsonb)",
+                    [
+                        sea_orm::Value::from(temps_host_policy::NODE_RECORDING_CAPACITY_KEY),
+                        sea_orm::Value::from(serde_json::json!(advertisement)),
+                    ],
+                ),
+            )
+            .filter(nodes::Column::Id.eq(node_id))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
+    }
+
     /// Remember that the audit log now holds `advertisement` for this node,
     /// so later heartbeats are compared with it. Called only once the event
     /// is stored: until then every heartbeat reports the change again, and a
@@ -2456,17 +2498,19 @@ impl NodeService {
         node_id: i32,
         advertisement: &temps_host_policy::HostPolicyAdvertisement,
     ) -> Result<(), NodeError> {
-        // Only this key: a heartbeat may have replaced the rest meanwhile. No
-        // `ARRAY[..]` here: sea-query reads brackets as a quoted name and
-        // leaves a placeholder inside them unbound.
+        // Only these keys: a heartbeat may have replaced the rest meanwhile.
+        // The recorded one is the last again, so the one being recorded
+        // goes. No `ARRAY[..]` here: sea-query reads brackets as a quoted
+        // name and leaves a placeholder inside them unbound.
         nodes::Entity::update_many()
             .col_expr(
                 nodes::Column::Capacity,
                 Expr::cust_with_values(
-                    "capacity || jsonb_build_object($1::text, $2::jsonb)",
+                    "(capacity - $3::text) || jsonb_build_object($1::text, $2::jsonb)",
                     [
                         sea_orm::Value::from(temps_host_policy::NODE_RECORDED_CAPACITY_KEY),
                         sea_orm::Value::from(serde_json::json!(advertisement)),
+                        sea_orm::Value::from(temps_host_policy::NODE_RECORDING_CAPACITY_KEY),
                     ],
                 ),
             )
@@ -10225,6 +10269,39 @@ mod host_policy_change_tests {
                 .removed_capabilities,
             ["container_exec"]
         );
+    }
+
+    /// Regression: the audit row of a change was stored and marking it as
+    /// recorded failed, so the record still said the older policy. A node
+    /// that then went back to the older policy compared equal to the record,
+    /// and the audit log kept saying it denied what it no longer did.
+    #[test]
+    fn going_back_to_the_recorded_policy_after_an_unmarked_record_is_a_change() {
+        let mut unmarked = stored(&["container_exec"], &[]);
+        unmarked["host_policy_recording"] = capacity(&["container_exec"])["host_policy"].clone();
+
+        let back = host_policy_change(4, "worker-1", &unmarked, &capacity(&[]))
+            .expect("the audit log may end with the denial");
+        assert_eq!(back.changes.removed_capabilities, ["container_exec"]);
+        assert!(back.changes.added_capabilities.is_empty());
+        assert!(back.back_at_recorded);
+
+        // Still at the policy being recorded: measured from the record, and
+        // recorded again, as before.
+        let again = host_policy_change(4, "worker-1", &unmarked, &capacity(&["container_exec"]))
+            .expect("not marked as recorded yet");
+        assert_eq!(again.changes.added_capabilities, ["container_exec"]);
+        assert!(!again.back_at_recorded);
+
+        // On to a third policy: measured from the record too.
+        let third = host_policy_change(4, "worker-1", &unmarked, &capacity(&["self_update"]))
+            .expect("a change");
+        assert_eq!(third.changes.added_capabilities, ["self_update"]);
+        assert!(third.changes.removed_capabilities.is_empty());
+
+        // Nothing being recorded: the recorded policy is the last one.
+        let settled = stored(&[], &[]);
+        assert!(host_policy_change(4, "worker-1", &settled, &capacity(&[])).is_none());
     }
 
     /// An agent rolled back to a version without the file reports nothing for

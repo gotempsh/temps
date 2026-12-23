@@ -377,8 +377,16 @@ is its latest `CONTROL_PLANE_HOST_POLICY_CHANGED` event, read at startup; for
 a worker, it is the policy in its latest `NODE_HOST_POLICY_CHANGED` event,
 which the control plane keeps next to the node's advertised one and updates
 only after that event is stored. An event that could not be written is
-therefore written on the next start or heartbeat. A crash between the two
-writes can record a change twice, never zero times. A worker that has never advertised (older than the
+therefore written on the next start or heartbeat. The two writes are not one
+transaction, so a failure between them can record a change twice. For a
+worker it could also hide one: the event stored, the record not updated, and
+the worker back at the recorded policy by its next heartbeat. The control
+plane therefore stores the policy as being recorded before it writes the
+event, and removes that when the record catches up; a worker back at the
+recorded policy while it is there is recorded as a change from it. What can
+still go unrecorded is a policy a worker held only between two heartbeats, or
+only while neither write could be made.
+A worker that has never advertised (older than the
 file) is reported as unknown, not as unrestricted. A first record, the control
 plane's or a worker's, is compared with "denies nothing", like an install
 without a file: one that denies or pins something writes the event, one that
