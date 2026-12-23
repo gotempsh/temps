@@ -920,11 +920,9 @@ impl DnsProvider for DeSecProvider {
     }
 
     async fn test_connection(&self) -> Result<bool, DnsError> {
-        match self.list_zones().await {
-            Ok(_) => Ok(true),
-            Err(DnsError::InvalidCredentials(_) | DnsError::PermissionDenied(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        // A rejected token keeps its typed error: `Ok(false)` would be
+        // reported as an unreachable provider.
+        self.list_zones().await.map(|_| true)
     }
 
     async fn list_zones(&self) -> Result<Vec<DnsZone>, DnsError> {

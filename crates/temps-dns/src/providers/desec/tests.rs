@@ -1059,8 +1059,10 @@ async fn retries_throttled_requests_and_maps_final_429_to_rate_limited() {
     assert!(matches!(error, DnsError::RateLimited(message) if message.contains("HTTP 429")));
 }
 
+/// A rejected token is a credentials problem, not an unreachable provider:
+/// the connection test says which, as a listing does.
 #[tokio::test]
-async fn invalid_credentials_and_permissions_are_not_reported_as_api_errors() {
+async fn a_rejected_token_fails_the_connection_test_with_its_typed_error() {
     for (status, expected) in [(401, "invalid"), (403, "permission")] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1069,18 +1071,27 @@ async fn invalid_credentials_and_permissions_are_not_reported_as_api_errors() {
             .mount(&server)
             .await;
 
-        assert!(!provider(&server)
-            .test_connection()
-            .await
-            .expect("credential failures should be surfaced as a failed connection test"));
-        let error = provider(&server)
-            .list_zones()
-            .await
-            .expect_err("direct API calls should retain their typed auth error");
-        match expected {
-            "invalid" => assert!(matches!(error, DnsError::InvalidCredentials(_))),
-            "permission" => assert!(matches!(error, DnsError::PermissionDenied(_))),
-            _ => unreachable!(),
+        for error in [
+            provider(&server)
+                .test_connection()
+                .await
+                .expect_err("a rejected token is an error, not an unreachable provider"),
+            provider(&server)
+                .list_zones()
+                .await
+                .expect_err("direct API calls should retain their typed auth error"),
+        ] {
+            match expected {
+                "invalid" => assert!(
+                    matches!(&error, DnsError::InvalidCredentials(message) if message.contains("HTTP 401")),
+                    "{error:?}"
+                ),
+                "permission" => assert!(
+                    matches!(&error, DnsError::PermissionDenied(message) if message.contains("HTTP 403")),
+                    "{error:?}"
+                ),
+                _ => unreachable!(),
+            }
         }
     }
 }
