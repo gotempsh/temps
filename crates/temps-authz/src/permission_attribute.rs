@@ -78,7 +78,8 @@ where
             .get::<axum::extract::OriginalUri>()
             .map(|original| original.0.path())
             .unwrap_or_else(|| parts.uri.path());
-        crate::enforce_api_key_path(&context, path).map_err(IntoResponse::into_response)?;
+        crate::enforce_api_key_request(&context, &parts.method, path)
+            .map_err(IntoResponse::into_response)?;
 
         // Check if the user has the required permission
         if !context.has_permission(&P::PERMISSION) {

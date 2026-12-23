@@ -613,7 +613,9 @@ Description=Temps Platform
 After=network.target postgresql.service
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=600
 User=temps
 WorkingDirectory=/opt/temps
 EnvironmentFile=/etc/temps/temps.env
@@ -641,6 +643,40 @@ The `temps` user must be able to open the Docker socket, either through
 membership of the `docker` group or by adding `SupplementaryGroups=docker` to
 the `[Service]` section above (see
 [Docker, and access to its socket](#docker-and-access-to-its-socket)).
+
+`Type=notify` with `NotifyAccess=main` is what lets a one-click update keep
+ports 80 and 443 open. With them, applying an update starts the new version
+beside the running one, hands it the listening sockets, and then tells systemd
+that the new process is the unit's main one — so no connection is refused while
+the versions change. Without them the update still works, but Temps exits and
+systemd starts it again, and the ports are closed for the ten to forty-five
+seconds that takes. Settings → Platform → Version says which of the two your
+install will do, and why.
+
+`TimeoutStartSec=600` leaves room for database migrations on a first start or
+a large upgrade: a `Type=notify` unit is killed if it has not reported
+readiness by then, and Temps reports it once its listeners are bound.
+
+**Updating an existing unit.** An install created before this was documented
+has `Type=simple` and keeps the exit-and-restart path. To switch it:
+
+```bash
+sudo systemctl edit temps
+```
+
+and add
+
+```ini
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=600
+```
+
+then `sudo systemctl daemon-reload && sudo systemctl restart temps`. That one
+restart is the last one an update costs. Nothing else changes: the same binary
+serves both unit types, and an install that keeps `Type=simple` is fully
+supported.
 
 `LimitNOFILE` sets how many files and sockets Temps may open. Every proxied
 connection uses two, and the server keeps database, Docker and monitor sockets

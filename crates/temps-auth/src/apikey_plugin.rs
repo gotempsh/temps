@@ -80,6 +80,11 @@ impl TempsPlugin for ApiKeyPlugin {
             audit_service: context.require_service::<dyn temps_core::AuditLogger>(),
             sensitive_action_authorizer: context
                 .require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
+            // Optional: present only when the vault plugin serves agent
+            // sessions; without it a key change still takes effect through
+            // the database and the proxy's next pass.
+            agent_key_listener: context
+                .get_service::<dyn crate::apikey_service::AgentKeyChangeListener>(),
         });
 
         // Build API key management routes

@@ -4,6 +4,14 @@
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { Callout } from '@temps-sdk/ds'
+import { httpStatusOf } from '@/lib/http-error-status'
+import {
+  isForbiddenRead,
+  isRoleRefusal,
+  readFailureExplanation,
+  readFailureServerDetail,
+} from '@/lib/read-failure'
 
 import { TimeRangeFilter } from '@/components/ui/time-range-filter'
 
@@ -32,6 +40,7 @@ import {
   computeTracesTimeWindow,
   traceDetailPath,
   tracesListTimeBounds,
+  windowMovesOnRefresh,
   type TracesTimeRange,
 } from '@/lib/traces-time-window'
 import {
@@ -747,7 +756,7 @@ export default function TracesList({ project }: TracesListProps) {
   const debouncedSearch = useDebounce(search, 300)
   const debouncedNamePattern = useDebounce(namePattern, 300)
   // The project bar picks the environment (and owns `?env=`).
-  const [environmentFilter] = useEnvironmentFilter()
+  const [environmentFilter, setEnvironmentFilter] = useEnvironmentFilter()
   const environmentId =
     environmentFilter === undefined ? 'all' : String(environmentFilter)
   const [deploymentId, setDeploymentId] = useState(
@@ -928,7 +937,7 @@ export default function TracesList({ project }: TracesListProps) {
   })
 
   // Fetch trace summaries (one row per trace, server-side aggregation)
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const { data, error, isError, isLoading, isFetching, refetch } = useQuery({
     ...queryTraceSummariesOptions({
       query: {
         project_id: project.id,
@@ -957,8 +966,53 @@ export default function TracesList({ project }: TracesListProps) {
     }),
   })
 
-  const traces = useMemo<TraceSummary[]>(() => data?.data ?? [], [data?.data])
-  const totalCount = data?.total ?? 0
+  // The last page this list loaded, kept so a failed refresh leaves its rows
+  // visible under the reason. Refresh re-anchors a relative range on "now",
+  // which is a new query with no data of its own, so the identity leaves the
+  // window out: the same filters, range preset, sort and page.
+  const listIdentity = JSON.stringify([
+    timeRange,
+    serviceName,
+    status,
+    debouncedSearch,
+    debouncedNamePattern,
+    environmentId,
+    deploymentId,
+    attrKey,
+    debouncedAttrValue,
+    sortBy,
+    sortOrder,
+    page,
+  ])
+  const [lastLoaded, setLastLoaded] = useState<{
+    identity: string
+    data: NonNullable<typeof data>
+  }>()
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (data) setLastLoaded({ identity: listIdentity, data })
+  }, [data, listIdentity])
+  // A refusal of the caller (401/403: the session ended, or the viewer lost
+  // access to this project) is not a passing failure: the rows they may no
+  // longer read are cleared, including react-query's own copy of the last
+  // page. Only a transient failure keeps them under the reason.
+  const accessRefused =
+    isError &&
+    (isForbiddenRead(error) ||
+      isRoleRefusal(error) ||
+      httpStatusOf(error) === 401)
+  const listData = accessRefused
+    ? undefined
+    : (data ??
+      (isError && lastLoaded?.identity === listIdentity
+        ? lastLoaded.data
+        : undefined))
+
+  const traces = useMemo<TraceSummary[]>(
+    () => listData?.data ?? [],
+    [listData?.data]
+  )
+  const totalCount = listData?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE))
 
   // "Has this project EVER received a trace?" — a window/filter-independent
@@ -982,6 +1036,30 @@ export default function TracesList({ project }: TracesListProps) {
   })
   const hasEverReceivedTraces = !!hasTracesData?.has_traces
   const needsOnboarding = hasTracesData?.has_traces === false
+
+  // A refused query (an environment filter on a window Temps Cloud serves,
+  // say) is not an empty one: the server's reason is shown.
+  const queryFailure = isError ? (
+    <Callout tone="error" title="Could not load traces">
+      {readFailureServerDetail(error) ?? readFailureExplanation(error)}
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" onClick={() => refetch()}>
+          Retry
+        </Button>
+        {environmentId !== 'all' && (
+          <Button
+            variant="outline"
+            onClick={() => {
+              setEnvironmentFilter(undefined)
+              setPage(1)
+            }}
+          >
+            All environments
+          </Button>
+        )}
+      </div>
+    </Callout>
+  ) : null
 
   const hasActiveFilters =
     !!search ||
@@ -1042,12 +1120,14 @@ export default function TracesList({ project }: TracesListProps) {
               variant="ghost"
               size="icon"
               onClick={() => {
-                // Advance the relative window so list queries recompute against
-                // "now". Trace-id searches omit the window, so their query key
-                // does not change — refetch those explicitly. Also re-check the
-                // unwindowed "ever received a trace" probe.
-                setRefreshKey((k) => k + 1)
-                if (debouncedSearch) void refetch()
+                // Advance a relative window so list queries recompute against
+                // "now", a new query key. A custom (fixed) range recomputes to
+                // the same window and the same key, so ask that query again
+                // explicitly. Also re-check the unwindowed "ever received a
+                // trace" probe.
+                if (windowMovesOnRefresh(timeRange, { startTime, endTime }))
+                  setRefreshKey((k) => k + 1)
+                else void refetch()
                 void refetchProbe()
               }}
               disabled={isFetching}
@@ -1223,7 +1303,12 @@ export default function TracesList({ project }: TracesListProps) {
           {attribute.notice}
 
           {/* Table */}
-          {isLoading ? (
+          {/* A failed refresh keeps the rows it already has, under the
+              reason; only a query that never answered shows the reason alone. */}
+          {isError && listData ? queryFailure : null}
+          {isError && !listData ? (
+            queryFailure
+          ) : isLoading ? (
             <div className="space-y-2">
               {Array.from({ length: 8 }).map((_, i) => (
                 <Skeleton key={`skel-${i}`} className="h-12 w-full" />

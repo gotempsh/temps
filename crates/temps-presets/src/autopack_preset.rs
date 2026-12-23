@@ -230,6 +230,10 @@ pub(crate) fn render(
         }
     }
     let mut analysis = analyze(&app, &env, &registry).map_err(|e| e.to_string())?;
+    // Poetry is installed outside mise: carry it into the runtime image and
+    // apply the version `autopack.lock` pins for it.
+    let lock = autopack_core::Lock::load(app.source()).map_err(|e| e.to_string())?;
+    super::autopack_poetry::carry_poetry(&mut analysis.plan, lock.as_ref())?;
     // A nested application whose build needs the repository root as context
     // (#1342: Python with a root requirements file; Go modules, Cargo
     // crates and Elixir umbrella apps with sibling dependencies, see

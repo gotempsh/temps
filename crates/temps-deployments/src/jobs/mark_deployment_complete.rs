@@ -1869,6 +1869,11 @@ WHERE project.id = $2
             .filter(sea_orm::sea_query::Expr::cust(
                 crate::services::job_processor::not_refused_for_instance_admin_sql(),
             ))
+            // Nor does a source upload kept as failed because it could not
+            // be planned or queued: it never started either.
+            .filter(sea_orm::sea_query::Expr::cust(
+                crate::services::uploaded_source::not_never_started_sql(),
+            ))
             .order_by_desc(deployments::Column::CreatedAt)
             .order_by_desc(deployments::Column::Id)
             .one(transaction)
@@ -4251,6 +4256,70 @@ mod teardown_tests {
             .unwrap()
             .unwrap();
         assert_eq!(running.state, "running");
+    }
+
+    /// A source upload kept as failed because it could not be planned or
+    /// queued never started. It must not stop an earlier deployment, still
+    /// building when the upload came in, from taking the route once it
+    /// finishes.
+    #[tokio::test]
+    async fn test_promote_if_latest_ignores_a_newer_source_upload_that_never_started() {
+        let Some(test_db) = fixture_database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment) = seed_project_env(&db).await;
+        let building =
+            insert_deployment(&db, project.id, environment.id, "still-building", "running").await;
+        let upload =
+            insert_deployment(&db, project.id, environment.id, "kept-upload", "pending").await;
+        let mut kept: deployments::ActiveModel = upload.into();
+        kept.upload_request_id = Set(Some("upload-attempt-1".to_string()));
+        let upload = kept
+            .update(db.as_ref())
+            .await
+            .expect("set upload_request_id");
+        let temp_dir = std::env::temp_dir().join(format!("kept_upload_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let executor = crate::services::workflow_execution_service::tests::service_publishing_to(
+            db.clone(),
+            Arc::new(queue) as Arc<dyn temps_core::JobQueue>,
+        )
+        .await
+        .expect("workflow executor");
+        crate::services::uploaded_source::abandon_uploaded_source(
+            &db,
+            &Arc::new(temps_deployment_logs::LogService::new(temp_dir.clone())),
+            &executor,
+            &upload,
+            0,
+            &temp_dir.join("never-written.zip"),
+            "Queueing the deployment failed: queue closed".to_string(),
+        )
+        .await;
+        std::fs::remove_dir_all(&temp_dir).ok();
+        let upload = deployments::Entity::find_by_id(upload.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("the upload is kept");
+        assert_eq!(upload.state, "failed");
+
+        let job = make_job(db.clone(), building.id, Arc::new(RecordingDeployer::new()));
+        assert!(
+            job.promote_if_latest(building.id)
+                .await
+                .expect("promotion check"),
+            "the kept upload {} never started and supersedes nothing",
+            upload.id
+        );
+        let environment = environments::Entity::find_by_id(environment.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(environment.current_deployment_id, Some(building.id));
     }
 
     /// Only the refusal marker exempts a newer deployment. A newer failed

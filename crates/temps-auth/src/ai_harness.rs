@@ -273,6 +273,7 @@ mod tests {
             service_id: None,
             project_id: None,
             environment_id: None,
+            bundle_id: None,
         }
     }
 

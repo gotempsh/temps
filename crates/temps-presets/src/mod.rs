@@ -7,6 +7,7 @@ use crate::stored_preset::StoredPresetExt;
 use async_trait::async_trait;
 use std::{fmt, path::Path};
 
+mod autopack_poetry;
 mod autopack_preset;
 pub mod build_secrets;
 mod build_system;

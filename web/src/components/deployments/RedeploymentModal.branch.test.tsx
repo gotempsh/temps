@@ -277,12 +277,16 @@ test('a lookup that failed in manual entry can be checked again', async () => {
 })
 
 test('a confirmed-missing branch can be checked again once it exists upstream', async () => {
+  // Keyed on the branch existing, not on how many lookups came before: the
+  // dialog and its branch picker both ask about a missing branch, and whether
+  // they share one request depends on which mounts first.
+  let existsUpstream = false
   let attempts = 0
   const { view } = renderModal({
     truncated: true,
     lookup: () => {
       attempts += 1
-      return attempts === 1
+      return !existsUpstream
         ? jsonResponse({ title: 'Branch Not Found' }, 404)
         : jsonResponse({
             name: 'main',
@@ -297,9 +301,11 @@ test('a confirmed-missing branch can be checked again once it exists upstream', 
   await waitFor(() => expect(view.getByText(NOT_FOUND)).toBeTruthy())
 
   // The branch was created upstream: the same name is asked again in place.
+  existsUpstream = true
+  const attemptsBefore = attempts
   fireEvent.click(view.getByRole('button', { name: 'Check again' }))
   await waitFor(() => expect(view.queryByText(NOT_FOUND)).toBeNull())
-  expect(attempts).toBe(2)
+  expect(attempts).toBe(attemptsBefore + 1)
   expect(view.getByPlaceholderText('Enter branch name manually')).toBe(input)
 })
 

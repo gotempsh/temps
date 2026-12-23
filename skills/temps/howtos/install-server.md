@@ -543,7 +543,12 @@ After=network.target $wait
 Wants=$wait
 
 [Service]
-Type=simple
+# Type=notify + NotifyAccess=main let a one-click update hand ports 80/443 to
+# the new version instead of closing them (ADR-130). TimeoutStartSec leaves
+# room for migrations before readiness is reported.
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=600
 User=root
 WorkingDirectory=/root/.temps
 EnvironmentFile=/etc/temps/temps.env

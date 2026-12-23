@@ -134,7 +134,10 @@ impl CtrlCShutdownSignal {
 }
 
 impl ProxyShutdownSignal for CtrlCShutdownSignal {
-    fn wait_for_signal(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    fn wait_for_signal(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = temps_proxy::ProxyShutdownKind> + Send>>
+    {
         let cleanup_timeout = self.cleanup_timeout;
         let db = Arc::clone(&self.db);
         let data_dir = self.data_dir.clone();
@@ -156,6 +159,10 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
             cleanup_handler.cleanup_resources().await;
 
             info!("Graceful shutdown completed");
+            // The standalone proxy hands nothing over: a self-update handoff
+            // belongs to `temps serve --role=all`, which owns both halves of
+            // the control plane (ADR-130, ADR-017).
+            temps_proxy::ProxyShutdownKind::Fast
         })
     }
 }
@@ -471,6 +478,9 @@ impl ProxyCommand {
             // ADR-104: split mode is not served. The console process deploys
             // the containers and never points them at this resolver.
             None,
+            // The standalone proxy hands nothing over (ADR-130): a handoff
+            // belongs to `temps serve --role=all`, which owns both halves.
+            temps_core::HandoffGates::standalone(),
         );
 
         info!(
@@ -566,6 +576,9 @@ impl ProxyCommand {
             // Nothing in this process waits for it: the self-updater runs in
             // the console process.
             listeners_bound: None,
+            // The standalone proxy binds its own listeners: the self-update
+            // handoff is a `temps serve --role=all` path (ADR-130).
+            graceful_upgrade: None,
         };
         let listener = Arc::new(temps_routes::RouteTableListener::new(
             route_table.clone(),

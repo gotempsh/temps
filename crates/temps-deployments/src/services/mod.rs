@@ -59,6 +59,8 @@ pub use stage_log_writer::*;
 pub mod job_tracker;
 pub use job_tracker::*;
 
+pub(crate) mod uploaded_source;
+
 pub mod cron_jobs;
 pub mod cron_workflows;
 pub mod database_cron_service;

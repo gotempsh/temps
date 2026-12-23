@@ -43,7 +43,7 @@ export function registerEnvironmentRecordingCommands(environments: Command): voi
     .description(
       "Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment"
     )
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--on', 'Record outbound connections')
     .option('--off', 'Stop recording')
     .option('--json', 'Output in JSON format')
@@ -52,7 +52,7 @@ export function registerEnvironmentRecordingCommands(environments: Command): voi
   environments
     .command('outbound <environment>')
     .description("List the outbound connections a recording environment's deployments made, newest first")
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--page <n>', 'Page number (default 1)')
     .option('--per-page <n>', 'Records per page (default 20, max 100)')
     .option('--outcome <outcome>', 'Only allowed, refused or failed connections')

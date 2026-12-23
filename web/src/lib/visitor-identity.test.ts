@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { COOKIELESS_SDK_VERSION } from './cookieless-sdk'
 import {
   IDENTITY_MODE_OPTIONS,
   cookielessFactLine,
@@ -50,6 +51,10 @@ describe('identify helpers (ADR 109 D4)', () => {
     const snippets = identifySnippets()
     expect(snippets.react).toContain('identify(user.id')
     expect(snippets.react).toContain('reset()')
+    // `identify` sends nothing in the release npm tags `latest`.
+    expect(snippets.react).toContain(
+      `npm install @temps-sdk/react-analytics@${COOKIELESS_SDK_VERSION}`
+    )
     expect(snippets.script).toContain('window.temps.identify')
     expect(snippets.node).toContain('analytics.identify(request')
   })

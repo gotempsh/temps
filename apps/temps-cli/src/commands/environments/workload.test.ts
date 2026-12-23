@@ -15,6 +15,7 @@ import {
   validVolumeName,
 } from './workload.js'
 import type { EnvironmentVolumeResponse } from '../../api/types.gen.js'
+import { runWithApi } from '../../lib/mock-api.js'
 
 /**
  * Run a command with the API pointed at a closed port and `process.exit`
@@ -209,5 +210,29 @@ describe('invalid flags fail before any request', () => {
     expect(result.exitCode).toBe(1)
     expect(result.stderr).toContain(message)
     expect(result.fetched).toBe(false)
+  })
+})
+
+// Follow-up to #2538: a numeric --project is the project ID for the
+// placement, isolation, volumes and recording subcommands too.
+describe('numeric --project on workload subcommands', () => {
+  const routes = {
+    'GET /projects/4/environments': [{ id: 7, slug: 'production', name: 'Production', deployment_config: {} }],
+    'GET /internal/environments/7/placement/explain': {},
+    'GET /internal/environments/7/workload-isolation': {},
+    'GET /internal/environments/7/volumes': { items: [], page: 1, page_size: 20, total: 0 },
+    'GET /projects/4/environments/7/egress-recording': {},
+  }
+
+  test.each([
+    ['placement explain', ['environments', 'placement', 'explain', 'production', '--project', '4', '--json']],
+    ['isolation show', ['environments', 'isolation', 'show', 'production', '--project', '4', '--json']],
+    ['volumes list', ['environments', 'volumes', 'list', 'production', '--project', '4', '--json']],
+    ['recording', ['environments', 'recording', 'production', '--project', '4', '--json']],
+  ])('%s resolves --project 4 without a slug lookup', async (_name, argv) => {
+    const run = await runWithApi(registerEnvironmentsCommands, argv, routes)
+    expect(run.requests.some(r => r.startsWith('GET /projects/by-slug/'))).toBe(false)
+    expect(run.requests).toContain('GET /projects/4/environments')
+    expect(run.requests.length).toBeGreaterThan(1)
   })
 })

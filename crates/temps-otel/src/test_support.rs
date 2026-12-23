@@ -98,6 +98,12 @@ pub struct MockOtelStorage {
     /// case where the backend recording the failure is itself the thing that
     /// is down.
     pub fail_record_ingest_error: Arc<Mutex<Option<String>>>,
+    /// Attribute keys `query_spans` refuses to filter on, as a Cloud-served
+    /// window does for a key outside the project's Cloud attribute
+    /// allowlist: an attribute filter on one fails with
+    /// `CloudUnsupportedTraceFilter::Attribute`, a request path filter with
+    /// `CloudUnsupportedTraceFilter::RequestPath`.
+    pub refuse_span_filter_keys: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockOtelStorage {
@@ -632,6 +638,32 @@ impl OtelStorage for MockOtelStorage {
     }
 
     async fn query_spans(&self, query: TraceQuery) -> StorageResult<Vec<SpanRecord>> {
+        {
+            let refused = self.refuse_span_filter_keys.lock().unwrap();
+            let attribute = query
+                .attributes
+                .iter()
+                .flat_map(|attributes| attributes.keys())
+                .find(|key| refused.contains(key))
+                .map(|key| crate::error::CloudUnsupportedTraceFilter::Attribute {
+                    key: key.clone(),
+                });
+            let path = query
+                .attribute_path
+                .as_ref()
+                .filter(|wanted| refused.contains(&wanted.key))
+                .map(
+                    |wanted| crate::error::CloudUnsupportedTraceFilter::RequestPath {
+                        key: wanted.key.clone(),
+                    },
+                );
+            if let Some(filter) = attribute.or(path) {
+                return Err(OtelError::TraceFilterUnavailableInCloud {
+                    project_id: query.project_id,
+                    filter,
+                });
+            }
+        }
         let spans = self.spans.lock().unwrap();
         let filtered: Vec<SpanRecord> = spans
             .iter()

@@ -104,6 +104,27 @@ export function resolveEnvironmentSelection<T extends SelectableEnvironment>({
   return { environment: fallback, all: false, source: 'fallback' }
 }
 
+/**
+ * Whether a selection of every environment is what the page was asked for,
+ * so it needs no environment list. A remembered "all" also stands in while
+ * the list is loading (or failed) for a URL slug the bar cannot resolve
+ * yet; that one is not settled until the list says whether the slug exists.
+ */
+export function selectsEveryEnvironment(
+  selection: Pick<
+    EnvironmentSelection<SelectableEnvironment>,
+    'all' | 'source'
+  >,
+  searchParams: Pick<URLSearchParams, 'get'>
+): boolean {
+  if (!selection.all) return false
+  if (selection.source === 'url') return true
+  const named =
+    searchParams.get(ENVIRONMENT_PARAM) ??
+    searchParams.get(LEGACY_ENVIRONMENT_PARAM)
+  return !named
+}
+
 /** The environment new visitors see: the stored default, else production. */
 export function resolveDefaultEnvironment<T extends SelectableEnvironment>(
   environments: readonly T[],

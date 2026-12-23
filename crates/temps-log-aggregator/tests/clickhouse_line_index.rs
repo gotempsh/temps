@@ -120,6 +120,11 @@ async fn start_container() -> Option<ClickHouseConfig> {
 
 /// Get (or lazily start) the shared container's config. `None` means Docker
 /// is unavailable and the caller should skip.
+///
+/// Tests share the container, and a reclaim pass works on every tombstone
+/// in it, not only its own test's: the tests that forget chunks or reclaim
+/// run one at a time (`serial(clickhouse_tombstones)`), each on chunk seqs
+/// no other test uses.
 async fn shared_config() -> Option<&'static ClickHouseConfig> {
     static CELL: tokio::sync::OnceCell<Option<ClickHouseConfig>> =
         tokio::sync::OnceCell::const_new();
@@ -576,6 +581,7 @@ async fn index_chunk_and_analytics_over_real_clickhouse() {
 /// A reclaim pass must not read "no chunk-day entry" as "no rows": it clears
 /// only the tombstones of chunks whose rows it deleted itself.
 #[tokio::test]
+#[serial_test::serial(clickhouse_tombstones)]
 async fn reclaim_keeps_a_tombstone_whose_chunk_day_entry_expired() {
     let Some(cfg) = shared_config().await else {
         eprintln!("Skipping: Docker unavailable");
@@ -630,9 +636,71 @@ async fn reclaim_keeps_a_tombstone_whose_chunk_day_entry_expired() {
     );
 }
 
+// ── 4b. a tombstone written during a reclaim pass survives it ───────────
+
+/// A forget written while a reclaim pass runs (a late reindex write was
+/// found to belong to a withdrawn chunk) masks rows that landed after the
+/// pass deleted the chunk's rows: the pass clears only the tombstones that
+/// existed when it started, even once the chunk has no chunk-day entry left.
+#[tokio::test]
+#[serial_test::serial(clickhouse_tombstones)]
+async fn reclaim_keeps_a_tombstone_written_after_the_pass_started() {
+    let Some(cfg) = shared_config().await else {
+        eprintln!("Skipping: Docker unavailable");
+        return;
+    };
+    let idx = ClickHouseLineIndex::connect(LineIndexTarget::Local(cfg.clone()))
+        .await
+        .expect("connect");
+
+    let chunk_labels = labels(9203, "tmp-svc", "prod", "ch-late", 23);
+    let seg = Arc::new(vec![mkline(
+        Utc::now(),
+        LogLevel::Info,
+        "x",
+        "hit",
+        "",
+        200,
+        1.0,
+    )]);
+    idx.index_chunk(603, &chunk_labels, std::slice::from_ref(&seg))
+        .await
+        .expect("index chunk");
+    // Stamped after any moment the pass can start at, as a forget written
+    // while it runs would be.
+    idx.client()
+        .expect("a local target owns its client")
+        .query(
+            "INSERT INTO log_forgotten_chunks (chunk_seq, forgotten_at) \
+             VALUES (603, now64(3, 'UTC') + INTERVAL 1 HOUR)",
+        )
+        .execute()
+        .await
+        .expect("write a tombstone newer than the pass");
+
+    idx.reclaim_forgotten().await.expect("reclaim_forgotten");
+
+    assert_eq!(
+        row_count(&idx, "chunk_seq = 603").await,
+        0,
+        "the pass reclaimed the chunk's rows"
+    );
+    assert_eq!(
+        table_count(&idx, "log_chunk_days", "chunk_seq = 603").await,
+        0,
+        "and its chunk-day entry"
+    );
+    assert_eq!(
+        table_count(&idx, "log_forgotten_chunks", "chunk_seq = 603").await,
+        1,
+        "a tombstone newer than the pass stays"
+    );
+}
+
 // ── 4. forget_chunks + set_retention_days ────────────────────────────────
 
 #[tokio::test]
+#[serial_test::serial(clickhouse_tombstones)]
 async fn forget_chunks_and_retention_over_real_clickhouse() {
     let Some(cfg) = shared_config().await else {
         eprintln!("Skipping: Docker unavailable");

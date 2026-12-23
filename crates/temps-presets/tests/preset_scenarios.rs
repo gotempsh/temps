@@ -259,3 +259,101 @@ async fn autopack_user_root_is_an_explicit_opt_out_to_root() {
         rendered.content
     );
 }
+
+/// The `[tools]` mise installs in one `mise install`, as rendered into
+/// `/mise/config.toml`.
+fn mise_tools(dockerfile: &str) -> Vec<&str> {
+    let Some(start) = dockerfile.find("/mise/config.toml\n") else {
+        return Vec::new();
+    };
+    dockerfile[start..]
+        .lines()
+        .skip(1)
+        .take_while(|line| line.trim() != "AUTOPACK_EOF")
+        .filter_map(|line| line.split_once('=').map(|(tool, _)| tool.trim()))
+        .collect()
+}
+
+/// A Poetry project used to fail at `mise install`: mise installed `poetry`
+/// in parallel with `python`, and Poetry's installer ran before `python3`
+/// existed. Poetry must be installed in a step after Python is on the image.
+#[tokio::test]
+async fn poetry_project_installs_poetry_after_python() {
+    let root = fixture("sample-poetry-app");
+    for slug in ["python", "autopack"] {
+        let preset = temps_presets::get_preset_by_slug(slug).unwrap();
+        let rendered = preset.dockerfile(buildkit(&root)).await;
+        assert!(
+            rendered.plan_failure.is_none(),
+            "{slug}: {:?}",
+            rendered.plan_failure
+        );
+        let dockerfile = &rendered.content;
+
+        let tools = mise_tools(dockerfile);
+        assert!(tools.contains(&"python"), "{slug}: {tools:?}\n{dockerfile}");
+        assert!(
+            !tools.contains(&"poetry"),
+            "{slug}: poetry is installed by mise alongside python:\n{dockerfile}"
+        );
+
+        let mise_install = dockerfile
+            .find("RUN sh -c 'mise install")
+            .unwrap_or_else(|| panic!("{slug}: no mise install step:\n{dockerfile}"));
+        let poetry_install = dockerfile
+            .match_indices("RUN ")
+            .map(|(index, _)| index)
+            .find(|&index| {
+                let line = dockerfile[index..].lines().next().unwrap_or_default();
+                line.contains("pip install") && line.contains("poetry")
+            })
+            .unwrap_or_else(|| panic!("{slug}: no step installs poetry:\n{dockerfile}"));
+        assert!(
+            mise_install < poetry_install,
+            "{slug}: poetry is installed before python:\n{dockerfile}"
+        );
+        // The app's dependencies are still installed through Poetry.
+        assert!(
+            dockerfile.contains("poetry install"),
+            "{slug}:\n{dockerfile}"
+        );
+    }
+}
+
+/// A crate that reaches `openssl-sys` (here `reqwest` with its default
+/// features, and no `Cargo.lock`) used to fail in `cargo build` because the
+/// build image had no OpenSSL headers. The build stage needs `libssl-dev`
+/// and the runtime stage the shared library the binary links.
+#[tokio::test]
+async fn rust_app_that_links_openssl_gets_the_openssl_packages() {
+    let root = fixture("sample-rust-openssl-app");
+    let rendered = temps_presets::get_preset_by_slug("rust")
+        .unwrap()
+        .dockerfile(buildkit(&root))
+        .await;
+    assert!(
+        rendered.plan_failure.is_none(),
+        "{:?}",
+        rendered.plan_failure
+    );
+    let dockerfile = &rendered.content;
+    let runtime_from = dockerfile
+        .find("AS autopack-runtime")
+        .unwrap_or_else(|| panic!("no runtime stage:\n{dockerfile}"));
+    let (build_stages, runtime_stages) = dockerfile.split_at(runtime_from);
+    assert!(
+        build_stages.contains("'libssl-dev'"),
+        "the build stage has no OpenSSL headers:\n{dockerfile}"
+    );
+    assert!(
+        runtime_stages.contains("libssl3"),
+        "the runtime stage has no OpenSSL library:\n{dockerfile}"
+    );
+
+    // A crate that does not link OpenSSL gets neither package.
+    let plain = temps_presets::get_preset_by_slug("rust")
+        .unwrap()
+        .dockerfile(buildkit(&fixture("sample-rust-app")))
+        .await;
+    assert!(!plain.content.contains("libssl"), "{}", plain.content);
+}

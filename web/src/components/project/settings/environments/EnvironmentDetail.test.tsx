@@ -9,6 +9,7 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type {
@@ -16,6 +17,7 @@ import type {
   ProjectResponse,
   UserResponse,
 } from '@/api/client'
+import { getEnvironmentQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
@@ -50,18 +52,22 @@ const WORKLOAD_PLANE_PATHS = [
   '/internal/environments/7/placement/recommendation',
 ]
 
-function renderDetail(initialEnvironment: EnvironmentResponse) {
+const newClient = () =>
+  new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  })
+
+function renderDetail(
+  initialEnvironment: EnvironmentResponse,
+  client: QueryClient = newClient(),
+  /** Read the environment from the server, as a reopened page does. */
+  fetched = false
+) {
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({
-          defaultOptions: {
-            queries: { retry: false },
-            mutations: { retry: false },
-          },
-        })
-      }
-    >
+    <QueryClientProvider client={client}>
       <AuthContext.Provider
         value={{
           user: { id: 1, role: 'admin' } as unknown as UserResponse,
@@ -75,7 +81,7 @@ function renderDetail(initialEnvironment: EnvironmentResponse) {
           <EnvironmentDetail
             project={project}
             environmentId={initialEnvironment.id}
-            initialEnvironment={initialEnvironment}
+            initialEnvironment={fetched ? undefined : initialEnvironment}
           />
         </MemoryRouter>
       </AuthContext.Provider>
@@ -159,4 +165,413 @@ test('the container exec switch shows the saved value and the next click sends t
     { container_exec_enabled: true },
     { container_exec_enabled: false },
   ])
+})
+
+type Detail = ReturnType<typeof renderDetail>
+type Settings = { security?: unknown; container_exec_enabled?: boolean }
+
+/** Answers environment saves like the server, recording each one. */
+function recordSaves(stored: EnvironmentResponse): Settings[] {
+  const sent: Settings[] = []
+  mockApi({
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      sent.push(body)
+      stored = {
+        ...stored,
+        deployment_config: {
+          ...stored.deployment_config,
+          ...('security' in body ? { security: body.security } : {}),
+          ...('container_exec_enabled' in body
+            ? { containerExecEnabled: body.container_exec_enabled }
+            : {}),
+        },
+      } as EnvironmentResponse
+      return jsonResponse(stored)
+    },
+  })
+  return sent
+}
+
+const rateLimiting = (view: Detail) => view.getByLabelText('Rate limiting')
+const shownLimits = (view: Detail) =>
+  rateLimiting(view).querySelector('[aria-checked="true"]')?.textContent
+const chooseLimits = (view: Detail, name: string) =>
+  fireEvent.click(within(rateLimiting(view)).getByText(name))
+const saveConfiguration = (view: Detail) =>
+  fireEvent.submit(rateLimiting(view).closest('form')!)
+
+// The page never refetches the environment it was given, so a save that only
+// invalidated a key no query uses left the cached environment as it was:
+// shown again, it had lost the saved limit.
+test('saved rate limits are still shown when the settings are opened again', async () => {
+  const sent = recordSaves(environment)
+  const client = newClient()
+  const first = renderDetail(environment, client)
+  chooseLimits(first, 'On')
+  fireEvent.change(first.getByLabelText('Max requests per minute'), {
+    target: { value: '3' },
+  })
+  saveConfiguration(first)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  const key = getEnvironmentQueryKey({
+    path: { project_id: 3, env_id: 7 },
+  })
+  await waitFor(() =>
+    expect(
+      client.getQueryData<EnvironmentResponse>(key)?.deployment_config?.security
+        ?.rateLimiting?.maxRequestsPerMinute
+    ).toBe(3)
+  )
+  first.unmount()
+
+  // Opened again from the environment the caller had before the save.
+  const again = renderDetail(environment, client)
+  expect(shownLimits(again)).toBe('On')
+  expect(
+    (again.getByLabelText('Max requests per minute') as HTMLInputElement).value
+  ).toBe('3')
+  // Saving something else leaves them alone.
+  fireEvent.click(again.getByLabelText(/^Password protection/))
+  saveConfiguration(again)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).not.toHaveProperty('security')
+})
+
+test('a container exec change keeps a rate limiting change not saved yet', async () => {
+  const sent = recordSaves(environment)
+  const view = renderDetail(environment)
+  chooseLimits(view, 'Off')
+
+  // The exec card stores its answer under the environment's key, which gives
+  // the configuration card a new object for the same environment.
+  await act(async () => {
+    fireEvent.click(view.getByRole('switch', { name: 'Allow container exec' }))
+  })
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await waitFor(() =>
+    expect(
+      view
+        .getByRole('switch', { name: 'Allow container exec' })
+        .getAttribute('aria-checked')
+    ).toBe('true')
+  )
+  expect(shownLimits(view)).toBe('Off')
+
+  saveConfiguration(view)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1].security).toEqual({
+    rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
+  })
+})
+
+/** A promise to hold a save's answer back with, and the call that lets it go. */
+function held() {
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { pending, release }
+}
+
+test('fields edited while a save is on its way keep the newer edit', async () => {
+  const answer = held()
+  const sent: Array<Settings & { cpu_request?: number | null }> = []
+  mockApi({
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings & {
+        cpu_request: number | null
+        memory_request: number | null
+      }
+      sent.push(body)
+      await answer.pending
+      return jsonResponse({
+        ...environment,
+        deployment_config: {
+          ...environment.deployment_config,
+          cpuRequest: body.cpu_request,
+          memoryRequest: body.memory_request,
+          security: body.security,
+        },
+      })
+    },
+  })
+  const client = newClient()
+  const view = renderDetail(environment, client)
+  chooseLimits(view, 'Off')
+  saveConfiguration(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+
+  fireEvent.change(view.getByPlaceholderText('e.g., 0.1'), {
+    target: { value: '2' },
+  })
+  fireEvent.change(view.getByPlaceholderText('e.g., 128'), {
+    target: { value: '256' },
+  })
+  await act(async () => answer.release())
+  // The answer is stored under the environment's key the page reads.
+  await waitFor(() =>
+    expect(
+      client.getQueryData<EnvironmentResponse>(
+        getEnvironmentQueryKey({ path: { project_id: 3, env_id: 7 } })
+      )?.deployment_config?.security
+    ).toBeTruthy()
+  )
+
+  expect(
+    (view.getByPlaceholderText('e.g., 0.1') as HTMLInputElement).value
+  ).toBe('2')
+  expect(
+    (view.getByPlaceholderText('e.g., 128') as HTMLInputElement).value
+  ).toBe('256')
+  expect(shownLimits(view)).toBe('Off')
+})
+
+test('a configuration answer older than the switch leaves container exec on', async () => {
+  const answer = held()
+  const sent: Settings[] = []
+  const config = {
+    ...environment.deployment_config,
+    containerExecEnabled: false,
+  }
+  mockApi({
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      sent.push(body)
+      if ('container_exec_enabled' in body) {
+        return jsonResponse({
+          ...environment,
+          updated_at: '2026-01-01T00:00:02Z',
+          deployment_config: { ...config, containerExecEnabled: true },
+        })
+      }
+      await answer.pending
+      return jsonResponse({
+        ...environment,
+        updated_at: '2026-01-01T00:00:01Z',
+        deployment_config: { ...config, security: body.security },
+      })
+    },
+  })
+  const view = renderDetail({
+    ...environment,
+    updated_at: '2026-01-01T00:00:00Z',
+    deployment_config: config,
+  } as EnvironmentResponse)
+  const exec = () => view.getByRole('switch', { name: 'Allow container exec' })
+
+  chooseLimits(view, 'Off')
+  saveConfiguration(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await act(async () => {
+    fireEvent.click(exec())
+  })
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
+
+  await act(async () => {
+    answer.release()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+  expect(exec().getAttribute('aria-checked')).toBe('true')
+})
+
+test('an exec answer older than a configuration answer still sets container exec', async () => {
+  // The server applied the switch first, so its answer is the older one, and
+  // it arrives last.
+  const execAnswer = held()
+  const sent: Settings[] = []
+  const config = {
+    ...environment.deployment_config,
+    containerExecEnabled: false,
+  }
+  mockApi({
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      sent.push(body)
+      if ('container_exec_enabled' in body) {
+        await execAnswer.pending
+        return jsonResponse({
+          ...environment,
+          updated_at: '2026-01-01T00:00:01Z',
+          deployment_config: { ...config, containerExecEnabled: true },
+        })
+      }
+      return jsonResponse({
+        ...environment,
+        updated_at: '2026-01-01T00:00:02Z',
+        deployment_config: {
+          ...config,
+          containerExecEnabled: true,
+          security: body.security,
+        },
+      })
+    },
+  })
+  const view = renderDetail({
+    ...environment,
+    updated_at: '2026-01-01T00:00:00Z',
+    deployment_config: config,
+  } as EnvironmentResponse)
+  const exec = () => view.getByRole('switch', { name: 'Allow container exec' })
+
+  await act(async () => {
+    fireEvent.click(exec())
+  })
+  await waitFor(() => expect(sent).toHaveLength(1))
+  chooseLimits(view, 'Off')
+  saveConfiguration(view)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+
+  await act(async () => execAnswer.release())
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
+  await waitFor(() => expect(exec().hasAttribute('disabled')).toBe(false))
+})
+
+test('a configuration answer shows container exec turned on elsewhere', async () => {
+  // Another operator enabled exec; this tab then saves an unrelated change.
+  const config = {
+    ...environment.deployment_config,
+    containerExecEnabled: false,
+  }
+  const sent: Settings[] = []
+  mockApi({
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      sent.push(body)
+      return jsonResponse({
+        ...environment,
+        updated_at: '2026-01-01T00:00:02Z',
+        deployment_config: {
+          ...config,
+          containerExecEnabled: true,
+          security: body.security,
+        },
+      })
+    },
+  })
+  const view = renderDetail({
+    ...environment,
+    updated_at: '2026-01-01T00:00:00Z',
+    deployment_config: config,
+  } as EnvironmentResponse)
+  const exec = () => view.getByRole('switch', { name: 'Allow container exec' })
+  expect(exec().getAttribute('aria-checked')).toBe('false')
+
+  chooseLimits(view, 'Off')
+  saveConfiguration(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
+})
+
+test('a read of the environment that predates the exec switch does not undo it', async () => {
+  let stored = {
+    ...environment,
+    updated_at: '2026-01-01T00:00:00Z',
+    deployment_config: {
+      ...environment.deployment_config,
+      containerExecEnabled: false,
+    },
+  } as EnvironmentResponse
+  const staleRead = held()
+  let reads = 0
+  mockApi({
+    'GET /projects/3/environments/7': async () => {
+      reads += 1
+      const copy = stored
+      // The second read starts before the switch and answers after it.
+      if (reads === 2) await staleRead.pending
+      return jsonResponse(copy)
+    },
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      stored = {
+        ...stored,
+        updated_at: '2026-01-01T00:00:01Z',
+        deployment_config: {
+          ...stored.deployment_config,
+          containerExecEnabled: body.container_exec_enabled,
+        },
+      } as EnvironmentResponse
+      return jsonResponse(stored)
+    },
+  })
+  const client = newClient()
+  const view = renderDetail(stored, client, true)
+  const exec = () => view.getByRole('switch', { name: 'Allow container exec' })
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('false'))
+
+  // The page reads the environment again; the switch is used meanwhile.
+  const key = getEnvironmentQueryKey({ path: { project_id: 3, env_id: 7 } })
+  void client.refetchQueries({ queryKey: key })
+  await waitFor(() => expect(reads).toBe(2))
+  await act(async () => {
+    fireEvent.click(exec())
+  })
+  await waitFor(() => expect(exec().getAttribute('aria-checked')).toBe('true'))
+
+  await act(async () => {
+    staleRead.release()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+  // The older read, answered last, is not stored over the switch's answer.
+  expect(exec().getAttribute('aria-checked')).toBe('true')
+  // A read asked for after the save settles it.
+  await waitFor(() => expect(reads).toBeGreaterThanOrEqual(3))
+  await waitFor(() => expect(client.isFetching({ queryKey: key })).toBe(0))
+  expect(exec().getAttribute('aria-checked')).toBe('true')
+})
+
+test('a failed refresh after a save keeps the settings and an unsaved edit', async () => {
+  let stored = {
+    ...environment,
+    deployment_config: {
+      ...environment.deployment_config,
+      containerExecEnabled: false,
+    },
+  } as EnvironmentResponse
+  let reads = 0
+  mockApi({
+    // The read after the save fails.
+    'GET /projects/3/environments/7': () => {
+      reads += 1
+      return reads === 1
+        ? jsonResponse(stored)
+        : jsonResponse({ title: 'Unavailable' }, 503)
+    },
+    'PUT /projects/3/environments/7/settings': async (request) => {
+      const body = (await request.json()) as Settings
+      stored = {
+        ...stored,
+        deployment_config: {
+          ...stored.deployment_config,
+          containerExecEnabled: body.container_exec_enabled,
+        },
+      } as EnvironmentResponse
+      return jsonResponse(stored)
+    },
+  })
+  const view = renderDetail(stored, newClient(), true)
+  const cpu = () => view.getByPlaceholderText('e.g., 0.1') as HTMLInputElement
+  await waitFor(() => expect(cpu()).toBeTruthy())
+  fireEvent.change(cpu(), { target: { value: '2' } })
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('switch', { name: 'Allow container exec' }))
+  })
+  await waitFor(() => expect(reads).toBe(2))
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+
+  // The settings stay, with the edit not saved yet.
+  expect(view.queryByText('Error loading environment')).toBeNull()
+  expect(cpu().value).toBe('2')
+  expect(
+    view
+      .getByRole('switch', { name: 'Allow container exec' })
+      .getAttribute('aria-checked')
+  ).toBe('true')
 })

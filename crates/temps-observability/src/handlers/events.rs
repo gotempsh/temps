@@ -30,6 +30,7 @@ use crate::error::ObservabilityError;
 use crate::filters::{clamp_limit, parse_kinds, EventFilters};
 use crate::service::{FullError, FullEvent, FullRequest, ObservabilityService};
 use crate::types::{ErrorRow, EventKind, ObservabilityEvent, RequestRow, RevenueRow, SpanRow};
+use temps_otel::error::OtelError;
 
 pub struct ObservabilityState {
     pub service: Arc<ObservabilityService>,
@@ -178,6 +179,15 @@ impl From<ObservabilityError> for Problem {
                     .with_title("Internal Server Error")
                     .with_detail(error.to_string())
             }
+            // A filter the span store refused because the window is kept in
+            // Temps Cloud, which cannot apply it: the caller's to change,
+            // and its message names the filter and project, nothing more.
+            ObservabilityError::TraceStore {
+                source: ref source @ OtelError::TraceFilterUnavailableInCloud { .. },
+                ..
+            } => problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Trace Filter Unavailable for Cloud Traces")
+                .with_detail(source.to_string()),
             ObservabilityError::RequestStore { .. } | ObservabilityError::TraceStore { .. } => {
                 // Storage-backend errors can embed infrastructure details
                 // (ClickHouse host/port, SQL error text). Log the full chain
@@ -297,5 +307,25 @@ mod tests {
             // Ensure no panic — Problem construction succeeds for every variant.
             let _: Problem = err.into();
         }
+    }
+
+    /// A deployment filter on a window Temps Cloud serves is refused by the
+    /// span store; the feed answers 400 with the reason, not a 500 that
+    /// hides it.
+    #[test]
+    fn a_cloud_filter_refusal_is_a_400_with_its_reason() {
+        let problem: Problem = ObservabilityError::TraceStore {
+            project_id: 7,
+            source: OtelError::TraceFilterUnavailableInCloud {
+                project_id: 7,
+                filter: temps_otel::error::CloudUnsupportedTraceFilter::Deployment {
+                    deployment_id: 42,
+                },
+            },
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        let body = format!("{problem:?}");
+        assert!(body.contains("by deployment 42"), "{body}");
     }
 }

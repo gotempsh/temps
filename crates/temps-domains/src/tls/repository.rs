@@ -27,6 +27,17 @@ pub enum ConditionalOrderWrite {
 pub trait CertificateRepository: Send + Sync {
     // Certificate operations
     async fn save_certificate(&self, cert: Certificate) -> Result<Certificate, RepositoryError>;
+    /// Save `cert` on `conn` without ever replacing a row the caller does
+    /// not own: over the live row `owned` of its name, or as a new row when
+    /// `None`. [`RepositoryError::NotFound`] when `owned` is no longer that
+    /// row, [`RepositoryError::DuplicateEntry`] when the name has a live row
+    /// already; nothing is written then.
+    async fn save_certificate_owned(
+        &self,
+        conn: &DatabaseTransaction,
+        cert: Certificate,
+        owned: Option<i32>,
+    ) -> Result<Certificate, RepositoryError>;
     async fn find_certificate_by_id(&self, id: i32)
         -> Result<Option<Certificate>, RepositoryError>;
     async fn find_certificate(&self, domain: &str) -> Result<Option<Certificate>, RepositoryError>;
@@ -89,6 +100,13 @@ pub trait CertificateRepository: Send + Sync {
 
     // ACME order operations
     async fn save_acme_order(&self, order: AcmeOrder) -> Result<AcmeOrder, RepositoryError>;
+    /// [`Self::save_acme_order`] in the caller's transaction, so an order is
+    /// there only together with what the caller decided it from.
+    async fn save_acme_order_on(
+        &self,
+        conn: &DatabaseTransaction,
+        order: AcmeOrder,
+    ) -> Result<AcmeOrder, RepositoryError>;
     async fn find_acme_order_by_domain(
         &self,
         domain_id: i32,
@@ -196,9 +214,19 @@ impl DefaultCertificateRepository {
     }
 }
 
-#[async_trait]
-impl CertificateRepository for DefaultCertificateRepository {
-    async fn save_certificate(&self, cert: Certificate) -> Result<Certificate, RepositoryError> {
+impl DefaultCertificateRepository {
+    /// `cert` as its live row stores it, with the columns saving it over an
+    /// existing row changes.
+    fn certificate_row(
+        &self,
+        cert: &Certificate,
+    ) -> Result<
+        (
+            temps_entities::domains::ActiveModel,
+            Vec<temps_entities::domains::Column>,
+        ),
+        RepositoryError,
+    > {
         use temps_entities::domains;
 
         // ADR-041 §7a step (b): guard against downgrading a correct verification_method.
@@ -234,6 +262,14 @@ impl CertificateRepository for DefaultCertificateRepository {
         // Create a modified certificate with encrypted key
         let mut cert_with_encrypted_key = cert.clone();
         cert_with_encrypted_key.private_key_pem = encrypted_private_key.clone();
+        // Stored under its canonical name, the one live row of that name.
+        cert_with_encrypted_key.domain = domains::normalize_name(&cert.domain);
+        if !domains::is_storable_name(&cert_with_encrypted_key.domain) {
+            return Err(RepositoryError::InvalidData(format!(
+                "Domain {} is not ASCII; enter an international name as punycode (xn--...)",
+                cert.domain
+            )));
+        }
 
         let mut active_model: domains::ActiveModel = (&cert_with_encrypted_key).into();
 
@@ -267,17 +303,149 @@ impl CertificateRepository for DefaultCertificateRepository {
             ]);
         }
 
-        let result = domains::Entity::insert(active_model.clone())
+        Ok((active_model, update_columns))
+    }
+
+    async fn write_acme_order<C: ConnectionTrait>(
+        conn: &C,
+        order: AcmeOrder,
+    ) -> Result<AcmeOrder, RepositoryError> {
+        use temps_entities::acme_orders;
+
+        let new_order = acme_orders::ActiveModel {
+            order_url: Set(order.order_url),
+            domain_id: Set(order.domain_id),
+            email: Set(order.email),
+            status: Set(order.status),
+            identifiers: Set(order.identifiers),
+            authorizations: Set(order.authorizations),
+            finalize_url: Set(order.finalize_url),
+            certificate_url: Set(order.certificate_url),
+            error: Set(order.error),
+            error_type: Set(order.error_type),
+            token: Set(order.token),
+            key_authorization: Set(order.key_authorization),
+            expires_at: Set(order.expires_at),
+            ..Default::default()
+        };
+
+        let result = acme_orders::Entity::insert(new_order)
             .on_conflict(
-                OnConflict::column(domains::Column::Domain)
+                OnConflict::column(acme_orders::Column::OrderUrl)
+                    .update_columns([
+                        acme_orders::Column::Status,
+                        acme_orders::Column::Authorizations,
+                        acme_orders::Column::FinalizeUrl,
+                        acme_orders::Column::CertificateUrl,
+                        acme_orders::Column::Error,
+                        acme_orders::Column::ErrorType,
+                        acme_orders::Column::Token,
+                        acme_orders::Column::KeyAuthorization,
+                        acme_orders::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+            )
+            .exec_with_returning(conn)
+            .await?;
+
+        Ok(AcmeOrder {
+            id: result.id,
+            order_url: result.order_url,
+            domain_id: result.domain_id,
+            email: result.email,
+            status: result.status,
+            identifiers: result.identifiers,
+            authorizations: result.authorizations,
+            finalize_url: result.finalize_url,
+            certificate_url: result.certificate_url,
+            error: result.error,
+            error_type: result.error_type,
+            token: result.token,
+            key_authorization: result.key_authorization,
+            created_at: result.created_at,
+            updated_at: result.updated_at,
+            expires_at: result.expires_at,
+        })
+    }
+}
+
+#[async_trait]
+impl CertificateRepository for DefaultCertificateRepository {
+    async fn save_certificate(&self, cert: Certificate) -> Result<Certificate, RepositoryError> {
+        use temps_entities::domains;
+
+        let (active_model, update_columns) = self.certificate_row(&cert)?;
+        let txn = self.db.begin().await?;
+        let result = domains::Entity::insert(active_model)
+            .on_conflict(
+                domains::live_name_conflict()
                     .update_columns(update_columns)
                     .to_owned(),
             )
-            .exec_with_returning(self.db.as_ref())
+            .exec_with_returning(&txn)
             .await?;
+        if matches!(cert.status, CertificateStatus::Active) {
+            temps_entities::acme_orders::supersede_pending(&txn, result.id).await?;
+        }
+        txn.commit().await?;
 
         // Return the original certificate with unencrypted key (for immediate use)
         let mut returned_cert: Certificate = result.into();
+        returned_cert.private_key_pem = cert.private_key_pem;
+        Ok(returned_cert)
+    }
+
+    async fn save_certificate_owned(
+        &self,
+        conn: &DatabaseTransaction,
+        cert: Certificate,
+        owned: Option<i32>,
+    ) -> Result<Certificate, RepositoryError> {
+        use sea_orm::Iterable;
+        use temps_entities::domains;
+
+        let (mut active_model, update_columns) = self.certificate_row(&cert)?;
+        let saved = match owned {
+            None => domains::Entity::insert(active_model)
+                .on_conflict(domains::live_name_conflict().do_nothing().to_owned())
+                .exec_with_returning(conn)
+                .await
+                .map_err(|error| match error {
+                    DbErr::RecordNotInserted | DbErr::RecordNotFound(_) => {
+                        RepositoryError::DuplicateEntry(format!(
+                            "a domain named {} was added meanwhile, and its certificate was \
+                             left as it is",
+                            cert.domain
+                        ))
+                    }
+                    other => other.into(),
+                })?,
+            Some(id) => {
+                for column in domains::Column::iter() {
+                    if !update_columns.iter().any(|c| c.as_str() == column.as_str()) {
+                        active_model.not_set(column);
+                    }
+                }
+                domains::Entity::update_many()
+                    .set(active_model)
+                    .filter(domains::Column::Id.eq(id))
+                    .filter(domains::live_named([cert.domain.as_str()]))
+                    .exec_with_returning(conn)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        RepositoryError::NotFound(format!(
+                            "domain {id} is no longer the live row of {}",
+                            cert.domain
+                        ))
+                    })?
+            }
+        };
+        if matches!(cert.status, CertificateStatus::Active) {
+            temps_entities::acme_orders::supersede_pending(conn, saved.id).await?;
+        }
+        let mut returned_cert: Certificate = saved.into();
         returned_cert.private_key_pem = cert.private_key_pem;
         Ok(returned_cert)
     }
@@ -286,7 +454,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .one(self.db.as_ref())
             .await?;
 
@@ -367,7 +535,8 @@ impl CertificateRepository for DefaultCertificateRepository {
     ) -> Result<Vec<Certificate>, RepositoryError> {
         use temps_entities::domains;
 
-        let mut query = domains::Entity::find();
+        // Live rows: a superseded duplicate is never served or renewed.
+        let mut query = domains::Entity::find().filter(domains::live());
 
         // Apply status filter
         if let Some(status) = &filter.status {
@@ -431,7 +600,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         };
 
         let result = domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .set(domains::ActiveModel {
                 status: Set(status_str.to_string()),
                 last_error: Set(last_error.map(String::from)),
@@ -456,7 +625,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::delete_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .exec(self.db.as_ref())
             .await?;
 
@@ -487,6 +656,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         // have no certificate (truly never-provisioned) still get filtered out by the
         // `expiration_time IS NOT NULL` clause.
         let results = domains::Entity::find()
+            .filter(domains::live())
             .filter(
                 Condition::all()
                     .add(domains::Column::ExpirationTime.is_not_null())
@@ -509,7 +679,9 @@ impl CertificateRepository for DefaultCertificateRepository {
         after_id: i32,
     ) -> Result<Vec<Certificate>, RepositoryError> {
         use temps_entities::domains;
+        // Live rows only: a superseded duplicate is never renewed.
         let results = domains::Entity::find()
+            .filter(domains::live())
             .filter(domains::Column::Id.gt(after_id))
             .filter(
                 domains::Column::ExpirationTime.lte(Utc::now() + Duration::days(i64::from(days))),
@@ -528,7 +700,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(&data.domain))
+            .filter(domains::live_named([&data.domain]))
             .set(domains::ActiveModel {
                 status: Set("pending_dns".to_string()),
                 dns_challenge_token: Set(Some(data.txt_record_name.clone())),
@@ -543,7 +715,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         // If domain doesn't exist, create it
         if result.rows_affected == 0 {
             let new_domain = domains::ActiveModel {
-                domain: Set(data.domain.clone()),
+                domain: Set(domains::normalize_name(&data.domain)),
                 status: Set("pending_dns".to_string()),
                 dns_challenge_token: Set(Some(data.txt_record_name)),
                 dns_challenge_value: Set(Some(data.txt_record_value)),
@@ -569,7 +741,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .filter(domains::Column::Status.eq("pending_dns"))
             .one(self.db.as_ref())
             .await?;
@@ -592,7 +764,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .set(domains::ActiveModel {
                 dns_challenge_token: Set(None),
                 dns_challenge_value: Set(None),
@@ -609,7 +781,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(&data.domain))
+            .filter(domains::live_named([&data.domain]))
             .set(domains::ActiveModel {
                 status: Set("pending_http".to_string()),
                 http_challenge_token: Set(Some(data.token.clone())),
@@ -625,7 +797,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         // If domain doesn't exist, create it
         if result.rows_affected == 0 {
             let new_domain = domains::ActiveModel {
-                domain: Set(data.domain.clone()),
+                domain: Set(domains::normalize_name(&data.domain)),
                 status: Set("pending_http".to_string()),
                 http_challenge_token: Set(Some(data.token)),
                 http_challenge_key_authorization: Set(Some(data.key_authorization)),
@@ -652,7 +824,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         let result = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .filter(domains::Column::Status.eq("pending_http"))
             .one(self.db.as_ref())
             .await?;
@@ -676,7 +848,7 @@ impl CertificateRepository for DefaultCertificateRepository {
         use temps_entities::domains;
 
         domains::Entity::update_many()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .set(domains::ActiveModel {
                 http_challenge_token: Set(None),
                 http_challenge_key_authorization: Set(None),
@@ -731,62 +903,15 @@ impl CertificateRepository for DefaultCertificateRepository {
     }
 
     async fn save_acme_order(&self, order: AcmeOrder) -> Result<AcmeOrder, RepositoryError> {
-        use temps_entities::acme_orders;
+        Self::write_acme_order(self.db.as_ref(), order).await
+    }
 
-        let new_order = acme_orders::ActiveModel {
-            order_url: Set(order.order_url),
-            domain_id: Set(order.domain_id),
-            email: Set(order.email),
-            status: Set(order.status),
-            identifiers: Set(order.identifiers),
-            authorizations: Set(order.authorizations),
-            finalize_url: Set(order.finalize_url),
-            certificate_url: Set(order.certificate_url),
-            error: Set(order.error),
-            error_type: Set(order.error_type),
-            token: Set(order.token),
-            key_authorization: Set(order.key_authorization),
-            expires_at: Set(order.expires_at),
-            ..Default::default()
-        };
-
-        let result = acme_orders::Entity::insert(new_order)
-            .on_conflict(
-                OnConflict::column(acme_orders::Column::OrderUrl)
-                    .update_columns([
-                        acme_orders::Column::Status,
-                        acme_orders::Column::Authorizations,
-                        acme_orders::Column::FinalizeUrl,
-                        acme_orders::Column::CertificateUrl,
-                        acme_orders::Column::Error,
-                        acme_orders::Column::ErrorType,
-                        acme_orders::Column::Token,
-                        acme_orders::Column::KeyAuthorization,
-                        acme_orders::Column::UpdatedAt,
-                    ])
-                    .to_owned(),
-            )
-            .exec_with_returning(self.db.as_ref())
-            .await?;
-
-        Ok(AcmeOrder {
-            id: result.id,
-            order_url: result.order_url,
-            domain_id: result.domain_id,
-            email: result.email,
-            status: result.status,
-            identifiers: result.identifiers,
-            authorizations: result.authorizations,
-            finalize_url: result.finalize_url,
-            certificate_url: result.certificate_url,
-            error: result.error,
-            error_type: result.error_type,
-            token: result.token,
-            key_authorization: result.key_authorization,
-            created_at: result.created_at,
-            updated_at: result.updated_at,
-            expires_at: result.expires_at,
-        })
+    async fn save_acme_order_on(
+        &self,
+        conn: &DatabaseTransaction,
+        order: AcmeOrder,
+    ) -> Result<AcmeOrder, RepositoryError> {
+        Self::write_acme_order(conn, order).await
     }
 
     async fn find_acme_order_by_domain(
@@ -801,24 +926,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .one(self.db.as_ref())
             .await?;
 
-        Ok(result.map(|r| AcmeOrder {
-            id: r.id,
-            order_url: r.order_url,
-            domain_id: r.domain_id,
-            email: r.email,
-            status: r.status,
-            identifiers: r.identifiers,
-            authorizations: r.authorizations,
-            finalize_url: r.finalize_url,
-            certificate_url: r.certificate_url,
-            error: r.error,
-            error_type: r.error_type,
-            token: r.token,
-            key_authorization: r.key_authorization,
-            created_at: r.created_at,
-            updated_at: r.updated_at,
-            expires_at: r.expires_at,
-        }))
+        Ok(result.map(AcmeOrder::from))
     }
 
     async fn find_acme_order_by_url(
@@ -832,24 +940,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .one(self.db.as_ref())
             .await?;
 
-        Ok(result.map(|r| AcmeOrder {
-            id: r.id,
-            order_url: r.order_url,
-            domain_id: r.domain_id,
-            email: r.email,
-            status: r.status,
-            identifiers: r.identifiers,
-            authorizations: r.authorizations,
-            finalize_url: r.finalize_url,
-            certificate_url: r.certificate_url,
-            error: r.error,
-            error_type: r.error_type,
-            token: r.token,
-            key_authorization: r.key_authorization,
-            created_at: r.created_at,
-            updated_at: r.updated_at,
-            expires_at: r.expires_at,
-        }))
+        Ok(result.map(AcmeOrder::from))
     }
 
     async fn list_all_orders(&self) -> Result<Vec<AcmeOrder>, RepositoryError> {
@@ -860,27 +951,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .all(self.db.as_ref())
             .await?;
 
-        Ok(results
-            .into_iter()
-            .map(|r| AcmeOrder {
-                id: r.id,
-                order_url: r.order_url,
-                domain_id: r.domain_id,
-                email: r.email,
-                status: r.status,
-                identifiers: r.identifiers,
-                authorizations: r.authorizations,
-                finalize_url: r.finalize_url,
-                certificate_url: r.certificate_url,
-                error: r.error,
-                error_type: r.error_type,
-                token: r.token,
-                key_authorization: r.key_authorization,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-                expires_at: r.expires_at,
-            })
-            .collect())
+        Ok(results.into_iter().map(AcmeOrder::from).collect())
     }
 
     async fn list_all_orders_paginated(
@@ -896,27 +967,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .fetch_page(temps_core::config::page_index(page))
             .await?;
 
-        Ok(results
-            .into_iter()
-            .map(|r| AcmeOrder {
-                id: r.id,
-                order_url: r.order_url,
-                domain_id: r.domain_id,
-                email: r.email,
-                status: r.status,
-                identifiers: r.identifiers,
-                authorizations: r.authorizations,
-                finalize_url: r.finalize_url,
-                certificate_url: r.certificate_url,
-                error: r.error,
-                error_type: r.error_type,
-                token: r.token,
-                key_authorization: r.key_authorization,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-                expires_at: r.expires_at,
-            })
-            .collect())
+        Ok(results.into_iter().map(AcmeOrder::from).collect())
     }
 
     async fn update_acme_order_status(
@@ -1001,31 +1052,28 @@ impl CertificateRepository for DefaultCertificateRepository {
         key_pem: &str,
         expires_at: UtcDateTime,
     ) -> Result<(), RepositoryError> {
-        use temps_entities::tls_acme_certificates;
+        use temps_entities::{domains, tls_acme_certificates};
 
-        let new_cert = tls_acme_certificates::ActiveModel {
-            domain: Set(domain.to_string()),
+        // A copy belongs to the live row of its name, by id: a name alone no
+        // longer identifies one row once a superseded duplicate shares it.
+        let row = domains::find_live(self.db.as_ref(), domain)
+            .await?
+            .ok_or_else(|| {
+                RepositoryError::NotFound(format!(
+                    "No domain row named {domain} to keep a certificate copy for"
+                ))
+            })?;
+        tls_acme_certificates::ActiveModel {
+            domain_id: Set(Some(row.id)),
+            domain: Set(row.domain),
             certificate: Set(cert_pem.to_string()),
             private_key: Set(key_pem.to_string()),
             expires_at: Set(expires_at),
             issued_at: Set(Utc::now()),
             ..Default::default()
-        };
-
-        tls_acme_certificates::Entity::insert(new_cert)
-            .on_conflict(
-                OnConflict::column(tls_acme_certificates::Column::Domain)
-                    .update_columns([
-                        tls_acme_certificates::Column::Certificate,
-                        tls_acme_certificates::Column::PrivateKey,
-                        tls_acme_certificates::Column::ExpiresAt,
-                        tls_acme_certificates::Column::IssuedAt,
-                    ])
-                    .to_owned(),
-            )
-            .exec(self.db.as_ref())
-            .await?;
-
+        }
+        .insert(self.db.as_ref())
+        .await?;
         Ok(())
     }
 
@@ -1033,10 +1081,14 @@ impl CertificateRepository for DefaultCertificateRepository {
         &self,
         domain: &str,
     ) -> Result<Option<(String, String)>, RepositoryError> {
-        use temps_entities::tls_acme_certificates;
+        use temps_entities::{domains, tls_acme_certificates};
 
+        let Some(row) = domains::find_live(self.db.as_ref(), domain).await? else {
+            return Ok(None);
+        };
         let result = tls_acme_certificates::Entity::find()
-            .filter(tls_acme_certificates::Column::Domain.eq(domain))
+            .filter(tls_acme_certificates::Column::DomainId.eq(row.id))
+            .order_by_desc(tls_acme_certificates::Column::IssuedAt)
             .one(self.db.as_ref())
             .await?;
 
@@ -1044,10 +1096,13 @@ impl CertificateRepository for DefaultCertificateRepository {
     }
 
     async fn delete_tls_acme_certificate(&self, domain: &str) -> Result<(), RepositoryError> {
-        use temps_entities::tls_acme_certificates;
+        use temps_entities::{domains, tls_acme_certificates};
 
+        let Some(row) = domains::find_live(self.db.as_ref(), domain).await? else {
+            return Ok(());
+        };
         tls_acme_certificates::Entity::delete_many()
-            .filter(tls_acme_certificates::Column::Domain.eq(domain))
+            .filter(tls_acme_certificates::Column::DomainId.eq(row.id))
             .exec(self.db.as_ref())
             .await?;
 
@@ -1102,6 +1157,15 @@ pub mod test_utils {
             let mut certs = self.certificates.write().await;
             certs.insert(cert.domain.clone(), cert.clone());
             Ok(cert)
+        }
+
+        async fn save_certificate_owned(
+            &self,
+            _conn: &DatabaseTransaction,
+            cert: Certificate,
+            _owned: Option<i32>,
+        ) -> Result<Certificate, RepositoryError> {
+            self.save_certificate(cert).await
         }
 
         async fn find_certificate(
@@ -1222,6 +1286,14 @@ pub mod test_utils {
             let accounts = self.accounts.read().await;
             let key = format!("{}:{}", email, environment);
             Ok(accounts.get(&key).cloned())
+        }
+
+        async fn save_acme_order_on(
+            &self,
+            _conn: &DatabaseTransaction,
+            order: AcmeOrder,
+        ) -> Result<AcmeOrder, RepositoryError> {
+            Ok(order)
         }
 
         async fn save_acme_order(&self, order: AcmeOrder) -> Result<AcmeOrder, RepositoryError> {
@@ -1766,3 +1838,8 @@ pub mod test_utils {
         }
     }
 }
+
+/// One live row per name: what the repository reads and writes once a name
+/// may also have superseded duplicates.
+#[cfg(test)]
+mod live_row_tests;

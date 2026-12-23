@@ -12054,6 +12054,115 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
     Ok(())
 }
 
+/// A monitor's failure threshold is NULL for existing and old-binary rows, only 2 to 10 is stored, and `down` drops it.
+#[tokio::test]
+async fn test_status_monitor_failure_threshold_default_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261223_000003_status_monitor_failure_threshold";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping monitor failure threshold migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(!column_exists(&db, "status_monitors", "failure_threshold").await?);
+    assert!(!column_exists(&db, "status_checks", "checked_subject").await?);
+    // A constraint of the same name on another table does not stand in for
+    // the range check on this one.
+    db.execute_unprepared(
+        "ALTER TABLE projects ADD CONSTRAINT status_monitors_failure_threshold_range CHECK (true)",
+    )
+    .await?;
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, created_at, updated_at) \
+         VALUES (7, 1, 'Sample monitor', 'web', 60, true, now(), now());",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "status_checks", "checked_subject").await?);
+    let threshold = |id: i32| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT failure_threshold FROM status_monitors WHERE id = {id}"),
+            ))
+            .await?
+            .expect("the monitor")
+            .try_get::<Option<i32>>("", "failure_threshold")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    assert_eq!(
+        threshold(7).await?,
+        None,
+        "an existing monitor keeps the default"
+    );
+    db.execute_unprepared(
+        "UPDATE status_monitors SET failure_threshold = 3 WHERE id = 7; \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, created_at, updated_at) \
+         VALUES (9, 1, 'From the previous binary', 'web', 60, true, now(), now())",
+    )
+    .await?;
+    assert_eq!(threshold(7).await?, Some(3));
+    assert_eq!(threshold(9).await?, None);
+    for refused in [0, 1, 11] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "UPDATE status_monitors SET failure_threshold = {refused} WHERE id = 9"
+            ))
+            .await
+            .is_err(),
+            "{refused} is not a stored threshold"
+        );
+    }
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(
+        !column_exists(&db, "status_monitors", "failure_threshold").await?,
+        "dropped by down"
+    );
+    assert!(
+        !column_exists(&db, "status_checks", "checked_subject").await?,
+        "dropped by down"
+    );
+    // And up again, with the rows that exist by now.
+    Migrator::up(&db, None).await?;
+    assert_eq!(threshold(7).await?, None, "down dropped the stored value");
+    Ok(())
+}
+
 /// The type and nullability of `external_services.<column>`.
 async fn external_services_column(
     db: &DatabaseConnection,
@@ -14615,4 +14724,537 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     assert_eq!(existing_email_inbound_tables(&db).await?, expected);
     assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
     Ok(())
+}
+
+/// #2410: `deployment_tokens.auto_injected` marks, per project and
+/// environment, only the newest token the deploy pipeline minted (no
+/// creator, no sandbox, not a workflow run's, a CI build's or a workspace
+/// session's; renamed or not, and an environment's even when it was also
+/// given an expiry or narrowed), so the pipeline stops reusing or replacing
+/// anyone else's and older superseded tokens are not shown as injected. A
+/// unique index then refuses a second injected token in a scope; `down`
+/// drops both.
+#[tokio::test]
+async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261222_000001_deployment_tokens_auto_injected";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping deployment token auto_injected migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let before = Migrator::migrations().len() as u32 - steps_back_to(MIGRATION);
+    Migrator::up(&db, Some(before)).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO users (id,name,email,created_at,updated_at) VALUES \
+         (9701,'Token owner','owner@example.com',now(),now());
+         INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9701,'Inject test','repo','owner','/','main','nodejs',\
+         'inject-test',now(),now()),(9702,'Inject other','repo','owner','/','main','nodejs',\
+         'inject-other',now(),now()),(9703,'Inject renamed','repo','owner','/','main','nodejs',\
+         'inject-renamed',now(),now()),(9704,'Inject narrowed','repo','owner','/','main','nodejs',\
+         'inject-narrowed',now(),now());
+         INSERT INTO environments (id,name,slug,subdomain,host,upstreams,created_at,updated_at,\
+         project_id) VALUES (9704,'production','production','inject-narrowed-production','',\
+         '[]',now(),now(),9704);
+         INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
+         (9701,'sbx_inject_one','one',9701,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,created_by,sandbox_id,expires_at,created_at,updated_at) VALUES \
+         (9701,9701,'Auto-generated project token','h1','dt_a','[\"*\"]',true,NULL,NULL,NULL,now(),now()),\
+         (9702,9702,'Auto-generated for environment 4 (2)','h2','dt_b','[\"*\"]',false,NULL,NULL,now(),now(),now()),\
+         (9703,9701,'Auto-generated project token (3)','h3','dt_c','[\"*\"]',true,9701,NULL,NULL,now(),now()),\
+         (9704,9701,'Auto-generated for environment 5','h4','dt_d','[\"*\"]',true,NULL,9701,NULL,now(),now()),\
+         (9705,9701,'workflow-run-agent-1','h5','dt_e','[\"*\"]',true,NULL,NULL,now(),now(),now()),\
+         (9706,9702,'Auto-generated for environment 4','h6','dt_f','[\"kv:read\"]',true,NULL,NULL,NULL,\
+          now() - interval '1 day',now()),\
+         (9707,9701,'Auto-generated project token (2)','h7','dt_g','[\"*\"]',true,NULL,NULL,NULL,\
+          now() - interval '1 day',now()),\
+         (9708,9703,'My app token','h8','dt_h','[\"events:write\"]',true,NULL,NULL,NULL,now(),now()),\
+         (9710,9701,'ci-build-7','h10','tbr_','[\"build:execute\"]',true,NULL,NULL,\
+          now() + interval '1 hour',now() + interval '1 minute',now()),\
+         (9711,9701,'workspace-session-3','h11','dt_k','[\"*\"]',false,NULL,NULL,\
+          now() - interval '1 hour',now() + interval '2 minute',now());
+         INSERT INTO deployment_tokens (id,project_id,environment_id,name,token_hash,token_prefix,\
+         permissions,is_active,created_by,sandbox_id,expires_at,created_at,updated_at) VALUES \
+         (9712,9704,9704,'Production app','h12','dt_l','[\"emails:send\"]',true,NULL,NULL,\
+          now() + interval '30 day',now() - interval '1 day',now()),\
+         (9713,9704,9704,'Production app (mine)','h13','dt_m','[\"emails:send\"]',true,9701,\
+          NULL,now() + interval '30 day',now(),now());",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM deployment_tokens WHERE auto_injected ORDER BY id",
+        ))
+        .await?;
+    let marked = rows
+        .iter()
+        .map(|row| row.try_get::<i32>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        marked,
+        vec![9701, 9702, 9708, 9712],
+        "only the newest of the pipeline's own tokens per scope is marked, whatever its \
+         state or name, and an environment's whatever its name, expiry or permissions; the \
+         ones it superseded, a user's (even a newer one of the same shape), a sandbox's, a \
+         workflow run's and a newer CI build's or workspace session's are not"
+    );
+    // The narrowed one keeps its expiry and permissions: marking it is all
+    // the backfill does.
+    let narrowed = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT name, permissions::text AS permissions, expires_at > now() AS expires_later \
+             FROM deployment_tokens WHERE id = 9712"
+                .to_string(),
+        ))
+        .await?
+        .expect("row");
+    assert_eq!(narrowed.try_get::<String>("", "name")?, "Production app");
+    assert_eq!(
+        narrowed.try_get::<String>("", "permissions")?,
+        "[\"emails:send\"]"
+    );
+    assert!(narrowed.try_get::<bool>("", "expires_later")?);
+    let second = db
+        .execute_unprepared(
+            "INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+             is_active,auto_injected,created_at,updated_at) VALUES \
+             (9709,9701,'Second injected','h9','dt_i','[\"*\"]',true,true,now(),now())",
+        )
+        .await;
+    assert!(
+        second.is_err(),
+        "a second injected token in a project's scope is refused"
+    );
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);
+    let index = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('idx_deployment_tokens_one_injected_per_scope') IS NULL AS gone",
+        ))
+        .await?
+        .expect("row");
+    assert!(index.try_get::<bool>("", "gone")?);
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "auto_injected").await?);
+    Ok(())
+}
+
+/// `vault_access_events` (ADR-132 §4) is a hypertable with 30-day retention,
+/// keyed for idempotent writes, with no column for headers, bodies or query
+/// strings, and `down` removes it.
+///
+/// It also runs after every migration already on `main` when it was added:
+/// a database upgraded from there applies it last, so rolling back one step
+/// reverts it and nothing else. Applying everything that sorts before it
+/// must give that database's schema, `ai_usage_logs.write_id` included.
+#[tokio::test]
+async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping vault access events migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping vault access events migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261218_000002_vault_access_events";
+    let query = |sql: &str| {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            sql.to_string(),
+        ))
+    };
+    let columns = || {
+        query(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'vault_access_events' ORDER BY column_name",
+        )
+    };
+
+    let has_write_id = || async {
+        query(
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'ai_usage_logs' AND column_name = 'write_id'",
+        )
+        .await
+        .map(|rows| !rows.is_empty())
+    };
+
+    Migrator::up(
+        &db,
+        Some(Migrator::migrations().len() as u32 - steps_back_to(target)),
+    )
+    .await?;
+    assert!(columns().await?.is_empty());
+    assert!(
+        has_write_id().await?,
+        "{target} must sort after the newest migration on main when it was added"
+    );
+    Migrator::up(&db, Some(1)).await?;
+
+    let names = columns()
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "column_name"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for forbidden in [
+        "headers",
+        "body",
+        "query",
+        "credential",
+        "secret",
+        "authorization",
+    ] {
+        assert!(
+            names.iter().all(|name| !name.contains(forbidden)),
+            "no column may hold {forbidden}: {names:?}"
+        );
+    }
+    let hypertable = query(
+        "SELECT 1 FROM timescaledb_information.hypertables \
+         WHERE hypertable_name = 'vault_access_events'",
+    )
+    .await?;
+    assert_eq!(hypertable.len(), 1, "a hypertable on `at`");
+    let retention = query(
+        "SELECT config::text AS config FROM timescaledb_information.jobs \
+         WHERE proc_name = 'policy_retention' AND hypertable_name = 'vault_access_events'",
+    )
+    .await?;
+    assert_eq!(retention.len(), 1, "a retention policy");
+    assert!(retention[0]
+        .try_get::<String>("", "config")?
+        .contains("30 days"));
+    let indexes = query("SELECT indexdef FROM pg_indexes WHERE tablename = 'vault_access_events'")
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "indexdef"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for needle in ["(vault_id, at DESC)", "(consumer_id, at DESC)"] {
+        assert!(
+            indexes.iter().any(|index| index.contains(needle)),
+            "no index on {needle}: {indexes:?}"
+        );
+    }
+
+    // A retried event is stored once.
+    for _ in 0..2 {
+        db.execute_unprepared(
+            "INSERT INTO vault_access_events (at, event_id, action, outcome) \
+             VALUES ('2026-12-17T10:00:00Z', 'evt-1', 'proxy.inject', 'success') \
+             ON CONFLICT (event_id, at) DO NOTHING",
+        )
+        .await?;
+    }
+    assert_eq!(query("SELECT 1 FROM vault_access_events").await?.len(), 1);
+
+    // Rolling back one step from the upgraded database reverts this
+    // migration only.
+    Migrator::down(&db, Some(1)).await?;
+    assert!(columns().await?.is_empty(), "down drops the table");
+    assert!(has_write_id().await?, "and leaves the migration before it");
+    Migrator::up(&db, None).await?;
+    assert!(!columns().await?.is_empty());
+    Ok(())
+}
+
+/// `log_chunks.merged_from` is added as a nullable column: a chunk stored
+/// before it reads as no unfinished merge, a merged chunk can record its
+/// sources, and `down` drops the column and keeps every chunk. `down` is
+/// refused while a live merged chunk still records its sources, since the
+/// column is the only record that they hold the same lines. Its partial
+/// index is left to the post-migration build, which reads the whole table
+/// concurrently; `down` drops it once built.
+#[tokio::test]
+async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261218_000003_log_chunks_merged_from";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping log chunk merged_from migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    let insert = |id: &str, key: &str| {
+        format!(
+            "INSERT INTO log_chunks (id, project_id, env, service, container_id, started_at, \
+             ended_at, storage_key, line_count, compressed_size_bytes, has_errors, line_offsets, \
+             format_version) VALUES ('{id}', 1, 'prod', 'api', 'c1', now(), now(), '{key}', 1, \
+             1, false, '{{}}', 2)"
+        )
+    };
+    let before = "00000000-0000-0000-0000-000000000001";
+    db.execute_unprepared(&insert(before, "before")).await?;
+
+    Migrator::up(&db, None).await?;
+    let merged = "00000000-0000-0000-0000-000000000002";
+    db.execute_unprepared(&insert(merged, "merged")).await?;
+    db.execute_unprepared(&format!(
+        "UPDATE log_chunks SET merged_from = ARRAY['{before}']::uuid[] WHERE id = '{merged}'"
+    ))
+    .await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT storage_key, cardinality(merged_from) AS sources FROM log_chunks \
+             ORDER BY storage_key"
+                .to_string(),
+        ))
+        .await?;
+    let rows: Vec<(String, Option<i32>)> = rows
+        .iter()
+        .map(|row| Ok((row.try_get("", "storage_key")?, row.try_get("", "sources")?)))
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("before".to_string(), None),
+            ("merged".to_string(), Some(1))
+        ]
+    );
+    assert_eq!(
+        unfinished_merges_index_count(&db).await?,
+        0,
+        "the migration does not scan log_chunks to build the index"
+    );
+    // As `run_post_migration_indexes` builds it after boot.
+    db.execute_unprepared(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_log_chunks_unfinished_merges \
+         ON log_chunks (container_id) WHERE deleted_at IS NULL AND merged_from IS NOT NULL",
+    )
+    .await?;
+    assert_eq!(unfinished_merges_index_count(&db).await?, 1);
+
+    let refused = roll_back_through(&db, MIGRATION).await;
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("unretired sources")),
+        "a live unfinished swap refuses the rollback: {refused:?}"
+    );
+    assert_eq!(
+        unfinished_merges_index_count(&db).await?,
+        1,
+        "a refused rollback drops nothing"
+    );
+
+    // The swap is settled: the merged chunk is withdrawn, which keeps its
+    // recorded sources on a row that is no longer live.
+    db.execute_unprepared(&format!(
+        "UPDATE log_chunks SET deleted_at = now() WHERE id = '{merged}'"
+    ))
+    .await?;
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(
+        unfinished_merges_index_count(&db).await?,
+        0,
+        "the index is dropped"
+    );
+    let column = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.columns \
+             WHERE table_name = 'log_chunks' AND column_name = 'merged_from'"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(column.try_get::<i64>("", "n")?, 0, "the column is dropped");
+    let chunks = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM log_chunks".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(chunks.try_get::<i64>("", "n")?, 2, "every chunk is kept");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+/// How many indexes named `idx_log_chunks_unfinished_merges` exist.
+async fn unfinished_merges_index_count(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM pg_indexes \
+             WHERE indexname = 'idx_log_chunks_unfinished_merges'"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?)
+}
+
+/// `log_line_index_intents` is a new, empty table: an intent can be
+/// recorded once it exists, `down` drops it and nothing else, and `up`
+/// creates it again.
+#[tokio::test]
+async fn test_log_line_index_intents_is_created_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261218_000004_log_line_index_intents";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping log line index intents migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    db.execute_unprepared(
+        "INSERT INTO log_line_index_intents (chunk_seq, deadline) VALUES (7, now()); \
+         INSERT INTO log_line_forget_backlog (chunk_seq) VALUES (8)",
+    )
+    .await?;
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(
+        tables_named(&db, "log_line_index_intents").await?,
+        0,
+        "the table is dropped"
+    );
+    let backlog = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM log_line_forget_backlog".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(
+        backlog.try_get::<i64>("", "n")?,
+        1,
+        "forget requests are kept"
+    );
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(tables_named(&db, "log_line_index_intents").await?, 1);
+    Ok(())
+}
+
+/// How many tables named `name` exist.
+async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = $1",
+            [name.into()],
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?)
 }

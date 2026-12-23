@@ -252,8 +252,11 @@ Content-Type: application/json
 The environment in the body must match an environment-scoped key. Project-scoped
 keys can manage deployment and environment APIs beneath that project's URL;
 environment-scoped keys can use explicit endpoints for that environment and the
-pipeline endpoint above. Instance settings, credential management, AI/tool APIs,
-global lists and deployment-by-ID URLs are outside this scope. Permissions still
+pipeline endpoint above. Project-scoped keys can also read (`GET` and `HEAD` only) their
+project's errors, telemetry (logs, traces and metrics), check-in monitors, and
+uptime monitors and incidents; environment-scoped keys cannot. Instance settings,
+credential management, AI/tool APIs, global lists and deployment-by-ID URLs are
+outside this scope. Permissions still
 limit which operations are allowed. CLI login can read the authenticated owner’s identity at `/user/me`; this does
 not permit account changes. Image, image-upload, source, and static deployments
 under the bound environment are supported. Keys may stage their static content

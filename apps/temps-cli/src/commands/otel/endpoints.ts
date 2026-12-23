@@ -240,6 +240,7 @@ export function registerOtelEndpoints(program: Command): void {
     description: "Query log records with optional filters",
     query: {
       project_id: { kind: 'int!', help: "Project ID" },
+      environment_id: { kind: 'int', help: "Filter by environment ID" },
       severity: { kind: 'string', help: "Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)" },
       service_name: { kind: 'string', help: "Filter by service name" },
       search: { kind: 'string', help: "Full-text search in log body (ILIKE)" },

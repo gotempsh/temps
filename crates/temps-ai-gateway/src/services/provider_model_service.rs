@@ -92,7 +92,7 @@ impl ProviderModelService {
         &self,
         project_id: Option<i32>,
     ) -> Result<Vec<crate::types::ModelInfo>, AiGatewayError> {
-        let Some(allowed) = self.allowed_models_for(project_id).await? else {
+        let Some((_, allowed)) = self.allowed_models_for(project_id).await? else {
             return self.list_active_catalog().await;
         };
         if allowed.is_empty() {
@@ -103,13 +103,62 @@ impl ProviderModelService {
         Ok(models)
     }
 
+    /// Refuse `model` when the policy that applies to `project_id` does not
+    /// allow it, by the same rules as [`Self::list_catalog_for_project`]: a
+    /// model the listing leaves out cannot be called either.
+    pub async fn ensure_model_allowed(
+        &self,
+        project_id: Option<i32>,
+        model: &str,
+    ) -> Result<(), AiGatewayError> {
+        match self.allowed_models_for(project_id).await? {
+            Some((scope, allowed)) if !allowed.contains(model) => {
+                Err(AiGatewayError::ModelNotAllowed {
+                    model: model.to_string(),
+                    scope,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::ensure_model_allowed`] for every model one request runs, read
+    /// with one lookup of the policy. `unnamed` says why the request may also
+    /// run a model it does not name: with a policy in force that is refused,
+    /// since the policy cannot be checked against a model nobody named.
+    pub async fn ensure_models_allowed(
+        &self,
+        project_id: Option<i32>,
+        models: &[String],
+        unnamed: Option<&str>,
+    ) -> Result<(), AiGatewayError> {
+        let Some((scope, allowed)) = self.allowed_models_for(project_id).await? else {
+            return Ok(());
+        };
+        if let Some(model) = models.iter().find(|model| !allowed.contains(*model)) {
+            return Err(AiGatewayError::ModelNotAllowed {
+                model: model.clone(),
+                scope,
+            });
+        }
+        match unnamed {
+            Some(reason) => Err(AiGatewayError::Validation {
+                message: format!(
+                    "The request uses {reason}, which the allowed models of scope '{scope}' \
+                     cannot be checked against. Name every model instead."
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// The model policy that applies to `project_id`: `None` when no scope
-    /// sets one, else the allowed model ids of the most specific scope that
-    /// does.
+    /// sets one, else the scope that does (the most specific) and the model
+    /// ids it allows.
     async fn allowed_models_for(
         &self,
         project_id: Option<i32>,
-    ) -> Result<Option<HashSet<String>>, AiGatewayError> {
+    ) -> Result<Option<(String, HashSet<String>)>, AiGatewayError> {
         let mut scopes: Vec<String> = Vec::with_capacity(2);
         if let Some(project_id) = project_id {
             scopes.push(format!("project:{project_id}"));
@@ -134,7 +183,7 @@ impl ProviderModelService {
                             .collect()
                     })
                     .unwrap_or_default();
-                return Ok(Some(allowed));
+                return Ok(Some((scope.clone(), allowed)));
             }
         }
         Ok(None)
@@ -560,6 +609,80 @@ mod tests {
             let models = service.list_catalog_for_project(Some(7)).await.unwrap();
             assert!(models.is_empty(), "{policy}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_allowed_exactly_when_the_listing_would_show_its_model() {
+        let policy = || {
+            vec![
+                config("project:7", Some(serde_json::json!(["model-b"]))),
+                config("instance", Some(serde_json::json!(["model-a"]))),
+            ]
+        };
+        let (service, _) = catalog_service(policy(), Vec::new());
+        assert!(service
+            .ensure_model_allowed(Some(7), "model-b")
+            .await
+            .is_ok());
+        let (service, _) = catalog_service(policy(), Vec::new());
+        match service.ensure_model_allowed(Some(7), "model-a").await {
+            Err(AiGatewayError::ModelNotAllowed { model, scope }) => {
+                assert_eq!((model.as_str(), scope.as_str()), ("model-a", "project:7"));
+            }
+            other => panic!("expected ModelNotAllowed, got {other:?}"),
+        }
+        // No policy anywhere allows every model; an empty one allows none.
+        let (service, _) = catalog_service(vec![config("project:7", None)], Vec::new());
+        assert!(service
+            .ensure_model_allowed(Some(7), "model-a")
+            .await
+            .is_ok());
+        let (service, _) = catalog_service(
+            vec![config("instance", Some(serde_json::json!([])))],
+            Vec::new(),
+        );
+        assert!(matches!(
+            service.ensure_model_allowed(None, "model-a").await,
+            Err(AiGatewayError::ModelNotAllowed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn every_model_a_request_runs_must_be_allowed() {
+        let policy = || {
+            vec![config(
+                "project:7",
+                Some(serde_json::json!(["model-a", "model-b"])),
+            )]
+        };
+        let models = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let (service, _) = catalog_service(policy(), Vec::new());
+        assert!(service
+            .ensure_models_allowed(Some(7), &models(&["model-a", "model-b"]), None)
+            .await
+            .is_ok());
+        let (service, _) = catalog_service(policy(), Vec::new());
+        match service
+            .ensure_models_allowed(Some(7), &models(&["model-a", "model-c"]), None)
+            .await
+        {
+            Err(AiGatewayError::ModelNotAllowed { model, .. }) => assert_eq!(model, "model-c"),
+            other => panic!("expected ModelNotAllowed, got {other:?}"),
+        }
+        // A model the request lets Anthropic pick cannot be checked.
+        let (service, _) = catalog_service(policy(), Vec::new());
+        assert!(matches!(
+            service
+                .ensure_models_allowed(Some(7), &models(&["model-a"]), Some("a mode"))
+                .await,
+            Err(AiGatewayError::Validation { .. })
+        ));
+        // Without a policy, nothing is checked.
+        let (service, _) = catalog_service(vec![config("project:7", None)], Vec::new());
+        assert!(service
+            .ensure_models_allowed(Some(7), &models(&["model-z"]), Some("a mode"))
+            .await
+            .is_ok());
     }
 
     /// A failed read is an error, never an empty or an unrestricted catalog.

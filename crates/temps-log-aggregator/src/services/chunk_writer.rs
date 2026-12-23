@@ -1506,7 +1506,8 @@ impl ChunkWriterService {
                     warn!(seq, error = %e, "could not mark chunk as indexed; reindexer will redo it");
                 }
             }
-            Ok(IndexOutcome::Skipped) => {}
+            // A chunk purged as soon as it was sealed has nothing to index.
+            Ok(IndexOutcome::Skipped | IndexOutcome::Withdrawn) => {}
             Err(e) => {
                 warn!(
                     container_id = container_id,

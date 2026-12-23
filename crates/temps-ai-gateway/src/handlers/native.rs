@@ -31,8 +31,9 @@ use super::sse_usage::UsageKind;
 use crate::error::AiGatewayError;
 use crate::handlers::gateway::{
     credential_type_str, enforce_project_limits, error_to_response, extract_ai_context,
-    extract_byok, log_failed_request, provider_error_to_response, reject_deployment_token_base_url,
-    reserve_project_budget, settle, wrap_stream_with_usage_tracking, FailedRequest,
+    extract_byok, log_failed_request, provider_error_to_response, record_usage,
+    reject_deployment_token_base_url, reserve_project_budget, wrap_stream_with_usage_tracking,
+    FailedRequest, UsageEntry,
 };
 use crate::handlers::types::AiGatewayAppState;
 use crate::native_types::*;
@@ -373,7 +374,8 @@ async fn create_response_stream(
         (status = 401, description = "Unauthorized", body = OpenAiErrorResponse),
         (status = 403, description = "Model not allowed", body = OpenAiErrorResponse),
         (status = 404, description = "Model or provider not configured", body = OpenAiErrorResponse),
-        (status = 500, description = "Internal error", body = OpenAiErrorResponse)
+        (status = 500, description = "Internal error", body = OpenAiErrorResponse),
+        (status = 503, description = "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After", body = OpenAiErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -456,28 +458,24 @@ async fn create_response(
                 let usage_service = app_state.usage_service.clone();
                 let model = model.clone();
                 tokio::spawn(async move {
-                    match usage_service
-                        .log_usage_with_context(
+                    record_usage(
+                        &usage_service,
+                        reservation,
+                        UsageEntry {
                             user_id,
-                            provider_id,
-                            &model,
+                            provider: provider_id.to_string(),
+                            model,
                             input_tokens,
                             output_tokens,
                             latency_ms,
-                            0,
                             status,
-                            false,
+                            is_streaming: false,
                             is_byok,
-                            crate::types::PromptTokensDetails::default(),
-                            &ai_context,
-                        )
-                        .await
-                    {
-                        Ok(cost) => settle(reservation, cost),
-                        Err(log_error) => {
-                            error!(error = %log_error, "Failed to log AI Responses usage");
-                        }
-                    }
+                            cache: crate::types::PromptTokensDetails::default(),
+                            ai_context,
+                        },
+                    )
+                    .await;
                 });
             }
             info!(

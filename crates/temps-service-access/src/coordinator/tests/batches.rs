@@ -32,6 +32,7 @@ async fn renewal_sweep_shares_policy_and_fences_revisions_and_failed_references(
                     path_prefixes: vec!["/".into()],
                     methods: vec![AccessMethod::Get],
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 300,
                 enabled: true,

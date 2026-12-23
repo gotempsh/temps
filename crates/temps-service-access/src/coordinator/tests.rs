@@ -92,8 +92,16 @@ async fn plugin_registers_the_coordinator_starts_once_and_aborts_owned_tasks_on_
     context.register_service(audit);
     let provider: Arc<dyn temps_sandbox_providers::SandboxProvider> = Provider::new();
     context.register_service(provider);
+    context.register_service(crate::plugin::tests::alarms(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
+    context.register_service(crate::agent::test_config(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
     let plugin = crate::ServiceAccessPlugin::new();
-    plugin.register_with_credentials(&context, Arc::new(crate::github::NoGithub));
+    plugin
+        .register_with_credentials(&context, Arc::new(crate::github::NoGithub))
+        .unwrap();
     let binding = context.require_service::<crate::planner::ProjectAccessBinding>();
     assert!(binding.0.get().is_none());
     // Extension plugins register after built-ins, before phase two begins.
@@ -177,6 +185,7 @@ async fn postgres_coordinator_delivers_approved_scope_and_recovers_unconfirmed_d
                             path_prefixes: vec!["/user".into()],
                             methods: vec![AccessMethod::Get],
                             delivery: None,
+                            log_path: false,
                         },
                         max_ttl_seconds: 60,
                         enabled: true,
@@ -405,6 +414,7 @@ async fn postgres_last_revoked_grant_requires_a_cut_ack_before_retirement_comple
                     path_prefixes: vec!["/user".into()],
                     methods: vec![AccessMethod::Get],
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 60,
                 enabled: true,
@@ -434,7 +444,7 @@ async fn postgres_last_revoked_grant_requires_a_cut_ack_before_retirement_comple
         coordinator.dispatch_one().await.unwrap(),
         Some(DispatchOutcome::Applied)
     );
-    let renewed = temps_entities::sandbox_service_grants::Entity::find_by_id(&grant.grant_id)
+    let renewed = temps_entities::access_grants::Entity::find_by_id(&grant.grant_id)
         .one(db.as_ref())
         .await
         .unwrap()
@@ -511,6 +521,7 @@ async fn applied_delivery_with_lost_receipt_retries_with_a_new_binding_version()
                             path_prefixes: vec!["/user".into()],
                             methods: vec![AccessMethod::Get],
                             delivery: None,
+                            log_path: false,
                         },
                         max_ttl_seconds: 60,
                         enabled: true,
@@ -584,8 +595,16 @@ async fn late_extension_checker_revokes_background_policy_permissions() {
     context.register_service::<dyn AuditLogger>(Arc::new(NoopAuditLogger));
     let provider = Provider::new();
     context.register_service::<dyn temps_sandbox_providers::SandboxProvider>(provider.clone());
+    context.register_service(crate::plugin::tests::alarms(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
+    context.register_service(crate::agent::test_config(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
     let plugin = crate::ServiceAccessPlugin::new();
-    plugin.register_with_credentials(&context, Arc::new(crate::github::NoGithub));
+    plugin
+        .register_with_credentials(&context, Arc::new(crate::github::NoGithub))
+        .unwrap();
     let checker = Arc::new(Checker(AtomicBool::new(true)));
     context.register_service::<dyn ProjectAccessChecker>(checker.clone());
     let coordinator = context.require_service::<ServiceAccessCoordinator>();
@@ -610,6 +629,7 @@ async fn late_extension_checker_revokes_background_policy_permissions() {
                     path_prefixes: vec!["/".into()],
                     methods: vec![AccessMethod::Get],
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 60,
                 enabled: true,

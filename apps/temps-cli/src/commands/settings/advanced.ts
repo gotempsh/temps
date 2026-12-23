@@ -430,6 +430,11 @@ export interface AdminGateOptions extends JsonOptions {
   yes?: boolean
 }
 
+/** Whether nothing limits who reaches the console. Computed here, so it also holds for a server that does not report it. */
+export function adminGateIsOpen(gate: Pick<UpdateAdminGateRequest, 'allowed_hosts' | 'allowed_ips'>): boolean {
+  return gate.allowed_hosts.length === 0 && gate.allowed_ips.length === 0
+}
+
 /** The gate to save from flags over the current gate, or `null` when no change flag was given. */
 export function buildAdminGate(
   current: UpdateAdminGateRequest,
@@ -464,6 +469,9 @@ async function adminGateAction(options: AdminGateOptions): Promise<void> {
     keyValue('Allowed IPs', current.allowed_ips.length ? current.allowed_ips.join(', ') : 'any')
     keyValue('Trust X-Forwarded-For', current.trust_forwarded_for)
     keyValue('Editable', current.editable)
+    if (adminGateIsOpen(current)) {
+      warning('The console is open to everyone: anyone who reaches this server gets its sign-in page. Limit it with --allowed-ip or --allowed-host.')
+    }
     if (!current.editable) info('Environment variables set this gate, so it cannot be changed here.')
     newline()
     return

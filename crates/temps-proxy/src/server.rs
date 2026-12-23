@@ -439,10 +439,25 @@ async fn setup_proxy_plugins(
     Ok(context)
 }
 
+/// What a resolved [`ProxyShutdownSignal`] asks Pingora to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyShutdownKind {
+    /// Stop now. Pingora closes the listeners and the process goes away.
+    Fast,
+    /// Hand every listening socket to the process waiting on
+    /// [`GracefulUpgrade::socket_path`], then drain in-flight requests
+    /// (ADR-130). The ports never close: the successor is already accepting
+    /// on the same sockets.
+    GracefulUpgrade,
+}
+
 /// Custom shutdown signal trait that callers can implement
 pub trait ProxyShutdownSignal: Send + Sync {
-    /// Wait for the shutdown signal to be triggered
-    fn wait_for_signal(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Wait for the shutdown signal to be triggered, and say what it asks
+    /// for. Returning [`ProxyShutdownKind::GracefulUpgrade`] without a
+    /// successor listening on the upgrade socket costs the upgrade, not the
+    /// process: Pingora logs the failed transfer and shuts down anyway.
+    fn wait_for_signal(&self) -> Pin<Box<dyn Future<Output = ProxyShutdownKind> + Send>>;
 }
 
 /// Bridge between our custom trait and Pingora's ShutdownSignalWatch
@@ -459,8 +474,10 @@ impl ShutdownSignalBridge {
 #[async_trait]
 impl pingora::server::ShutdownSignalWatch for ShutdownSignalBridge {
     async fn recv(&self) -> pingora::server::ShutdownSignal {
-        self.signal.wait_for_signal().await;
-        pingora::server::ShutdownSignal::FastShutdown
+        match self.signal.wait_for_signal().await {
+            ProxyShutdownKind::Fast => pingora::server::ShutdownSignal::FastShutdown,
+            ProxyShutdownKind::GracefulUpgrade => pingora::server::ShutdownSignal::GracefulUpgrade,
+        }
     }
 }
 
@@ -624,7 +641,16 @@ pub fn setup_proxy_server(
     // pointing at "port 80 was already in use at startup". Checking here,
     // before any of the setup below runs, turns that into an ordinary
     // startup error the existing callers already log and exit on.
-    preflight_check_listen_addresses(&proxy_config)?;
+    // Not in a successor: the process this one is taking over from is still
+    // listening on exactly these addresses, which is the point. Checking them
+    // would refuse to start precisely when the handoff is working.
+    if !proxy_config
+        .graceful_upgrade
+        .as_ref()
+        .is_some_and(|upgrade| upgrade.receive)
+    {
+        preflight_check_listen_addresses(&proxy_config)?;
+    }
 
     // Setup plugin system (async operation in sync context)
     let context = block_on_refresh_runtime(setup_proxy_plugins(db.clone(), config.clone()))??;
@@ -917,10 +943,18 @@ pub fn setup_proxy_server(
         info!("Proxy and node metrics samplers enabled");
     }
 
-    // Setup Pingora server with explicit configuration
-    // Disable upgrade mode to avoid "Console API failed to start: channel closed" error
+    // Setup Pingora server with explicit configuration.
+    //
+    // `upgrade` is on only in a successor started by a self-update handoff
+    // (ADR-130): bootstrap then takes the listening sockets from the process
+    // that already holds them, over `upgrade_sock`, instead of binding its
+    // own. Every other start binds, so a failed or absent handoff can never
+    // leave the ports to a process that is not there.
+    let graceful_upgrade = proxy_config.graceful_upgrade.clone();
     let opt = Opt {
-        upgrade: false,   // Don't try to upgrade from old process
+        upgrade: graceful_upgrade
+            .as_ref()
+            .is_some_and(|upgrade| upgrade.receive),
         daemon: false,    // Don't daemonize (systemd handles this)
         nocapture: false, // Not running under cargo test
         test: false,      // Not in test mode
@@ -931,14 +965,35 @@ pub fn setup_proxy_server(
     // which caps the whole data plane at one core (~20k req/s) while the rest
     // of the machine idles. Size the work-stealing runtime to the host, capped
     // so the proxy doesn't starve the console/background services on big boxes.
+    let default_server_conf = pingora_core::server::configuration::ServerConf::default();
     let conf = pingora_core::server::configuration::ServerConf {
         threads: std::thread::available_parallelism()
             .map(|n| n.get().min(16))
             .unwrap_or(4),
-        ..Default::default()
+        // Both halves of a handoff must name the same socket: the outgoing
+        // process sends its listeners to it, the successor receives them on
+        // it. Left at Pingora's default (a path in /tmp) when no handoff is
+        // configured, where nothing ever connects to it.
+        upgrade_sock: graceful_upgrade
+            .as_ref()
+            .map(|upgrade| upgrade.socket_path.clone())
+            .unwrap_or_else(|| default_server_conf.upgrade_sock.clone()),
+        ..default_server_conf
     };
     info!("Proxy data plane worker threads: {}", conf.threads);
     let mut server = pingora_core::server::Server::new_with_opt_and_conf(Some(opt), conf);
+    // The successor tells its predecessor it is at the socket from here, and
+    // not a moment earlier: `bootstrap` binds the upgrade socket and then
+    // waits a bounded number of seconds for the transfer, so a predecessor
+    // that started sending while this process was still loading would give
+    // up before it arrived.
+    if let Some(before_receive) = graceful_upgrade
+        .as_ref()
+        .filter(|upgrade| upgrade.receive)
+        .and_then(|upgrade| upgrade.before_receive.clone())
+    {
+        before_receive();
+    }
     server.bootstrap();
 
     // Create HTTP proxy service using the builder (Pingora 0.8.0)
@@ -959,10 +1014,19 @@ pub fn setup_proxy_server(
     // listener once it runs, so it is bound now whether or not a tunnel runs
     // here yet.
     if let Some(origin) = proxy_config.tunnel_origin.as_deref() {
-        if let Some(address) = first_bindable_tunnel_origin(tunnel_origin_candidates_for(
-            &proxy_config,
-            temps_core::tunnel_origin::tunnel_origin_candidates(),
-        )) {
+        // In a successor, the address the predecessor holds — claimed by
+        // address, so the inherited socket is the one this process serves on
+        // (ADR-130). Otherwise the first candidate that binds.
+        let inherited = graceful_upgrade
+            .as_ref()
+            .filter(|upgrade| upgrade.receive)
+            .and_then(|upgrade| upgrade.inherited_tunnel_origin);
+        if let Some(address) = inherited.or_else(|| {
+            first_bindable_tunnel_origin(tunnel_origin_candidates_for(
+                &proxy_config,
+                temps_core::tunnel_origin::tunnel_origin_candidates(),
+            ))
+        }) {
             proxy_service.add_listener(downstream_tcp_listener(&address.to_string()));
             origin.mark_bound(address.port());
             info!(%address, "Tunnel origin listener configured for the control plane's tunnels");
@@ -1069,6 +1133,8 @@ fn public_tls_settings(
     Ok(tls_settings)
 }
 
+#[cfg(test)]
+mod graceful_upgrade_tests;
 #[cfg(test)]
 mod public_tls_tests;
 

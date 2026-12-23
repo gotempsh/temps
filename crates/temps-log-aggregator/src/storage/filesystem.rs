@@ -215,9 +215,18 @@ impl LogStorage for FilesystemStorage {
         }
     }
 
+    /// `Ok(false)` only when the file is not there: a path that cannot be
+    /// examined (a directory it may no longer search, say) is an error, not
+    /// absence, since callers tombstone a chunk whose object is absent.
     async fn chunk_exists(&self, key: &str) -> Result<bool, LogAggregatorError> {
         let path = self.resolve_path(key)?;
-        Ok(path.exists())
+        tokio::fs::try_exists(&path)
+            .await
+            .map_err(|e| LogAggregatorError::ChunkReadFailed {
+                chunk_id: uuid::Uuid::nil(),
+                storage_key: key.to_string(),
+                reason: format!("could not tell whether '{}' exists: {e}", path.display()),
+            })
     }
 }
 
@@ -250,6 +259,38 @@ mod tests {
             result,
             Err(LogAggregatorError::ChunkNotFound { .. })
         ));
+    }
+
+    /// A chunk whose directory cannot be searched is not reported missing,
+    /// or reconciliation and compaction would tombstone a chunk still on
+    /// disk; one that is really gone is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chunk_exists_reports_an_unsearchable_directory_as_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(tmp.path().to_path_buf()).unwrap();
+        let key = "logs/7/web/2026-02-25/14/locked-000001.zst";
+        storage.write_chunk(key, b"chunk").await.unwrap();
+        assert!(storage.chunk_exists(key).await.unwrap());
+        assert!(!storage
+            .chunk_exists("logs/7/web/2026-02-25/14/gone-000001.zst")
+            .await
+            .unwrap());
+
+        let dir = tmp.path().join("logs/7/web/2026-02-25/14");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let searchable = std::fs::metadata(dir.join("locked-000001.zst")).is_ok();
+        let result = storage.chunk_exists(key).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if searchable {
+            eprintln!("Skipping: this user can search a directory without permission (root)");
+            return;
+        }
+        assert!(
+            matches!(result, Err(LogAggregatorError::ChunkReadFailed { .. })),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

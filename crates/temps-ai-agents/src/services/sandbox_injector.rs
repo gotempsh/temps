@@ -30,28 +30,75 @@ use crate::services::secret_service::{ResolvedSecret, SecretService, SecretType}
 /// can still target `/run/secrets/...` tmpfs mounts explicitly.
 pub(crate) fn sanitize_secret_mount_path(requested: &str, secret_name: &str) -> String {
     const SAFE_ROOT: &str = "/home/temps/.temps/secrets";
+    // The fallback joins the secret name onto SAFE_ROOT. Names are stored as
+    // the admin typed them, so a name like `../../../../workspace/x` would
+    // walk back into the checkout; reduce it to one plain file name first.
+    let fallback = || format!("{}/{}", SAFE_ROOT, secret_file_name(secret_name));
     let trimmed = requested.trim();
 
     if trimmed.is_empty() {
-        return format!("{}/{}", SAFE_ROOT, secret_name);
+        return fallback();
     }
 
-    if let Some(rest) = trimmed.strip_prefix("/workspace/") {
-        return format!("{}/{}", SAFE_ROOT, rest);
-    }
-    if trimmed == "/workspace" {
-        return SAFE_ROOT.to_string();
-    }
-
-    if trimmed.contains("..") {
-        return format!("{}/{}", SAFE_ROOT, secret_name);
-    }
-
-    if trimmed.starts_with('/') {
-        return trimmed.to_string();
+    // Compare segments, not raw prefixes: `//workspace/x`, `/./workspace/x` and
+    // `/workspace/../../../../workspace/x` all resolve into the repo checkout.
+    // Any `..` falls back to the default path instead of being rewritten.
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if segments.is_empty() || segments.contains(&"..") {
+        return fallback();
     }
 
-    format!("{}/{}", SAFE_ROOT, trimmed)
+    if !trimmed.starts_with('/') {
+        return format!("{}/{}", SAFE_ROOT, segments.join("/"));
+    }
+    match segments.split_first() {
+        Some((&"workspace", [])) => SAFE_ROOT.to_string(),
+        Some((&"workspace", rest)) => format!("{}/{}", SAFE_ROOT, rest.join("/")),
+        _ => format!("/{}", segments.join("/")),
+    }
+}
+
+/// A secret name as a single file name: every character outside
+/// `[A-Za-z0-9._-]` (path separators included) becomes `_`, and a result of
+/// `.` or `..` is replaced, so the name can never leave the directory it is
+/// joined onto.
+///
+/// A name that is already a plain file name is returned unchanged. Any other
+/// name gets a suffix derived from the original name, so two secrets whose
+/// names differ only in replaced characters (`a b` and `a_b`) still get
+/// separate files instead of one overwriting the other.
+fn secret_file_name(secret_name: &str) -> String {
+    let name: String = secret_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = match name.as_str() {
+        "" | "." | ".." => "secret",
+        _ => name.as_str(),
+    };
+    if base == secret_name {
+        return name;
+    }
+    format!("{base}-{:016x}", fnv1a_64(secret_name.as_bytes()))
+}
+
+/// FNV-1a, 64-bit. Fixed constants, so a secret's fallback file name stays
+/// the same across releases (unlike `std`'s `DefaultHasher`).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
 }
 
 /// Convert a merged `mcpServers` map (Claude Code JSON format) into Codex CLI
@@ -698,6 +745,143 @@ impl SandboxFs for RegistrySandboxFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAFE_ROOT: &str = "/home/temps/.temps/secrets";
+
+    #[test]
+    fn sanitize_secret_mount_path_rejects_traversal_under_workspace() {
+        for requested in [
+            "/workspace/../../../etc/cron.d/x",
+            "/workspace/../../../../workspace/.mcp/creds.json",
+            "/workspace/a/../../b",
+            "/workspace/..",
+            "../../etc/passwd",
+            "/run/secrets/../../etc/x",
+            "/",
+            "/./.",
+        ] {
+            assert_eq!(
+                sanitize_secret_mount_path(requested, "s"),
+                format!("{SAFE_ROOT}/s"),
+                "{requested}"
+            );
+        }
+    }
+
+    /// Resolve `.` and `..` the way the container filesystem will.
+    fn resolve(path: &str) -> String {
+        let mut out: Vec<&str> = Vec::new();
+        for segment in path.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        format!("/{}", out.join("/"))
+    }
+
+    #[test]
+    fn sanitize_secret_mount_path_fallback_cannot_escape_via_secret_name() {
+        // Every mount path that takes the fallback, paired with names that
+        // try to walk out of the secrets directory.
+        for requested in ["", "/", "/./.", "/workspace/..", "../x"] {
+            for name in [
+                "../../../../workspace/.mcp/creds.json",
+                "../../../../../../etc/cron.d/x",
+                "a/../../../../../workspace/x",
+                "..",
+                ".",
+                "/",
+                "  ",
+            ] {
+                let path = sanitize_secret_mount_path(requested, name);
+                let resolved = resolve(&path);
+                assert!(
+                    resolved.starts_with(&format!("{SAFE_ROOT}/")),
+                    "mount_path {requested:?} + name {name:?} -> {path} resolves to {resolved}"
+                );
+                assert_eq!(
+                    resolved.matches('/').count(),
+                    SAFE_ROOT.matches('/').count() + 1,
+                    "fallback must be one file directly under the secrets root: {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secret_file_name_keeps_ordinary_names() {
+        assert_eq!(secret_file_name("gcp-creds.json"), "gcp-creds.json");
+        assert_eq!(secret_file_name("API_KEY_2"), "API_KEY_2");
+        assert_eq!(secret_file_name("secret"), "secret");
+        // Renamed names keep the readable part and gain a 16-hex suffix.
+        let renamed = secret_file_name("a/b c");
+        assert!(renamed.starts_with("a_b_c-"), "{renamed}");
+        assert_eq!(renamed.len(), "a_b_c-".len() + 16, "{renamed}");
+        assert!(secret_file_name("..").starts_with("secret-"));
+        assert!(secret_file_name("").starts_with("secret-"));
+        // Stable across calls (and releases: fixed FNV-1a constants).
+        assert_eq!(secret_file_name("a/b c"), renamed);
+    }
+
+    #[test]
+    fn secret_file_name_keeps_distinct_names_in_distinct_files() {
+        // Names that differ only in characters the fallback replaces must not
+        // share a file, or one secret silently overwrites the other.
+        let names = [
+            "a_b", "a b", "a/b", "a\\b", " a_b", "a_b ", "a:b", "secret", "", ".", "..", "/",
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for name in names {
+            let file = sanitize_secret_mount_path("", name);
+            if let Some(other) = seen.insert(file.clone(), name) {
+                panic!("secrets {other:?} and {name:?} both map to {file}");
+            }
+        }
+    }
+
+    #[test]
+    fn fnv1a_64_matches_reference_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn sanitize_secret_mount_path_rewrites_workspace_and_keeps_safe_paths() {
+        assert_eq!(
+            sanitize_secret_mount_path("/workspace/a/b.json", "s"),
+            format!("{SAFE_ROOT}/a/b.json")
+        );
+        assert_eq!(sanitize_secret_mount_path("/workspace", "s"), SAFE_ROOT);
+        assert_eq!(
+            sanitize_secret_mount_path("/run/secrets/x", "s"),
+            "/run/secrets/x"
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("//workspace/.mcp/creds.json", "s"),
+            format!("{SAFE_ROOT}/.mcp/creds.json")
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("/./workspace/x", "s"),
+            format!("{SAFE_ROOT}/x")
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("/run/secrets/a..b", "s"),
+            "/run/secrets/a..b"
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("rel/x", "s"),
+            format!("{SAFE_ROOT}/rel/x")
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("  ", "s"),
+            format!("{SAFE_ROOT}/s")
+        );
+    }
 
     #[test]
     fn mcp_to_codex_toml_stdio_server() {

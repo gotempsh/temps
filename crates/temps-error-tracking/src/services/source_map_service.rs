@@ -1478,6 +1478,11 @@ fn apply_resolved_to_json(
 /// - "~/assets/main.js" → "~/assets/main.js" (already normalized)
 /// - "app:///src/main.js" → "~/src/main.js"
 /// - "/assets/main.js" → "~/assets/main.js"
+///
+/// This is also the storage key for uploaded maps and source files, so it
+/// keeps `?` and `#`: they are legal in file names, and dropping them would
+/// let two different uploads share a key and replace each other. Lookups
+/// strip a URL's query and fragment in [`generate_lookup_paths`] instead.
 fn normalize_file_path(path: &str) -> String {
     // Already normalized
     if path.starts_with("~/") {
@@ -1566,7 +1571,37 @@ fn generate_lookup_paths(filename: &str) -> Vec<String> {
         add(rewritten);
     }
 
+    // A frame URL carrying a cache-busting query or a fragment
+    // (`https://example.com/assets/main.js?v=3`) names the same file as the
+    // bare URL. Try the bare URL's candidates after the ones above, so a map
+    // stored with the query still wins. Only URLs: in a file path `?` and `#`
+    // are part of the name.
+    if let Some(bare) = strip_url_query_and_fragment(filename) {
+        for candidate in generate_lookup_paths(bare) {
+            add(candidate);
+        }
+    }
+
     paths
+}
+
+/// The URL without its `?query` and `#fragment`, or `None` when `filename`
+/// is not a URL or has neither.
+///
+/// A URL starts with a scheme (`https://`, `app:///`); a `://` later on, as in
+/// `~/src/a.js?url=https://example.com/file.js`, does not make a file path a
+/// URL. A scheme holds no `?` or `#`, so the first one found ends the path.
+fn strip_url_query_and_fragment(filename: &str) -> Option<&str> {
+    let (scheme, _) = filename.split_once("://")?;
+    let mut chars = scheme.chars();
+    let starts_with_letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+    if !starts_with_letter
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let end = filename.find(['?', '#'])?;
+    Some(&filename[..end])
 }
 
 #[cfg(test)]
@@ -1978,6 +2013,43 @@ mod tests {
         assert_eq!(frame["function"].as_str(), Some("(*Gateway).handle"));
     }
 
+    /// Uploads are upserted by their normalized path. Two source files whose
+    /// names differ only after a `#` or `?` are different files: uploading
+    /// the second must not replace the first.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_upload_source_file_keeps_neighbours_differing_after_hash_or_query() {
+        let test_db = temps_test_utils::setup_test_db().await;
+        let db = test_db.connection_arc();
+        let service = SourceMapService::new(db.clone());
+        let project_id = create_test_project(&db).await;
+
+        for path in ["src/a#1.rs", "src/a#2.rs", "src/b.rs?raw", "src/b.rs"] {
+            service
+                .upload_source_file(project_id, "v1", path, path.as_bytes().to_vec())
+                .await
+                .expect("upload source file");
+        }
+
+        let mut stored: Vec<String> = service
+            .list_source_files(project_id, "v1")
+            .await
+            .expect("list source files")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect();
+        stored.sort();
+        assert_eq!(
+            stored,
+            vec![
+                "~/src/a#1.rs",
+                "~/src/a#2.rs",
+                "~/src/b.rs",
+                "~/src/b.rs?raw"
+            ]
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn test_native_source_context_skipped_when_disabled() {
@@ -2339,6 +2411,102 @@ mod tests {
             normalize_file_path("https://example.com/assets/main.js"),
             "~/assets/main.js"
         );
+    }
+
+    /// The storage key keeps `?` and `#`: two uploads whose names differ only
+    /// after one of them must not share a key, or the second replaces the first.
+    #[test]
+    fn test_normalize_file_path_keeps_query_and_fragment_in_storage_keys() {
+        assert_eq!(normalize_file_path("src/a#1.rs"), "~/src/a#1.rs");
+        assert_ne!(
+            normalize_file_path("src/a#1.rs"),
+            normalize_file_path("src/a#2.rs")
+        );
+        assert_ne!(
+            normalize_file_path("~/main.js?v=1"),
+            normalize_file_path("~/main.js?v=2")
+        );
+    }
+
+    #[test]
+    fn test_generate_lookup_paths_url_with_query_or_fragment_has_clean_candidate() {
+        for url in [
+            "https://example.com/assets/main.js?v=3",
+            "https://example.com/assets/main.js#frag",
+            "https://example.com/assets/main.js?v=3#frag",
+        ] {
+            let paths = generate_lookup_paths(url);
+            assert!(paths.contains(&"~/assets/main.js".to_string()), "{url}");
+        }
+    }
+
+    /// A map uploaded under the query form keeps resolving, ahead of the bare form.
+    #[test]
+    fn test_generate_lookup_paths_url_with_query_tries_stored_query_form_first() {
+        let paths = generate_lookup_paths("https://example.com/assets/main.js?v=3");
+        let with_query = paths.iter().position(|p| p == "~/assets/main.js?v=3");
+        let bare = paths.iter().position(|p| p == "~/assets/main.js");
+        assert!(
+            matches!((with_query, bare), (Some(q), Some(b)) if q < b),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_lookup_paths_url_with_query_still_rewrites_next() {
+        let paths = generate_lookup_paths("https://example.com/.next/static/chunks/main.js?v=3");
+        assert!(
+            paths.contains(&"~/_next/static/chunks/main.js".to_string()),
+            "{paths:?}"
+        );
+    }
+
+    /// A `://` inside a file path's name does not make it a URL, so the
+    /// path is not cut back to a different file whose map would then apply.
+    #[test]
+    fn test_generate_lookup_paths_file_path_containing_a_url_is_not_truncated() {
+        for path in [
+            "~/src/a.js?url=https://example.com/file.js",
+            "src/a.js#https://example.com/file.js",
+        ] {
+            let paths = generate_lookup_paths(path);
+            assert!(
+                !paths.iter().any(|p| p == "~/src/a.js" || p == "src/a.js"),
+                "{path}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_url_query_and_fragment_requires_a_leading_scheme() {
+        assert_eq!(
+            strip_url_query_and_fragment("app:///src/main.js?v=1"),
+            Some("app:///src/main.js")
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("https://example.com/a.js#f"),
+            Some("https://example.com/a.js")
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("~/src/a.js?url=https://example.com/f.js"),
+            None
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("://example.com/a.js?v=1"),
+            None
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("https://example.com/a.js"),
+            None
+        );
+    }
+
+    /// Outside a URL, `#` and `?` are part of the file name.
+    #[test]
+    fn test_generate_lookup_paths_file_path_is_not_truncated() {
+        let paths = generate_lookup_paths("src/a#1.rs");
+        assert!(!paths.contains(&"~/src/a".to_string()), "{paths:?}");
+        assert!(paths.contains(&"~/src/a#1.rs".to_string()), "{paths:?}");
     }
 
     #[test]

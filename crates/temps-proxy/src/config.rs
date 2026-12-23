@@ -60,6 +60,53 @@ pub struct ProxyConfig {
     /// bound by this process. `temps serve` shares it with its self-updater,
     /// which reports an update as succeeded only after that (issue #2251).
     pub listeners_bound: Option<crate::fatal_service::ListenersBound>,
+    /// Where this process stands in a self-update socket handoff (ADR-130).
+    /// `None` — every ordinary start — binds its own listeners and hands
+    /// nothing over.
+    pub graceful_upgrade: Option<GracefulUpgrade>,
+}
+
+/// One side of Pingora's graceful upgrade, as a self-update handoff uses it
+/// (ADR-130).
+///
+/// Both processes name the same `socket_path`; only the successor sets
+/// `receive`. Cloned into the Pingora options rather than read from a config
+/// file, because the path is per attempt: it lives in a directory the
+/// updater creates and removes, so a stale socket can never make an
+/// unrelated start try to take over listeners nobody is holding.
+#[derive(Clone)]
+pub struct GracefulUpgrade {
+    /// Take the listening sockets from the predecessor over `socket_path`
+    /// instead of binding them. Only ever true in a process started with
+    /// `temps serve --successor`.
+    pub receive: bool,
+    /// Absolute path of the unix socket the transfer uses.
+    pub socket_path: String,
+    /// Called in a successor immediately before it waits on the socket, so
+    /// the predecessor is told to send only once this process is there to
+    /// receive. `None` in the predecessor, which has nothing to announce.
+    pub before_receive: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The tunnel-origin address the predecessor holds (ADR-107 D3), when it
+    /// holds one.
+    ///
+    /// A successor claims it by address instead of choosing its own: Pingora
+    /// matches inherited sockets by their bind address, and the predecessor
+    /// still holds this port while the successor starts, so a fresh
+    /// "first bindable" search would pick a different one — leaving the
+    /// inherited socket unclaimed with no acceptor, and moving the origin
+    /// one port further on every update.
+    pub inherited_tunnel_origin: Option<std::net::SocketAddr>,
+}
+
+impl std::fmt::Debug for GracefulUpgrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GracefulUpgrade")
+            .field("receive", &self.receive)
+            .field("socket_path", &self.socket_path)
+            .field("before_receive", &self.before_receive.is_some())
+            .field("inherited_tunnel_origin", &self.inherited_tunnel_origin)
+            .finish()
+    }
 }
 
 impl Default for ProxyConfig {
@@ -78,6 +125,7 @@ impl Default for ProxyConfig {
             tunnel_origin: None,
             private_ingress: None,
             listeners_bound: None,
+            graceful_upgrade: None,
         }
     }
 }

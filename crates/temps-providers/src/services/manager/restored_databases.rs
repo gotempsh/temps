@@ -238,7 +238,7 @@ pub(crate) fn parse_inventory(output: &str) -> Result<PostgresInventory, String>
     })
 }
 
-fn short(output: &str) -> String {
+pub(super) fn short(output: &str) -> String {
     let trimmed = output.trim();
     if trimmed.len() <= MAX_ERROR_OUTPUT {
         return trimmed.to_string();

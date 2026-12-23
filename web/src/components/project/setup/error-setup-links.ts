@@ -14,3 +14,12 @@ import {
 export function errorsForAllEnvironments(projectSlug: string): string {
   return `/projects/${projectSlug}/errors?${ENVIRONMENT_PARAM}=${ALL_ENVIRONMENTS}`
 }
+
+/**
+ * The browser's network (NEL) reports in the logs, for every environment.
+ * The setup's DSN names no environment, so its reports carry none, and an
+ * environment view of the logs would list none of them.
+ */
+export function networkReportsForAllEnvironments(projectSlug: string): string {
+  return `/projects/${projectSlug}/telemetry-logs?service=sentry.nel&${ENVIRONMENT_PARAM}=${ALL_ENVIRONMENTS}`
+}

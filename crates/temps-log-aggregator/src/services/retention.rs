@@ -107,9 +107,14 @@ impl RetentionService {
                 if let Err(e) = self.manifests.enqueue_forget(&seqs).await {
                     error!(error = %e, chunks = seqs.len(), "could not durably queue expired chunks for line index forget");
                 }
+                let attempted_from = self.manifests.forget_clock().await;
                 match self.line_index.forget_chunks(&seqs).await {
                     Ok(()) => {
-                        if let Err(e) = self.manifests.resolve_forgets(&seqs).await {
+                        let resolved = match attempted_from {
+                            Ok(at) => self.manifests.resolve_forgets(&seqs, at).await,
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = resolved {
                             error!(error = %e, chunks = seqs.len(), "line index forget succeeded but the backlog entry could not be cleared");
                         }
                     }

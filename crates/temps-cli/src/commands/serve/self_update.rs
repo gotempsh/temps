@@ -35,17 +35,22 @@
 //! stays `pending` until they accept connections, and fails if they never do
 //! (`confirm_public_listeners`, issue #2251).
 
+pub mod handoff;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use temps_core::{
     AvailableUpdate, ReleaseCheckResult, SelfUpdateAttempt, SelfUpdateBlocker,
-    SelfUpdateCapability, SelfUpdateError, SelfUpdatePhase, SelfUpdatePolicy,
+    SelfUpdateCapability, SelfUpdateError, SelfUpdatePath, SelfUpdatePhase, SelfUpdatePolicy,
     SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater, StartedSelfUpdate, SupervisorKind,
     UpdateStatusSlot, SELF_UPDATE_JOURNAL_FILE,
 };
 use tracing::{error, info, warn};
+
+use handoff::capability::{HandoffDecision, HandoffFacts, SystemdNotify};
+use handoff::{HandoffPaths, HandoffSupport};
 
 use crate::commands::upgrade::{
     check_release_channel, check_write_permission, create_upgrade_temp_file, current_version_tag,
@@ -295,6 +300,15 @@ pub struct BinarySelfUpdater {
     /// Turns true once this process's own proxy holds those listeners. A
     /// connection alone could be answered by another program on the port.
     listeners_bound: temps_proxy::fatal_service::ListenersBound,
+    /// What this process needs to hand its public listeners to a successor
+    /// instead of exiting (ADR-130). `None` where the caller cannot support
+    /// one at all — a `--role=console` process, or a host whose Pingora
+    /// server is not in this process.
+    handoff: Option<Arc<HandoffSupport>>,
+    /// What the systemd unit declares about notifications, read once at
+    /// startup (`systemctl show` is a subprocess; the capability endpoint is
+    /// polled). `None` under any other supervisor, and until the read lands.
+    systemd_notify: Arc<RwLock<Option<SystemdNotify>>>,
 }
 
 impl BinarySelfUpdater {
@@ -307,6 +321,11 @@ impl BinarySelfUpdater {
     /// relying on environment inheritance, because the parent may have received
     /// it as a `--database-url` flag (not in env) and a naively-spawned child
     /// would then hard-fail clap's required-arg check.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "every argument is a distinct process-wide fact or handle this updater owns \
+                  for the life of the process; grouping them would only rename them"
+    )]
     pub fn new(
         data_dir: PathBuf,
         disabled_by_flag: bool,
@@ -315,6 +334,7 @@ impl BinarySelfUpdater {
         database_url: String,
         pre_migration_backup: bool,
         public: PublicListeners,
+        handoff: Option<HandoffSupport>,
     ) -> Self {
         let binary_path = std::env::current_exe()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
@@ -350,6 +370,8 @@ impl BinarySelfUpdater {
             pre_migration_backup,
             public_listeners: public.addresses,
             listeners_bound: public.bound,
+            handoff: handoff.map(Arc::new),
+            systemd_notify: Arc::new(RwLock::new(None)),
         };
 
         let last_attempt = updater.reconcile_journal();
@@ -364,8 +386,62 @@ impl BinarySelfUpdater {
             runtime.spawn(async move {
                 refresh_lock_capacity_warning(&state, &database_url).await;
             });
+            // Whether a handoff is possible depends on the unit's `Type=` and
+            // `NotifyAccess=`, which only `systemctl show` knows. Read once,
+            // off the startup path: the capability endpoint is polled, and
+            // spawning a subprocess per poll is not what a poll should cost.
+            if supervisor == SupervisorKind::Systemd && updater.handoff.is_some() {
+                let notify = updater.systemd_notify.clone();
+                runtime.spawn(async move {
+                    let read = match handoff::probes::systemd_unit_name() {
+                        Some((unit, scope)) => {
+                            handoff::probes::read_systemd_notify(&unit, scope).await
+                        }
+                        None => None,
+                    };
+                    match &read {
+                        Some(read) => info!(
+                            service_type = %read.service_type,
+                            notify_access = %read.notify_access,
+                            notify_socket = read.notify_socket,
+                            accepts_main_pid = read.accepts_main_pid(),
+                            "Read the systemd unit's notify settings for zero-downtime updates"
+                        ),
+                        None => info!(
+                            "Could not read the systemd unit's notify settings; updates will \
+                             restart rather than hand their listeners over"
+                        ),
+                    }
+                    if let Ok(mut notify) = notify.write() {
+                        *notify = read;
+                    }
+                });
+            }
         }
         updater
+    }
+
+    /// The facts the handoff decision is made from, read fresh so the memory
+    /// figures are the ones the operator would see now. Three small `/proc`
+    /// reads; the unit's settings are the cached startup read.
+    fn handoff_facts(&self) -> HandoffFacts {
+        HandoffFacts {
+            serves_public_ports: !self.public_listeners.is_empty() && self.handoff.is_some(),
+            linux: cfg!(target_os = "linux"),
+            supervisor: self.supervisor,
+            notify: self
+                .systemd_notify
+                .read()
+                .ok()
+                .and_then(|notify| notify.clone()),
+            memory: handoff::probes::read_memory_headroom(),
+            socket_paths_fit: handoff::socket_paths_fit(&self.data_dir),
+        }
+    }
+
+    /// How this install would put a new binary into service, and why.
+    fn handoff_decision(&self) -> HandoffDecision {
+        handoff::capability::decide(&self.handoff_facts(), self.restart_mode())
     }
 
     /// What the console should wait for an automatic restart to report its
@@ -481,6 +557,24 @@ impl BinarySelfUpdater {
             warn!(path = %path.display(), "Could not record when the self-update listener check began: {}", e);
         }
         check.first_check_at
+    }
+
+    /// Re-read the attempt record from disk.
+    ///
+    /// A successor read the journal when it was built, which was before the
+    /// process it took over from wrote the record of the very update that
+    /// started it. Without this the console would keep reporting the update
+    /// before last.
+    pub(crate) fn refresh_last_attempt(&self) {
+        match read_journal(&self.journal_path()) {
+            Ok(Some(attempt)) => {
+                if let Ok(mut state) = self.state.write() {
+                    state.last_attempt = Some(attempt);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!("Could not re-read the self-update journal after the handoff: {e}"),
+        }
     }
 
     fn journal_path(&self) -> PathBuf {
@@ -880,6 +974,7 @@ pub(crate) fn resolve_channel(
 impl SelfUpdater for BinarySelfUpdater {
     fn capability(&self, policy: &SelfUpdatePolicy) -> SelfUpdateCapability {
         let blocker = self.find_blocker(policy);
+        let handoff = self.handoff_decision();
         let current_version = current_version_tag();
         // The capability also backs the version page, so it reports the
         // effective channel even when no update is pending.
@@ -925,6 +1020,9 @@ impl SelfUpdater for BinarySelfUpdater {
             channel_is_pinned: pinned,
             supervisor: self.supervisor,
             restart_mode: self.restart_mode(),
+            update_path: handoff.path,
+            update_path_reason: handoff.reason,
+            handoff_blocker: handoff.blocker,
             binary_path: self.binary_path.display().to_string(),
             caveat: self.caveats(),
             phase,
@@ -978,6 +1076,14 @@ impl SelfUpdater for BinarySelfUpdater {
         let current_version = current_version_tag();
 
         let restart_mode = self.restart_mode();
+        let decision = self.handoff_decision();
+        // Resolved at the click, not at the handover: the operator was shown
+        // this path in the capability, and a memory reading that moved in
+        // between must not quietly turn a promised zero-downtime update into
+        // a restart (or the reverse) minutes later.
+        let handoff = (decision.path == SelfUpdatePath::SocketHandoff)
+            .then(|| self.handoff.clone())
+            .flatten();
         let (channel, _) = resolve_channel(policy.channel.as_deref(), &current_version);
         let job = UpdateJob {
             binary_path: self.binary_path.clone(),
@@ -992,6 +1098,7 @@ impl SelfUpdater for BinarySelfUpdater {
             state: self.state.clone(),
             database_url: self.database_url.clone(),
             pre_migration_backup: self.pre_migration_backup.then(|| self.data_dir.clone()),
+            handoff,
         };
         tokio::spawn(job.run());
 
@@ -999,6 +1106,7 @@ impl SelfUpdater for BinarySelfUpdater {
             user_id = ?triggered_by_user_id,
             from = %current_version,
             restart_mode = restart_mode.as_str(),
+            update_path = decision.path.as_str(),
             "Self-update accepted; downloading in the background"
         );
 
@@ -1104,6 +1212,21 @@ struct UpdateJob {
     /// Data dir to pass with `--pre-migration-backup` to the migrate child,
     /// when `temps serve` was started with that flag.
     pre_migration_backup: Option<PathBuf>,
+    /// Set when this update hands its public listeners to a successor instead
+    /// of exiting (ADR-130). `None` keeps the exit-and-restart path.
+    handoff: Option<Arc<HandoffSupport>>,
+}
+
+/// A release that is on disk with its migrations applied: what is left is
+/// putting the running process onto it.
+struct Applied {
+    to_version: String,
+    /// Where the replaced binary was kept, so an aborted handoff can put it
+    /// back. `None` when keeping a backup failed, which is best effort.
+    backup_path: Option<PathBuf>,
+    /// How to hand over when no socket handoff is possible, decided against
+    /// the unit as it was right before this point.
+    plan: RestartPlan,
 }
 
 /// Failure discriminator for `UpdateJob::execute`.
@@ -1191,16 +1314,120 @@ impl UpdateJob {
         }
     }
 
+    /// Hand the public listeners to a successor started from the new binary.
+    /// `true` when it took over and this process must exit; `false` when the
+    /// handoff was aborted, the previous binary is back and this process is
+    /// still serving.
+    async fn hand_over(
+        &self,
+        support: &HandoffSupport,
+        to_version: &str,
+        backup_path: Option<&Path>,
+        started_at: chrono::DateTime<Utc>,
+    ) -> bool {
+        let paths = HandoffPaths::for_attempt(&support.data_dir, started_at);
+        info!(
+            from = %self.from_version,
+            to = %to_version,
+            "Binary replaced and migrations applied — handing ports 80/443 to the new version \
+             without closing them"
+        );
+        match handoff::hand_over(support, &paths, &self.binary_path, backup_path, to_version).await
+        {
+            handoff::HandoffOutcome::HandedOver { successor_pid } => {
+                info!(
+                    from = %self.from_version,
+                    to = %to_version,
+                    successor_pid,
+                    "The new version has the public listeners; this process is handing the unit \
+                     over and exiting"
+                );
+                true
+            }
+            handoff::HandoffOutcome::Aborted {
+                reason,
+                successor_log,
+            } => {
+                let message = format!(
+                    "{to_version} was installed, its migrations were applied, but it did not \
+                     take over the public ports: {reason}. The previous binary has been put \
+                     back and this server is still serving {from}. Nothing went down.{log}",
+                    from = self.from_version,
+                    log = match &successor_log {
+                        Some(log) => format!(" The new version's last output was: {log}"),
+                        None => String::new(),
+                    }
+                );
+                let attempt =
+                    SelfUpdateAttempt {
+                        from_version: self.from_version.clone(),
+                        to_version: Some(to_version.to_string()),
+                        status: SelfUpdateStatus::Failed,
+                        started_at,
+                        finished_at: Some(Utc::now()),
+                        triggered_by_user_id: self.triggered_by_user_id,
+                        error: Some(message.clone()),
+                        previous_binary_path: backup_path.map(|p| p.display().to_string()),
+                        // Migrations DID run, on the new binary, before the
+                        // handoff was attempted: the counts are already in the
+                        // journal entry `execute` wrote, and are re-stated here so
+                        // the failed record does not read as "nothing happened".
+                        migrations_applied: self.state.read().ok().and_then(|s| {
+                            s.last_attempt.as_ref().and_then(|a| a.migrations_applied)
+                        }),
+                        migrations_total: self
+                            .state
+                            .read()
+                            .ok()
+                            .and_then(|s| s.last_attempt.as_ref().and_then(|a| a.migrations_total)),
+                    };
+                if let Err(e) = write_journal(&self.journal_path, &attempt) {
+                    warn!("Could not persist the aborted handoff: {}", e);
+                }
+                if let Ok(mut state) = self.state.write() {
+                    state.phase = SelfUpdatePhase::Failed;
+                    state.phase_error = Some(message);
+                    state.last_attempt = Some(attempt);
+                }
+                false
+            }
+        }
+    }
+
     async fn run(self) {
         let started_at = Utc::now();
         match self.execute(started_at).await {
-            Ok((target, plan)) => match plan {
+            Ok(Applied {
+                to_version: target,
+                backup_path,
+                plan,
+            }) => match plan {
                 RestartPlan::Exit(code) => {
                     // The swap is done, migrations applied, and the journal
-                    // says `pending`. Exiting is now the whole job: the
-                    // supervisor brings us back on the new binary and the next
-                    // boot resolves the journal.
+                    // says `pending`. What is left is putting this process on
+                    // the new binary: by handing the public listeners to a
+                    // successor where that is possible (ADR-130), otherwise
+                    // by exiting so the supervisor relaunches, which the next
+                    // boot resolves from the journal.
                     self.set_phase(SelfUpdatePhase::Restarting, None);
+                    if let Some(support) = self.handoff.clone() {
+                        if self
+                            .hand_over(&support, &target, backup_path.as_deref(), started_at)
+                            .await
+                        {
+                            // Never returns: the successor holds the ports and
+                            // systemd has been told it is the main process, so
+                            // this one is serving nothing. Exit status 0 — this
+                            // is a deliberate, completed handover, and a
+                            // supervisor must NOT start a third process.
+                            tokio::time::sleep(RESTART_GRACE).await;
+                            std::process::exit(0);
+                        }
+                        // Aborted: the sockets never moved and the previous
+                        // binary is back. Keep serving; the failure is
+                        // recorded.
+                        return;
+                    }
                     warn!(
                         from = %self.from_version,
                         to = %target,
@@ -1318,16 +1545,13 @@ impl UpdateJob {
     /// and is returned as `ExecuteError::PreSwap`. Once the binary is on
     /// disk, any failure is `ExecuteError::PostSwapMigration` — the operator
     /// is told exactly what state the install is in and what to do next.
-    async fn execute(
-        &self,
-        started_at: chrono::DateTime<Utc>,
-    ) -> Result<(String, RestartPlan), ExecuteError> {
+    async fn execute(&self, started_at: chrono::DateTime<Utc>) -> Result<Applied, ExecuteError> {
         let (to_version, backup_path) = self
             .download_verify_swap()
             .await
             .map_err(ExecuteError::PreSwap)?;
 
-        let backup_str = backup_path.map(|p| p.display().to_string());
+        let backup_str = backup_path.as_ref().map(|p| p.display().to_string());
 
         // Run the new binary's migrator so the schema is up to date before
         // anything restarts. This MUST use the new binary (not in-process) so
@@ -1371,7 +1595,11 @@ impl UpdateJob {
             state.last_attempt = Some(attempt);
         }
 
-        Ok((to_version, plan))
+        Ok(Applied {
+            to_version,
+            backup_path,
+            plan,
+        })
     }
 
     /// How this update hands over, decided against the unit as it is now.

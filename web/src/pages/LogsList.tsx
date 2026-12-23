@@ -43,10 +43,13 @@ import {
   Search,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useContext, useEffect, useMemo, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router'
 import { useUrlSearchText, useUrlState } from '@temps-sdk/ds'
 import { LogsEmptyState } from '@/components/observability/LogsEmptyState'
+import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
+import { ProjectEnvironmentContext } from '@/components/project-frame/project-environment-context'
+import { selectsEveryEnvironment } from '@/lib/project-environment-selection'
 
 interface LogsListProps {
   project: ProjectResponse
@@ -101,6 +104,10 @@ export default function LogsList({ project }: LogsListProps) {
     | 'workload_id'
   >()
   const { state, patch } = urlState
+  // The project bar picks the environment (and owns `?env=`).
+  const [environmentId, setEnvironmentId] = useEnvironmentFilter()
+  const environmentBar = useContext(ProjectEnvironmentContext)
+  const [searchParams] = useSearchParams()
   const { setBreadcrumbs } = useBreadcrumbs()
   usePageTitle(`Logs - ${project.name}`)
 
@@ -123,6 +130,27 @@ export default function LogsList({ project }: LogsListProps) {
     () => workloadFilter(state.workload_kind, state.workload_id),
     [state.workload_kind, state.workload_id]
   )
+  // A pinned workload or trace is narrower than an environment (a sandbox
+  // has none, and a trace link names no environment), so it lifts the
+  // environment filter.
+  const pinned = !!workload || !!traceId
+  const logsEnvironmentId = pinned ? undefined : environmentId
+  // The bar resolves an environment's slug (`?env=staging`) only once the
+  // environment list has loaded; querying before then would list every
+  // environment under a URL that names one, so the list waits (and says so
+  // if the list cannot load). "All environments" needs no lookup, so it
+  // never waits on the list, nor fails with it; but a remembered "all" the
+  // bar falls back to while it cannot resolve the URL's slug is not one.
+  const needsEnvironmentList =
+    !pinned &&
+    !(
+      environmentBar &&
+      selectsEveryEnvironment(environmentBar.selection, searchParams)
+    )
+  const environmentPending = needsEnvironmentList && !!environmentBar?.isPending
+  const environmentFailed =
+    needsEnvironmentList && !environmentPending && !!environmentBar?.isError
+  const environmentReady = !environmentPending && !environmentFailed
   const attributeFilter = useMemo<LogAttributePredicate | undefined>(() => {
     return state.attribute_key
       ? {
@@ -175,6 +203,7 @@ export default function LogsList({ project }: LogsListProps) {
     traceId,
     attributeFilter,
     workload,
+    logsEnvironmentId,
   ])
 
   const { startTime, endTime } = useMemo(() => {
@@ -186,6 +215,7 @@ export default function LogsList({ project }: LogsListProps) {
     ...queryLogsOptions({
       query: {
         project_id: project.id,
+        environment_id: logsEnvironmentId,
         attribute_key: attributeFilter?.key,
         attribute_value: attributeFilter?.value,
         attribute_type: attributeFilter?.type,
@@ -204,12 +234,54 @@ export default function LogsList({ project }: LogsListProps) {
         offset: (page - 1) * PAGE_SIZE,
       },
     }),
+    enabled: environmentReady,
   })
 
   const logs: LogRecord[] = data?.data ?? []
   const hasMore = logs.length === PAGE_SIZE
   const hasFilters =
     severity !== ALL || !!service || !!search || !!attributeFilter || !!workload
+
+  // A later page that came back empty (the previous one ended the logs exactly) steps back one page.
+  const emptyLaterPage =
+    page > 1 && !isLoading && !isFetching && !isError && logs.length === 0
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (emptyLaterPage) setPage((p) => Math.max(1, p - 1))
+  }, [emptyLaterPage])
+
+  // An empty environment asks whether the same filters find logs in the
+  // rest of the project (other environments, or logs with none) before
+  // blaming the filters or showing setup.
+  const probeOtherEnvironments =
+    environmentReady &&
+    logsEnvironmentId !== undefined &&
+    page === 1 &&
+    !isLoading &&
+    !isError &&
+    logs.length === 0
+  const projectProbe = useQuery({
+    ...queryLogsOptions({
+      query: {
+        project_id: project.id,
+        attribute_key: attributeFilter?.key,
+        attribute_value: attributeFilter?.value,
+        attribute_type: attributeFilter?.type,
+        attribute_op: attributeFilter?.operator,
+        severity: severity !== ALL ? severity : undefined,
+        service_name: debouncedService || undefined,
+        search: debouncedSearch || undefined,
+        start_time: startTime,
+        end_time: endTime,
+        limit: 1,
+        offset: 0,
+      },
+    }),
+    enabled: probeOtherEnvironments,
+  })
+  const environmentName = environmentBar?.environments.find(
+    (env) => env.id === logsEnvironmentId
+  )?.name
 
   // Tell the assistant the user is exploring logs (+ active filters).
   const assistantContext = useMemo(() => {
@@ -221,13 +293,35 @@ export default function LogsList({ project }: LogsListProps) {
       service && `service "${service}"`,
       search && `search "${search}"`,
     ].filter(Boolean)
+    // Until the bar resolves the URL's environment no logs are shown; the
+    // page must not claim every environment meanwhile.
+    const environment = environmentPending
+      ? 'Environment: the selected environment is still loading; no logs are shown yet.'
+      : environmentFailed
+        ? 'Environment: the selected environment could not be loaded; no logs are shown.'
+        : logsEnvironmentId === undefined
+          ? 'Environment: all environments.'
+          : `Environment: "${environmentName ?? 'unknown'}" (environment id: ${logsEnvironmentId}).`
     return [
       'The user is in the OpenTelemetry Logs explorer in the Temps console.',
       `Service: "${project.name}" (project slug: ${project.slug}, project id: ${project.id}).`,
+      environment,
       `Time range: ${timeRange}.${filters.length ? ` Active filters: ${filters.join(', ')}.` : ''}`,
-      'Fetch logs with the temps CLI: `telemetry-logs query_logs --severity/--service_name/--search/--trace_id`.',
+      'Fetch logs with the temps CLI: `telemetry-logs query_logs --environment_id/--severity/--service_name/--search/--trace_id`.',
     ].join('\n')
-  }, [project, timeRange, severity, service, search, traceId, workload])
+  }, [
+    project,
+    timeRange,
+    severity,
+    service,
+    search,
+    traceId,
+    workload,
+    logsEnvironmentId,
+    environmentName,
+    environmentPending,
+    environmentFailed,
+  ])
   useAssistantPageContext(assistantContext, 'these logs')
 
   const toggleExpand = (i: number) => {
@@ -258,6 +352,11 @@ export default function LogsList({ project }: LogsListProps) {
               setPage(1)
               // Absolute windows and trace filters keep the same query key.
               if (traceId || timeRange.startsWith('custom:')) void refetch()
+              // So does the project-wide check of an empty environment over
+              // an absolute window: refresh it too, or a log that arrived
+              // elsewhere still reads as "no logs yet" with setup steps.
+              if (probeOtherEnvironments && timeRange.startsWith('custom:'))
+                void projectProbe.refetch()
             }}
             disabled={isFetching}
           >
@@ -374,7 +473,22 @@ export default function LogsList({ project }: LogsListProps) {
       </Card>
 
       {/* List */}
-      {isError ? (
+      {environmentFailed ? (
+        <Callout tone="error" title="Could not load environments">
+          The logs are filtered by the environment picked above.
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => environmentBar?.retry()}>
+              Retry
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => setEnvironmentId(undefined)}
+            >
+              All environments
+            </Button>
+          </div>
+        </Callout>
+      ) : isError ? (
         <Callout tone="error" title="Could not load logs">
           {readFailureServerDetail(error) ??
             'Retry the request or adjust the attribute filter.'}
@@ -382,14 +496,52 @@ export default function LogsList({ project }: LogsListProps) {
             Retry
           </Button>
         </Callout>
-      ) : isLoading ? (
+      ) : environmentPending || isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 10 }).map((_, i) => (
             <Skeleton key={i} className="h-10 w-full" />
           ))}
         </div>
       ) : logs.length === 0 ? (
-        hasFilters || traceId ? (
+        page > 1 || (probeOtherEnvironments && projectProbe.isLoading) ? (
+          <div className="space-y-2">
+            {Array.from({ length: 10 }).map((_, i) => (
+              <Skeleton key={i} className="h-10 w-full" />
+            ))}
+          </div>
+        ) : probeOtherEnvironments && projectProbe.isError ? (
+          <Callout tone="error" title="Could not check other environments">
+            {readFailureServerDetail(projectProbe.error) ??
+              `No logs in ${environmentName ?? 'this environment'} for this time range.`}
+            <Button
+              variant="outline"
+              onClick={() => void projectProbe.refetch()}
+            >
+              Retry
+            </Button>
+          </Callout>
+        ) : probeOtherEnvironments &&
+          (projectProbe.data?.data.length ?? 0) > 0 ? (
+          <EmptyState
+            size="compact"
+            icon={ScrollText}
+            title={`No logs in ${environmentName ?? 'this environment'}`}
+            description={
+              hasFilters
+                ? 'Logs matching these filters are in other environments or have none.'
+                : 'Logs in this time range are in other environments or have none.'
+            }
+            action={
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setEnvironmentId(undefined)}
+              >
+                All environments
+              </Button>
+            }
+          />
+        ) : hasFilters || traceId ? (
           <EmptyState
             icon={ScrollText}
             title="No logs found"

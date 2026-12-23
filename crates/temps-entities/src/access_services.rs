@@ -5,7 +5,7 @@ use sea_orm::entity::prelude::*;
 
 // Internal storage only: never serialize this model into a response or audit.
 #[derive(Clone, PartialEq, DeriveEntityModel, Eq)]
-#[sea_orm(table_name = "sandbox_access_services")]
+#[sea_orm(table_name = "access_services")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,

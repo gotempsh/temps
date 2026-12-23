@@ -6,6 +6,7 @@ import {
   canCreateApiKeys,
   canDeleteProjects,
   canGrantProjectWrites,
+  canReadVaultAccessLog,
   canWriteErrorTracking,
   isInstanceAdmin,
 } from './instance-admin'
@@ -90,4 +91,11 @@ describe('canWriteErrorTracking', () => {
       expect(canWriteErrorTracking(role)).toBe(false)
     }
   })
+})
+
+test('only an administrator reads the vault access log, as the server allows', () => {
+  expect(canReadVaultAccessLog('admin')).toBe(true)
+  for (const role of ['platform_admin', 'user', 'reader', undefined, null]) {
+    expect(canReadVaultAccessLog(role)).toBe(false)
+  }
 })

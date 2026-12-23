@@ -845,26 +845,33 @@ struct AnthropicResponse {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct AnthropicUsage {
+pub(crate) struct AnthropicUsage {
     /// A stream already told the caller this total.
     #[serde(skip)]
     reported: bool,
     /// Fresh input only: Anthropic reports cache reads and writes separately.
     /// `message_start` and `message_delta` each carry only some of these.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     input_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     output_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     cache_read_input_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     cache_creation_input_tokens: i64,
+}
+
+/// Anthropic sends `null` for a count it has nothing to report, such as the
+/// cache counts of a request that used no cache. Read it as zero, so one null
+/// does not discard the whole `usage`.
+fn null_as_zero<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or(0))
 }
 
 impl AnthropicUsage {
     /// OpenAI semantics: `prompt_tokens` is the whole prompt, so the cached
     /// parts Anthropic reports on their own are added back in.
-    fn to_usage_info(&self) -> UsageInfo {
+    pub(crate) fn to_usage_info(&self) -> UsageInfo {
         let prompt_tokens =
             self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens;
         UsageInfo {

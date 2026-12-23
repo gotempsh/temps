@@ -31,7 +31,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, Value,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, TransactionTrait,
+    Value,
 };
 use uuid::Uuid;
 
@@ -75,6 +76,156 @@ pub struct ManifestCursor {
     pub ended_at: DateTime<Utc>,
     pub id: Uuid,
 }
+
+/// One process's claim on compacting a container, from
+/// [`ManifestRepo::try_lock_compaction`]: a session-level Postgres advisory
+/// lock held on a connection of its own, outside the pool, so compaction's
+/// queries never wait for the connection the lock sits on (a pool of one
+/// connection still works). Closing that connection releases the lock;
+/// [`Self::release`] does it, and dropping the lease closes the socket,
+/// which the server treats the same way.
+pub struct CompactionLease {
+    container_id: String,
+    /// `None` on a database that is not Postgres (unit tests on a mock),
+    /// where there is no other process to exclude.
+    conn: Option<sea_orm::sqlx::PgConnection>,
+}
+
+impl CompactionLease {
+    /// A lease that locks nothing, for tests that drive one merge directly.
+    #[cfg(test)]
+    pub(crate) fn unlocked(container_id: &str) -> Self {
+        Self {
+            container_id: container_id.to_string(),
+            conn: None,
+        }
+    }
+
+    /// Whether the lock is still held: its connection still answers, within
+    /// [`COMPACTION_LOCK_QUERY_TIMEOUT`], and still holds an advisory lock.
+    /// A lock whose connection was lost may already belong to another pass,
+    /// so a pass checks this right before it retires anything. A lease
+    /// without a connection (no Postgres) is always held.
+    pub async fn still_held(&mut self) -> bool {
+        use sea_orm::sqlx;
+        let Some(conn) = self.conn.as_mut() else {
+            return true;
+        };
+        let held = tokio::time::timeout(
+            COMPACTION_LOCK_QUERY_TIMEOUT,
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                 WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted)",
+            )
+            .fetch_one(conn),
+        )
+        .await;
+        match held {
+            Ok(Ok(held)) => held,
+            Ok(Err(e)) => {
+                tracing::warn!(container_id = self.container_id, error = %e, "log compaction lock connection failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    container_id = self.container_id,
+                    timeout = ?COMPACTION_LOCK_QUERY_TIMEOUT,
+                    "log compaction lock connection did not answer"
+                );
+                false
+            }
+        }
+    }
+
+    pub async fn release(mut self) {
+        use sea_orm::sqlx::Connection;
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if let Err(e) = conn.close().await {
+            tracing::warn!(
+                container_id = self.container_id,
+                error = %e,
+                "could not close a log compaction lock connection; the server releases its lock when the socket goes"
+            );
+        }
+    }
+}
+
+/// How long opening the connection for a compaction lock may take.
+const COMPACTION_LOCK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a query on the compaction lock's connection (taking the lock,
+/// checking it is still held) may take. A server that accepted the
+/// connection and then stopped answering would otherwise stall the whole
+/// compaction run.
+const COMPACTION_LOCK_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How [`ManifestRepo::retire_if_all_live`] ended.
+#[derive(Debug)]
+pub enum Retirement {
+    /// Every row was live and is now tombstoned.
+    Retired,
+    /// A row was no longer live, so nothing was changed.
+    Refused,
+    /// The transaction did not commit, so nothing was changed.
+    NotApplied(LogAggregatorError),
+    /// The commit failed and whether it was applied could not be established.
+    InDoubt(LogAggregatorError),
+}
+
+/// Lookups of a failed commit's outcome before calling it in doubt.
+const COMMIT_RESOLVE_ATTEMPTS: u32 = 10;
+/// Wait between those lookups while the commit is still in progress.
+const COMMIT_RESOLVE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// What [`ManifestRepo::insert_reporting`] did with a manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inserted {
+    /// This call created the row.
+    Created(i64),
+    /// A row was already stored under the storage key; `live` is false
+    /// when it has been tombstoned.
+    Existing { id: Uuid, seq: i64, live: bool },
+}
+
+/// What [`ManifestRepo::withdraw_merge`] did with a merged chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeWithdrawal {
+    /// The chunk is tombstoned (now, or already by a purge) and its line
+    /// index forget is queued.
+    Withdrawn(i64),
+    /// Its swap had finished: its sources were retired in its favour, so it
+    /// is the live copy of their lines and was left alone.
+    Finished,
+    /// No row has this id.
+    Missing,
+}
+
+/// A live merged chunk whose sources were never retired in its favour, from
+/// [`ManifestRepo::unfinished_merges`].
+#[derive(Debug, Clone)]
+pub struct UnfinishedMerge {
+    pub manifest: Manifest,
+    /// The chunks it was merged from.
+    pub sources: Vec<Uuid>,
+    /// Whether the line index has accepted its lines.
+    pub indexed: bool,
+}
+
+/// Where a merged chunk stands, from [`ManifestRepo::merge_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeState {
+    pub live: bool,
+    /// Its sources have not been retired in its favour.
+    pub unfinished: bool,
+}
+
+/// Longest a reindexer write of one chunk's rows may take
+/// ([`crate::services::reindexer`] gives up on it sooner), and so how long its
+/// write intent waits before the sweeper settles it
+/// ([`ManifestRepo::record_index_intent`]).
+pub const INDEX_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// The `log_chunks` manifest repository.
 pub struct ManifestRepo {
@@ -650,13 +801,42 @@ impl ManifestRepo {
     /// to the same object. A crash-and-replay of a v2 key is absorbed and
     /// returns the existing v2 row's `seq` (ADR-046 §8a.2).
     pub async fn insert(&self, meta: &ChunkMeta) -> Result<i64, LogAggregatorError> {
+        Ok(match self.insert_reporting(meta).await? {
+            Inserted::Created(seq) | Inserted::Existing { seq, .. } => seq,
+        })
+    }
+
+    /// [`Self::insert`], saying whether this call created the row or found
+    /// one already under the storage key, and whether that one is live.
+    pub async fn insert_reporting(&self, meta: &ChunkMeta) -> Result<Inserted, LogAggregatorError> {
+        self.insert_row(meta, None).await
+    }
+
+    /// [`Self::insert_reporting`] for a merged chunk, recording the chunks
+    /// it replaces (`merged_from`) in the same row. Until
+    /// [`Self::retire_if_all_live`] retires them in its favour, the row
+    /// marks an unfinished swap that a later pass finishes or withdraws
+    /// ([`Self::unfinished_merges`]).
+    pub async fn insert_merged(
+        &self,
+        meta: &ChunkMeta,
+        sources: &[Uuid],
+    ) -> Result<Inserted, LogAggregatorError> {
+        self.insert_row(meta, Some(sources)).await
+    }
+
+    async fn insert_row(
+        &self,
+        meta: &ChunkMeta,
+        merged_from: Option<&[Uuid]>,
+    ) -> Result<Inserted, LogAggregatorError> {
         let sql = "INSERT INTO log_chunks \
                     (id, project_id, external_service_id, env, service, container_id, \
                      deploy_id, node_id, node_name, started_at, ended_at, storage_key, \
                      line_count, compressed_size_bytes, has_errors, line_offsets, \
                      format_version, level_mask, footer_offset, footer_len, bloom_len, \
-                     level_counts) \
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) \
+                     level_counts, merged_from) \
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23) \
                     ON CONFLICT (storage_key) WHERE format_version >= 2 DO NOTHING \
                     RETURNING seq"
             .to_string();
@@ -687,32 +867,266 @@ impl ManifestRepo {
                 .map(|c| *c as i32)
                 .collect::<Vec<i32>>()
                 .into(),
+            merged_from.map(<[Uuid]>::to_vec).into(),
         ];
 
         let rows = self.query_all(sql, values).await?;
         self.advance_position(&meta.container_id, meta.ended_at)
             .await?;
         if let Some(row) = rows.first() {
-            return Ok(row.try_get::<i64>("", "seq")?);
+            return Ok(Inserted::Created(row.try_get::<i64>("", "seq")?));
         }
 
         // Conflict: another writer already inserted this v2 storage_key.
-        // Fetch that v2 row rather than selecting legacy metadata that happens
-        // to refer to the same object.
+        self.stored_under(&meta.storage_key).await?.ok_or_else(|| {
+            LogAggregatorError::ManifestConflictUnresolved {
+                storage_key: meta.storage_key.clone(),
+            }
+        })
+    }
+
+    /// The v2 row stored under `storage_key`, as [`Inserted::Existing`]
+    /// (live or tombstoned), or `None` when there is none. Legacy v1 rows
+    /// that happen to refer to the same object are not considered.
+    pub async fn stored_under(
+        &self,
+        storage_key: &str,
+    ) -> Result<Option<Inserted>, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT seq FROM log_chunks \
+                "SELECT id, seq, deleted_at IS NULL AS live FROM log_chunks \
                  WHERE storage_key = $1 AND format_version >= 2"
                     .to_string(),
-                vec![meta.storage_key.clone().into()],
+                vec![storage_key.into()],
             )
             .await?;
-        rows.first()
-            .map(|row| row.try_get::<i64>("", "seq"))
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(Inserted::Existing {
+            id: row.try_get::<Uuid>("", "id")?,
+            seq: row.try_get::<i64>("", "seq")?,
+            live: row.try_get::<bool>("", "live")?,
+        }))
+    }
+
+    /// Claim `container_id` for compaction, or `None` when another process
+    /// holds it. Passes over the same sources should not overlap: they would
+    /// do the same work twice, and the slower one withdraws its merged
+    /// chunk. Overlap is still safe (a server of an older release takes no
+    /// lock), since each pass withdraws only the merged chunk it created.
+    pub async fn try_lock_compaction(
+        &self,
+        container_id: &str,
+    ) -> Result<Option<CompactionLease>, LogAggregatorError> {
+        use sea_orm::sqlx::{self, Connection};
+        let lock_error = |e: sqlx::Error| {
+            LogAggregatorError::Database(sea_orm::DbErr::Conn(sea_orm::RuntimeErr::SqlxError(e)))
+        };
+        if !matches!(
+            self.db.as_ref(),
+            DatabaseConnection::SqlxPostgresPoolConnection(_)
+        ) {
+            return Ok(Some(CompactionLease {
+                container_id: container_id.to_string(),
+                conn: None,
+            }));
+        }
+        let options = self.db.get_postgres_connection_pool().connect_options();
+        let mut conn = tokio::time::timeout(
+            COMPACTION_LOCK_CONNECT_TIMEOUT,
+            sqlx::PgConnection::connect_with(&options),
+        )
+        .await
+        .map_err(|_| {
+            LogAggregatorError::Database(sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal(
+                format!(
+                    "timed out after {COMPACTION_LOCK_CONNECT_TIMEOUT:?} opening a connection \
+                     to lock log chunk compaction of container {container_id}"
+                ),
+            )))
+        })?
+        .map_err(lock_error)?;
+        let locked: bool = tokio::time::timeout(
+            COMPACTION_LOCK_QUERY_TIMEOUT,
+            sqlx::query_scalar(
+                "SELECT pg_try_advisory_lock(hashtextextended('log-chunk-compaction:' || $1, 0))",
+            )
+            .bind(container_id)
+            .fetch_one(&mut conn),
+        )
+        .await
+        .map_err(|_| LogAggregatorError::OperationTimedOut {
+            operation: "take the log chunk compaction lock",
+            target: format!("container {container_id} (after {COMPACTION_LOCK_QUERY_TIMEOUT:?})"),
+        })?
+        .map_err(lock_error)?;
+        if !locked {
+            conn.close().await.map_err(lock_error)?;
+            return Ok(None);
+        }
+        Ok(Some(CompactionLease {
+            container_id: container_id.to_string(),
+            conn: Some(conn),
+        }))
+    }
+
+    /// Tombstone every row in `ids` in one transaction, but only if all of
+    /// them are still live. Compaction retires its sources this way, so a
+    /// source that a purge or retention tombstoned while the merge was
+    /// running is never stood in for by a replacement that still holds its
+    /// lines. The retired rows are queued for the line index forget
+    /// (`log_line_forget_backlog`) in the same transaction.
+    ///
+    /// With `merged`, the same transaction finishes that merged chunk's
+    /// swap: it clears its `merged_from`, and refuses unless the chunk is
+    /// still live and its swap unfinished, so its sources are never retired
+    /// in favour of a chunk another pass withdrew, and never twice.
+    ///
+    /// The answer is always definite about what happened except when the
+    /// commit itself fails: the database can apply a commit and lose the
+    /// reply. That outcome is then looked up by transaction id, waiting a
+    /// short while for a commit still in progress, and reported as
+    /// [`Retirement::InDoubt`] only if it cannot be established.
+    pub async fn retire_if_all_live(&self, merged: Option<Uuid>, ids: &[Uuid]) -> Retirement {
+        if ids.is_empty() {
+            return Retirement::Retired;
+        }
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>().len() as u64;
+        let txn = match self.db.begin().await {
+            Ok(txn) => txn,
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        let xid = match txn
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT txid_current() AS xid",
+            ))
+            .await
+        {
+            Ok(Some(row)) => match row.try_get::<i64>("", "xid") {
+                Ok(xid) => xid,
+                Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+            },
+            Ok(None) => {
+                return Retirement::NotApplied(LogAggregatorError::Database(
+                    sea_orm::DbErr::RecordNotFound(format!(
+                        "txid_current() returned no row while retiring {wanted} log chunk(s)"
+                    )),
+                ))
+            }
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        if let Some(merged) = merged {
+            // Locks the merged chunk's row first: a concurrent withdrawal of
+            // it ([`Self::withdraw_merge`]) waits, then finds the swap done.
+            let finished = match txn
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE log_chunks SET merged_from = NULL \
+                     WHERE id = $1 AND deleted_at IS NULL AND merged_from IS NOT NULL",
+                    [Value::from(merged)],
+                ))
+                .await
+            {
+                Ok(result) => result.rows_affected(),
+                Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+            };
+            if finished != 1 {
+                if let Err(e) = txn.rollback().await {
+                    tracing::warn!(xid, error = %e, "rollback of a refused log chunk retirement failed; it was never committed");
+                }
+                return Retirement::Refused;
+            }
+        }
+        // A source that is itself an unfinished merge is refused: its own
+        // sources are still live, so the replacement holds their lines twice.
+        let retired = match txn
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE log_chunks SET deleted_at = now() \
+                 WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL AND merged_from IS NULL",
+                [Value::from(ids.to_vec())],
+            ))
+            .await
+        {
+            Ok(result) => result.rows_affected(),
+            // Dropping the transaction rolls it back; it never reached COMMIT.
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        if retired != wanted {
+            // COMMIT is never sent, so nothing can have been applied even if
+            // the rollback itself fails (the server aborts the transaction
+            // when the connection goes).
+            if let Err(e) = txn.rollback().await {
+                tracing::warn!(xid, error = %e, "rollback of a refused log chunk retirement failed; it was never committed");
+            }
+            return Retirement::Refused;
+        }
+        // Queue the retired rows for the line index forget in the same
+        // transaction, so the queue entries commit exactly when the
+        // tombstones do. A COMMIT whose reply is lost then still leaves
+        // `ForgetSweeper` the sources to forget, and one that did not apply
+        // queues nothing that would forget live chunks.
+        if let Err(e) = txn
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = ANY($1::uuid[]) \
+                 ON CONFLICT (chunk_seq) DO NOTHING",
+                [Value::from(ids.to_vec())],
+            ))
+            .await
+        {
+            return Retirement::NotApplied(LogAggregatorError::Database(e));
+        }
+        match txn.commit().await {
+            Ok(()) => Retirement::Retired,
+            Err(e) => {
+                self.resolve_commit(xid, LogAggregatorError::Database(e))
+                    .await
+            }
+        }
+    }
+
+    /// What became of transaction `xid` after its COMMIT returned `error`.
+    pub(crate) async fn resolve_commit(&self, xid: i64, error: LogAggregatorError) -> Retirement {
+        for attempt in 0..COMMIT_RESOLVE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(COMMIT_RESOLVE_WAIT).await;
+            }
+            match self.transaction_status(xid).await {
+                Ok(Some(status)) if status == "committed" => {
+                    tracing::warn!(xid, error = %error, "log chunk retirement reported an error but committed");
+                    return Retirement::Retired;
+                }
+                Ok(Some(status)) if status == "aborted" => return Retirement::NotApplied(error),
+                // "in progress": the commit is still being resolved.
+                Ok(Some(_)) => {}
+                // Too old to look up, or the lookup failed: try again.
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Retirement::InDoubt(error)
+    }
+
+    /// `txid_status` of a transaction: `committed`, `aborted` or
+    /// `in progress`, or `None` when it is too old to tell.
+    pub(crate) async fn transaction_status(
+        &self,
+        xid: i64,
+    ) -> Result<Option<String>, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT txid_status($1) AS status".to_string(),
+                vec![xid.into()],
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .map(|row| row.try_get::<Option<String>>("", "status"))
             .transpose()?
-            .ok_or_else(|| LogAggregatorError::ManifestConflictUnresolved {
-                storage_key: meta.storage_key.clone(),
-            })
+            .flatten())
     }
 
     /// Tombstone: set `deleted_at = now()` for `ids`, returning how many rows
@@ -731,6 +1145,187 @@ impl ManifestRepo {
             .await
             .map(|r| r.rows_affected())
             .map_err(LogAggregatorError::Database)
+    }
+
+    /// Withdraw the chunk `id`: tombstone it if it is still live and queue
+    /// its line index forget (`log_line_forget_backlog`), in one
+    /// transaction. The queue entry commits exactly when the tombstone
+    /// does, so no stop between the two (a crash, a lost connection) can
+    /// leave a chunk hidden from readers while its index rows stay counted
+    /// with nothing queued to remove them. An already tombstoned chunk is
+    /// queued too: whoever tombstoned it may have forgotten its rows before
+    /// they were written. Returns the chunk's `seq`, or `None` when no row
+    /// has this id.
+    pub async fn withdraw(&self, id: Uuid) -> Result<Option<i64>, LogAggregatorError> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE log_chunks SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL",
+            [Value::from(id)],
+        ))
+        .await?;
+        let queued = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = $1 \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at) \
+                 RETURNING chunk_seq",
+                [Value::from(id)],
+            ))
+            .await?;
+        let seq = queued
+            .map(|row| row.try_get::<i64>("", "chunk_seq"))
+            .transpose()?;
+        txn.commit().await?;
+        Ok(seq)
+    }
+
+    /// Withdraw the merged chunk `id` as [`Self::withdraw`] does, but only
+    /// while its swap is unfinished: a merged chunk whose sources were
+    /// retired in its favour (by this pass, or by another that finished the
+    /// swap) is the only live copy of their lines and is left alone. The
+    /// check and the tombstone happen under the row's lock, so a pass
+    /// finishing the swap at the same moment either goes first, and the
+    /// chunk is kept, or finds it withdrawn and retires nothing.
+    pub async fn withdraw_merge(&self, id: Uuid) -> Result<MergeWithdrawal, LogAggregatorError> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE log_chunks SET deleted_at = now() \
+             WHERE id = $1 AND deleted_at IS NULL AND merged_from IS NOT NULL",
+            [Value::from(id)],
+        ))
+        .await?;
+        let Some(row) = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT deleted_at IS NULL AS live FROM log_chunks WHERE id = $1",
+                [Value::from(id)],
+            ))
+            .await?
+        else {
+            txn.rollback().await?;
+            return Ok(MergeWithdrawal::Missing);
+        };
+        if row.try_get::<bool>("", "live")? {
+            txn.rollback().await?;
+            return Ok(MergeWithdrawal::Finished);
+        }
+        let queued = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = $1 \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at) \
+                 RETURNING chunk_seq",
+                [Value::from(id)],
+            ))
+            .await?;
+        let Some(seq) = queued
+            .map(|row| row.try_get::<i64>("", "chunk_seq"))
+            .transpose()?
+        else {
+            txn.rollback().await?;
+            return Ok(MergeWithdrawal::Missing);
+        };
+        txn.commit().await?;
+        Ok(MergeWithdrawal::Withdrawn(seq))
+    }
+
+    /// Where the merged chunk `id` stands, or `None` when no row has it.
+    pub async fn merge_state(&self, id: Uuid) -> Result<Option<MergeState>, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT deleted_at IS NULL AS live, merged_from IS NOT NULL AS unfinished \
+                 FROM log_chunks WHERE id = $1"
+                    .to_string(),
+                vec![id.into()],
+            )
+            .await?;
+        rows.first()
+            .map(|row| {
+                Ok(MergeState {
+                    live: row.try_get("", "live")?,
+                    unfinished: row.try_get("", "unfinished")?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Live merged chunks of `container_id` whose swap never finished: a
+    /// pass stopped (a restart, a lost compaction lock) between inserting
+    /// the merged chunk and retiring its sources. Oldest first.
+    pub async fn unfinished_merges(
+        &self,
+        container_id: &str,
+    ) -> Result<Vec<UnfinishedMerge>, LogAggregatorError> {
+        let sql = format!(
+            "SELECT {MANIFEST_COLUMNS}, merged_from, indexed_at IS NOT NULL AS indexed \
+             FROM log_chunks \
+             WHERE deleted_at IS NULL AND container_id = $1 AND merged_from IS NOT NULL \
+             ORDER BY ended_at ASC"
+        );
+        self.query_all(sql, vec![container_id.into()])
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(UnfinishedMerge {
+                    manifest: row_to_manifest(row)?,
+                    sources: row.try_get("", "merged_from")?,
+                    indexed: row.try_get("", "indexed")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The ones among `ids` that a live merged chunk was merged from and
+    /// has not yet replaced: an unfinished merge's sources.
+    pub async fn unfinished_merge_sources_among(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, LogAggregatorError> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let rows = self
+            .query_all(
+                "SELECT DISTINCT source AS id \
+                 FROM log_chunks, unnest(merged_from) AS source \
+                 WHERE deleted_at IS NULL AND merged_from IS NOT NULL \
+                   AND merged_from && $1::uuid[] AND source = ANY($1::uuid[])"
+                    .to_string(),
+                vec![Value::from(ids.to_vec())],
+            )
+            .await?;
+        rows.iter().map(|row| Ok(row.try_get("", "id")?)).collect()
+    }
+
+    /// The live rows among `ids`, as `(id, seq, storage_key)`.
+    pub async fn live_among(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, i64, String)>, LogAggregatorError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .query_all(
+                "SELECT id, seq, storage_key FROM log_chunks \
+                 WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL ORDER BY seq"
+                    .to_string(),
+                vec![Value::from(ids.to_vec())],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("", "id")?,
+                    row.try_get("", "seq")?,
+                    row.try_get("", "storage_key")?,
+                ))
+            })
+            .collect()
     }
 
     /// Like [`Self::mark_deleted`] but returns the `seq` of every row newly
@@ -823,7 +1418,10 @@ impl ManifestRepo {
     }
 
     /// Live chunks of one container ending within `[start, end)`, oldest
-    /// first — the compactor's input for one stream-day.
+    /// first — the compactor's input for one stream-day. An unfinished merge
+    /// is left out: its sources are still live, so merging it with them
+    /// would store each of their lines twice. Its marker clears when its
+    /// sources are retired, and from then on it is an input like any other.
     pub async fn for_container_window(
         &self,
         container_id: &str,
@@ -832,7 +1430,7 @@ impl ManifestRepo {
     ) -> Result<Vec<Manifest>, LogAggregatorError> {
         let sql = format!(
             "SELECT {MANIFEST_COLUMNS} FROM log_chunks \
-             WHERE deleted_at IS NULL AND container_id = $1 \
+             WHERE deleted_at IS NULL AND merged_from IS NULL AND container_id = $1 \
                AND ended_at >= $2 AND ended_at < $3 \
              ORDER BY ended_at ASC"
         );
@@ -840,8 +1438,10 @@ impl ManifestRepo {
             .await
     }
 
-    /// Container ids with at least `min_chunks` live chunks ending within
-    /// `[start, end)` — compaction candidates.
+    /// Compaction candidates: containers with an unfinished merge, of any
+    /// day, so a stopped pass is settled even when its day has passed, then
+    /// containers with at least `min_chunks` live chunks ending within
+    /// `[start, end)` that are no unfinished merge.
     pub async fn fragmented_containers(
         &self,
         start: DateTime<Utc>,
@@ -851,9 +1451,17 @@ impl ManifestRepo {
     ) -> Result<Vec<String>, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT container_id FROM log_chunks \
-                 WHERE deleted_at IS NULL AND ended_at >= $1 AND ended_at < $2 \
-                 GROUP BY container_id HAVING COUNT(*) >= $3 LIMIT $4"
+                "SELECT container_id FROM ( \
+                     SELECT container_id, 0 AS rank FROM log_chunks \
+                     WHERE deleted_at IS NULL AND merged_from IS NOT NULL \
+                     GROUP BY container_id \
+                   UNION ALL \
+                     SELECT container_id, 1 AS rank FROM log_chunks \
+                     WHERE deleted_at IS NULL AND merged_from IS NULL \
+                       AND ended_at >= $1 AND ended_at < $2 \
+                     GROUP BY container_id HAVING COUNT(*) >= $3 \
+                 ) AS candidates \
+                 GROUP BY container_id ORDER BY min(rank) LIMIT $4"
                     .to_string(),
                 vec![
                     start.into(),
@@ -902,6 +1510,27 @@ impl ManifestRepo {
             .transpose()?
             .unwrap_or_default();
         Ok((total.max(0) as u64, seqs))
+    }
+
+    /// Whether a live chunk of `container_id` lies within `[start, end]`,
+    /// as every source of a merged chunk spanning it does.
+    pub async fn live_chunk_within(
+        &self,
+        container_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<bool, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT 1 AS one FROM log_chunks \
+                 WHERE deleted_at IS NULL AND container_id = $1 \
+                   AND started_at >= $2 AND ended_at <= $3 \
+                 LIMIT 1"
+                    .to_string(),
+                vec![container_id.into(), start.into(), end.into()],
+            )
+            .await?;
+        Ok(!rows.is_empty())
     }
 
     /// Which of `keys` already have a manifest row (live or tombstoned).
@@ -953,6 +1582,121 @@ impl ManifestRepo {
             .await
             .map(|_| ())
             .map_err(LogAggregatorError::Database)
+    }
+
+    /// Record, before the reindexer writes chunk `seq`'s rows, that the
+    /// chunk must be forgotten if it turns out not to be live once the write
+    /// is over: a withdrawal, purge or retention may tombstone it, and have
+    /// its forget run, before those rows land. Returns the intent's id, which
+    /// [`Self::finish_index_write`] takes to settle it; if that never runs (a
+    /// database error, a stop), the forget sweeper settles it after
+    /// [`INDEX_WRITE_DEADLINE`], by which time the write has landed or failed
+    /// ([`Self::settle_abandoned_index_intents`]).
+    ///
+    /// Every attempt records an intent of its own. Two reindexers (two
+    /// servers on one database) may write the same chunk at once: if they
+    /// shared one, the first to finish would settle it while the other's
+    /// rows were still landing, and a withdrawal after that, with the other
+    /// stopped before it settled, would leave those rows with no forget owed.
+    ///
+    /// The intent is kept in `log_line_index_intents`, not as a future-dated
+    /// forget request: the forget sweeper of an older release, still running
+    /// during a rolling upgrade or back after a rollback, forgets every
+    /// request it finds, and would hide the lines of a chunk that is live.
+    pub async fn record_index_intent(&self, seq: i64) -> Result<i64, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "INSERT INTO log_line_index_intents (chunk_seq, deadline) \
+                 VALUES ($1, now() + make_interval(secs => $2)) RETURNING id"
+                    .to_string(),
+                vec![seq.into(), (INDEX_WRITE_DEADLINE.as_secs() as f64).into()],
+            )
+            .await?;
+        let row = rows.first().ok_or_else(|| {
+            LogAggregatorError::Database(sea_orm::DbErr::RecordNotFound(format!(
+                "recording a line index write intent for chunk {seq} returned no id"
+            )))
+        })?;
+        Ok(row.try_get::<i64>("", "id")?)
+    }
+
+    /// Settle the write intent `intent` ([`Self::record_index_intent`]) of
+    /// chunk `seq` once the reindexer's write is over, and return whether the
+    /// chunk is still live. A live chunk's intent is dropped, and the chunk
+    /// marked indexed if `rows_written`. For a chunk tombstoned meanwhile the
+    /// intent becomes a forget request made now, after the rows landed, so a
+    /// forget that starts from here on covers them. Under the chunk's row
+    /// lock, so a withdrawal committing at the same moment is seen either
+    /// way. Only this attempt's intent is settled: another attempt writing
+    /// the same chunk keeps its own.
+    pub async fn finish_index_write(
+        &self,
+        seq: i64,
+        intent: i64,
+        rows_written: bool,
+    ) -> Result<bool, LogAggregatorError> {
+        let txn = self.db.begin().await?;
+        let sql = if rows_written {
+            "UPDATE log_chunks SET indexed_at = COALESCE(indexed_at, now()) \
+             WHERE seq = $1 AND deleted_at IS NULL RETURNING seq"
+        } else {
+            "SELECT seq FROM log_chunks WHERE seq = $1 AND deleted_at IS NULL FOR SHARE"
+        };
+        let live = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                sql,
+                [seq.into()],
+            ))
+            .await?
+            .is_some();
+        if !live {
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) VALUES ($1) \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at)",
+                [seq.into()],
+            ))
+            .await?;
+        }
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM log_line_index_intents WHERE id = $1",
+            [intent.into()],
+        ))
+        .await?;
+        txn.commit().await?;
+        Ok(live)
+    }
+
+    /// Settle the write intents ([`Self::record_index_intent`]) past their
+    /// deadline, whose reindexer never got to settle them: each one of a
+    /// chunk that is no longer live becomes a forget request made now, after
+    /// any rows of its write landed, and each one of a live chunk is
+    /// dropped, since a live chunk is never forgotten. Returns how many were
+    /// settled.
+    pub async fn settle_abandoned_index_intents(&self) -> Result<u64, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "WITH due AS ( \
+                     DELETE FROM log_line_index_intents WHERE deadline <= now() \
+                     RETURNING chunk_seq), \
+                 owed AS ( \
+                     INSERT INTO log_line_forget_backlog (chunk_seq) \
+                     SELECT DISTINCT d.chunk_seq FROM due d \
+                     WHERE NOT EXISTS (SELECT 1 FROM log_chunks c \
+                                       WHERE c.seq = d.chunk_seq AND c.deleted_at IS NULL) \
+                     ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at) \
+                     RETURNING chunk_seq) \
+                 SELECT COUNT(*)::bigint AS n FROM due"
+                    .to_string(),
+                vec![],
+            )
+            .await?;
+        match rows.first() {
+            Some(row) => Ok(row.try_get::<i64>("", "n")?.max(0) as u64),
+            None => Ok(0),
+        }
     }
 
     /// Live manifests not yet in the line index, newest first (ADR-047 §6:
@@ -1022,33 +1766,40 @@ impl ManifestRepo {
     /// every live chunk has been marked un-indexed so the reindexer rebuilds
     /// the index in the new store — rows left in the old store are never
     /// queried again and age out by its own retention.
+    ///
+    /// The new backend and the cleared marks commit in one transaction. Were
+    /// they two statements, a stop (or a failed attempt the caller retries)
+    /// between them would record the new backend and keep the old store's
+    /// marks, and every later start would see the backend as unchanged: the
+    /// reindexer would skip those chunks, and the compactor would trust their
+    /// marks when it finishes an interrupted merge.
     pub async fn activate_index_backend(&self, backend: &str) -> Result<bool, LogAggregatorError> {
-        let rows = self
-            .query_all(
+        let txn = self.db.begin().await?;
+        let rows = txn
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
                 "INSERT INTO log_line_index_state (id, backend, changed_at) \
                  VALUES (1, $1, now()) \
                  ON CONFLICT (id) DO UPDATE \
                      SET backend = EXCLUDED.backend, changed_at = now() \
                      WHERE log_line_index_state.backend <> EXCLUDED.backend \
-                 RETURNING backend"
-                    .to_string(),
-                vec![backend.into()],
-            )
+                 RETURNING backend",
+                [backend.into()],
+            ))
             .await?;
         // `RETURNING` yields a row only when the insert or the conditional
         // update actually wrote — i.e. first start or a real change.
         let changed = !rows.is_empty();
         if changed {
-            self.db
-                .execute(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
-                    "UPDATE log_chunks SET indexed_at = NULL \
-                     WHERE deleted_at IS NULL AND indexed_at IS NOT NULL",
-                    vec![],
-                ))
-                .await
-                .map_err(LogAggregatorError::Database)?;
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE log_chunks SET indexed_at = NULL \
+                 WHERE deleted_at IS NULL AND indexed_at IS NOT NULL",
+                [],
+            ))
+            .await?;
         }
+        txn.commit().await?;
         Ok(changed)
     }
 
@@ -1082,12 +1833,16 @@ impl ManifestRepo {
     }
 
     /// Oldest-first page of chunks still waiting to be forgotten from the
-    /// line index.
+    /// line index, of chunks that are not live: a live chunk is never
+    /// forgotten.
     pub async fn pending_forgets(&self, limit: u32) -> Result<Vec<i64>, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT chunk_seq FROM log_line_forget_backlog \
-                 ORDER BY requested_at ASC LIMIT $1"
+                "SELECT b.chunk_seq FROM log_line_forget_backlog b \
+                 WHERE b.requested_at <= now() \
+                   AND NOT EXISTS (SELECT 1 FROM log_chunks c \
+                                   WHERE c.seq = b.chunk_seq AND c.deleted_at IS NULL) \
+                 ORDER BY b.requested_at ASC LIMIT $1"
                     .to_string(),
                 vec![Value::from(limit as i64)],
             )
@@ -1100,16 +1855,44 @@ impl ManifestRepo {
             .collect()
     }
 
-    /// Confirmed forgotten: drop the backlog entries.
-    pub async fn resolve_forgets(&self, seqs: &[i64]) -> Result<(), LogAggregatorError> {
+    /// The database's clock, read just before an attempt at forgetting
+    /// chunks, for [`Self::resolve_forgets`] once the index confirms it.
+    pub async fn forget_clock(&self) -> Result<DateTime<Utc>, LogAggregatorError> {
+        let row = self
+            .db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT now() AS now",
+            ))
+            .await?
+            .ok_or_else(|| {
+                LogAggregatorError::Database(sea_orm::DbErr::RecordNotFound(
+                    "SELECT now() returned no row".to_string(),
+                ))
+            })?;
+        Ok(row.try_get("", "now")?)
+    }
+
+    /// Confirmed forgotten: drop the backlog entries the attempt covered,
+    /// those requested no later than `attempted_from` ([`Self::forget_clock`]
+    /// read before the attempt). A request made or renewed after the attempt
+    /// started stays: it may be for rows written after that forget ran (a
+    /// late reindex write of a withdrawn chunk), and a delayed confirmation
+    /// of an earlier forget must not drop it.
+    pub async fn resolve_forgets(
+        &self,
+        seqs: &[i64],
+        attempted_from: DateTime<Utc>,
+    ) -> Result<(), LogAggregatorError> {
         if seqs.is_empty() {
             return Ok(());
         }
         self.db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "DELETE FROM log_line_forget_backlog WHERE chunk_seq = ANY($1::bigint[])",
-                vec![Value::from(seqs.to_vec())],
+                "DELETE FROM log_line_forget_backlog \
+                 WHERE chunk_seq = ANY($1::bigint[]) AND requested_at <= $2",
+                vec![Value::from(seqs.to_vec()), attempted_from.into()],
             ))
             .await
             .map_err(LogAggregatorError::Database)?;
@@ -1158,7 +1941,10 @@ impl ManifestRepo {
     pub async fn forget_backlog_size(&self) -> Result<u64, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT COUNT(*)::bigint AS n FROM log_line_forget_backlog".to_string(),
+                "SELECT COUNT(*)::bigint AS n FROM log_line_forget_backlog b \
+                 WHERE NOT EXISTS (SELECT 1 FROM log_chunks c \
+                                   WHERE c.seq = b.chunk_seq AND c.deleted_at IS NULL)"
+                    .to_string(),
                 vec![],
             )
             .await?;
@@ -1681,6 +2467,327 @@ mod tests {
         assert!(!tombstoned_after.iter().any(|(id, _)| *id == meta.id));
     }
 
+    /// A switch of line-index store records the new store and clears the
+    /// old store's index marks together. A switch that fails between the two
+    /// leaves the old store recorded, so the retry still sees a change and
+    /// clears the marks, instead of finding the new store already recorded
+    /// and keeping marks that describe rows nothing reads any more.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_backend_switch_that_fails_midway_clears_the_marks_when_retried() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping backend switch test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("backend switch test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let seq = repo
+            .insert(&test_chunk_meta(990_010, "container-backend-switch"))
+            .await
+            .unwrap();
+        assert!(repo.activate_index_backend("timescaledb").await.unwrap());
+        repo.mark_indexed(seq).await.unwrap();
+        assert_eq!(repo.index_coverage().await.unwrap(), (1, 1));
+
+        // Clearing the marks fails, as a stop between the two writes would
+        // leave them.
+        let conn = db.connection_arc();
+        conn.execute_unprepared(
+            "CREATE FUNCTION test_refuse_index_reset() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test: clearing index marks refused'; END $$; \
+             CREATE TRIGGER test_refuse_index_reset BEFORE UPDATE OF indexed_at ON log_chunks \
+             FOR EACH ROW EXECUTE FUNCTION test_refuse_index_reset()",
+        )
+        .await
+        .unwrap();
+        assert!(repo.activate_index_backend("clickhouse").await.is_err());
+        conn.execute_unprepared(
+            "DROP TRIGGER test_refuse_index_reset ON log_chunks; \
+             DROP FUNCTION test_refuse_index_reset()",
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            repo.activate_index_backend("clickhouse").await.unwrap(),
+            "the retry still sees the switch"
+        );
+        assert_eq!(
+            repo.index_coverage().await.unwrap(),
+            (1, 0),
+            "the old store's mark is cleared"
+        );
+        assert!(!repo.activate_index_backend("clickhouse").await.unwrap());
+    }
+
+    /// A forget confirms only the requests made before it started. A chunk
+    /// requested again because rows landed for it after an earlier forget (a
+    /// late reindex write of a withdrawn chunk) keeps its request when a
+    /// delayed confirmation of that earlier forget arrives.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_forget_resolves_only_requests_made_before_it_started() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping forget generation test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("forget generation test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_011, "container-forget-generation");
+        let seq = repo.insert(&meta).await.unwrap();
+        assert_eq!(repo.mark_deleted(&[meta.id]).await.unwrap(), 1);
+        repo.enqueue_forget(&[seq]).await.unwrap();
+
+        // A forget starts, and is delayed before it confirms; meanwhile rows
+        // written for the deleted chunk land and it is requested again.
+        let earlier = repo.forget_clock().await.unwrap();
+        let intent = repo.record_index_intent(seq).await.unwrap();
+        assert!(!repo.finish_index_write(seq, intent, true).await.unwrap());
+        repo.resolve_forgets(&[seq], earlier).await.unwrap();
+        assert!(
+            repo.pending_forgets(10).await.unwrap().contains(&seq),
+            "the later request outlives the earlier forget's confirmation"
+        );
+
+        let later = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], later).await.unwrap();
+        assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+    }
+
+    /// When `seq`'s forget was last requested.
+    async fn forget_requested_at(repo: &ManifestRepo, seq: i64) -> DateTime<Utc> {
+        repo.query_all(
+            "SELECT requested_at FROM log_line_forget_backlog WHERE chunk_seq = $1".to_string(),
+            vec![seq.into()],
+        )
+        .await
+        .unwrap()
+        .first()
+        .map(|row| row.try_get::<DateTime<Utc>>("", "requested_at").unwrap())
+        .unwrap()
+    }
+
+    /// A forget request is never renewed to an earlier time. A transaction
+    /// that started before a later renewal (rows that landed after a forget
+    /// ran) and commits after it would otherwise move the request back to
+    /// its own start, and the delayed confirmation of that forget would drop
+    /// the request it does not cover. Every path that renews a request keeps
+    /// the later time: a withdrawal, a merged chunk's withdrawal, a finished
+    /// reindex write and a settled abandoned one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_renewed_forget_request_never_moves_back() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping forget renewal test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("forget renewal test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_014, "container-forget-renewal");
+        let seq = repo.insert(&meta).await.unwrap();
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        // A renewal that committed first, from a transaction that started
+        // after the ones below.
+        repo.query_all(
+            "UPDATE log_line_forget_backlog SET requested_at = now() + interval '1 hour' \
+             WHERE chunk_seq = $1 RETURNING chunk_seq"
+                .to_string(),
+            vec![seq.into()],
+        )
+        .await
+        .unwrap();
+        let renewed = forget_requested_at(&repo, seq).await;
+
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        assert_eq!(forget_requested_at(&repo, seq).await, renewed, "withdraw");
+        assert_eq!(
+            repo.withdraw_merge(meta.id).await.unwrap(),
+            MergeWithdrawal::Withdrawn(seq)
+        );
+        assert_eq!(
+            forget_requested_at(&repo, seq).await,
+            renewed,
+            "withdraw_merge"
+        );
+        let intent = repo.record_index_intent(seq).await.unwrap();
+        assert!(!repo.finish_index_write(seq, intent, true).await.unwrap());
+        assert_eq!(
+            forget_requested_at(&repo, seq).await,
+            renewed,
+            "finish_index_write"
+        );
+        repo.record_index_intent(seq).await.unwrap();
+        pass_intent_deadlines(&repo).await;
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
+        assert_eq!(
+            forget_requested_at(&repo, seq).await,
+            renewed,
+            "settle_abandoned_index_intents"
+        );
+    }
+
+    /// Two reindexers writing one chunk at once each settle only their own
+    /// write intent. The first to finish, with the chunk still live, leaves
+    /// the other's in place; the chunk is withdrawn and its forget runs
+    /// before the other's rows land, and that reindexer stops before it
+    /// settles. Its intent still turns into a forget request once its
+    /// deadline passes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn each_write_attempt_settles_only_its_own_intent() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping write intent test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("write intent test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_015, "container-write-intent-twice");
+        let seq = repo.insert(&meta).await.unwrap();
+        let first = repo.record_index_intent(seq).await.unwrap();
+        let second = repo.record_index_intent(seq).await.unwrap();
+        assert_ne!(first, second);
+        assert!(repo.finish_index_write(seq, first, true).await.unwrap());
+
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], at).await.unwrap();
+        assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+
+        pass_intent_deadlines(&repo).await;
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
+        assert!(
+            repo.pending_forgets(10).await.unwrap().contains(&seq),
+            "the second write's rows are still owed a forget"
+        );
+    }
+
+    /// How the forget sweeper of the release before write intents picks
+    /// its work: every backlog row, whatever its time and whether or not
+    /// its chunk is live.
+    const OLDER_RELEASE_FORGET_SWEEP: &str =
+        "SELECT chunk_seq FROM log_line_forget_backlog ORDER BY requested_at ASC LIMIT 100";
+
+    async fn older_release_forget_sweep(repo: &ManifestRepo) -> Vec<i64> {
+        repo.query_all(OLDER_RELEASE_FORGET_SWEEP.to_string(), vec![])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<i64>("", "chunk_seq").unwrap())
+            .collect()
+    }
+
+    /// Moves every write intent's deadline into the past.
+    async fn pass_intent_deadlines(repo: &ManifestRepo) {
+        repo.query_all(
+            "UPDATE log_line_index_intents SET deadline = now() - interval '1 minute' \
+             RETURNING chunk_seq"
+                .to_string(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A reindex write's intent for a chunk that is still live is never
+    /// handed to a forget sweep, which would hide the live chunk's lines:
+    /// not to this release's before or after its deadline (past it, it is
+    /// dropped), and not to an older release's, which forgets every request
+    /// it finds, during a rolling upgrade or after a rollback.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_chunks_write_intent_is_dropped_not_forgotten() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping write intent test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("write intent test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let seq = repo
+            .insert(&test_chunk_meta(990_012, "container-write-intent"))
+            .await
+            .unwrap();
+        repo.record_index_intent(seq).await.unwrap();
+        assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+        assert!(
+            !older_release_forget_sweep(&repo).await.contains(&seq),
+            "an older release's sweep never sees a write intent"
+        );
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 0);
+
+        // Its deadline passes with the chunk still live.
+        pass_intent_deadlines(&repo).await;
+        assert!(!older_release_forget_sweep(&repo).await.contains(&seq));
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
+        assert!(
+            !repo.pending_forgets(10).await.unwrap().contains(&seq),
+            "a live chunk is never forgotten"
+        );
+        assert!(!older_release_forget_sweep(&repo).await.contains(&seq));
+        assert_eq!(repo.forget_backlog_size().await.unwrap(), 0);
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 0);
+    }
+
+    /// A write intent whose reindexer never settled it, for a chunk
+    /// withdrawn meanwhile, becomes a forget request once its deadline
+    /// passes, made after any rows of that write landed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_abandoned_write_intent_of_a_withdrawn_chunk_is_forgotten() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping write intent test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("write intent test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_013, "container-write-intent-withdrawn");
+        let seq = repo.insert(&meta).await.unwrap();
+        repo.record_index_intent(seq).await.unwrap();
+        // The withdrawal's own forget runs and is confirmed before the
+        // write lands.
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], at).await.unwrap();
+        assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 0);
+        pass_intent_deadlines(&repo).await;
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
+        assert!(
+            repo.pending_forgets(10).await.unwrap().contains(&seq),
+            "the rows the write may have landed are still owed a forget"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn has_unindexed_sees_a_chunk_until_it_is_indexed() {
@@ -1773,12 +2880,14 @@ mod tests {
             "a failure keeps the row, it does not drop it"
         );
 
-        repo.resolve_forgets(&[a]).await.unwrap();
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[a], at).await.unwrap();
         let remaining = repo.pending_forgets(10).await.unwrap();
         assert!(!remaining.contains(&a), "resolved entries are gone");
         assert!(remaining.contains(&b), "unresolved entries survive");
 
-        repo.resolve_forgets(&[b]).await.unwrap();
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[b], at).await.unwrap();
         let remaining = repo.pending_forgets(10).await.unwrap();
         assert!(!remaining.contains(&a) && !remaining.contains(&b));
     }
@@ -1812,6 +2921,7 @@ mod tests {
             "the failure must be durably queued even though nothing enqueued it first"
         );
 
-        repo.resolve_forgets(&[seq]).await.unwrap();
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], at).await.unwrap();
     }
 }

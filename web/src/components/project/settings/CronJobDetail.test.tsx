@@ -9,7 +9,12 @@ import {
   getCronByIdOptions,
   getCronExecutionsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { CronExecutionInfo, CronInfo, ProjectResponse } from '@/api/client'
+import type {
+  CronExecutionInfo,
+  CronInfo,
+  CronRunState,
+  ProjectResponse,
+} from '@/api/client'
 import { CronJobDetail } from './CronJobDetail'
 import { executionStatus } from './cronExecutionStatus'
 
@@ -40,6 +45,7 @@ const execution: CronExecutionInfo = {
   headers: '{}',
   response_time_ms: 250,
   status_code: 200,
+  state: 'succeeded',
   url: 'https://example.test/tasks/cleanup',
 }
 
@@ -129,14 +135,36 @@ describe('CronJobDetail workflow crons', () => {
   })
 
   test('reads a run state before the status code', () => {
-    const at = (state: string | null, status_code: number) =>
+    const at = (state: CronRunState, status_code: number) =>
       executionStatus({ ...execution, state, status_code })
     expect(at('running', 0)).toEqual({ tone: 'running', label: 'Running' })
     expect(at('skipped', 0)).toEqual({ tone: 'idle', label: 'Skipped' })
     expect(at('succeeded', 200)).toEqual({ tone: 'ok', label: 'Success' })
     expect(at('failed', 500).tone).toBe('error')
-    expect(at(null, 204).tone).toBe('ok')
-    expect(at(null, 503).tone).toBe('error')
+    expect(at('failed', 0).tone).toBe('error')
+  })
+
+  test('reads an http call from an older server, which reports no state, by its status code', () => {
+    const older = (state: null | undefined, status_code: number) =>
+      executionStatus({
+        ...execution,
+        state: state as unknown as CronRunState,
+        status_code,
+      })
+    expect(older(null, 204)).toEqual({ tone: 'ok', label: 'Success' })
+    expect(older(undefined, 200)).toEqual({ tone: 'ok', label: 'Success' })
+    expect(older(null, 503)).toEqual({ tone: 'error', label: 'Failed' })
+  })
+
+  test('shows an HTTP call still waiting for its answer as running, without a status or duration', () => {
+    const markup = renderPanel({
+      executions: [
+        { ...execution, status_code: 0, response_time_ms: 0, state: 'running' },
+      ],
+    })
+    expect(markup).toContain('Running')
+    expect(markup).not.toContain('Status: 0')
+    expect(markup).not.toContain('0ms')
   })
 })
 
@@ -149,6 +177,7 @@ describe('CronJobDetail request states', () => {
           ...execution,
           id: 5,
           status_code: 503,
+          state: 'failed',
           error_message: 'Service unavailable',
         },
       ],

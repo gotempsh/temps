@@ -3,11 +3,85 @@
 
 use thiserror::Error;
 
+/// A trace filter a window served from Temps Cloud cannot apply
+/// ([`OtelError::TraceFilterUnavailableInCloud`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudUnsupportedTraceFilter {
+    Environment {
+        environment_id: i32,
+    },
+    Deployment {
+        deployment_id: i32,
+    },
+    /// An attribute key outside the project's Temps Cloud attribute
+    /// allowlist. Only the key is kept: the value the caller asked for is
+    /// never sent to Cloud, and never repeated in the refusal either.
+    Attribute {
+        key: String,
+    },
+    /// A request path filter whose attribute key is outside the allowlist.
+    RequestPath {
+        key: String,
+    },
+}
+
+impl CloudUnsupportedTraceFilter {
+    /// The filter's name, as the console and the API call it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            CloudUnsupportedTraceFilter::Environment { .. } => "environment",
+            CloudUnsupportedTraceFilter::Deployment { .. } => "deployment",
+            CloudUnsupportedTraceFilter::Attribute { .. } => "attribute",
+            CloudUnsupportedTraceFilter::RequestPath { .. } => "request path",
+        }
+    }
+
+    /// Why Cloud cannot apply it, and what the caller can do instead.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            CloudUnsupportedTraceFilter::Environment { .. }
+            | CloudUnsupportedTraceFilter::Deployment { .. } => {
+                "Cloud spans carry no deployment, so a deployment's or an environment's spans \
+                 cannot be told apart"
+            }
+            CloudUnsupportedTraceFilter::Attribute { .. }
+            | CloudUnsupportedTraceFilter::RequestPath { .. } => {
+                "the key is not in the project's Temps Cloud attribute allowlist, so its value \
+                 is not sent to Temps Cloud (and Cloud holds no such attribute to match). Add \
+                 the key to the allowlist to filter by it there"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for CloudUnsupportedTraceFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloudUnsupportedTraceFilter::Environment { environment_id } => {
+                write!(f, "environment {environment_id}")
+            }
+            CloudUnsupportedTraceFilter::Deployment { deployment_id } => {
+                write!(f, "deployment {deployment_id}")
+            }
+            CloudUnsupportedTraceFilter::Attribute { key } => write!(f, "attribute `{key}`"),
+            CloudUnsupportedTraceFilter::RequestPath { key } => {
+                write!(f, "request path (attribute `{key}`)")
+            }
+        }
+    }
+}
+
 /// Domain error type for the OTel subsystem.
 #[derive(Error, Debug)]
 pub enum OtelError {
     #[error("Authentication failed for project: {reason}")]
     AuthFailed { reason: String },
+
+    /// The token is valid, but the request names an environment or
+    /// deployment outside what it may write to: its own scope, or the
+    /// project and environment the request names.
+    #[error("Ingest outside the token's scope: {reason}")]
+    OutsideTokenScope { reason: String },
 
     #[error(
         "Authentication failed for claimed project '{claimed_project_slug}': Missing token in Authorization or X-Temps-Api-Key header"
@@ -77,6 +151,25 @@ pub enum OtelError {
 
     #[error("Validation error: {message}")]
     Validation { message: String },
+
+    /// A trace read whose window is served from Temps Cloud, with a filter
+    /// Cloud cannot apply, or may not be sent (an attribute or request path
+    /// key outside the project's Cloud attribute allowlist: its value never
+    /// leaves the instance). Cloud spans carry no deployment, only a
+    /// free-text environment label, so neither a deployment filter nor the
+    /// environment rule the local backends use (the environment's
+    /// deployments, or the label) can be applied there. Refused rather than
+    /// answered unfiltered, which would return other deployments' or
+    /// environments' spans as if they matched.
+    #[error(
+        "Traces of project {project_id} in this time window are stored in Temps Cloud, which cannot filter them by {filter}: {}. Clear the {} filter, or choose a time window kept on this instance.",
+        .filter.reason(),
+        .filter.kind()
+    )]
+    TraceFilterUnavailableInCloud {
+        project_id: i32,
+        filter: CloudUnsupportedTraceFilter,
+    },
 
     #[error("Metric dashboard {dashboard_id} not found")]
     DashboardNotFound { dashboard_id: i32 },
@@ -282,9 +375,11 @@ impl OtelError {
             OtelError::DecompressionFailed { .. } => "decompression_failed",
             OtelError::UnsupportedEncoding { .. } => "unsupported_encoding",
             OtelError::Validation { .. } => "validation",
+            OtelError::TraceFilterUnavailableInCloud { .. } => "trace_filter_unavailable",
             OtelError::AuthFailed { .. }
             | OtelError::MissingAuthToken { .. }
             | OtelError::InvalidApiKey => "auth_failed",
+            OtelError::OutsideTokenScope { .. } => "outside_token_scope",
             OtelError::ProjectNotFound { .. }
             | OtelError::DashboardNotFound { .. }
             | OtelError::DeploymentNotFound { .. }
@@ -315,6 +410,7 @@ impl OtelError {
             OtelError::AuthFailed { .. }
             | OtelError::MissingAuthToken { .. }
             | OtelError::InvalidApiKey
+            | OtelError::OutsideTokenScope { .. }
             | OtelError::ProjectNotFound { .. }
             | OtelError::RateLimitExceeded { .. }
             | OtelError::ServiceRateLimitExceeded { .. }
@@ -328,6 +424,7 @@ impl OtelError {
             | OtelError::UnsupportedEncoding { .. }
             | OtelError::S3 { .. }
             | OtelError::Validation { .. }
+            | OtelError::TraceFilterUnavailableInCloud { .. }
             | OtelError::DashboardNotFound { .. }
             | OtelError::DeploymentNotFound { .. }
             | OtelError::MetricAlertNotFound { .. }

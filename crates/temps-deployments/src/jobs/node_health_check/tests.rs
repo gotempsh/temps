@@ -477,9 +477,15 @@ struct FakeTargets {
     source_built: bool,
     /// `restore_capacity` finds nothing to rebuild the deployment from.
     unrebuildable: bool,
+    /// Like [`Self::unrebuildable`], for these environments only.
+    unrebuildable_environments: Vec<i32>,
     /// `restore_capacity` cannot queue the redeploy.
     restore_fails: bool,
     restored: std::sync::Mutex<Vec<i32>>,
+    /// The live replicas `replica_nodes` reports: `(deployment, node)`.
+    replicas: Vec<(i32, Option<i32>)>,
+    /// `replica_nodes` cannot be read.
+    replica_nodes_fail: bool,
 }
 
 #[async_trait::async_trait]
@@ -527,6 +533,19 @@ impl FailoverTargets for FakeTargets {
     async fn nodes(&self) -> Result<Vec<nodes::Model>, NodeError> {
         Ok(self.nodes.clone())
     }
+    async fn replica_nodes(&self, deployment_id: i32) -> Result<Vec<Option<i32>>, NodeError> {
+        if self.replica_nodes_fail {
+            return Err(NodeError::Database(sea_orm::DbErr::Custom(
+                "connection lost".to_string(),
+            )));
+        }
+        Ok(self
+            .replicas
+            .iter()
+            .filter(|(deployment, _)| *deployment == deployment_id)
+            .map(|(_, node)| *node)
+            .collect())
+    }
     async fn restore_capacity(
         &self,
         _project_id: i32,
@@ -536,7 +555,7 @@ impl FailoverTargets for FakeTargets {
         if self.restore_fails {
             return Err(DeploymentError::QueueError("queue unavailable".to_string()));
         }
-        if self.unrebuildable {
+        if self.unrebuildable || self.unrebuildable_environments.contains(&environment_id) {
             return Ok(CapacityRestore::Impossible {
                 reason: "it records no Git repository, image reference or uploaded source bundle"
                     .to_string(),
@@ -597,6 +616,8 @@ fn two_environments_on_a_dead_node() -> FakeTargets {
             make_node(2, "worker-2", "offline", 600),
             make_node(3, "worker-3", "active", 5),
         ],
+        // `api` runs one replica on the failed node and one on worker-3.
+        replicas: vec![(61, Some(2)), (61, Some(3))],
         ..FakeTargets::default()
     }
 }
@@ -623,6 +644,7 @@ async fn a_pinned_environment_whose_node_is_offline_is_not_redeployed() {
             redeployed: vec!["shop/staging".to_string()],
             blocked: vec!["shop/production".to_string()],
             restored: vec!["project 3/environment 9".to_string()],
+            under_replicated: Vec::new(),
         }
     );
 }
@@ -796,7 +818,101 @@ async fn a_deployment_with_nothing_to_rebuild_from_keeps_serving_as_it_is() {
         "nothing to retry: there is nothing to rebuild from"
     );
     assert!(pass.summary.restored.is_empty());
-    assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
+    assert_eq!(
+        pass.summary.under_replicated,
+        vec!["project 3/environment 9".to_string()],
+        "the failover alarm names it as below its replica count"
+    );
+    assert_eq!(pass.under_replicated.len(), 1);
+    assert_eq!(pass.under_replicated[0].deployment_id, 61);
+    assert_eq!(pass.under_replicated[0].lost, 1);
+    assert_eq!(
+        pass.under_replicated[0].serving,
+        ReplicaServing::Serving { replicas: 1 },
+        "its replica on worker-3, which is online, keeps serving"
+    );
+    // Its own alarm is raised before its replicas here are retired, so a
+    // failed alarm leaves the deployment for the next pass to report.
+    assert!(targets.retired.lock().expect("lock").is_empty());
+    assert_eq!(pass.retire_after_alarm, vec![61]);
+}
+
+/// Of two environments that kept serving from another node, one can be
+/// re-created and one cannot: the failover alarm lists exactly the one left
+/// below its replica count as such, and the other as being restored.
+#[tokio::test]
+async fn the_failover_alarm_lists_exactly_the_environments_still_below_their_replica_count() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.affected.push(AffectedDeployment {
+        containers_on_node: 1,
+        total_active_containers: 2,
+        ..sole_replica(10, 71)
+    });
+    targets.replicas.extend([(71, Some(2)), (71, Some(3))]);
+    targets.unrebuildable_environments = vec![9];
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+    assert!(pass.complete);
+
+    let (title, message) = failover_alarm_text(2, "worker-2", 300, true, &pass.summary);
+    assert_eq!(
+        pass.summary.under_replicated,
+        vec!["project 3/environment 9".to_string()]
+    );
+    // The list ends the sentence: environment 9 alone, nothing after it.
+    assert!(
+        message
+            .contains("Deploy them again to restore the replica count: project 3/environment 9."),
+        "{message}"
+    );
+    assert!(
+        message.contains("project 3/environment 10."),
+        "the restored environment is reported as restored: {message}"
+    );
+    assert!(title.contains("could not be redeployed"), "{title}");
+}
+
+/// A deployment that cannot be rebuilt runs one replica on node A and one
+/// on node B, and both are down. When A fails over, B's replica is still in
+/// routing (B has not failed over yet), but it serves nothing: the alarm
+/// says the deployment is not serving rather than that it keeps serving.
+#[tokio::test]
+async fn a_deployment_whose_other_replica_is_on_a_dead_node_is_reported_as_not_serving() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.unrebuildable = true;
+    // Its other replica is on worker-4, silent too but not failed over yet.
+    targets.nodes.push(make_node(4, "worker-4", "active", 600));
+    targets.replicas = vec![(61, Some(2)), (61, Some(4))];
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+
+    assert!(pass.complete);
+    assert_eq!(pass.under_replicated.len(), 1);
+    assert_eq!(pass.under_replicated[0].serving, ReplicaServing::NotServing);
+    let (ok, sql) = raised_short(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .append_query_results([vec![inserted(9)]]),
+        &pass.under_replicated,
+    )
+    .await;
+    assert!(ok);
+    assert!(
+        sql.contains("project 3/environment 9 is not serving after node 'worker-2' failed"),
+        "{sql}"
+    );
+    assert!(sql.contains("It is NOT serving"), "{sql}");
+    assert!(!sql.contains("still serving from"), "{sql}");
+}
+
+/// When where the other replicas run cannot be read, the alarm is still
+/// raised, saying it could not check, rather than claiming either way.
+#[tokio::test]
+async fn a_deployment_whose_replicas_cannot_be_read_is_reported_as_unchecked() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.unrebuildable = true;
+    targets.replica_nodes_fail = true;
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+    assert!(pass.complete);
+    assert_eq!(pass.under_replicated[0].serving, ReplicaServing::Unchecked);
 }
 
 /// A later pass finds a deployment only through its replicas still in
@@ -879,6 +995,56 @@ async fn an_alarm_that_could_not_be_raised_leaves_the_pass_to_retry() {
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())]),
         &pass.blocked,
+    )
+    .await;
+    assert!(!ok);
+}
+
+/// Like [`raised`], for the alarms of environments left below their replica
+/// count.
+async fn raised_short(mock: MockDatabase, short: &[UnderReplicated]) -> (bool, String) {
+    let db = std::sync::Arc::new(mock.into_connection());
+    let alarms = std::sync::Arc::new(AlarmService::new(
+        db.clone(),
+        std::sync::Arc::new(NoNotifications),
+        std::sync::Arc::new(NoQueue),
+    ));
+    let node = make_node(2, "worker-2", "offline", 600);
+    let ok = raise_under_replicated_alarms(&node, short, Some(&alarms)).await;
+    drop(alarms);
+    let log = std::sync::Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    (ok, format!("{log:?}"))
+}
+
+/// An environment left below its replica count gets its own alarm, so a
+/// cooldown on the node's failover alarm (raised by an earlier, incomplete
+/// pass) cannot hide it; a failure to raise it leaves the pass to retry.
+#[tokio::test]
+async fn an_environment_left_short_is_alarmed_on_its_own_and_retried_when_that_fails() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.unrebuildable = true;
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+
+    let (ok, sql) = raised_short(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .append_query_results([vec![inserted(9)]]),
+        &pass.under_replicated,
+    )
+    .await;
+    assert!(ok);
+    assert!(sql.contains("INSERT INTO"), "{sql}");
+    assert!(
+        sql.contains("project 3/environment 9 is below its replica count"),
+        "{sql}"
+    );
+
+    let (ok, _) = raised_short(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())]),
+        &pass.under_replicated,
     )
     .await;
     assert!(!ok);
@@ -1575,4 +1741,280 @@ async fn silent_drained_nodes_have_their_services_marked() {
         1,
         "a failed read is retried next tick"
     );
+}
+
+/// Against Postgres: what closes the alarm that failover left an environment
+/// below its replica count. Only a deployment that restores the replica count,
+/// or an operator, closes it; the failed node coming back does not.
+mod capacity_alarm_lifecycle {
+    use super::*;
+    use sea_orm::{ActiveModelTrait, Set};
+    use temps_core::DeploymentSucceededJob;
+    use temps_entities::deployment_config::DeploymentConfigSnapshot;
+    use temps_entities::{alarms, deployment_containers, deployments, environments, projects};
+    use temps_test_utils::TestDatabase;
+
+    use crate::services::FailoverRecoveryAlarms;
+
+    struct Fixture {
+        _test_db: TestDatabase,
+        db: std::sync::Arc<DatabaseConnection>,
+        alarms: std::sync::Arc<AlarmService>,
+        project_id: i32,
+        environment_id: i32,
+        node_id: i32,
+        /// The deployment the node's failure left one replica short of two.
+        short_id: i32,
+        alarm_id: i32,
+    }
+
+    impl Fixture {
+        /// A new deployment of the environment that asks for `replicas` and
+        /// runs `running` of them.
+        async fn deployment(
+            &self,
+            slug: &str,
+            replicas: i32,
+            running: usize,
+        ) -> deployments::Model {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(self.project_id),
+                environment_id: Set(self.environment_id),
+                slug: Set(slug.to_string()),
+                state: Set("completed".to_string()),
+                metadata: Set(Some(deployments::DeploymentMetadata::default())),
+                deployment_config: Set(Some(DeploymentConfigSnapshot {
+                    replicas,
+                    ..Default::default()
+                })),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(self.db.as_ref())
+            .await
+            .unwrap();
+            for replica in 0..running {
+                self.replica(deployment.id, &format!("{slug}-{replica}"), None)
+                    .await;
+            }
+            deployment
+        }
+
+        async fn replica(&self, deployment_id: i32, name: &str, node_id: Option<i32>) {
+            deployment_containers::ActiveModel {
+                deployment_id: Set(deployment_id),
+                node_id: Set(node_id),
+                container_id: Set(name.to_string()),
+                container_name: Set(name.to_string()),
+                container_port: Set(Some(8080)),
+                status: Set(Some("running".to_string())),
+                created_at: Set(chrono::Utc::now()),
+                deployed_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(self.db.as_ref())
+            .await
+            .unwrap();
+        }
+
+        async fn serve(&self, deployment_id: i32) {
+            environments::ActiveModel {
+                id: Set(self.environment_id),
+                current_deployment_id: Set(Some(deployment_id)),
+                ..Default::default()
+            }
+            .update(self.db.as_ref())
+            .await
+            .unwrap();
+        }
+
+        async fn succeeded(&self, deployment_id: i32) {
+            FailoverRecoveryAlarms::new(self.db.clone(), self.alarms.clone())
+                .on_deployment_succeeded(&DeploymentSucceededJob {
+                    deployment_id,
+                    project_id: self.project_id,
+                    environment_id: self.environment_id,
+                    environment_name: "production".to_string(),
+                    commit_sha: None,
+                    url: None,
+                    health_check_path: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn status(&self) -> String {
+            alarms::Entity::find_by_id(self.alarm_id)
+                .one(self.db.as_ref())
+                .await
+                .unwrap()
+                .expect("the alarm row")
+                .status
+        }
+    }
+
+    /// Node `worker-2` failed with one of the two replicas of the deployment
+    /// the environment serves, which cannot be re-created; the failover
+    /// raised the alarm that the environment is below its replica count.
+    async fn fixture() -> Option<Fixture> {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(e) => {
+                println!("Postgres not available, skipping: {e}");
+                return None;
+            }
+        };
+        let db = test_db.connection_arc();
+        let alarms = std::sync::Arc::new(AlarmService::new(
+            db.clone(),
+            std::sync::Arc::new(NoNotifications),
+            std::sync::Arc::new(NoQueue),
+        ));
+        let project = projects::ActiveModel {
+            name: Set("Capacity".to_string()),
+            slug: Set("capacity".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            is_deleted: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let environment = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".to_string()),
+            slug: Set("production".to_string()),
+            host: Set("app.example.com".to_string()),
+            subdomain: Set("app.example.com".to_string()),
+            upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let node = nodes::ActiveModel {
+            name: Set("worker-2".to_string()),
+            token_hash: Set("unused".to_string()),
+            address: Set("https://127.0.0.1:1".to_string()),
+            private_address: Set("127.0.0.1".to_string()),
+            role: Set("worker".to_string()),
+            status: Set("active".to_string()),
+            labels: Set(serde_json::json!({})),
+            capacity: Set(serde_json::json!({})),
+            dns_resolver_consecutive_failures: Set(0),
+            public_ingress_enabled: Set(false),
+            public_ingress_unsupported_reasons: Set(serde_json::json!([])),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let mut fixture = Fixture {
+            _test_db: test_db,
+            db,
+            alarms,
+            project_id: project.id,
+            environment_id: environment.id,
+            node_id: node.id,
+            short_id: 0,
+            alarm_id: 0,
+        };
+        fixture.short_id = fixture.deployment("short", 2, 1).await.id;
+        fixture.serve(fixture.short_id).await;
+        let short = UnderReplicated {
+            project_id: project.id,
+            environment_id: environment.id,
+            deployment_id: fixture.short_id,
+            lost: 1,
+            reason: "it records no Git repository, image reference or uploaded source bundle"
+                .to_string(),
+            serving: ReplicaServing::Serving { replicas: 1 },
+        };
+        fixture.alarm_id = fixture
+            .alarms
+            .fire_alarm(under_replicated_alarm(&short, node.id, "worker-2"))
+            .await
+            .unwrap()
+            .expect("the capacity alarm is raised");
+        Some(fixture)
+    }
+
+    /// The failed node heartbeats again and its replica is back in routing.
+    /// The node's recovery closes its own outage alarms, not this one: the
+    /// replica count is restored only by a deployment.
+    #[tokio::test]
+    async fn a_recovered_node_back_in_routing_does_not_close_the_capacity_alarm() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        fixture
+            .replica(fixture.short_id, "short-back", Some(fixture.node_id))
+            .await;
+        notify_node_recovered(fixture.node_id, "worker-2", &fixture.alarms).await;
+        temps_nodes::services::node_health::close_recovered_node_alarms(
+            fixture.db.as_ref(),
+            &fixture.alarms,
+        )
+        .await;
+        assert_eq!(fixture.status().await, "firing");
+    }
+
+    /// A redeploy succeeds, but by the time its success is read the
+    /// environment was rolled back to the deployment still short of its
+    /// replica count: the alarm stays open. So does a deployment that
+    /// succeeded without all its replicas running.
+    #[tokio::test]
+    async fn a_redeploy_then_rollback_leaves_the_capacity_alarm_open_while_under_count() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        let redeploy = fixture.deployment("redeploy", 2, 2).await;
+        fixture.serve(redeploy.id).await;
+        fixture.serve(fixture.short_id).await;
+        fixture.succeeded(redeploy.id).await;
+        assert_eq!(fixture.status().await, "firing", "rolled back while short");
+
+        let partial = fixture.deployment("partial", 2, 1).await;
+        fixture.serve(partial.id).await;
+        fixture.succeeded(partial.id).await;
+        assert_eq!(fixture.status().await, "firing", "one replica of two runs");
+    }
+
+    /// A deployment the environment serves with every replica it asked for
+    /// restores the replica count: the alarm closes.
+    #[tokio::test]
+    async fn a_deployment_that_restores_the_replica_count_closes_the_capacity_alarm() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        let redeploy = fixture.deployment("redeploy", 2, 2).await;
+        fixture.serve(redeploy.id).await;
+        fixture.succeeded(redeploy.id).await;
+        assert_eq!(fixture.status().await, "resolved");
+    }
+
+    /// An operator who resolves it (`POST .../alarms/{id}/resolve`) closes it.
+    #[tokio::test]
+    async fn an_operator_resolve_closes_the_capacity_alarm() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        fixture
+            .alarms
+            .resolve_alarm(fixture.alarm_id, Some(fixture.project_id))
+            .await
+            .unwrap();
+        assert_eq!(fixture.status().await, "resolved");
+    }
 }

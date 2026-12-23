@@ -1476,6 +1476,12 @@ pub struct LogQuery {
     /// never read from a request, so no request can lift the project.
     #[serde(skip)]
     pub workload_in_any_project: bool,
+    /// Only the records of this environment: through the record's
+    /// deployment (in the same project); for a record with no deployment,
+    /// the environment of the Sentry DSN it was sent with, else its
+    /// `deployment_environment` matching the environment's name or slug in
+    /// the same project, ignoring case (an External project's OTLP export).
+    pub environment_id: Option<i32>,
     pub severity: Option<LogSeverity>,
     pub service_name: Option<String>,
     pub search: Option<String>,

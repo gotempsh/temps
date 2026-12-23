@@ -22,7 +22,10 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
-        &["get_project_postgres_login", "set_project_postgres_login"],
+        &[
+            "get_project_postgres_login", "preview_project_postgres_login",
+            "set_project_postgres_login",
+        ],
     ),
     (
         "vault configuration is managed by instance administrators; general sessions have a separate human confirmation path",
@@ -33,6 +36,15 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "create_access_service_general", "update_access_service_general",
             "create_access_session", "create_access_vault", "get_access_session", "get_access_vault",
             "list_access_bundles", "list_access_sessions", "list_access_vaults", "revoke_access_session", "update_access_bundle", "update_access_vault",
+            "list_vault_access_events",
+        ],
+    ),
+    (
+        "agent keys for vaults are issued and revoked by instance administrators with a step-up check, and issuing returns the key once; their sessions accept only the agent key itself, and the agent proxy listener is instance network configuration (ADR-132)",
+        &[
+            "issue_agent_key", "list_agent_keys", "revoke_agent_key",
+            "start_agent_session", "renew_agent_session", "end_agent_session",
+            "get_agent_proxy", "update_agent_proxy",
         ],
     ),
     (
@@ -129,6 +141,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_delivery_profile",
             "delete_dns_provider",
             "delete_domain",
+            "delete_domain_by_id",
             "delete_email_domain",
             "delete_email_provider",
             // Receiving email: setup creates a bucket, topic and receipt rule
@@ -736,7 +749,9 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &[
             "cancel_batch",
             "chat_completions",
+            "count_tokens",
             "create_batch",
+            "create_message",
             "create_response_json",
             "delete_file",
             "embeddings",

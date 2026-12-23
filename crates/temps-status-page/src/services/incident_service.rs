@@ -509,13 +509,15 @@ impl IncidentService {
                     COUNT(*) FILTER (WHERE severity = 'critical') as critical_incidents,
                     COUNT(*) FILTER (WHERE status = 'resolved') as resolved_incidents,
                     COUNT(*) FILTER (WHERE status != 'resolved') as active_incidents,
+                    -- EXTRACT returns NUMERIC, so AVG does too; cast it, or a
+                    -- bucket with a resolved incident fails to decode as f64.
                     AVG(
                         CASE
                             WHEN resolved_at IS NOT NULL THEN
                                 EXTRACT(EPOCH FROM (resolved_at - started_at)) / 60
                             ELSE NULL
                         END
-                    ) as avg_resolution_time_minutes
+                    )::double precision as avg_resolution_time_minutes
                 FROM status_incidents
                 WHERE project_id = $1
                   AND started_at >= $2

@@ -2199,6 +2199,13 @@ pub struct ConsoleApiParams {
     /// change wakes it at once. `None` with `--role console`.
     pub control_plane_private_ingress:
         Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
+    /// Where this process stands in a self-update socket handoff (ADR-130).
+    /// `stop` firing makes the console stop accepting, finish what it is
+    /// serving and return, which frees the console, admin, public-only and
+    /// mesh ports for the new process; `start` holds a successor's console
+    /// back until its predecessor has done exactly that. Neither fires on a
+    /// process that is not part of a handoff.
+    pub handoff_gates: temps_core::HandoffGates,
 }
 
 /// The backlog `TcpListener::bind` uses, so a reserved port behaves the same.

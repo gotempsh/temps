@@ -50,7 +50,9 @@ tempfile = { workspace = true }
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
 sea-orm = { workspace = true, features = ["mock"] }
-tokio = { workspace = true }
+# `test-util` gives the paused clock used to replay unwritten usage rows
+# without waiting out their backoff.
+tokio = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 axum = { workspace = true }
 http-body-util = { workspace = true }

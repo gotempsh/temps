@@ -329,7 +329,10 @@ pub(crate) async fn read_project_limits(
         .limits_service
         .effective_limits(project_id)
         .await?;
-    let month_spend_microcents = app_state.limits_service.month_spend(project_id).await?;
+    let month_spend_microcents = app_state
+        .limits_service
+        .reported_month_spend(project_id)
+        .await?;
     Ok(ProjectLimitsResponse {
         project_id,
         stored: stored.into(),

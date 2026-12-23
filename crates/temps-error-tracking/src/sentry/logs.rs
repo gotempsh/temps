@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::value::RawValue;
+use temps_otel::ingest::decode::INGEST_ENVIRONMENT_ATTRIBUTE;
 use temps_otel::types::{LogAttributeType, LogRecord, LogSeverity, ResourceInfo};
 
 use super::envelope::{EnvelopeError, ItemHeader};
@@ -172,6 +173,14 @@ pub(super) fn decode_attributes_with_arrays(
     for (key, raw) in values {
         if key.starts_with(RESERVED_PREFIX) {
             return Err(invalid("reserved attribute namespace"));
+        }
+        // The OTLP ingest environment is Temps' to write: the logs
+        // environment filter trusts it, so a DSN bound to one environment
+        // could otherwise file its logs under another environment of the
+        // project. A sender's copy is dropped rather than refused, so the
+        // rest of its envelope (logs, spans, metrics) is still stored.
+        if key == INGEST_ENVIRONMENT_ATTRIBUTE {
+            continue;
         }
         let attribute: Attribute<'_> = serde_json::from_str(raw.get()).map_err(json_error)?;
         let value = match attribute.ty.as_str() {
@@ -531,6 +540,33 @@ mod tests {
             let error = decode_logs(&header(1), &payload, &auth()).unwrap_err();
             assert!(!error.to_string().contains("SECRET_SYNTHETIC"));
         }
+    }
+
+    /// The environment attribute OTLP ingest writes is not the sender's to
+    /// set through Sentry either: the logs environment filter trusts it
+    /// before the DSN's own environment. A claimed copy is dropped and the
+    /// log is still stored, so one attribute does not cost the envelope.
+    #[test]
+    fn drops_a_claimed_otlp_ingest_environment() {
+        let mut value_log = log();
+        value_log["attributes"] = serde_json::json!({
+            INGEST_ENVIRONMENT_ATTRIBUTE: {"type":"integer", "value":5},
+            "kept": {"type":"string", "value":"yes"},
+        });
+        let payload = serde_json::to_vec(&serde_json::json!({"items":[value_log]})).unwrap();
+        let records = decode_logs(&header(1), &payload, &auth()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(
+            !records[0]
+                .attributes
+                .contains_key(INGEST_ENVIRONMENT_ATTRIBUTE),
+            "{:?}",
+            records[0].attributes
+        );
+        assert_eq!(
+            records[0].attributes.get("kept").map(String::as_str),
+            Some("yes")
+        );
     }
 
     #[test]

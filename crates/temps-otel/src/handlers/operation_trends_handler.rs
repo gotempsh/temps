@@ -14,7 +14,9 @@ use temps_core::problemdetails::Problem;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::services::operation_trends::breakdown::{AttributeSlice, BreakdownGroup};
-use crate::services::operation_trends::page_backend::{BackendRequest, PageBackend, PageVitals};
+use crate::services::operation_trends::page_backend::{
+    BackendRequest, PageBackend, PageVitals, PAGE_PATH_KEYS,
+};
 use crate::services::operation_trends::{
     self, BreakdownSample, DeploymentMarker, DeploymentRegressions, OperationBreakdown,
     OperationChange, OperationTrend, TrackingState, TrendPoint,
@@ -417,7 +419,9 @@ pub struct PageBackendResponse {
     pub vitals: PageVitalsResponse,
     /// True when backend requests for the path were found.
     pub configured: bool,
-    /// Why none were, when `configured` is false.
+    /// Why none were, when `configured` is false; when `configured` is true,
+    /// why the requests found are partial (a path key Temps Cloud could not
+    /// be asked about). Null for a complete result.
     pub reason: Option<String>,
     /// The console page, relative to the project, that sets up what is
     /// missing.
@@ -448,13 +452,49 @@ fn page_backend_response(
         (Some(backend), Some(ttfb)) if ttfb > 0.0 => Some(backend / ttfb),
         _ => None,
     };
-    PageBackendResponse {
-        reason: (!configured).then(|| {
+    let unavailable = &result.unavailable_path_keys;
+    let looked_up: Vec<&str> = PAGE_PATH_KEYS
+        .into_iter()
+        .filter(|key| !unavailable.contains(key))
+        .collect();
+    let (reason, setup_path) = if unavailable.is_empty() {
+        (
+            (!configured).then(|| {
+                format!(
+                    "No backend request of this project for {path} was traced in this window. Server spans need the url.path (or http.target) attribute, which OpenTelemetry and Sentry HTTP instrumentations set; a static page has no backend request."
+                )
+            }),
+            (!configured).then(|| "traces".to_string()),
+        )
+    } else {
+        let refused = unavailable.join(" and ");
+        let reason = if looked_up.is_empty() {
+            // Only here was the path asked of Cloud by no key at all.
             format!(
-                "No backend request of this project for {path} was traced in this window. Server spans need the url.path (or http.target) attribute, which OpenTelemetry and Sentry HTTP instrumentations set; a static page has no backend request."
+                "The backend requests for {path} could not be looked up, and the path was not sent to Temps Cloud: Cloud serves this window, and this project's telemetry settings do not currently allow url.path or http.target to be sent there (they must be in its Cloud attribute allowlist, at queryable fidelity). To look them up, set queryable fidelity and turn on \"Allow request paths in Cloud\" in the project's telemetry settings. Spans sent while request paths were not allowed don't carry them."
             )
-        }),
-        setup_path: (!configured).then(|| "traces".to_string()),
+        } else {
+            // The other key's query did send the path to Cloud: name only
+            // what was skipped, and claim nothing about the path.
+            let skipped = format!(
+                "{refused} {verb} in this project's Cloud attribute allowlist, so requests recorded only under {it} are not counted.",
+                verb = if unavailable.len() == 1 { "isn't" } else { "aren't" },
+                it = if unavailable.len() == 1 { "it" } else { "them" },
+            );
+            let found = looked_up.join(" and ");
+            if configured {
+                format!("Partial: these are the requests found by {found}. {skipped}")
+            } else {
+                format!(
+                    "No backend request of this project for {path} was found by {found} in this window. {skipped}"
+                )
+            }
+        };
+        (Some(reason), Some("settings/telemetry".to_string()))
+    };
+    PageBackendResponse {
+        reason,
+        setup_path,
         configured,
         path,
         start_time,
@@ -816,6 +856,96 @@ mod tests {
         );
         assert!(found.configured);
         assert_eq!(found.backend_share_of_ttfb, Some(0.75));
+        assert_eq!(found.reason, None);
+        assert_eq!(found.setup_path, None);
+    }
+
+    #[test]
+    fn a_page_tells_cloud_path_keys_outside_the_allowlist_from_zero_requests() {
+        let now = Utc::now();
+        // Neither key could be asked of Cloud: not "no backend request", and
+        // only here is the path known not to have been sent.
+        let unavailable = page_backend_response(
+            "/pricing".into(),
+            now,
+            now,
+            PageBackend {
+                vitals: PageVitals {
+                    page_loads: 30,
+                    ttfb_p75_ms: Some(400.0),
+                    ..Default::default()
+                },
+                unavailable_path_keys: vec!["url.path", "http.target"],
+                ..Default::default()
+            },
+        );
+        assert!(!unavailable.configured);
+        assert_eq!(unavailable.vitals.page_loads, 30, "local vitals are kept");
+        let reason = unavailable.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("could not be looked up"), "{reason}");
+        assert!(reason.contains("not sent to Temps Cloud"), "{reason}");
+        assert!(reason.contains("Allow request paths in Cloud"), "{reason}");
+        assert!(reason.contains("do not currently allow"), "{reason}");
+        assert!(reason.contains("set queryable fidelity"), "{reason}");
+        // The history claim is qualified: spans sent while the keys were
+        // allowed still carry them and match once they are allowed again.
+        assert!(
+            reason.contains("Spans sent while request paths were not allowed don't carry them."),
+            "{reason}"
+        );
+        assert!(!reason.contains("still cannot be matched"), "{reason}");
+        assert!(!reason.contains("recorded before"), "{reason}");
+        assert!(!reason.contains("was traced in this window"), "{reason}");
+        assert_eq!(
+            unavailable.setup_path.as_deref(),
+            Some("settings/telemetry")
+        );
+
+        // One key refused, requests found by the other: partial. The other
+        // key's query sent the path, so nothing may say it was not sent.
+        let partial = page_backend_response(
+            "/pricing".into(),
+            now,
+            now,
+            PageBackend {
+                requests: 4,
+                p75_ms: Some(120.0),
+                unavailable_path_keys: vec!["http.target"],
+                ..Default::default()
+            },
+        );
+        assert!(partial.configured);
+        let reason = partial.reason.as_deref().unwrap_or_default();
+        assert!(reason.starts_with("Partial"), "{reason}");
+        assert!(reason.contains("found by url.path"), "{reason}");
+        assert!(
+            reason.contains(
+                "http.target isn't in this project's Cloud attribute allowlist, so requests recorded only under it are not counted."
+            ),
+            "{reason}"
+        );
+        assert!(!reason.contains("not sent"), "{reason}");
+        assert_eq!(partial.setup_path.as_deref(), Some("settings/telemetry"));
+
+        // One key refused and nothing found by the other: the same, without
+        // claiming the path stayed here.
+        let empty_partial = page_backend_response(
+            "/pricing".into(),
+            now,
+            now,
+            PageBackend {
+                unavailable_path_keys: vec!["url.path"],
+                ..Default::default()
+            },
+        );
+        assert!(!empty_partial.configured);
+        let reason = empty_partial.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("found by http.target"), "{reason}");
+        assert!(
+            reason.contains("url.path isn't in this project's Cloud attribute allowlist"),
+            "{reason}"
+        );
+        assert!(!reason.contains("not sent"), "{reason}");
     }
 
     #[test]

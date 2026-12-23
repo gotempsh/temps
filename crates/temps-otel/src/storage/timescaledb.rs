@@ -29,11 +29,15 @@ use super::{
     OtelStorage, StorageResult, INGEST_ERROR_WINDOW_DAYS,
 };
 use crate::error::{OtelError, StorageErrorKind};
+use crate::ingest::decode::{INGEST_ENVIRONMENT_ATTRIBUTE, SENTRY_ENVIRONMENT_ATTRIBUTE};
 use crate::types::*;
 
 /// The SQL predicate selecting rows of one environment, for a span or trace
-/// summary table aliased `alias` (`""`, `"s."`, `"ts."`), with the
-/// environment id bound at `$param_idx` (used three times).
+/// summary table qualified by `alias` (`"otel_spans."`, `"s."`, `"ts."`), with
+/// the environment id bound at `$param_idx` (used three times). The alias must
+/// not be empty: the subquery reads `environments`, which has its own
+/// `project_id`, so an unqualified column would compare the environment's
+/// project with itself.
 ///
 /// A row Temps deployed carries its `deployment_id`, and the deployment
 /// names the environment. A row with no deployment (an External project's
@@ -42,14 +46,75 @@ use crate::types::*;
 /// console already shows in its Environment column. It belongs to the
 /// environment when that matches the environment's name or slug in the same
 /// project, ignoring case.
+///
+/// A `deployment_id` of `0` is no deployment too: the path-based ingest
+/// routes stored the `0` of `/{project}/{environment}/0/...` as it came
+/// before they read it as "none", and those rows are read as they are
+/// rather than rewritten.
 fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
     format!(
         "({alias}deployment_id IN (SELECT id FROM deployments WHERE environment_id = ${param_idx}) \
-         OR ({alias}deployment_id IS NULL AND lower({alias}deployment_environment) IN (\
+         OR (({alias}deployment_id IS NULL OR {alias}deployment_id = 0) \
+         AND lower({alias}deployment_environment) IN (\
          SELECT lower(name) FROM environments \
          WHERE id = ${param_idx} AND project_id = {alias}project_id \
          UNION ALL SELECT lower(slug) FROM environments \
          WHERE id = ${param_idx} AND project_id = {alias}project_id)))"
+    )
+}
+
+/// One environment's spans, resolved from Postgres for a backend that
+/// cannot join it ([`TimescaleDbStorage::environment_span_scope`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EnvironmentSpanScope {
+    /// The environment's deployments in the project.
+    pub deployment_ids: Vec<i32>,
+    /// Its name and slug, lowercased: what a span with no deployment
+    /// carries as `deployment_environment`, compared ignoring case.
+    pub labels: Vec<String>,
+}
+
+/// The SQL predicate selecting one environment's logs, with the environment
+/// id bound at `$param_idx`.
+///
+/// - A log Temps deployed matches through its deployment, and only a
+///   deployment of the log's own project.
+/// - A log sent with credentials bound to an environment carries that
+///   environment's id, written by ingest (never taken from the sender):
+///   an OTLP token scoped to an environment, or the environment in the
+///   ingest path ([`INGEST_ENVIRONMENT_ATTRIBUTE`]), else a Sentry DSN
+///   created for one ([`SENTRY_ENVIRONMENT_ATTRIBUTE`]). The credentials
+///   decide, in that order: such a log belongs to that environment whatever
+///   the sender put in `deployment_environment`. The environment must be in
+///   the log's project, so the attribute can name no more than the label
+///   could.
+/// - Any other log with no deployment (an External project's OTLP export)
+///   matches when its `deployment_environment` equals the environment's
+///   name or slug, ignoring case, as [`environment_filter_sql`] does for
+///   spans. A `deployment_id` of `0`, what path-based ingest stored before
+///   it read the path's `0` as "none", counts as no deployment.
+/// - A platform record (recorded connections) of the environment has no
+///   deployment and the environment's id as its `deployment` workload id.
+///
+/// No subquery refers to the log row, so Postgres runs each once per query
+/// (an init plan, or a hashed set for `IN`) rather than once per scanned
+/// row; the project checks compare the row with what the subqueries return.
+fn log_environment_filter_sql(param_idx: u32) -> String {
+    let environment = format!("FROM environments WHERE id = ${param_idx}");
+    format!(
+        "((otel_log_events.project_id, otel_log_events.deployment_id) IN \
+         (SELECT project_id, id FROM deployments WHERE environment_id = ${param_idx}) \
+         OR ((otel_log_events.deployment_id IS NULL OR otel_log_events.deployment_id = 0) \
+         AND otel_log_events.project_id = (SELECT project_id {environment}) \
+         AND COALESCE(COALESCE(\
+         otel_log_events.attributes ->> '{INGEST_ENVIRONMENT_ATTRIBUTE}', \
+         otel_log_events.attributes ->> '{SENTRY_ENVIRONMENT_ATTRIBUTE}') \
+         = (SELECT id::text {environment}), \
+         lower(otel_log_events.deployment_environment) IN \
+         (SELECT lower(name) {environment} UNION ALL SELECT lower(slug) {environment}))) \
+         OR (otel_log_events.deployment_id IS NULL \
+         AND otel_log_events.workload_kind = 'deployment' \
+         AND otel_log_events.workload_id = ${param_idx}))"
     )
 }
 
@@ -1688,7 +1753,8 @@ impl OtelStorage for TimescaleDbStorage {
             param_idx += 1;
         }
         if let Some(environment_id) = query.environment_id {
-            where_clauses.push(environment_filter_sql("", param_idx));
+            // Qualified: unqualified, project_id resolves to environments.project_id.
+            where_clauses.push(environment_filter_sql("otel_spans.", param_idx));
             values.push(environment_id.into());
             param_idx += 1;
         }
@@ -2999,7 +3065,7 @@ impl OtelStorage for TimescaleDbStorage {
     }
 
     async fn apply_retention(&self, _project_id: i32) -> StorageResult<u64> {
-        // No-op. The OTel hypertables (`otel_metrics`, `otel_spans`,
+        // The OTel hypertables (`otel_metrics`, `otel_spans`,
         // `otel_log_events`) all have a native TimescaleDB
         // `add_retention_policy(..., INTERVAL '90 days')` registered in
         // `m20260225_000001_create_otel_tables`. Timescale runs that policy
@@ -3021,31 +3087,19 @@ impl OtelStorage for TimescaleDbStorage {
         // hypertables it does nothing — Timescale's policy is the single
         // source of truth for their retention.
         //
-        // EXCEPTION: `otel_trace_summaries` is a plain table, NOT a
-        // hypertable, so no native retention policy covers it. A summary row
-        // can't outlive the spans it derives from, which `otel_spans` expires
-        // at 90 days, so we sweep summaries on the same window here. This is a
-        // plain indexed DELETE on `last_span_start_time`
-        // and does not race any Timescale `drop_chunks` worker, since the
-        // summary table has no chunks.
-        let deleted = self
-            .db
-            .execute(Statement::from_string(
-                DatabaseBackend::Postgres,
-                "DELETE FROM otel_trace_summaries WHERE last_span_start_time < now() - INTERVAL '90 days'"
-                    .to_string(),
-            ))
-            .await
-            .map(|r| r.rows_affected())
-            .unwrap_or_else(|e| {
-                // Non-fatal: a failed summary sweep just leaves stale rows that
-                // the next tick retries. Never propagate — the retention task
-                // logs and continues.
-                warn!(error = %e, "otel_trace_summaries retention sweep failed");
-                0
-            });
-
-        Ok(deleted)
+        // `otel_trace_summaries` is a plain table no policy covers: it is swept on the window of the `otel_spans` policy, never ahead of the chunks that policy has actually dropped.
+        let pass = super::trace_summary_retention::sweep_trace_summaries(
+            &self.db,
+            super::trace_summary_retention::TraceSummaryRetentionLimits::default(),
+        )
+        .await?;
+        if !pass.complete {
+            warn!(
+                deleted = pass.deleted,
+                "otel_trace_summaries retention pass stopped at its batch limit; the next pass continues"
+            );
+        }
+        Ok(pass.deleted)
     }
 
     async fn get_p95_latency(
@@ -3814,6 +3868,76 @@ impl TimescaleDbStorage {
         })
     }
 
+    /// The project environment `environment_id` belongs to, or `None` when
+    /// there is no such environment.
+    pub(crate) async fn environment_project(
+        &self,
+        environment_id: i32,
+    ) -> StorageResult<Option<i32>> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT project_id FROM environments WHERE id = $1",
+                [environment_id.into()],
+            ))
+            .await?;
+        Ok(row
+            .map(|row| row.try_get::<i32>("", "project_id"))
+            .transpose()?)
+    }
+
+    /// What selects environment `environment_id`'s spans in project
+    /// `project_id`, for a backend that cannot join the Postgres
+    /// `deployments` and `environments` tables (ClickHouse): the ids of the
+    /// environment's deployments in the project, and the lowercased name
+    /// and slug a span with no deployment carries as its
+    /// `deployment_environment`. The same rule as [`environment_filter_sql`].
+    /// An environment that is not one of the project's selects nothing: no
+    /// deployments and no labels.
+    pub(crate) async fn environment_span_scope(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> StorageResult<EnvironmentSpanScope> {
+        let deployment_ids = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM deployments WHERE environment_id = $1 AND project_id = $2 \
+                 ORDER BY id",
+                [environment_id.into(), project_id.into()],
+            ))
+            .await?
+            .iter()
+            .map(|row| row.try_get::<i32>("", "id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let labels = match self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT lower(name) AS name, lower(slug) AS slug FROM environments \
+                 WHERE id = $1 AND project_id = $2",
+                [environment_id.into(), project_id.into()],
+            ))
+            .await?
+        {
+            Some(row) => {
+                let mut labels = vec![row.try_get::<String>("", "name")?];
+                let slug = row.try_get::<String>("", "slug")?;
+                if !labels.contains(&slug) {
+                    labels.push(slug);
+                }
+                labels
+            }
+            None => Vec::new(),
+        };
+        Ok(EnvironmentSpanScope {
+            deployment_ids,
+            labels,
+        })
+    }
+
     /// The configured per-project quota limit in bytes, if quota
     /// enforcement is enabled (`TEMPS_OTEL_QUOTA_GB` set). `None` means
     /// quota enforcement is off.
@@ -4418,6 +4542,13 @@ fn log_filter(query: &LogQuery) -> StorageResult<(String, Vec<sea_orm::Value>, u
             2u32,
         ),
     };
+    if let Some(environment_id) = query.environment_id {
+        // Qualified, so the project inside the predicate's subqueries is the
+        // log row's, not the environment's.
+        where_clauses.push(log_environment_filter_sql(param_idx));
+        values.push(environment_id.into());
+        param_idx += 1;
+    }
     if let Some(sev) = query.severity {
         where_clauses.push(format!("severity = ${}", param_idx));
         values.push(sev.to_string().into());
@@ -4923,6 +5054,64 @@ mod tests {
         .unwrap();
         assert!(!sql.contains("project_id"), "{sql}");
         assert_eq!(values.len(), 2);
+    }
+
+    /// A log environment filter also selects the environment's platform records by its own id as the workload id, binding the id once.
+    #[test]
+    fn a_log_environment_filter_includes_platform_records_of_the_environment() {
+        let (sql, values, next) = log_filter(&LogQuery {
+            project_id: 7,
+            environment_id: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            sql.contains("(otel_log_events.project_id, otel_log_events.deployment_id) IN (SELECT project_id, id FROM deployments WHERE environment_id = $2)"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("otel_log_events.workload_kind = 'deployment'"),
+            "{sql}"
+        );
+        assert!(sql.contains("otel_log_events.workload_id = $2"), "{sql}");
+        assert!(!sql.contains("workload_id IN"), "{sql}");
+        assert!(!sql.contains("$3"), "{sql}");
+        assert_eq!(values.len(), 2);
+        assert_eq!(next, 3);
+    }
+
+    /// Every subquery of the log environment filter is independent of the
+    /// log row: a correlated one runs again for each scanned row, which
+    /// turns an environment with a long deploy history into seconds per
+    /// page.
+    #[test]
+    fn the_log_environment_filter_has_no_correlated_subquery() {
+        let sql = log_environment_filter_sql(2);
+        let mut subqueries = 0;
+        let mut rest = sql.as_str();
+        while let Some(start) = rest.find("(SELECT ") {
+            let body = &rest[start + 1..];
+            let mut depth = 1;
+            let end = body
+                .char_indices()
+                .find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    (depth == 0).then_some(i)
+                })
+                .expect("balanced subquery");
+            let subquery = &body[..end];
+            assert!(
+                !subquery.contains("otel_log_events"),
+                "correlated subquery: {subquery}"
+            );
+            subqueries += 1;
+            rest = &body[end..];
+        }
+        assert!(subqueries >= 4, "{sql}");
     }
 
     fn ts(secs: i64) -> DateTime<Utc> {

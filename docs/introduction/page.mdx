@@ -194,7 +194,9 @@ Description=Temps Platform
 After=network.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=600
 EnvironmentFile=/etc/temps/temps.env
 ExecStart=/usr/local/bin/temps serve \
   --address 0.0.0.0:80 \
@@ -211,6 +213,14 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now temps
 ```
+
+`Type=notify` with `NotifyAccess=main` is what lets a one-click update keep
+ports 80 and 443 open: Temps starts the new version alongside the running one,
+hands it the listening sockets and then tells systemd that the new process is
+the unit's main one. Without them the update still works, but it closes the
+ports for the few seconds the restart takes. `TimeoutStartSec=600` leaves room
+for database migrations on a first start; Temps reports readiness as soon as
+its listeners are bound.
 
 ---
 

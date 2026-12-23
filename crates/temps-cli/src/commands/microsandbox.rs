@@ -209,6 +209,9 @@ impl MicrosandboxSetupCommand {
                 reason,
                 temps_sandbox_providers::microsandbox::MicrosandboxUnavailable::RuntimeNotInstalled { .. }
                     | temps_sandbox_providers::microsandbox::MicrosandboxUnavailable::RuntimeVersionMismatch { .. }
+                    // Reported by `install_runtime`, which leaves an override
+                    // untouched and says how to change it.
+                    | temps_sandbox_providers::microsandbox::MicrosandboxUnavailable::OverriddenRuntimeVersionMismatch { .. }
             ) {
                 fail(&reason.to_string());
                 anyhow::bail!("this host cannot run the microsandbox backend");

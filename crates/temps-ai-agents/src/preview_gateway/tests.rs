@@ -1362,3 +1362,43 @@ fn restored_gateway_state_reports_a_container_with_another_secret() {
         }
     );
 }
+
+/// A source build (no release pin) runs `LOCAL_PREVIEW_GATEWAY_IMAGE`. That
+/// image must carry the gateway's own ingress relay: one that predates it
+/// makes every host serving previews pull the multi-GB node sandbox image
+/// just to forward one TCP port.
+#[tokio::test]
+async fn the_gateway_image_a_source_build_pins_runs_its_own_ingress_relay() {
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(docker) if docker.ping().await.is_ok() => docker,
+        _ => {
+            println!("Docker not available, skipping test");
+            return;
+        }
+    };
+    let image = temps_core::release_images::LOCAL_PREVIEW_GATEWAY_IMAGE;
+    if let Err(error) = pull_image(&docker, image).await {
+        println!("Could not pull {image} ({error}), skipping test");
+        return;
+    }
+
+    let image_id = verified_gateway_image_id(&docker, image)
+        .await
+        .expect("the pinned gateway image declares the gateway security protocol");
+    let inspected = docker
+        .inspect_image(&image_id)
+        .await
+        .expect("the pulled gateway image can be inspected");
+    let labels = inspected
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref());
+    assert_eq!(
+        gateway_image_relay(labels, &image_id),
+        Some(IngressRelay::GatewayImage {
+            image_id: image_id.clone()
+        }),
+        "{image} has no {PREVIEW_GATEWAY_RELAY_LABEL}={PREVIEW_GATEWAY_RELAY_VERSION} label, \
+         so its ingress relay would run on the node sandbox image"
+    );
+}

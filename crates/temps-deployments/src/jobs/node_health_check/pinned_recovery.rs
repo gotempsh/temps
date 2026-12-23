@@ -196,6 +196,116 @@ pub(crate) fn blocked_recovery_alarm(
     }
 }
 
+/// Whether a deployment that lost replicas with a failed node still serves
+/// from its replicas elsewhere. Its other replicas' rows stay in routing
+/// until their own node fails over, so a row alone does not say the
+/// replica is up: the node it is on has to be online.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplicaServing {
+    /// This many replicas are on nodes that are online, or on the control
+    /// plane.
+    Serving { replicas: usize },
+    /// Every other replica is on a node that is offline too: the deployment
+    /// is down.
+    NotServing,
+    /// The other replicas or their nodes could not be read.
+    Unchecked,
+}
+
+/// A deployment left with fewer replicas than configured: its replicas on
+/// the failed node have nothing to be re-created from (no recorded image or
+/// source). Whether it still serves from its other replicas is
+/// [`Self::serving`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnderReplicated {
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub deployment_id: i32,
+    /// Replicas lost with the node.
+    pub lost: usize,
+    pub reason: String,
+    pub serving: ReplicaServing,
+}
+
+impl UnderReplicated {
+    pub fn label(&self) -> String {
+        format!(
+            "project {}/environment {}",
+            self.project_id, self.environment_id
+        )
+    }
+}
+
+/// The alarm for one environment failover left below its replica count. Its
+/// own alarm, scoped to the environment, so it is not lost to the cooldown
+/// of the node's failover alarm (which an earlier, incomplete pass may have
+/// already raised without it).
+pub(crate) fn under_replicated_alarm(
+    short: &UnderReplicated,
+    node_id: i32,
+    node_name: &str,
+) -> FireAlarmRequest {
+    let label = short.label();
+    let (title, serving) = match short.serving {
+        ReplicaServing::Serving { replicas } => (
+            format!("{label} is below its replica count after node '{node_name}' failed"),
+            format!("It is still serving from {replicas} replica(s) on nodes that are online."),
+        ),
+        ReplicaServing::NotServing => (
+            format!("{label} is not serving after node '{node_name}' failed"),
+            "It is NOT serving: its other replicas are on nodes that are offline too.".to_string(),
+        ),
+        ReplicaServing::Unchecked => (
+            format!("{label} is below its replica count after node '{node_name}' failed"),
+            "Whether it is still serving from its other replicas could not be checked; the \
+             control plane logs say why under 'Failover:'."
+                .to_string(),
+        ),
+    };
+    FireAlarmRequest {
+        project_id: Some(short.project_id),
+        environment_id: Some(short.environment_id),
+        deployment_id: Some(short.deployment_id),
+        container_id: None,
+        service_id: None,
+        // Not closed by the node's recovery (the failed node is
+        // `failed_node_id`, not `node_id`): a node that comes back does not
+        // mean its replicas did. It closes only when a deployment of the
+        // environment succeeds with its full replica count
+        // (`FailoverRecoveryAlarms::on_deployment_succeeded`), or when an
+        // operator resolves it.
+        alarm_type: AlarmType::NodeFailover,
+        severity: AlarmSeverity::Critical,
+        title,
+        message: format!(
+            "Node '{node_name}' (id {node_id}) went offline with {lost} replica(s) of deployment \
+             {deployment_id} of {label}. {serving} The lost replicas cannot be re-created \
+             automatically: {reason}. Deploy {label} again to restore its replica count. This \
+             alarm stays open, even if '{node_name}' comes back, until a deployment of {label} \
+             succeeds with its full replica count or you resolve it.",
+            lost = short.lost,
+            deployment_id = short.deployment_id,
+            reason = short.reason,
+        ),
+        metadata: Some(serde_json::json!({
+            "failed_node_id": node_id,
+            "node_name": node_name,
+            "reason": "lost_replicas_not_recreatable",
+            "lost_replicas": short.lost,
+            "serving": match short.serving {
+                ReplicaServing::Serving { .. } => "yes",
+                ReplicaServing::NotServing => "no",
+                ReplicaServing::Unchecked => "unknown",
+            },
+            "serving_replicas": match short.serving {
+                ReplicaServing::Serving { replicas } => Some(replicas),
+                ReplicaServing::NotServing => Some(0),
+                ReplicaServing::Unchecked => None,
+            },
+        })),
+    }
+}
+
 /// Which environments one node's failover redeployed, and which it could
 /// not, by `<project>/<environment>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -205,6 +315,11 @@ pub(crate) struct FailoverSummary {
     /// Environments that kept serving from other nodes and whose lost
     /// replicas are being re-created on healthy nodes from their image.
     pub restored: Vec<String>,
+    /// Environments left with fewer replicas than configured, because their
+    /// lost replicas have nothing to be re-created from. Each has its own
+    /// alarm saying whether it still serves. They stay that way until
+    /// deployed again.
+    pub under_replicated: Vec<String>,
 }
 
 fn listed(labels: &[String]) -> String {
@@ -245,6 +360,15 @@ pub(crate) fn failover_alarm_text(
             listed(&summary.restored)
         ));
     }
+    if !summary.under_replicated.is_empty() {
+        outcome.push(format!(
+            "Left below their replica count: their lost replicas cannot be re-created \
+             automatically (nothing records an image or source to build them from), and each has \
+             its own alarm saying whether it is still serving. Deploy them again to restore the \
+             replica count: {}.",
+            listed(&summary.under_replicated)
+        ));
+    }
     if !summary.blocked.is_empty() {
         outcome.push(format!(
             "Could not redeploy, because their placement allows no node that is online (each has \
@@ -267,10 +391,17 @@ pub(crate) fn failover_alarm_text(
                 .to_string(),
         );
     }
-    let title = match (complete, summary.blocked.len()) {
-        (false, _) => format!("Failover from node '{node_name}' is incomplete"),
-        (true, 0) => format!("Failing over workloads from node '{node_name}'"),
-        (true, blocked) => format!(
+    let title = match (
+        complete,
+        summary.blocked.len(),
+        summary.under_replicated.len(),
+    ) {
+        (false, _, _) => format!("Failover from node '{node_name}' is incomplete"),
+        (true, 0, 0) => format!("Failing over workloads from node '{node_name}'"),
+        (true, 0, short) => format!(
+            "Node '{node_name}' failed over; {short} environment(s) are below their replica count"
+        ),
+        (true, blocked, _) => format!(
             "Node '{node_name}' failed over; {blocked} environment(s) could not be redeployed"
         ),
     };
@@ -444,7 +575,7 @@ mod tests {
         assert_eq!(alarm.environment_id, Some(7));
         assert_eq!(alarm.deployment_id, Some(41));
         assert_eq!(alarm.alarm_type, AlarmType::NodeFailover);
-        let metadata = alarm.metadata.expect("metadata");
+        let metadata = alarm.metadata.clone().expect("metadata");
         assert_eq!(metadata["node_id"], 2, "closes when the node recovers");
         assert_eq!(metadata["pinned_node_ids"], serde_json::json!([2]));
     }
@@ -455,6 +586,7 @@ mod tests {
             redeployed: vec!["shop/staging".to_string()],
             blocked: vec!["shop/production".to_string()],
             restored: Vec::new(),
+            under_replicated: Vec::new(),
         };
         let (title, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
         assert_eq!(
@@ -491,11 +623,142 @@ mod tests {
             redeployed: vec!["shop/staging".to_string()],
             blocked: Vec::new(),
             restored: Vec::new(),
+            under_replicated: Vec::new(),
         };
         let (title, message) = failover_alarm_text(2, "worker-2", 300, false, &summary);
         assert_eq!(title, "Failover from node 'worker-2' is incomplete");
         assert!(message.contains("shop/staging"), "{message}");
         assert!(message.contains("retries every minute"), "{message}");
+    }
+
+    /// An environment whose lost replicas cannot be re-created keeps
+    /// serving short of its replica count; the alarm says so and how to fix
+    /// it, instead of reporting that nothing depended on the node.
+    #[test]
+    fn the_failover_alarm_names_environments_left_below_their_replica_count() {
+        let summary = FailoverSummary {
+            under_replicated: vec!["project 3/environment 9".to_string()],
+            ..FailoverSummary::default()
+        };
+        let (title, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
+        assert_eq!(
+            title,
+            "Node 'worker-2' failed over; 1 environment(s) are below their replica count"
+        );
+        assert!(message.contains("below their replica count"), "{message}");
+        assert!(message.contains("Deploy them again"), "{message}");
+        assert!(message.contains("project 3/environment 9."), "{message}");
+        assert!(
+            !message.contains("No environment depended on it alone"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_environment_below_its_replica_count_gets_its_own_alarm() {
+        let short = UnderReplicated {
+            project_id: 3,
+            environment_id: 9,
+            deployment_id: 61,
+            lost: 1,
+            reason: "it records no Git repository, image reference or uploaded source bundle"
+                .to_string(),
+            serving: ReplicaServing::Serving { replicas: 1 },
+        };
+        let alarm = under_replicated_alarm(&short, 2, "worker-2");
+        assert_eq!(
+            alarm.title,
+            "project 3/environment 9 is below its replica count after node 'worker-2' failed"
+        );
+        assert!(
+            alarm.message.contains("1 replica(s) of deployment 61"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            alarm.message.contains("records no Git repository"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            alarm
+                .message
+                .contains("still serving from 1 replica(s) on nodes that are online"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            alarm
+                .message
+                .contains("Deploy project 3/environment 9 again"),
+            "{}",
+            alarm.message
+        );
+        assert_eq!(alarm.project_id, Some(3));
+        assert_eq!(alarm.environment_id, Some(9));
+        assert_eq!(alarm.deployment_id, Some(61));
+        assert_eq!(alarm.alarm_type, AlarmType::NodeFailover);
+        // The node's recovery closes alarms by `metadata.node_id`; this one
+        // stays open until the replica count is back.
+        let metadata = alarm.metadata.clone().expect("metadata");
+        assert_eq!(metadata["failed_node_id"], 2);
+        assert!(metadata.get("node_id").is_none(), "{metadata}");
+        assert_eq!(metadata["serving"], "yes");
+        assert_eq!(metadata["serving_replicas"], 1);
+    }
+
+    /// When the other replicas' nodes are down too, the alarm says the
+    /// deployment is not serving, in its title and its message.
+    #[test]
+    fn an_environment_with_no_replica_online_is_alarmed_as_not_serving() {
+        let short = UnderReplicated {
+            project_id: 3,
+            environment_id: 9,
+            deployment_id: 61,
+            lost: 1,
+            reason: "it records no Git repository".to_string(),
+            serving: ReplicaServing::NotServing,
+        };
+        let alarm = under_replicated_alarm(&short, 2, "worker-2");
+        assert_eq!(
+            alarm.title,
+            "project 3/environment 9 is not serving after node 'worker-2' failed"
+        );
+        assert!(
+            alarm.message.contains("It is NOT serving"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            !alarm.message.contains("still serving"),
+            "{}",
+            alarm.message
+        );
+        let metadata = alarm.metadata.clone().expect("metadata");
+        assert_eq!(metadata["serving"], "no");
+        assert_eq!(metadata["serving_replicas"], 0);
+
+        let unchecked = under_replicated_alarm(
+            &UnderReplicated {
+                serving: ReplicaServing::Unchecked,
+                ..short
+            },
+            2,
+            "worker-2",
+        );
+        assert!(
+            unchecked.title.contains("is below its replica count"),
+            "{}",
+            unchecked.title
+        );
+        assert!(
+            unchecked.message.contains("could not be checked"),
+            "{}",
+            unchecked.message
+        );
+        let metadata = unchecked.metadata.clone().expect("metadata");
+        assert_eq!(metadata["serving"], "unknown");
+        assert!(metadata["serving_replicas"].is_null(), "{metadata}");
     }
 
     #[test]
@@ -504,6 +767,7 @@ mod tests {
             redeployed: (0..13).map(|i| format!("p/e{i}")).collect(),
             blocked: Vec::new(),
             restored: Vec::new(),
+            under_replicated: Vec::new(),
         };
         let (_, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
         assert!(message.contains("p/e9 and 3 more."), "{message}");

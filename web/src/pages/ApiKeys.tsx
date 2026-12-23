@@ -23,7 +23,10 @@ import {
   type ApiKeyResponse,
 } from '@/api/client'
 import { listApiKeysOptions } from '@/api/client/@tanstack/react-query.gen'
-import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
+import {
+  invalidateApiKeyQueries,
+  keyChangeWasSaved,
+} from '@/lib/api-key-queries'
 import { ApiKeyTable } from '@/components/api-keys'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -150,6 +153,13 @@ export default function ApiKeys() {
       setKeyToDelete(null)
       toast.success('API key deleted successfully')
     },
+    // A deletion saved before the agent proxy confirmed the cut is gone all
+    // the same: refresh, and close the confirmation.
+    onSettled: (_data, error) => {
+      if (!error) return
+      void invalidateApiKeyQueries(queryClient)
+      if (keyChangeWasSaved(error)) setKeyToDelete(null)
+    },
   })
 
   // Activate mutation
@@ -175,6 +185,9 @@ export default function ApiKeys() {
     onSuccess: () => {
       invalidateApiKeyQueries(queryClient)
       toast.success('API key deactivated')
+    },
+    onSettled: (_data, error) => {
+      if (error) void invalidateApiKeyQueries(queryClient)
     },
   })
 

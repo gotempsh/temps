@@ -87,7 +87,7 @@ test('workload and recovery references match their CLI contracts', () => {
   const docs = generateMarkdown([commands])
   expect(docs).toContain('`env placement explain <environment>`')
   expect(docs).toContain('`env isolation set <environment> <isolation>`')
-  expect(docs).not.toContain('Project slug or ID')
+  expect(docs).toContain('Project slug or ID')
   expect(docs).toContain('only when ingress mode is enforce')
   expect(docs).toContain('login_enforced')
   const volumes = commands.subcommands.find(c => c.name === 'env volumes')!

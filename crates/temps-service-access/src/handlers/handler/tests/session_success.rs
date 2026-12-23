@@ -110,6 +110,7 @@ async fn session_route(projectless: bool, removal: &str) {
                         path_prefixes: vec!["/v1".into()],
                         methods: vec![AccessMethod::Get],
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 900,
                     enabled: true,
@@ -463,7 +464,7 @@ async fn session_route(projectless: bool, removal: &str) {
         "unlink durably schedules worker reconciliation"
     );
     for id in stored.grant_ids {
-        let grant = temps_entities::sandbox_service_grants::Entity::find_by_id(id)
+        let grant = temps_entities::access_grants::Entity::find_by_id(id)
             .one(db.as_ref())
             .await
             .unwrap();
@@ -521,6 +522,7 @@ async fn direct_github_session_checks_source_project_permissions_before_issuance
                 vault_id: "vault_test".into(),
                 project_id: None,
                 sandbox_id: Some(42),
+                access_consumer_id: None,
                 revoked_at: None,
                 created_at: now,
             }]])

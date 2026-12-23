@@ -26,13 +26,13 @@ pub struct Model {
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::sandbox_access_services::Entity",
+        belongs_to = "super::access_services::Entity",
         from = "Column::ServiceId",
-        to = "super::sandbox_access_services::Column::Id"
+        to = "super::access_services::Column::Id"
     )]
     Service,
 }
-impl Related<super::sandbox_access_services::Entity> for Entity {
+impl Related<super::access_services::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Service.def()
     }

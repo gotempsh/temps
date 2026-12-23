@@ -7,8 +7,8 @@
 
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
-import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
   adminAttachEnvironmentVolume,
   adminCreateEnvironmentVolume,
@@ -22,7 +22,6 @@ import {
   adminSetEnvironmentWorkloadIsolation,
   getEnvironments,
   getIngressSettings,
-  getProjectBySlug,
   updateIngressSettings,
 } from '../../api/sdk.gen.js'
 import type {
@@ -173,14 +172,14 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
   placement
     .command('explain <environment>')
     .description('Show the nodes each replica would run on now, the eligible nodes ranked, and the ones excluded with the reason')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--json', 'Output in JSON format')
     .action(placementExplainCmd)
 
   placement
     .command('recommend <environment>')
     .description('Recommend target nodes from where the environment actually ran (recommended, never applied)')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--window-days <days>', 'How many days of history to consider (1-90, default 7)')
     .option('--json', 'Output in JSON format')
     .action(placementRecommendCmd)
@@ -195,14 +194,14 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
   isolation
     .command('show <environment>')
     .description('Show the isolation and whether it takes effect')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--json', 'Output in JSON format')
     .action(isolationShowCmd)
 
   isolation
     .command('set <environment> <isolation>')
     .description('Set the isolation: process or micro_vm (a microVM replica only runs on a node that provides one)')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--json', 'Output in JSON format')
     .action(isolationSetCmd)
 
@@ -214,7 +213,7 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
     .command('list <environment>')
     .alias('ls')
     .description('List the environment\'s volumes, newest first')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--page <page>', 'Page number (default 1)')
     .option('--page-size <size>', 'Results per page (default 20, max 100)')
     .option('--json', 'Output in JSON format')
@@ -223,7 +222,7 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
   volumes
     .command('create <environment>')
     .description('Create a volume (attach it to mount it)')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .requiredOption('-n, --name <name>', 'Volume name: 2-64 characters of a-z, 0-9, "_", "." or "-"')
     .option('--size-mb <mb>', 'Size in MB, when the backend supports a size')
     .option('--retain', 'Keep the data when the volume is deleted')
@@ -233,14 +232,14 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
   volumes
     .command('status <environment>')
     .description('Show whether the next deploy mounts the attached volumes, and what to fix if not')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--json', 'Output in JSON format')
     .action(volumesStatusCmd)
 
   volumes
     .command('attach <environment> <volume>')
     .description('Mount a volume (id or name) into every replica at --mount-path')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .requiredOption('--mount-path <path>', 'Absolute path inside each replica')
     .option('--read-only', 'Mount it read-only')
     .option('--json', 'Output in JSON format')
@@ -249,7 +248,7 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
   volumes
     .command('detach <environment> <volume>')
     .description('Stop mounting a volume (id or name); its data is kept')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--json', 'Output in JSON format')
     .action(volumesDetachCmd)
 
@@ -257,7 +256,7 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
     .command('rm <environment> <volume>')
     .alias('delete')
     .description('Delete a volume (id or name), and its data unless it was created with --retain')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('-f, --force', 'Skip confirmation')
     .option('-y, --yes', 'Skip confirmation (alias for --force)')
     .option('--json', 'Output in JSON format')
@@ -270,14 +269,14 @@ export function registerEnvironmentWorkloadCommands(environments: Command): void
   ingress
     .command('show <environment>')
     .description('Show the login requirement and whether the proxy enforces it now')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--json', 'Output in JSON format')
     .action(ingressShowCmd)
 
   ingress
     .command('set <environment>')
     .description('Require visitors to sign in to Temps, or stop requiring it')
-    .option('-p, --project <project>', 'Project slug')
+    .option('-p, --project <project>', 'Project slug or ID')
     .option('--require-login', 'Require sign-in only when ingress mode is enforce. Check login_enforced in JSON output or Enforced now in text output')
     .option('--no-require-login', 'Visitors do not need to sign in')
     .option('--json', 'Output in JSON format')
@@ -299,16 +298,9 @@ export async function resolveTarget(
   projectOption: string | undefined,
   environment: string
 ): Promise<Target> {
-  const resolved = await requireProjectSlug(projectOption)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
+  const resolved = await resolveProjectFlag(projectOption)
   return withSpinner('Resolving environment...', async () => {
-    const project = await getProjectBySlug({ client, path: { slug: resolved.slug } })
-    if (project.error || !project.data) {
-      throw new Error(`Project "${resolved.slug}" not found`)
-    }
-    const envs = await getEnvironments({ client, path: { project_id: project.data.id } })
+    const envs = await getEnvironments({ client, path: { project_id: resolved.id } })
     if (envs.error) throw new Error(getErrorMessage(envs.error))
     const list = envs.data ?? []
     const target = list.find(
@@ -321,7 +313,7 @@ export async function resolveTarget(
     }
     return {
       projectSlug: resolved.slug,
-      projectId: project.data.id,
+      projectId: resolved.id,
       environmentId: target.id,
       environmentSlug: target.slug,
     }

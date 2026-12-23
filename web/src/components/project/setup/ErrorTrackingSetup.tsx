@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { errorsForAllEnvironments } from './error-setup-links'
+import {
+  errorsForAllEnvironments,
+  networkReportsForAllEnvironments,
+} from './error-setup-links'
 import { ProjectResponse } from '@/api/client/types.gen'
 import {
   getOrCreateDsnMutation,
@@ -1135,7 +1138,7 @@ ${platform.buildSnippet(platform.dsnExpression)}
                         variant="link"
                         onClick={() =>
                           navigate(
-                            `/projects/${project.slug}/telemetry-logs?service=sentry.nel`
+                            networkReportsForAllEnvironments(project.slug)
                           )
                         }
                       >

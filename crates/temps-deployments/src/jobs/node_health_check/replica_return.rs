@@ -294,8 +294,8 @@ pub(super) async fn restore_with(
                     node_id = deployment.node_id,
                     replicas = dropped.len(),
                     "Node recovered without {} replica(s) of deployment {}, and they cannot be \
-                     re-created automatically: {}. The environment keeps serving from its other \
-                     replicas; deploy it again to restore the replica count",
+                     re-created automatically: {}. Deploy the environment again to restore the \
+                     replica count",
                     dropped.len(),
                     deployment.deployment_id,
                     reason

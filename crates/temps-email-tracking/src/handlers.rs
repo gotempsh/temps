@@ -33,7 +33,7 @@ use crate::event_service::{
 };
 use crate::hit_guard::{TrackingHitGuard, TrackingHitKind};
 use crate::hmac::verify_tracking_hmac;
-use crate::sns::SnsVerifier;
+use crate::sns::{classify_ses_notification, SesNotificationAction, SesRecordedEvent, SnsVerifier};
 use temps_email::{ProviderService, SuppressionService};
 
 /// Shared state for tracking handlers
@@ -298,53 +298,30 @@ async fn ses_webhook_handler(State(state): State<Arc<TrackingState>>, body: Stri
             }
         }
         "Notification" => {
-            let ses_event = match SnsVerifier::parse_ses_event(&sns_message.message) {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!("Invalid SES event in SNS notification: {}", e);
-                    return StatusCode::BAD_REQUEST.into_response();
-                }
+            let event = match recordable_event_or_ack(&sns_message.message_id, &sns_message.message)
+            {
+                Ok(event) => event,
+                Err(response) => return response,
             };
 
-            let provider_message_id = ses_event.mail.message_id.clone();
-            let (event_type, metadata, recipients) = SnsVerifier::map_ses_event(&ses_event);
-
-            // Only a *permanent* bounce means the mailbox is really gone —
-            // a transient/soft bounce (mailbox full, greylisting, etc.) is
-            // expected to succeed on a later send and must not suppress it.
-            let is_hard_bounce = ses_event
-                .bounce
-                .as_ref()
-                .map(|b| b.bounce_type == "Permanent")
-                .unwrap_or(false);
-            let is_complaint = event_type == "complained";
-
-            if recipients.is_empty() {
-                warn!("SES {} event contained no recipients", event_type);
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-
-            let suppression_reason = if is_complaint {
-                Some(temps_email::SuppressionReason::Complained)
-            } else if is_hard_bounce {
-                Some(temps_email::SuppressionReason::Bounced)
-            } else {
-                None
-            };
             let processing_result = state
                 .event_service
                 .process_sns_event(
                     state.suppression_service.as_ref(),
                     topic_arn,
                     &sns_message.message_id,
-                    &provider_message_id,
-                    &event_type,
-                    &recipients,
-                    metadata,
-                    suppression_reason,
+                    &event.provider_message_id,
+                    &event.event_type,
+                    &event.recipients,
+                    event.metadata,
+                    event.suppression_reason,
                 )
                 .await;
-            sns_processing_response(processing_result, &event_type, &provider_message_id)
+            sns_processing_response(
+                processing_result,
+                &event.event_type,
+                &event.provider_message_id,
+            )
         }
         "UnsubscribeConfirmation" => {
             warn!("Received SNS UnsubscribeConfirmation — ignored");
@@ -353,6 +330,27 @@ async fn ses_webhook_handler(State(state): State<Arc<TrackingState>>, body: Stri
         other => {
             warn!("Unknown SNS message type: {}", other);
             StatusCode::OK.into_response()
+        }
+    }
+}
+
+/// Classify the `Message` of a verified SNS `Notification`: the event to
+/// record, or the response that acknowledges a notification with nothing to
+/// record.
+///
+/// A notification Temps does not record is not an error: it has already
+/// passed topic authorization and signature verification, and SNS never
+/// retries a 4xx, so answering 400 would only count against the endpoint's
+/// delivery health. It is answered 200 and the reason logged.
+fn recordable_event_or_ack(
+    sns_message_id: &str,
+    message: &str,
+) -> Result<SesRecordedEvent, Response> {
+    match classify_ses_notification(message) {
+        SesNotificationAction::Record(event) => Ok(event),
+        SesNotificationAction::Ignore { reason } => {
+            debug!(%sns_message_id, %reason, "Ignoring SES notification");
+            Err(StatusCode::OK.into_response())
         }
     }
 }
@@ -687,5 +685,34 @@ mod route_tests {
         .into_response();
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_verified_notification_with_nothing_to_record_is_acknowledged_with_200() {
+        // SES' plain-text topic validation message, and an event type Temps
+        // does not track: SNS drops a 4xx for good, so both must be 200.
+        for message in [
+            "Successfully validated SNS topic for Amazon SES event publishing.",
+            r#"{"eventType": "Open", "mail": {"messageId": "msg-1"}, "open": {}}"#,
+        ] {
+            let Err(response) = super::recordable_event_or_ack("sns-message-id", message) else {
+                panic!("{message:?} must not be recorded");
+            };
+            assert_eq!(response.status(), StatusCode::OK, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn a_verified_delivery_notification_goes_on_to_be_recorded() {
+        let delivery = r#"{
+            "eventType": "Delivery",
+            "mail": {"messageId": "msg-1"},
+            "delivery": {"recipients": ["recipient@example.com"]}
+        }"#;
+        let Ok(event) = super::recordable_event_or_ack("sns-message-id", delivery) else {
+            panic!("a delivery with a recipient must be recorded");
+        };
+        assert_eq!(event.event_type, "delivered");
+        assert_eq!(event.recipients, vec!["recipient@example.com".to_string()]);
     }
 }

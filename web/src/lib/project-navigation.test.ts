@@ -183,6 +183,16 @@ describe('resolveProjectLocation', () => {
     expect(scopeOf('domains')).toBe('project')
   })
 
+  test('the OpenTelemetry logs list can show every environment', () => {
+    // Logs with no environment label belong to no environment, so the
+    // list needs "All environments"; the other log pages show one.
+    const scopeOf = (route: string) =>
+      projectEnvironmentScope(resolveProjectLocation(route))
+    expect(scopeOf('telemetry-logs')).toBe('all')
+    expect(scopeOf('runtime')).toBe('single')
+    expect(scopeOf('request-logs')).toBe('single')
+  })
+
   test('does not match a sibling that only shares a string prefix', () => {
     expect(resolveProjectLocation('settings/securityx').section.id).toBe(
       'general'

@@ -1193,10 +1193,13 @@ impl AuthService {
 
     // Request password reset
     pub async fn request_password_reset(&self, email: &str) -> Result<(), UserAuthError> {
-        // Check if email service is configured
-        // Find user by email
+        // A deleted account is not a reset target: it stores its address as
+        // `deleted_<unix seconds>_<email>`, and a password set while it is
+        // deleted would survive a restore. Its row is skipped like an unknown
+        // address, so the answer does not reveal it.
         let user = temps_entities::users::Entity::find()
             .filter(temps_entities::users::Column::Email.eq(email.to_lowercase()))
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
             .one(self.db.as_ref())
             .await?;
 
@@ -1256,6 +1259,9 @@ impl AuthService {
                             temps_entities::users::Column::PasswordResetToken
                                 .eq(PasswordTokenPurpose::EmailReset.stored_value(&request.token)),
                         )
+                        // A token issued before the account was deleted does
+                        // not set a password on the deleted account.
+                        .filter(temps_entities::users::Column::DeletedAt.is_null())
                         .lock_exclusive()
                         .one(transaction)
                         .await?
@@ -2810,6 +2816,71 @@ mod tests {
         let emails = email_service.get_password_reset_emails();
         assert_eq!(emails.len(), 1);
         assert_eq!(emails[0].0, "user@example.com");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_account_gets_no_password_reset_by_its_stored_address() {
+        let (db, auth_service, email_service) = setup_test_env().await;
+        let user = create_test_user(&db.db, "gone@example.test", "oldpassword").await;
+        let user_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        let deleted = user_service.delete_user(user.id).await.unwrap();
+        assert!(deleted.email.starts_with("deleted_"), "{}", deleted.email);
+
+        for address in [deleted.email.as_str(), "gone@example.test"] {
+            auth_service.request_password_reset(address).await.unwrap();
+        }
+
+        assert!(email_service.get_password_reset_emails().is_empty());
+        let stored = users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.password_reset_token.is_none());
+        assert!(stored.password_reset_expires.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reset_token_issued_before_deletion_does_not_set_a_password_on_the_deleted_account() {
+        let (db, auth_service, _) = setup_test_env().await;
+        let user = create_test_user(&db.db, "gone@example.test", "oldpassword").await;
+        let token = "token-issued-before-deletion";
+        let mut user_update: users::ActiveModel = user.clone().into();
+        user_update.password_reset_token =
+            Set(Some(PasswordTokenPurpose::EmailReset.stored_value(token)));
+        user_update.password_reset_expires = Set(Some(Utc::now() + Duration::hours(1)));
+        user_update.update(db.db.as_ref()).await.unwrap();
+        let user_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        user_service.delete_user(user.id).await.unwrap();
+        let before = users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let result = auth_service
+            .reset_password(ResetPasswordRequest {
+                token: token.to_string(),
+                new_password: "NewPassword123!".to_string(),
+            })
+            .await;
+
+        assert!(
+            matches!(result, Err(UserAuthError::InvalidToken)),
+            "{result:?}"
+        );
+        let after = users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.password_hash, before.password_hash);
     }
 
     #[tokio::test]
@@ -5366,5 +5437,34 @@ mod tests {
                 .expect("read the login guards");
             assert!(rows.is_empty(), "{rows:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_restored_user_signs_in_with_their_original_email() {
+        let (db, auth_service, _) = setup_test_env().await;
+        let user = create_test_user(&db.db, "comeback@example.test", "Password123!").await;
+        let user_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        let login = || {
+            auth_service.login(LoginRequest {
+                email: "comeback@example.test".to_string(),
+                password: "Password123!".to_string(),
+            })
+        };
+
+        user_service.delete_user(user.id).await.unwrap();
+        assert!(
+            matches!(login().await, Err(UserAuthError::InvalidCredentials)),
+            "a deleted user cannot sign in"
+        );
+
+        user_service.restore_user(user.id).await.unwrap();
+        let signed_in = login()
+            .await
+            .expect("the restored user signs in with the address they had");
+        assert_eq!(signed_in.id, user.id);
+        assert_eq!(signed_in.email, "comeback@example.test");
     }
 }

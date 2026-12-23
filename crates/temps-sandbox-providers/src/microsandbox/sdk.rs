@@ -2050,18 +2050,33 @@ fn check_runtime_version(runtime: &ResolvedRuntime) -> Result<(), MicrosandboxUn
     let found = ::microsandbox::setup::resolve_runtime_version(&runtime.msb_path)
         .map(|version| version.map(|v| v.to_string()))
         .map_err(|e| e.to_string());
-    classify_runtime_version(&runtime.msb_path, found)
+    // Only the copy under the Temps runtime home is replaced by setup (see
+    // `install_runtime`); any other origin is the operator's override.
+    let overridden_by =
+        (runtime.origin != RuntimeOrigin::Home).then(|| format!("{:?}", runtime.origin));
+    classify_runtime_version(&runtime.msb_path, found, overridden_by)
 }
 
-/// Pure half of [`check_runtime_version`], unit-tested below.
+/// Pure half of [`check_runtime_version`], unit-tested below. `overridden_by`
+/// names where the runtime was selected when it is not the Temps runtime
+/// home, whose copy setup cannot replace.
 fn classify_runtime_version(
     msb_path: &Path,
     found: Result<Option<String>, String>,
+    overridden_by: Option<String>,
 ) -> Result<(), MicrosandboxUnavailable> {
-    let mismatch = |installed: String| MicrosandboxUnavailable::RuntimeVersionMismatch {
-        msb_path: msb_path.display().to_string(),
-        installed,
-        expected: MICROSANDBOX_VERSION.to_string(),
+    let mismatch = |installed: String| match overridden_by.clone() {
+        Some(origin) => MicrosandboxUnavailable::OverriddenRuntimeVersionMismatch {
+            msb_path: msb_path.display().to_string(),
+            installed,
+            expected: MICROSANDBOX_VERSION.to_string(),
+            origin,
+        },
+        None => MicrosandboxUnavailable::RuntimeVersionMismatch {
+            msb_path: msb_path.display().to_string(),
+            installed,
+            expected: MICROSANDBOX_VERSION.to_string(),
+        },
     };
     match found {
         Ok(Some(version)) if version == MICROSANDBOX_VERSION => Ok(()),
@@ -2223,9 +2238,15 @@ mod tests {
     #[test]
     fn runtime_version_check_accepts_only_the_pinned_version() {
         let msb = Path::new("/h/microsandbox/bin/msb");
-        assert!(classify_runtime_version(msb, Ok(Some(MICROSANDBOX_VERSION.into()))).is_ok());
+        assert!(classify_runtime_version(msb, Ok(Some(MICROSANDBOX_VERSION.into())), None).is_ok());
+        assert!(classify_runtime_version(
+            msb,
+            Ok(Some(MICROSANDBOX_VERSION.into())),
+            Some("Environment".into())
+        )
+        .is_ok());
 
-        let older = classify_runtime_version(msb, Ok(Some("0.7.7".into()))).unwrap_err();
+        let older = classify_runtime_version(msb, Ok(Some("0.7.7".into())), None).unwrap_err();
         match &older {
             MicrosandboxUnavailable::RuntimeVersionMismatch {
                 msb_path,
@@ -2242,11 +2263,25 @@ mod tests {
         for found in [Ok(None), Err("bad ELF header".to_string())] {
             assert!(
                 matches!(
-                    classify_runtime_version(msb, found),
+                    classify_runtime_version(msb, found, None),
                     Err(MicrosandboxUnavailable::RuntimeVersionMismatch { .. })
                 ),
                 "an unversioned or unreadable msb must not be reported as ready"
             );
+        }
+
+        // An outdated runtime selected outside the Temps runtime home is
+        // reported as the operator's override, which setup cannot replace.
+        match classify_runtime_version(msb, Ok(Some("0.8.4".into())), Some("Environment".into())) {
+            Err(MicrosandboxUnavailable::OverriddenRuntimeVersionMismatch {
+                installed,
+                origin,
+                ..
+            }) => {
+                assert_eq!(installed, "v0.8.4");
+                assert_eq!(origin, "Environment");
+            }
+            other => panic!("expected OverriddenRuntimeVersionMismatch, got {other:?}"),
         }
     }
 

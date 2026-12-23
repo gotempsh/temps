@@ -231,6 +231,8 @@ Use **Test this flag** in the flag's panel (or `temps flags evaluate`) to see wh
 
 A user's bucket is a hash of the flag key, the flag's salt and the **subject key**: the `key` you pass (usually a user id) or, in a browser, the Temps visitor cookie. The same user always lands on the same side, on every server, in every SDK. Raising a rollout from 10% to 20% keeps the first 10% in.
 
+A [cookieless](/docs/analytics#cookieless) project, which every new project is, has no visitor cookie. Without a `key`, a browser's subject is the visitor Temps derives from the request for that day, so an anonymous visitor can land on the other side the next day. Pass a `key` for anyone who must stay on one side, or switch the project's visitor identity to persistent.
+
 A partial rollout or split **needs a subject**. Without one the rule is skipped, so an anonymous request is never assigned at random.
 
 **Reshuffle** (in the flag's panel, or `temps flags reshuffle`) draws new buckets for every rollout and split of the flag. Never reshuffle a flag that a running experiment depends on.

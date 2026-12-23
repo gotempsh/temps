@@ -18,6 +18,9 @@ pub(super) struct RouterInputs {
         Option<crate::commands::serve::admin_gate_service::AdminGateService>,
     pub(super) provided_admin_gate_handle: Option<temps_core::admin_gate::AdminGateHandle>,
     pub(super) ready_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// ADR-130: the node API on the mesh is bound here, so it needs the same
+    /// start/stop gates every other listener of this process has.
+    pub(super) handoff_gates: temps_core::HandoffGates,
 }
 
 /// The routers [`serve`](super::serve::serve) binds or hands to other
@@ -68,6 +71,7 @@ pub(super) async fn build_router(
         provided_admin_gate_service,
         provided_admin_gate_handle,
         ready_flag,
+        handoff_gates,
     } = inputs;
     let service_context = plugin_manager.service_context();
 
@@ -289,6 +293,7 @@ pub(super) async fn build_router(
         service_context.require_service::<temps_config::ConfigService>(),
         service_context.require_service::<temps_core::EncryptionService>(),
         api_router,
+        handoff_gates,
     );
 
     // ADR-024: populate the AI tool handles now that the admin surface is

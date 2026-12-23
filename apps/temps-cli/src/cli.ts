@@ -50,6 +50,7 @@ import { registerTracesCommands } from './commands/traces/index.js'
 import { registerFacetsCommands } from './commands/facets/index.js'
 import { registerIngressCommands } from './commands/ingress/index.js'
 import { registerOtelForwardCommands } from './commands/otel-forward/index.js'
+import { registerVaultRunCommand } from './commands/vault/run.js'
 import { registerOtelCommands } from './commands/otel/index.js'
 import { registerKvCommands } from './commands/kv/index.js'
 import { registerFlagsCommands } from './commands/flags/index.js'
@@ -89,6 +90,7 @@ import { registerMcpServersCommands } from './commands/mcp-servers/index.js'
 import { registerMcpCommands } from './commands/mcp/index.js'
 import { registerSecretsCommands } from './commands/secrets/index.js'
 import { registerSandboxCommands } from './commands/sandbox/index.js'
+import { registerRunCommand } from './commands/run/index.js'
 import { registerDurableWorkflowCommands } from './commands/workflows/index.js'
 import { registerWorkflowCommands } from './commands/workflow/index.js'
 import { registerRevenueCommands } from './commands/revenue/index.js'
@@ -220,6 +222,7 @@ export function createProgram(): Command {
   registerFacetsCommands(program)
   registerIngressCommands(program)
   registerOtelForwardCommands(program)
+  registerVaultRunCommand(program)
   registerOtelCommands(program)
   registerKvCommands(program)
   registerFlagsCommands(program)
@@ -259,6 +262,7 @@ export function createProgram(): Command {
   registerMcpCommands(program)
   registerSecretsCommands(program)
   registerSandboxCommands(program)
+  registerRunCommand(program)
   registerWorkflowCommands(program)
   registerDurableWorkflowCommands(program)
   registerRevenueCommands(program)

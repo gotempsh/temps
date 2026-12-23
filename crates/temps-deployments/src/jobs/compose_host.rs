@@ -50,7 +50,7 @@ impl std::fmt::Debug for ComposeStackHost {
 /// A generation that has been built and pulled on its host.
 pub enum PreparedStack {
     /// Prepared by the control plane's executor; carries its local paths.
-    Local(PreparedComposeDeploy),
+    Local(Box<PreparedComposeDeploy>),
     /// Prepared on a worker, which holds the paths under the generation name.
     Remote,
 }
@@ -88,7 +88,7 @@ impl ComposeStackHost {
             Self::ControlPlane => executor
                 .prepare_and_pull_for_generation(request, generation)
                 .await
-                .map(PreparedStack::Local),
+                .map(|prepared| PreparedStack::Local(Box::new(prepared))),
             Self::Worker {
                 deployer, policy, ..
             } => {
@@ -114,7 +114,7 @@ impl ComposeStackHost {
     ) -> Result<Vec<ComposeServiceResult>, Box<ComposeDeployFailure>> {
         match (self, prepared) {
             (Self::ControlPlane, PreparedStack::Local(prepared)) => {
-                executor.deploy_prepared(prepared, request).await
+                executor.deploy_prepared(*prepared, request).await
             }
             (Self::Worker { deployer, .. }, PreparedStack::Remote) => {
                 deployer

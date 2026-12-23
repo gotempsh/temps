@@ -25,7 +25,7 @@ use axum::http::{Request, StatusCode};
 use axum::middleware;
 use http_body_util::BodyExt;
 use prost::Message;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -137,7 +137,25 @@ async fn setup_e2e_as(
     axum::Router,
     i32, // project_id
 )> {
-    setup_e2e_as_full(role, false)
+    setup_e2e_as_full(role, false, false, E2E_RATE_LIMIT)
+        .await
+        .map(|(db, router, project_id, _store)| (db, router, project_id))
+}
+
+/// The per-project ingest rate limit of the E2E app, high enough that no
+/// test reaches it unless it asks for a lower one.
+const E2E_RATE_LIMIT: u32 = 10000;
+
+/// [`setup_e2e`] with a per-project ingest rate limit of `limit` requests a
+/// minute, for testing what the limit is spent on.
+async fn setup_e2e_with_rate_limit(
+    limit: u32,
+) -> Option<(
+    temps_test_utils::TestDatabase,
+    axum::Router,
+    i32, // project_id
+)> {
+    setup_e2e_as_full(Some(temps_authz::Role::Admin), false, false, limit)
         .await
         .map(|(db, router, project_id, _store)| (db, router, project_id))
 }
@@ -160,7 +178,7 @@ async fn setup_e2e_with_metrics_store() -> Option<(
     std::sync::Arc<dyn temps_metrics::MetricsStore>,
 )> {
     let (db, router, project_id, store) =
-        setup_e2e_as_full(Some(temps_authz::Role::Admin), true).await?;
+        setup_e2e_as_full(Some(temps_authz::Role::Admin), true, false, E2E_RATE_LIMIT).await?;
     Some((
         db,
         router,
@@ -173,9 +191,14 @@ async fn setup_e2e_with_metrics_store() -> Option<(
 /// [`setup_e2e_with_metrics_store`]. `with_metrics_store` controls whether
 /// `OtelAppState::metrics_store` is `Some(..)` (backed by a real
 /// `TimescaleMetricsStore` on the same test database) or `None`.
+/// `project_key` makes the caller an API key with `role`, scoped to the
+/// test project, instead of a session. `rate_limit` is the per-project
+/// ingest limit in requests a minute.
 async fn setup_e2e_as_full(
     role: Option<temps_authz::Role>,
     with_metrics_store: bool,
+    project_key: bool,
+    rate_limit: u32,
 ) -> Option<(
     temps_test_utils::TestDatabase,
     axum::Router,
@@ -184,13 +207,16 @@ async fn setup_e2e_as_full(
 )> {
     let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(e) => {
+        // Only a missing container runtime skips: a failed migration or any
+        // other setup error must fail the test rather than pass it unrun.
+        Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
             println!(
                 "Docker/TestDatabase not available, skipping E2E test: {}",
                 e
             );
             return None;
         }
+        Err(e) => panic!("E2E test database setup failed: {e}"),
     };
 
     let db = test_db.db.clone();
@@ -255,7 +281,7 @@ async fn setup_e2e_as_full(
     // Build the service stack
     let storage = Arc::new(TimescaleDbStorage::new(db.clone(), None));
     let auth_service = Arc::new(OtelAuthService::new(db.clone()));
-    let rate_limiter = Arc::new(RateLimiter::new(10000, Duration::from_secs(60)));
+    let rate_limiter = Arc::new(RateLimiter::new(rate_limit, Duration::from_secs(60)));
     let otel_service = Arc::new(OtelService::new(
         storage,
         auth_service,
@@ -356,7 +382,23 @@ async fn setup_e2e_as_full(
     //
     // `role: None` injects nothing, which is how the unauthenticated case is
     // reproduced — RequireAuth then finds no AuthContext and returns 401.
-    let auth_context = role.map(|r| temps_authz::AuthContext::new_session(user.clone(), r));
+    let auth_context = role.map(|r| {
+        if project_key {
+            temps_authz::AuthContext::new_api_key(
+                user.clone(),
+                Some(r),
+                None,
+                "tkp_synthetic".into(),
+                1,
+            )
+            .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                project_id,
+                environment_id: None,
+            }))
+        } else {
+            temps_authz::AuthContext::new_session(user.clone(), r)
+        }
+    });
     let auth_middleware = middleware::from_fn(
         move |mut req: axum::extract::Request, next: middleware::Next| {
             let auth_ctx = auth_context.clone();
@@ -591,6 +633,259 @@ fn build_logs_request(
 }
 
 // ── Trace E2E tests ─────────────────────────────────────────────────
+
+/// #2489: a read-only key scoped to one project reads that project's logs,
+/// traces and metrics, and nothing of another project. `/otel/logs` names
+/// its project in the query, so the handler's guard is what refuses it.
+#[tokio::test]
+async fn project_key_reads_only_its_own_projects_telemetry() {
+    let Some((_db, router, project_id, _)) =
+        setup_e2e_as_full(Some(temps_authz::Role::Reader), false, true, E2E_RATE_LIMIT).await
+    else {
+        return;
+    };
+    let get = |uri: String| {
+        router.clone().oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let problem_type = |body: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(body).unwrap()["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    for uri in [
+        format!("/otel/logs?project_id={project_id}"),
+        format!("/otel/traces?project_id={project_id}"),
+        format!("/otel/metric-names/{project_id}"),
+    ] {
+        let response = get(uri.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+    let other = project_id + 1000;
+    for (uri, expected) in [
+        (
+            format!("/otel/logs?project_id={other}"),
+            "https://temps.sh/probs/cross-project-access-denied",
+        ),
+        (
+            format!("/otel/traces?project_id={other}"),
+            "https://temps.sh/probs/cross-project-access-denied",
+        ),
+        (
+            format!("/otel/metric-names/{other}"),
+            "https://temps.sh/probs/api-key-scope-denied",
+        ),
+        (
+            "/otel/global/spans".to_string(),
+            "https://temps.sh/probs/api-key-scope-denied",
+        ),
+    ] {
+        let response = get(uri.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(problem_type(&body), expected, "{uri}");
+    }
+}
+
+/// #2489: the telemetry routes a project key reaches take the project from
+/// the query or path, so a key reading its own project with a neighbour's
+/// environment, trace ID, service or metric name must get nothing of the
+/// neighbour, which holds telemetry of every kind in the same database.
+#[tokio::test]
+async fn project_key_reads_no_telemetry_of_a_neighbour_project() {
+    let Some((test_db, router, project_id, _)) =
+        setup_e2e_as_full(Some(temps_authz::Role::Reader), false, true, E2E_RATE_LIMIT).await
+    else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let other = insert_project(db.as_ref(), "neighbour-telemetry").await;
+    let other_environment = insert_environment(db.as_ref(), other, "production").await;
+
+    // Ingest is authenticated by the instance key in the harness, not by
+    // the project key under test.
+    let ingest = |project: i32, uri: &'static str, body: Vec<u8>| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/x-protobuf")
+                        .header("authorization", format!("Bearer {TEST_API_KEY}"))
+                        .header("x-temps-project-id", project.to_string())
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri} for {project}");
+        }
+    };
+    let error_trace = |trace_id: &[u8; 16], service: &str| {
+        let mut request = build_trace_request(trace_id, service);
+        request.resource_spans[0].scope_spans[0].spans[0]
+            .status
+            .as_mut()
+            .unwrap()
+            .code = 2; // ERROR, always kept by the sampler
+        request
+    };
+    let own_trace_id = [0x0A; 16];
+    let other_trace_id = [0x0B; 16];
+    let own_trace = error_trace(&own_trace_id, "own-app");
+    // The neighbour's telemetry names its environment, so the environment
+    // filter would select it in the neighbour's own project.
+    let production = || temps_otel::proto::common::v1::KeyValue {
+        key: "deployment.environment".into(),
+        value: Some(temps_otel::proto::common::v1::AnyValue {
+            value: Some(
+                temps_otel::proto::common::v1::any_value::Value::StringValue("production".into()),
+            ),
+        }),
+    };
+    let mut other_trace = error_trace(&other_trace_id, "neighbour-app");
+    other_trace.resource_spans[0]
+        .resource
+        .as_mut()
+        .unwrap()
+        .attributes
+        .push(production());
+    ingest(project_id, "/otel/v1/traces", own_trace.encode_to_vec()).await;
+    ingest(other, "/otel/v1/traces", other_trace.encode_to_vec()).await;
+
+    ingest(
+        project_id,
+        "/otel/v1/logs",
+        build_logs_request("own-app", "own project log", 17).encode_to_vec(),
+    )
+    .await;
+    let mut other_logs = build_logs_request("neighbour-app", "neighbour project log", 17);
+    other_logs.resource_logs[0]
+        .resource
+        .as_mut()
+        .unwrap()
+        .attributes
+        .push(production());
+    ingest(other, "/otel/v1/logs", other_logs.encode_to_vec()).await;
+
+    ingest(
+        project_id,
+        "/otel/v1/metrics",
+        build_metrics_request("own-app").encode_to_vec(),
+    )
+    .await;
+    // The neighbour sends the same metric as the key's project, and one only
+    // it has.
+    ingest(
+        other,
+        "/otel/v1/metrics",
+        build_metrics_request("neighbour-app").encode_to_vec(),
+    )
+    .await;
+    let mut other_metrics = build_metrics_request("neighbour-app");
+    other_metrics.resource_metrics[0].scope_metrics[0].metrics[0].name =
+        "neighbour.only.metric".into();
+    ingest(other, "/otel/v1/metrics", other_metrics.encode_to_vec()).await;
+
+    let get = |uri: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let window = "start_time=2023-11-14T22:00:00Z&end_time=2023-11-14T23:00:00Z";
+    let field = |body: &serde_json::Value, name: &str| -> Vec<String> {
+        body["data"]
+            .as_array()
+            .expect("a data list")
+            .iter()
+            .filter_map(|row| row[name].as_str().map(str::to_string))
+            .collect()
+    };
+
+    // Logs: the project's own, never the neighbour's, whatever the filter.
+    let body = get(format!("/otel/logs?project_id={project_id}&severity=ERROR")).await;
+    assert_eq!(field(&body, "body"), vec!["own project log"], "{body}");
+    for filter in [
+        format!("environment_id={other_environment}"),
+        "service_name=neighbour-app".to_string(),
+        "search=neighbour".to_string(),
+    ] {
+        let body = get(format!("/otel/logs?project_id={project_id}&{filter}")).await;
+        assert_eq!(
+            body["data"].as_array().map(Vec::len),
+            Some(0),
+            "{filter}: {body}"
+        );
+    }
+
+    // Traces: the own trace is found by ID, the neighbour's is not, in the
+    // span list or the trace detail.
+    let own_hex = hex::encode(own_trace_id);
+    let other_hex = hex::encode(other_trace_id);
+    let body = get(format!(
+        "/otel/traces?project_id={project_id}&{window}&trace_id={own_hex}"
+    ))
+    .await;
+    assert!(body["count"].as_u64().unwrap_or_default() > 0, "{body}");
+    let body = get(trace_detail_uri(project_id, &own_hex, &own_trace)).await;
+    assert!(body["count"].as_u64().unwrap_or_default() > 0, "{body}");
+    for uri in [
+        format!("/otel/traces?project_id={project_id}&{window}&trace_id={other_hex}"),
+        format!("/otel/traces?project_id={project_id}&{window}&service_name=neighbour-app"),
+        format!("/otel/traces?project_id={project_id}&{window}&environment_id={other_environment}"),
+        trace_detail_uri(project_id, &other_hex, &other_trace),
+    ] {
+        let body = get(uri.clone()).await;
+        assert_eq!(body["count"], 0, "{uri}: {body}");
+    }
+
+    // Metrics: the own series and name, never the neighbour's.
+    let body = get(format!("/otel/metric-names/{project_id}")).await;
+    let names: Vec<&str> = body["names"]
+        .as_array()
+        .expect("a list of names")
+        .iter()
+        .filter_map(|name| name.as_str())
+        .collect();
+    assert!(names.contains(&"http.request.duration"), "{body}");
+    assert!(!names.contains(&"neighbour.only.metric"), "{body}");
+    let body = get(format!(
+        "/otel/metrics?project_id={project_id}&{window}&metric_name=http.request.duration&service_name=own-app"
+    ))
+    .await;
+    assert!(body["count"].as_u64().unwrap_or_default() > 0, "{body}");
+    for filter in [
+        "metric_name=neighbour.only.metric",
+        "metric_name=http.request.duration&service_name=neighbour-app",
+    ] {
+        let body = get(format!(
+            "/otel/metrics?project_id={project_id}&{window}&{filter}"
+        ))
+        .await;
+        assert_eq!(body["count"], 0, "{filter}: {body}");
+    }
+}
 
 #[tokio::test]
 async fn test_e2e_ingest_traces_and_query_back() {
@@ -1215,10 +1510,11 @@ async fn test_e2e_deployment_token_ingests_every_signal() {
         }
     }
 
-    // The path-based route, with the token's own project and environment.
+    // The path-based route, with the token's own project and environment
+    // and no deployment (the `0` an External project's setup used).
     let (status, body) = post_otlp(
         &router,
-        &format!("/otel/v1/{project_id}/{environment_id}/1/traces"),
+        &format!("/otel/v1/{project_id}/{environment_id}/0/traces"),
         &format!("Bearer {token}"),
         build_trace_request(&[0xD8; 16], "deployed-app").encode_to_vec(),
     )
@@ -1226,8 +1522,9 @@ async fn test_e2e_deployment_token_ingests_every_signal() {
     assert_eq!(status, StatusCode::OK, "path route: {body}");
 }
 
-/// A deployment token stays confined to its project and environment, and
-/// stops working once revoked or expired.
+/// A deployment token stays confined to its project, and stops working
+/// once revoked or expired. Its environment is covered with the other
+/// scope checks in `test_e2e_path_ingest_refuses_targets_outside_the_token_scope`.
 #[tokio::test]
 async fn test_e2e_deployment_token_refused_outside_its_binding() {
     let Some((db, router, project_id)) = setup_e2e().await else {
@@ -1235,16 +1532,6 @@ async fn test_e2e_deployment_token_refused_outside_its_binding() {
     };
     let conn = db.db.as_ref();
     let environment_id = insert_environment(conn, project_id, "production").await;
-    let other_environment_id = insert_environment(conn, project_id, "staging").await;
-    let token = insert_deployment_token(
-        conn,
-        project_id,
-        environment_id,
-        "dt_BoundToProductionOnly0123456789abcdefAB",
-        true,
-        None,
-    )
-    .await;
 
     let other_project_id = insert_project(conn, "other-project").await;
     let other_project_environment_id =
@@ -1279,17 +1566,10 @@ async fn test_e2e_deployment_token_refused_outside_its_binding() {
 
     let cases = [
         (
-            format!("/otel/v1/{project_id}/{environment_id}/1/traces"),
+            format!("/otel/v1/{project_id}/{environment_id}/0/traces"),
             other_project_token.clone(),
             format!(
                 "Token is bound to project {other_project_id} but path specifies project {project_id}"
-            ),
-        ),
-        (
-            format!("/otel/v1/{project_id}/{other_environment_id}/1/traces"),
-            token.clone(),
-            format!(
-                "Token is bound to environment {environment_id} but path specifies environment {other_environment_id}"
             ),
         ),
         (
@@ -1321,6 +1601,372 @@ async fn test_e2e_deployment_token_refused_outside_its_binding() {
             "{uri}: expected detail containing {detail:?}, got {body}"
         );
     }
+}
+
+/// A deployment of `environment_id` in `project_id`.
+async fn insert_deployment(
+    db: &sea_orm::DatabaseConnection,
+    project_id: i32,
+    environment_id: i32,
+    slug: &str,
+) -> i32 {
+    temps_entities::deployments::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(environment_id),
+        slug: Set(slug.to_string()),
+        state: Set("completed".to_string()),
+        metadata: Set(Some(
+            temps_entities::deployments::DeploymentMetadata::default(),
+        )),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert deployment")
+    .id
+}
+
+/// The path-based ingest routes name an environment and a deployment, and
+/// the telemetry is filed under them. Neither may lie outside what the
+/// token can write to: a token scoped to staging naming a production
+/// deployment, or to production naming staging, and a project-wide key
+/// naming a deployment of another environment or an environment of another
+/// project, are all refused with 403 on every signal. What is inside the
+/// scope, with or without a deployment, is accepted.
+#[tokio::test]
+async fn test_e2e_path_ingest_refuses_targets_outside_the_token_scope() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    let production = insert_environment(conn, project_id, "production").await;
+    let staging = insert_environment(conn, project_id, "staging").await;
+    let production_deployment = insert_deployment(conn, project_id, production, "prod-1").await;
+    let staging_deployment = insert_deployment(conn, project_id, staging, "staging-1").await;
+    let other_project = insert_project(conn, "elsewhere").await;
+    let other_project_environment = insert_environment(conn, other_project, "production").await;
+    let staging_token = insert_deployment_token(
+        conn,
+        project_id,
+        staging,
+        "dt_ScopedToStagingOnly0123456789abcdefABCD",
+        true,
+        None,
+    )
+    .await;
+
+    let signals = |prefix: String| {
+        [
+            (
+                format!("{prefix}/traces"),
+                build_trace_request(&[0xDA; 16], "scoped-app").encode_to_vec(),
+            ),
+            (
+                format!("{prefix}/metrics"),
+                build_metrics_request("scoped-app").encode_to_vec(),
+            ),
+            (
+                format!("{prefix}/logs"),
+                build_logs_request("scoped-app", "scoped log line", 17).encode_to_vec(),
+            ),
+        ]
+    };
+
+    let refused = [
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{staging}/{production_deployment}"),
+            format!(
+                "path deployment {production_deployment} is not a deployment of environment \
+                 {staging} in project {project_id}"
+            ),
+        ),
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{production}/{production_deployment}"),
+            format!(
+                "Token is bound to environment {staging} but path specifies environment {production}"
+            ),
+        ),
+        (
+            TEST_API_KEY.to_string(),
+            format!("/otel/v1/{project_id}/{production}/{staging_deployment}"),
+            format!(
+                "path deployment {staging_deployment} is not a deployment of environment \
+                 {production} in project {project_id}"
+            ),
+        ),
+        (
+            TEST_API_KEY.to_string(),
+            format!("/otel/v1/{project_id}/{other_project_environment}/0"),
+            format!(
+                "path environment {other_project_environment} is not a live environment of \
+                 project {project_id}"
+            ),
+        ),
+    ];
+    for (credential, prefix, detail) in refused {
+        for (uri, body) in signals(prefix.clone()) {
+            let (status, body) =
+                post_otlp(&router, &uri, &format!("Bearer {credential}"), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+            assert_eq!(problem["title"], "Outside Token Scope", "{uri}: {body}");
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&detail)),
+                "{uri}: expected detail containing {detail:?}, got {body}"
+            );
+        }
+    }
+
+    let accepted = [
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{staging}/{staging_deployment}"),
+        ),
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{staging}/0"),
+        ),
+        (
+            TEST_API_KEY.to_string(),
+            format!("/otel/v1/{project_id}/{production}/{production_deployment}"),
+        ),
+    ];
+    for (credential, prefix) in accepted {
+        for (uri, body) in signals(prefix.clone()) {
+            let (status, body) =
+                post_otlp(&router, &uri, &format!("Bearer {credential}"), body).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
+    }
+}
+
+/// One OTLP body per signal under a path-based ingest `prefix`.
+fn path_signals(prefix: &str) -> [(String, Vec<u8>); 3] {
+    [
+        (
+            format!("{prefix}/traces"),
+            build_trace_request(&[0xDB; 16], "path-app").encode_to_vec(),
+        ),
+        (
+            format!("{prefix}/metrics"),
+            build_metrics_request("path-app").encode_to_vec(),
+        ),
+        (
+            format!("{prefix}/logs"),
+            build_logs_request("path-app", "path log line", 3).encode_to_vec(),
+        ),
+    ]
+}
+
+/// A deleted environment takes no more telemetry: a project-wide key
+/// naming it in the path, with or without one of its deployments, is
+/// refused with 403 on every signal.
+#[tokio::test]
+async fn test_e2e_path_ingest_refuses_a_deleted_environment() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    let retired = insert_environment(conn, project_id, "retired").await;
+    let retired_deployment = insert_deployment(conn, project_id, retired, "retired-1").await;
+    conn.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE environments SET deleted_at = now() WHERE id = $1",
+        [retired.into()],
+    ))
+    .await
+    .expect("delete the environment");
+
+    for prefix in [
+        format!("/otel/v1/{project_id}/{retired}/0"),
+        format!("/otel/v1/{project_id}/{retired}/{retired_deployment}"),
+    ] {
+        for (uri, body) in path_signals(&prefix) {
+            let (status, body) =
+                post_otlp(&router, &uri, &format!("Bearer {TEST_API_KEY}"), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+            assert_eq!(problem["title"], "Outside Token Scope", "{uri}: {body}");
+        }
+    }
+}
+
+/// A deployment token bound to an environment stops ingesting once that
+/// environment is deleted, on the header-only routes too (no path to
+/// check), so its spans are never filed under the exporter's own
+/// `deployment.environment` label, which another live environment may
+/// carry. Deleting an environment does not deactivate its deployment
+/// tokens, so the ingest path refuses them itself.
+#[tokio::test]
+async fn test_e2e_environment_token_refused_once_its_environment_is_deleted() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    let retired = insert_environment(conn, project_id, "retired").await;
+    // A live environment carrying the label the exporter sends.
+    insert_environment(conn, project_id, "production").await;
+    let token = insert_deployment_token(
+        conn,
+        project_id,
+        retired,
+        "dt_RetiredEnvironmentToken0123456789abcdef",
+        true,
+        None,
+    )
+    .await;
+    conn.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE environments SET deleted_at = now() WHERE id = $1",
+        [retired.into()],
+    ))
+    .await
+    .expect("delete the environment");
+
+    for (uri, body) in [
+        (
+            "/otel/v1/traces",
+            build_trace_request(&[0xDC; 16], "retired-app").encode_to_vec(),
+        ),
+        (
+            "/otel/v1/metrics",
+            build_metrics_request("retired-app").encode_to_vec(),
+        ),
+        (
+            "/otel/v1/logs",
+            build_logs_request("retired-app", "retired log line", 5).encode_to_vec(),
+        ),
+    ] {
+        let (status, body) = post_otlp(&router, uri, &format!("Bearer {token}"), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert_eq!(problem["title"], "Outside Token Scope", "{uri}: {body}");
+        let detail = format!(
+            "token environment {retired} is not a live environment of project {project_id}"
+        );
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|text| text.contains(&detail)),
+            "{uri}: expected detail containing {detail:?}, got {body}"
+        );
+    }
+
+    let stored: i64 = conn
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM otel_spans WHERE project_id = $1",
+            [project_id.into()],
+        ))
+        .await
+        .expect("count spans")
+        .expect("a row")
+        .try_get("", "n")
+        .expect("count");
+    assert_eq!(
+        stored, 0,
+        "no span from the retired environment's token is stored"
+    );
+}
+
+/// A path the token may not write to spends the project's rate limit like
+/// any other request, so naming invalid paths is throttled (and each costs
+/// at most one cached lookup) instead of being free.
+#[tokio::test]
+async fn test_e2e_path_ingest_spends_the_rate_limit_before_the_path_check() {
+    let Some((db, router, project_id)) = setup_e2e_with_rate_limit(2).await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    let production = insert_environment(conn, project_id, "production").await;
+    let other_project = insert_project(conn, "rate-elsewhere").await;
+    let foreign = insert_environment(conn, other_project, "production").await;
+    let authorization = format!("Bearer {TEST_API_KEY}");
+    let logs = || build_logs_request("rate-app", "rate log line", 3).encode_to_vec();
+
+    for _ in 0..2 {
+        let uri = format!("/otel/v1/{project_id}/{foreign}/0/logs");
+        let (status, body) = post_otlp(&router, &uri, &authorization, logs()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+    }
+    let uri = format!("/otel/v1/{project_id}/{production}/0/logs");
+    let (status, body) = post_otlp(&router, &uri, &authorization, logs()).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the refused paths spent the allowance: {body}"
+    );
+}
+
+/// A span sent through `/{project}/{staging}/0/traces` belongs to staging
+/// whatever `deployment.environment` the exporter set: the path's checked
+/// environment is stored as its label, as logs carry it.
+#[tokio::test]
+async fn test_e2e_path_ingest_files_spans_under_the_path_environment() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    insert_environment(conn, project_id, "production").await;
+    let staging = insert_environment(conn, project_id, "staging").await;
+
+    let trace_id: [u8; 16] = [0xEC; 16];
+    let recent = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let base = u64::try_from(recent.timestamp_nanos_opt().expect("fits i64"))
+        .expect("after the Unix epoch");
+    let mut request = build_trace_request_at(&trace_id, "labelled-app", base);
+    // An error span is always kept by the sampler.
+    request.resource_spans[0].scope_spans[0].spans[0]
+        .status
+        .as_mut()
+        .unwrap()
+        .code = 2;
+    request.resource_spans[0]
+        .resource
+        .as_mut()
+        .unwrap()
+        .attributes
+        .push(temps_otel::proto::common::v1::KeyValue {
+            key: "deployment.environment".into(),
+            value: Some(temps_otel::proto::common::v1::AnyValue {
+                value: Some(
+                    temps_otel::proto::common::v1::any_value::Value::StringValue(
+                        "production".into(),
+                    ),
+                ),
+            }),
+        });
+
+    let uri = format!("/otel/v1/{project_id}/{staging}/0/traces");
+    let (status, body) = post_otlp(
+        &router,
+        &uri,
+        &format!("Bearer {TEST_API_KEY}"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+
+    let rows = conn
+        .query_all(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT DISTINCT deployment_environment FROM otel_spans \
+             WHERE project_id = $1 AND trace_id = $2",
+            [project_id.into(), hex::encode(trace_id).into()],
+        ))
+        .await
+        .expect("read the stored spans");
+    let labels: Vec<Option<String>> = rows
+        .iter()
+        .map(|row| row.try_get("", "deployment_environment").unwrap())
+        .collect();
+    assert_eq!(labels, [Some("staging".to_string())]);
 }
 
 // ── Route tests for the ingest-errors + pipeline-history endpoints ──

@@ -68,34 +68,51 @@ pub(crate) fn spawn(
     config_service: Arc<ConfigService>,
     encryption_service: Arc<EncryptionService>,
     api: Router,
+    gates: temps_core::HandoffGates,
 ) {
     // Wraps the shared router instead of layering it, which would copy every
     // route of the console API for a listener most installs never bind.
     let app = Router::new()
         .fallback_service(api)
         .layer(axum::middleware::from_fn(only_node_routes));
-    tokio::spawn(async move {
-        let mut connections = ConnectionLimits::default();
-        loop {
-            let bound = match current_address(&db).await {
-                Some(address) => {
-                    serve_while_unchanged(
-                        &db,
-                        &config_service,
-                        &encryption_service,
-                        &app,
-                        address,
-                        &mut connections,
-                    )
-                    .await
+    // ADR-130: the mesh port can only be held by one process. A successor
+    // waits for its predecessor to give it up; a predecessor gives it up when
+    // an update hands over, and reports that it has.
+    let release = gates.stop.clone();
+    tokio::spawn(crate::commands::serve::self_update::handoff::gated(
+        &gates,
+        "node API on the mesh",
+        async move {
+            let mut connections = ConnectionLimits::default();
+            loop {
+                if release.is_fired() {
+                    info!("node API: released the mesh listener for the new version");
+                    return;
                 }
-                None => false,
-            };
-            if !bound {
-                tokio::time::sleep(SETTINGS_POLL).await;
+                let bound = match current_address(&db).await {
+                    Some(address) => {
+                        serve_while_unchanged(
+                            &db,
+                            &config_service,
+                            &encryption_service,
+                            &app,
+                            address,
+                            &mut connections,
+                            &release,
+                        )
+                        .await
+                    }
+                    None => false,
+                };
+                if !bound {
+                    tokio::select! {
+                        () = tokio::time::sleep(SETTINGS_POLL) => {}
+                        () = release.wait() => {}
+                    }
+                }
             }
-        }
-    });
+        },
+    ));
 }
 
 /// Where the node API belongs now: `None` while the mesh is off or the
@@ -130,6 +147,7 @@ async fn serve_while_unchanged(
     app: &Router,
     address: SocketAddr,
     connections: &mut ConnectionLimits,
+    release: &temps_core::ReleaseSignal,
 ) -> bool {
     let tls = match tls_config(config_service, encryption_service, address.ip()).await {
         Ok(tls) => tls,
@@ -187,6 +205,13 @@ async fn serve_while_unchanged(
                     info!(%address, "node API: the mesh settings changed; moving the listener");
                     return true;
                 }
+            }
+            // Returning drops the listener, which is what frees the port for
+            // the successor. Connections already accepted finish in their own
+            // tasks.
+            () = release.wait() => {
+                info!(%address, "node API: releasing the mesh listener for the new version");
+                return false;
             }
         }
     }

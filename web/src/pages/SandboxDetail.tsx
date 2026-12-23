@@ -120,6 +120,8 @@ import {
   eventPresentation,
 } from '@/components/sandboxes/sandbox-events'
 import { ReadFailure } from '@/components/ui/read-failure'
+import { VaultAccessLog } from '@/components/service-access/VaultAccessLog'
+import { canReadVaultAccessLog } from '@/lib/instance-admin'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { execFailureResult } from '@/lib/sandbox-exec'
 
@@ -1063,6 +1065,14 @@ export default function SandboxDetail() {
                     />
                   </>
                 ),
+                'access-log': canReadVaultAccessLog(user?.role) ? (
+                  <VaultAccessLog
+                    sandboxId={sandbox.id}
+                    workerNode={
+                      sandbox.node_id != null ? sandbox.node_name : undefined
+                    }
+                  />
+                ) : undefined,
                 access: (
                   <>
                     {/* Preview access gate — only meaningful when preview URLs are

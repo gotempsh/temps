@@ -75,6 +75,21 @@ pub enum AccessError {
         #[source]
         source: serde_json::Error,
     },
+    /// A session or grant names a revision that was never recorded. Every
+    /// version in use has one once the foundation copy is complete
+    /// (ADR-131), and until then the live row stands in for its current
+    /// version, so this is a broken invariant.
+    #[error("Service access {kind} {id} has no recorded revision {revision}")]
+    RevisionMissing {
+        kind: &'static str,
+        id: String,
+        revision: i32,
+    },
+    /// Every sandbox gets its consumer row when it is created, or from the
+    /// foundation copy for one from before it (ADR-131); until the copy is
+    /// complete its deterministic ID stands in.
+    #[error("Sandbox {sandbox_id} has no access consumer row")]
+    ConsumerMissing { sandbox_id: i32 },
     #[error("Cannot {operation} service access grant {grant_id}: the Tokenless adapter is not installed")]
     BrokerUnavailable {
         operation: &'static str,
