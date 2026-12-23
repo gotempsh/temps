@@ -1317,9 +1317,17 @@ impl DnsProvider for DeSecProvider {
 
     async fn test_connection(&self) -> Result<bool, DnsError> {
         Self::operation(async {
-            // A rejected token keeps its typed error: `Ok(false)` would be
-            // reported as an unreachable provider.
-            self.list_zones().await.map(|_| true)
+            // A rejected token is an error of its own: `Ok(false)` would be
+            // reported as an unreachable provider. A 403 from deSEC is about
+            // the token too, and "permission denied" would be answered with
+            // a 403 of ours, which reads as the caller's access to Temps.
+            match self.list_zones().await {
+                Ok(_) => Ok(true),
+                Err(DnsError::PermissionDenied(message)) => {
+                    Err(DnsError::InvalidCredentials(message))
+                }
+                Err(error) => Err(error),
+            }
         })
         .await
     }

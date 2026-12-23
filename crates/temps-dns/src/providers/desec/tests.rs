@@ -1062,11 +1062,13 @@ async fn retries_throttled_requests_and_maps_final_429_to_rate_limited() {
     assert!(matches!(error, DnsError::RateLimited(message) if message.contains("HTTP 429")));
 }
 
-/// A rejected token is a credentials problem, not an unreachable provider:
-/// the connection test says which, as a listing does.
+/// A rejected token is a credentials problem, not an unreachable provider.
+/// The connection test reports both rejections as invalid credentials, as
+/// the Cloudflare provider does: the API answers "permission denied" with
+/// 403, which reads as the caller's own access to Temps being refused.
 #[tokio::test]
-async fn a_rejected_token_fails_the_connection_test_with_its_typed_error() {
-    for (status, expected) in [(401, "invalid"), (403, "permission")] {
+async fn a_rejected_token_fails_the_connection_test_as_invalid_credentials() {
+    for status in [401, 403] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/domains/"))
@@ -1074,27 +1076,30 @@ async fn a_rejected_token_fails_the_connection_test_with_its_typed_error() {
             .mount(&server)
             .await;
 
-        for error in [
-            provider(&server)
-                .test_connection()
-                .await
-                .expect_err("a rejected token is an error, not an unreachable provider"),
-            provider(&server)
-                .list_zones()
-                .await
-                .expect_err("direct API calls should retain their typed auth error"),
-        ] {
-            match expected {
-                "invalid" => assert!(
-                    matches!(&error, DnsError::InvalidCredentials(message) if message.contains("HTTP 401")),
-                    "{error:?}"
-                ),
-                "permission" => assert!(
-                    matches!(&error, DnsError::PermissionDenied(message) if message.contains("HTTP 403")),
-                    "{error:?}"
-                ),
-                _ => unreachable!(),
-            }
+        let tested = provider(&server)
+            .test_connection()
+            .await
+            .expect_err("a rejected token is an error, not an unreachable provider");
+        assert!(
+            matches!(&tested, DnsError::InvalidCredentials(message)
+                if message.contains(&format!("HTTP {status}"))),
+            "{tested:?}"
+        );
+
+        // Direct API calls keep telling the two apart.
+        let listed = provider(&server)
+            .list_zones()
+            .await
+            .expect_err("the listing is refused");
+        match status {
+            401 => assert!(
+                matches!(listed, DnsError::InvalidCredentials(_)),
+                "{listed:?}"
+            ),
+            _ => assert!(
+                matches!(listed, DnsError::PermissionDenied(_)),
+                "{listed:?}"
+            ),
         }
     }
 }
