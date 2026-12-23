@@ -275,7 +275,9 @@ describe('WalArchivingStatusView', () => {
     expect(unread?.uncertain).toBe(true)
     const html = render({ coverage: unread })
     expect(html).toContain('Archiving alarms may not notify anyone')
-    expect(html).toContain('Could not check where archiving alarms are delivered')
+    expect(html).toContain(
+      'Could not check where archiving alarms are delivered'
+    )
   })
 
   test('with notifications configured there is no onboarding notice', () => {

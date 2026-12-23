@@ -34,7 +34,13 @@ const ROUTE = {
   updated_at: OPENED_AT,
 }
 const PROVIDERS = [
-  { id: 1, name: 'Ops channel', provider_type: 'slack', config: {}, enabled: true },
+  {
+    id: 1,
+    name: 'Ops channel',
+    provider_type: 'slack',
+    config: {},
+    enabled: true,
+  },
 ]
 const project = (id: number) => ({
   id,
@@ -103,7 +109,9 @@ test('adding one notification type does not put back a type another operator rem
       view.queryByText('This route was changed while you were editing')
     ).not.toBeNull()
   )
-  expect(checkboxOf(view, 'Platform').getAttribute('aria-checked')).toBe('false')
+  expect(checkboxOf(view, 'Platform').getAttribute('aria-checked')).toBe(
+    'false'
+  )
 
   fireEvent.click(saveButton(view))
   await waitFor(() => expect(sent).toBeDefined())
@@ -147,7 +155,10 @@ test('a save refused because the route changed shows the route again with the ch
   const sent: Record<string, unknown>[] = []
   const api = mockApi({
     'GET /projects': () =>
-      jsonResponse({ projects: [project(1), project(2), project(3)], total: 3 }),
+      jsonResponse({
+        projects: [project(1), project(2), project(3)],
+        total: 3,
+      }),
     'GET /projects/1/environments': () => jsonResponse([]),
     'GET /projects/2/environments': () => jsonResponse([]),
     'GET /projects/3/environments': () => jsonResponse([]),
@@ -230,7 +241,9 @@ test('removing a project never becomes "every project" because someone else remo
   // Discarding their change shows the saved route, which can be saved.
   fireEvent.click(view.getByRole('button', { name: 'Discard changes' }))
   await waitFor(() => expect(saveButton(view).disabled).toBe(false))
-  expect(checkboxOf(view, 'service-1').getAttribute('aria-checked')).toBe('true')
+  expect(checkboxOf(view, 'service-1').getAttribute('aria-checked')).toBe(
+    'true'
+  )
   api.restore()
 })
 
