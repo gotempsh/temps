@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, test } from 'bun:test'
-import { runWithApi } from '../../lib/mock-api.js'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { runWithApi, type MockRunOptions } from '../../lib/mock-api.js'
+import * as prompts from '../../ui/prompts.js'
 import { parseExpiry, registerRegistryLoginsCommands } from './index.js'
 
 const LOGIN = {
@@ -21,8 +22,8 @@ const LOGIN = {
 }
 const CHECK = 'POST /registry-logins/7/check'
 
-function run(argv: string[], routes: Record<string, unknown>) {
-  return runWithApi(registerRegistryLoginsCommands, ['registry-logins', ...argv], routes)
+function run(argv: string[], routes: Record<string, unknown>, options?: MockRunOptions) {
+  return runWithApi(registerRegistryLoginsCommands, ['registry-logins', ...argv], routes, options)
 }
 
 describe('registry-logins', () => {
@@ -90,13 +91,56 @@ describe('registry-logins', () => {
     expect(result.stdout + result.stderr).toContain('pulled without a login')
   })
 
-  test('deleting names the registry and needs a yes', async () => {
-    const result = await run(['remove', '7', '--yes'], {
-      'GET /registry-logins/7': LOGIN,
-      'DELETE /registry-logins/7': {},
+  test('a page past the last one is not an empty list', async () => {
+    const result = await run(['list', '--page', '9'], {
+      'GET /registry-logins': { items: [], total: 3, page: 9, page_size: 20 },
     })
 
-    expect(result.requests).toEqual(['GET /registry-logins/7', 'DELETE /registry-logins/7'])
+    expect(result.stdout).toContain('Page 9 is past the last one')
+    expect(result.stdout).not.toContain('None yet')
+  })
+
+  test('deleting with a yes needs no permission to read the login', async () => {
+    const result = await run(['remove', '7', '--yes', '--json'], { 'DELETE /registry-logins/7': {} })
+
+    expect(result.error).toBeUndefined()
+    expect(result.requests).toEqual(['DELETE /registry-logins/7'])
+    expect(JSON.parse(result.stdout)).toEqual({ deleted: 7 })
+  })
+
+  test('deleting without a yes names the registry and asks', async () => {
+    const result = await run(['remove', '7'], { 'GET /registry-logins/7': LOGIN }, { stdin: '' })
+
+    expect(result.requests).toEqual(['GET /registry-logins/7'])
+    expect(result.stderr).toContain('registry.example.com')
+    expect(result.error?.message).toContain('--yes')
+  })
+
+  test('with --json the questions stay off stdout', async () => {
+    const asked: Array<boolean | undefined> = []
+    const password = spyOn(prompts, 'promptPassword').mockImplementation(async (options) => {
+      asked.push(options.toStderr)
+      return 'typed'
+    })
+    const confirm = spyOn(prompts, 'promptConfirm').mockImplementation(async (options) => {
+      asked.push(options.toStderr)
+      return false
+    })
+    try {
+      const added = await run(['add', 'registry.example.com', '-u', 'robot', '--json'], {
+        'POST /registry-logins': LOGIN,
+        [CHECK]: LOGIN,
+      })
+      expect(JSON.parse(added.stdout).id).toBe(7)
+      const kept = await run(['remove', '7', '--json'], { 'GET /registry-logins/7': LOGIN })
+      expect(kept.stdout).toBe('')
+      expect(kept.exitCode).toBe(1)
+      expect(kept.requests).toEqual(['GET /registry-logins/7'])
+    } finally {
+      password.mockRestore()
+      confirm.mockRestore()
+    }
+    expect(asked).toEqual([true, true])
   })
 
   test('an expiry is a real date', () => {

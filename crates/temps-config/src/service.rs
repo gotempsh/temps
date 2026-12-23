@@ -1918,12 +1918,14 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// Load only the registry login from the authoritative settings row, for
     /// the same reasons as [`Self::get_agent_sandbox_settings`]: a document
     /// that does not decode must not read as a login that was removed.
-    pub async fn get_docker_registry_settings(
+    ///
+    /// Takes the connection to read on: a caller inside a transaction must
+    /// not wait for a second one from a pool that may have no other.
+    pub async fn get_docker_registry_settings_in<C: sea_orm::ConnectionTrait>(
         &self,
+        db: &C,
     ) -> Result<crate::DockerRegistrySettings, ConfigServiceError> {
-        let record = settings::Entity::find_by_id(1)
-            .one(self.db.as_ref())
-            .await?;
+        let record = settings::Entity::find_by_id(1).one(db).await?;
         let section = record
             .and_then(|row| row.data.get("docker_registry").cloned())
             .filter(|section| !section.is_null());

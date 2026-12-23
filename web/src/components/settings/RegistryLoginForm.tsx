@@ -4,12 +4,14 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
+import { Callout } from '@temps-sdk/ds'
 import {
   checkRegistryLogin,
   createRegistryLogin,
+  getRegistryLogin,
   updateRegistryLogin,
 } from '@/api/client/sdk.gen'
 import { getProjectsOptions } from '@/api/client/@tanstack/react-query.gen'
@@ -30,9 +32,11 @@ import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { useDebounce } from '@/hooks/useDebounce'
 import { problemDetail } from '@/lib/api-problem'
+import { httpStatusOf } from '@/lib/http-error-status'
 import {
   createBody,
   MAX_LOGIN_SERVICES,
+  rebasedValues,
   refreshRegistryLogins,
   registryLoginSchema,
   registryLoginValues,
@@ -92,19 +96,37 @@ function LoginServices({
   )
 }
 
-/** Add a login, or change `login`. Saving also tries it at the registry. */
+/**
+ * Add a login, or change `login`. Saving also tries it at the registry. Opening
+ * it, or giving it another login, starts a new draft.
+ */
 export function RegistryLoginForm({
-  login,
+  open,
+  login: opened,
   onDone,
 }: {
+  open: boolean
   login: RegistryLoginResponse | null
   onDone: () => void
 }) {
   const queryClient = useQueryClient()
+  // What the draft is an edit of: moves on when someone else's change is loaded.
+  const [login, setLogin] = useState(opened)
+  const [newer, setNewer] = useState<RegistryLoginResponse | null>(null)
+  const [draft, setDraft] = useState({ open, opened })
+  if (draft.open !== open || draft.opened !== opened) {
+    setDraft({ open, opened })
+    setLogin(opened)
+    setNewer(null)
+  }
   const form = useForm<RegistryLoginValues>({
     resolver: zodResolver(registryLoginSchema(login)),
     defaultValues: registryLoginValues(login),
   })
+  const { reset } = form
+  useEffect(() => {
+    reset(registryLoginValues(opened))
+  }, [open, opened, reset])
   const save = useMutation({
     mutationFn: async (values: RegistryLoginValues) => {
       const { data: saved } = login
@@ -134,18 +156,53 @@ export function RegistryLoginForm({
       }
       onDone()
     },
-    onError: (error) =>
+    onError: async (error) => {
       toast.error('The registry login was not saved', {
         description: problemDetail(error, 'Try again in a moment.'),
-      }),
+      })
+      // Another conflict, such as a second login for one registry, is not
+      // solved by loading this one again.
+      if (!login || httpStatusOf(error) !== 409) return
+      const { data: current } = await getRegistryLogin({
+        path: { login_id: login.id },
+      })
+      if (current && current.revision !== login.revision) setNewer(current)
+    },
     onSettled: () => refreshRegistryLogins(queryClient),
   })
+  const loadNewer = () => {
+    if (!login || !newer) return
+    const values = rebasedValues(login, newer, form.getValues())
+    setLogin(newer)
+    setNewer(null)
+    reset(values)
+  }
+  if (!open) return null
   return (
     <Form {...form}>
       <form
         className="space-y-4 rounded-lg border p-4"
         onSubmit={form.handleSubmit((values) => save.mutate(values))}
       >
+        {newer && (
+          <Callout
+            tone="warning"
+            title="This login changed while you edited it"
+          >
+            <p>
+              Load it as it is now to save over it. What you changed here stays.
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-2"
+              onClick={loadNewer}
+            >
+              Load and keep my changes
+            </Button>
+          </Callout>
+        )}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <FormField
             control={form.control}

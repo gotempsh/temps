@@ -50,7 +50,9 @@ export function registryLoginSchema(login: RegistryLoginResponse | null) {
             : 'Give the password or access token',
         })
       }
-      if (values.projectIds?.length === 0) {
+      // A login whose services were all deleted stays limited to none.
+      const none = login?.project_ids?.length === 0
+      if (values.projectIds?.length === 0 && !none) {
         context.addIssue({
           code: 'custom',
           path: ['projectIds'],
@@ -79,6 +81,31 @@ export function registryLoginValues(
     password: '',
     expires: login?.expires_at?.slice(0, 10) ?? '',
     projectIds: login?.project_ids ?? null,
+  }
+}
+
+/**
+ * `values` as an edit of `current` instead of `base`: a field that was not
+ * touched takes what `current` has.
+ */
+export function rebasedValues(
+  base: RegistryLoginResponse,
+  current: RegistryLoginResponse,
+  values: RegistryLoginValues
+): RegistryLoginValues {
+  const before = registryLoginValues(base)
+  const now = registryLoginValues(current)
+  const pick = <K extends keyof RegistryLoginValues>(key: K) =>
+    JSON.stringify(values[key]) === JSON.stringify(before[key])
+      ? now[key]
+      : values[key]
+  return {
+    name: pick('name'),
+    registry: pick('registry'),
+    username: pick('username'),
+    password: values.password,
+    expires: pick('expires'),
+    projectIds: pick('projectIds'),
   }
 }
 

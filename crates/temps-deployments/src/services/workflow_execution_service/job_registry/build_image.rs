@@ -16,6 +16,7 @@ use std::sync::Arc;
 use temps_config::deployment_config::DeploymentConfigExt;
 use temps_deployer::{BuildRegistryCredentials, ImageBuilder};
 use temps_entities::{deployment_jobs, deployments};
+use temps_registry_logins::address::{RegistryAddress, DOCKER_HUB};
 use tracing::{debug, info, warn};
 
 /// The ownership labels for the image the build of `deployment_id` (of
@@ -55,7 +56,13 @@ fn build_registry_credentials(
         let registry = login.server_address.clone();
         // A login leaves the default HTTPS port out, and a build looks one up
         // by the host as its `FROM` spells it.
-        let with_default_port = format!("{registry}:443");
+        let with_default_port = if registry == RegistryAddress::server_address(DOCKER_HUB) {
+            ["docker.io", "index.docker.io", "registry-1.docker.io"]
+                .map(|host| format!("{host}:443"))
+                .to_vec()
+        } else {
+            vec![format!("{registry}:443")]
+        };
         let login = remote_pull_credentials(login);
         match BuildRegistryCredentials::for_registry(&registry, login.clone()) {
             Some(login) => credentials.merge(login),
@@ -64,8 +71,10 @@ fn build_registry_credentials(
                 registry, "This registry login names no usable host; builds do not use it"
             ),
         }
-        if let Some(login) = BuildRegistryCredentials::for_registry(&with_default_port, login) {
-            credentials.merge(login);
+        for host in with_default_port {
+            if let Some(login) = BuildRegistryCredentials::for_registry(&host, login.clone()) {
+                credentials.merge(login);
+            }
         }
     }
     credentials
@@ -792,6 +801,10 @@ mod tests {
                     ("https://index.docker.io/v1/", "pw-hub"),
                     ("registry-1.docker.io", "pw-hub"),
                 ],
+            ),
+            (
+                "FROM docker.io:443/team/private:1\n",
+                vec![("docker.io:443", "pw-hub")],
             ),
             ("FROM registry.example.com.evil.test/base:1\n", vec![]),
             ("FROM ghcr.io/team/base:1\n", vec![]),

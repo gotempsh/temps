@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, EntityTrait, TransactionTrait,
+};
 use temps_config::DockerRegistrySettings;
 use temps_core::notifications::{
     EmailMessage, NotificationData, NotificationError, NotificationService,
@@ -52,7 +54,7 @@ fn refused() -> CheckResult {
 
 async fn settings(db: &Arc<DatabaseConnection>) -> DockerRegistrySettings {
     config(db.clone())
-        .get_docker_registry_settings()
+        .get_docker_registry_settings_in(db.as_ref())
         .await
         .unwrap()
 }
@@ -537,6 +539,78 @@ async fn a_change_to_that_login_reaches_the_copy() {
     assert_eq!(stored[0].row().registry, "other.example.com");
 }
 
+/// The settings are saved between a change reading the login and writing its
+/// copy.
+#[tokio::test]
+async fn a_change_does_not_pair_a_login_with_a_newer_password_of_the_settings() {
+    let Some(database) = database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let logins = logins(db.clone());
+    write_settings(&db, old_login("registry.example.com", "first")).await;
+    let before = logins.list(PageQuery::default()).await.unwrap().0[0]
+        .row()
+        .clone();
+    let newer = old_login("other.example.com", "second");
+    write_settings(&db, newer.clone()).await;
+
+    let txn = db.begin().await.unwrap();
+    let kept = logins
+        .write_settings_copy(&txn, &before, &before, None)
+        .await;
+    assert!(
+        matches!(kept, Err(RegistryLoginError::SettingsDiffer { login_id }) if login_id == before.id),
+        "{kept:?}"
+    );
+    txn.commit().await.unwrap();
+    assert_eq!(json(&settings(&db).await), json(&newer));
+
+    // With its password the whole login is replaced, so nothing is mixed.
+    let txn = db.begin().await.unwrap();
+    logins
+        .write_settings_copy(&txn, &before, &before, Some("third"))
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let copy = settings(&db).await;
+    assert_eq!(
+        copy.registry_url.as_deref(),
+        Some("https://registry.example.com")
+    );
+    assert_eq!(copy.password.as_deref(), Some("third"));
+}
+
+/// Taking the settings over needs no second connection while it holds one.
+#[tokio::test]
+async fn the_settings_are_followed_on_a_single_connection() {
+    let Some(database) = database().await else {
+        return;
+    };
+    write_settings(
+        &database.connection_arc(),
+        old_login("registry.example.com", "first"),
+    )
+    .await;
+    let mut options = ConnectOptions::new(&database.database_url);
+    options.max_connections(1);
+    let single = Arc::new(Database::connect(options).await.unwrap());
+    let logins = logins(single);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        logins.try_follow_settings(),
+    )
+    .await
+    .expect("waits for a second connection")
+    .unwrap();
+    assert_eq!(
+        user_of(&logins, 1, "registry.example.com/a")
+            .await
+            .as_deref(),
+        Some("old")
+    );
+}
+
 /// A new password must not outlive the project limit it came with: the copy
 /// would bring it back into a login that still serves every project.
 #[tokio::test]
@@ -790,4 +864,132 @@ async fn a_late_answer_announces_nothing() {
 
     assert_eq!(checked.row().check_status, CheckStatus::Unchecked.as_str());
     assert!(episodes.titles().is_empty());
+}
+
+/// A page of logins takes a while to check; what changed meanwhile counts.
+#[tokio::test]
+async fn a_login_changed_while_the_others_are_checked_is_not_announced_as_it_was() {
+    /// Renews the second login, turns the third off and deletes the fourth
+    /// while the first is checked.
+    struct ChangesTheOthers(Arc<RegistryLoginService>, [i32; 3], Mutex<Vec<String>>);
+    #[async_trait]
+    impl LoginChecker for ChangesTheOthers {
+        async fn check(&self, login: LoginToCheck<'_>) -> CheckResult {
+            self.2.lock().unwrap().push(login.registry.to_string());
+            if login.registry == "a.example.com" {
+                let [renewed, off, deleted] = self.1;
+                let renew = RegistryLoginChange {
+                    expires_at: Some(Some(Utc::now() + Duration::days(90))),
+                    ..Default::default()
+                };
+                self.0.update(renewed, renew).await.unwrap();
+                let turn_off = RegistryLoginChange {
+                    enabled: Some(false),
+                    ..Default::default()
+                };
+                self.0.update(off, turn_off).await.unwrap();
+                self.0.delete(deleted).await.unwrap();
+            }
+            CheckResult::working()
+        }
+    }
+
+    let Some(database) = database().await else {
+        return;
+    };
+    let logins = logins(database.connection_arc());
+    let mut ids = Vec::new();
+    for (host, days) in [("a", 90), ("b", 1), ("c", 1), ("d", -1)] {
+        let login = logins
+            .create(NewRegistryLogin {
+                expires_at: Some(Utc::now() + Duration::days(days)),
+                ..new_login(&format!("{host}.example.com"), None)
+            })
+            .await
+            .unwrap();
+        ids.push(login.id());
+    }
+    let episodes = Arc::new(Episodes::default());
+    let checker = Arc::new(ChangesTheOthers(
+        logins.clone(),
+        [ids[1], ids[2], ids[3]],
+        Mutex::default(),
+    ));
+    let watch = RegistryLoginWatch::new(logins, checker.clone(), Some(episodes.clone()));
+
+    watch.check_all(Utc::now()).await.unwrap();
+
+    assert_eq!(episodes.titles(), Vec::<String>::new());
+    assert_eq!(
+        *checker.2.lock().unwrap(),
+        ["a.example.com", "b.example.com"]
+    );
+}
+
+/// What is announced last is what was stored last, also when the warning
+/// about an older answer takes its time.
+#[tokio::test]
+async fn two_checks_at_once_announce_what_they_store() {
+    /// Holds the first warning back until told, or for as long as a check
+    /// that does not wait for it would need.
+    #[derive(Default)]
+    struct SlowToWarn {
+        episodes: Episodes,
+        warning: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl NotificationService for SlowToWarn {
+        async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(&self, _: NotificationData) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+        async fn open_episode(
+            &self,
+            key: &str,
+            data: NotificationData,
+        ) -> Result<bool, NotificationError> {
+            self.warning.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            self.episodes.open_episode(key, data).await
+        }
+        async fn close_episode(&self, key: &str) -> Result<(), NotificationError> {
+            self.episodes.close_episode(key).await
+        }
+    }
+
+    let Some(database) = database().await else {
+        return;
+    };
+    let logins = logins(database.connection_arc());
+    let id = logins
+        .create(new_login("registry.example.com", None))
+        .await
+        .unwrap()
+        .id();
+    let notifications = Arc::new(SlowToWarn::default());
+    let checker = ScriptedChecker::new(vec![refused(), CheckResult::working()]);
+    let watch = Arc::new(RegistryLoginWatch::new(
+        logins.clone(),
+        checker,
+        Some(notifications.clone()),
+    ));
+
+    let first = tokio::spawn({
+        let watch = watch.clone();
+        async move { watch.check_now(id).await }
+    });
+    notifications.warning.notified().await;
+    watch.check_now(id).await.unwrap();
+    first.await.unwrap().unwrap();
+
+    assert_eq!(
+        logins.get(id).await.unwrap().row().check_status,
+        CheckStatus::Working.as_str()
+    );
+    assert!(notifications.episodes.open.lock().unwrap().is_empty());
 }

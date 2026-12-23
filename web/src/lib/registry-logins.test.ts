@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import type { RegistryLoginResponse } from '@/api/client/types.gen'
 import {
   createBody,
+  rebasedValues,
   registryLoginSchema,
   registryLoginState,
   registryLoginValues,
@@ -86,6 +87,42 @@ describe('what is refused before sending', () => {
 
   test('a limit names at least one service', () => {
     expect(problems(LOGIN, { projectIds: [] })).toEqual(['projectIds'])
+  })
+
+  test('a login whose services are gone can still be edited', () => {
+    const orphan = { ...LOGIN, project_ids: [] }
+    expect(problems(orphan, { username: 'other' })).toEqual([])
+    const values = { ...registryLoginValues(orphan), username: 'other' }
+    expect(JSON.parse(JSON.stringify(updateBody(orphan, values)))).toEqual({
+      username: 'other',
+      expected_revision: 3,
+    })
+  })
+})
+
+test('a draft moved to a newer login keeps only what was changed in it', () => {
+  const newer = {
+    ...LOGIN,
+    username: 'theirs',
+    name: 'Renamed',
+    project_ids: [5],
+    revision: 4,
+  }
+  const draft = {
+    ...registryLoginValues(LOGIN),
+    name: 'Mine',
+    password: 'typed',
+  }
+  const moved = rebasedValues(LOGIN, newer, draft)
+  expect(moved).toEqual({
+    ...registryLoginValues(newer),
+    name: 'Mine',
+    password: 'typed',
+  })
+  expect(JSON.parse(JSON.stringify(updateBody(newer, moved)))).toEqual({
+    name: 'Mine',
+    password: 'typed',
+    expected_revision: 4,
   })
 })
 

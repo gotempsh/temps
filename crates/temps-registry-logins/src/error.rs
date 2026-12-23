@@ -50,6 +50,15 @@ pub enum RegistryLoginError {
         expected_revision: i32,
     },
 
+    /// The settings were saved between the read and this change. Writing one
+    /// part of the login over them would pair it with a password it was never
+    /// saved with.
+    #[error(
+        "Registry login {login_id} and its copy in the settings no longer agree; reload it, or \
+         give its password with the change to replace both"
+    )]
+    SettingsDiffer { login_id: i32 },
+
     #[error("Could not {operation} the password of registry login {login_id}: {source}")]
     Encryption {
         operation: &'static str,

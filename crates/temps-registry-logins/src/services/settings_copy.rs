@@ -22,8 +22,8 @@
 //! `from_settings` column.
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    IntoActiveModel, QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 use temps_config::DockerRegistrySettings;
 use temps_entities::{registry_login_projects, registry_logins};
@@ -69,7 +69,7 @@ impl RegistryLoginService {
     }
 
     pub(crate) async fn try_follow_settings(&self) -> Result<(), RegistryLoginError> {
-        let wanted = self.settings_login().await?;
+        let wanted = self.settings_login(self.db.as_ref()).await?;
         let stored = registry_logins::Entity::find()
             .filter(registry_logins::Column::FromSettings.eq(true))
             .one(self.db.as_ref())
@@ -85,10 +85,13 @@ impl RegistryLoginService {
     /// Read straight from the database, and only this section: a cached
     /// document may be older than the row, and one that does not decode reads
     /// as defaults, which would look like a removed login.
-    async fn settings_login(&self) -> Result<Option<SettingsLogin>, RegistryLoginError> {
+    async fn settings_login<C: ConnectionTrait>(
+        &self,
+        db: &C,
+    ) -> Result<Option<SettingsLogin>, RegistryLoginError> {
         let settings = self
             .config
-            .get_docker_registry_settings()
+            .get_docker_registry_settings_in(db)
             .await
             .map_err(|source| RegistryLoginError::Settings {
                 operation: "read",
@@ -123,7 +126,7 @@ impl RegistryLoginService {
             .one(&txn)
             .await
             .map_err(RegistryLoginError::database("read"))?;
-        match (self.settings_login().await?, stored) {
+        match (self.settings_login(&txn).await?, stored) {
             (None, None) => return Ok(()),
             (Some(wanted), Some(row)) if self.matches(&wanted, &row) => return Ok(()),
             (None, Some(row)) => {
@@ -223,13 +226,17 @@ impl RegistryLoginService {
 
     /// Keep the plain copy in step with a changed row, in the transaction
     /// that changes it: a new password must not be stored without the project
-    /// limits that came with it. `password` is `None` when it did not change.
+    /// limits that came with it. `password` is `None` when it did not change;
+    /// the copy must then still be the login the row was `before`, or the
+    /// result would pair one login's password with another's registry.
     pub(super) async fn write_settings_copy(
         &self,
         txn: &DatabaseTransaction,
+        before: &registry_logins::Model,
         row: &registry_logins::Model,
         password: Option<&str>,
     ) -> Result<(), RegistryLoginError> {
+        let mut differs = false;
         let address = RegistryAddress {
             host: row.registry.clone(),
             plain_http: row.plain_http,
@@ -238,7 +245,16 @@ impl RegistryLoginService {
             (address.to_settings_url(), row.username.clone(), row.enabled);
         let password = password.map(str::to_string);
         self.config
-            .update_docker_registry_settings_in(txn, move |settings| {
+            .update_docker_registry_settings_in(txn, |settings| {
+                // Read under the settings lock, so nothing is saved between.
+                differs = password.is_none()
+                    && !matches!(
+                        SettingsLogin::read(settings),
+                        Ok(Some(copy)) if self.matches(&copy, before)
+                    );
+                if differs {
+                    return;
+                }
                 settings.registry_url = Some(url);
                 settings.username = Some(username);
                 settings.enabled = enabled;
@@ -251,6 +267,9 @@ impl RegistryLoginService {
                 operation: "save",
                 source,
             })?;
+        if differs {
+            return Err(RegistryLoginError::SettingsDiffer { login_id: row.id });
+        }
         Ok(())
     }
 

@@ -195,8 +195,10 @@ async function listAction(options: ListOptions): Promise<void> {
   }
   newline()
   header(`${icons.info} Registry logins (${page.total})`)
-  if (page.items.length === 0) {
+  if (page.total === 0) {
     info('None yet: private images are pulled without a login. Add one with `temps registry-logins add <registry>`.')
+  } else if (page.items.length === 0) {
+    info(`Page ${page.page} is past the last one.`)
   } else {
     printTable(page.items, COLUMNS)
   }
@@ -215,7 +217,9 @@ async function addAction(registry: string, options: AddOptions): Promise<void> {
   const expires = options.expires === undefined ? undefined : parseExpiry(options.expires)
   await connect()
   const project_ids = await projectIds(options.project)
-  const password = options.password ?? (await promptPassword({ message: `Password for ${options.username} at ${registry}` }))
+  const password =
+    options.password ??
+    (await promptPassword({ message: `Password for ${options.username} at ${registry}`, toStderr: options.json }))
   const saved = await call('Could not add the registry login', () =>
     createRegistryLogin({
       client,
@@ -284,14 +288,18 @@ async function checkAction(id: string, options: JsonOption): Promise<void> {
 async function removeAction(id: string, options: JsonOption & { yes?: boolean }): Promise<void> {
   const path = loginId(id)
   await connect()
-  const login = await call('Could not read the registry login', () => getRegistryLogin({ client, path }))
-  const confirmed = await confirmRisk(
-    [`Private images from ${login.registry} are no longer pulled with "${login.name}"`],
-    'Delete this registry login?',
-    options.yes,
-  )
-  if (!confirmed) return
+  // Read only to be asked about: a key that may delete a login need not be one that may read it.
+  if (!options.yes) {
+    const login = await call('Could not read the registry login', () => getRegistryLogin({ client, path }))
+    const confirmed = await confirmRisk(
+      [`Private images from ${login.registry} are no longer pulled with "${login.name}"`],
+      'Delete this registry login?',
+      false,
+      options.json,
+    )
+    if (!confirmed) return
+  }
   await call('Could not delete the registry login', () => deleteRegistryLogin({ client, path }))
-  if (options.json) json({ deleted: login.id })
-  else success(`Registry login "${login.name}" deleted`)
+  if (options.json) json({ deleted: path.login_id })
+  else success(`Registry login ${path.login_id} deleted`)
 }

@@ -36,6 +36,11 @@ pub enum RegistryAddressError {
         "'{input}' has more than a host: a login is for the whole registry, so give '{host}' only"
     )]
     NotJustAHost { input: String, host: String },
+    #[error(
+        "'http://{host}:443' asks for no TLS on the HTTPS port; give '{host}' if the registry \
+         uses TLS, or the port it answers plain HTTP on"
+    )]
+    PlainHttpOnHttpsPort { host: String },
 }
 
 /// A registry, as stored with a login.
@@ -50,6 +55,9 @@ impl RegistryAddress {
     /// Parse what a person typed: a host, or a URL with nothing after it.
     pub fn parse(input: &str) -> Result<Self, RegistryAddressError> {
         let (address, path) = Self::split(input)?;
+        if address.plain_http && names_https_port(input) {
+            return Err(RegistryAddressError::PlainHttpOnHttpsPort { host: address.host });
+        }
         // Docker's own configuration files spell a registry with its API path.
         if matches!(path.as_str(), "" | "/" | "/v1/" | "/v2/" | "/v1" | "/v2") {
             Ok(address)
@@ -65,7 +73,11 @@ impl RegistryAddress {
     /// ignored a path. Empty means Docker Hub, as the console said it did.
     pub fn from_settings(registry_url: Option<&str>) -> Result<Self, RegistryAddressError> {
         match registry_url.map(str::trim).filter(|url| !url.is_empty()) {
-            Some(url) => Self::split(url).map(|(address, _)| address),
+            Some(url) => Self::split(url).map(|(address, _)| Self {
+                // Tried on the port it names; port 80 is another service.
+                plain_http: address.plain_http && !names_https_port(url),
+                ..address
+            }),
             None => Ok(Self {
                 host: DOCKER_HUB.to_string(),
                 plain_http: false,
@@ -129,6 +141,14 @@ impl RegistryAddress {
     }
 }
 
+/// Whether an address says port 443 itself, which the parsed URL leaves out.
+fn names_https_port(input: &str) -> bool {
+    let rest = input.split_once("://").map_or(input, |(_, rest)| rest);
+    let authority = rest.trim().split('/').next().unwrap_or_default();
+    // `[::443]` is an address, not a port.
+    authority.ends_with(":443")
+}
+
 fn comparable_host(host: &str) -> String {
     let host = host.to_ascii_lowercase();
     let host = host.strip_suffix(":443").unwrap_or(&host);
@@ -143,7 +163,15 @@ fn comparable_host(host: &str) -> String {
 /// [`RegistryAddress::host`]. `None` for a bare image ID, which no registry
 /// serves.
 pub fn registry_of_image(image: &str) -> Option<String> {
-    let canonical = canonical_image_reference(image.trim());
+    let image = image.trim();
+    // Docker reads a first part with an uppercase letter as a host even
+    // without a dot or a port: a repository name cannot have one.
+    if let Some((host, _)) = image.split_once('/') {
+        if host.chars().any(char::is_uppercase) {
+            return Some(comparable_host(host));
+        }
+    }
+    let canonical = canonical_image_reference(image);
     let (host, _) = canonical.split_once('/')?;
     Some(comparable_host(host))
 }
@@ -210,6 +238,23 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_on_the_https_port_is_not_checked_on_port_80() {
+        for input in ["http://registry.example.com:443", "http://[::1]:443/"] {
+            assert!(
+                matches!(
+                    RegistryAddress::parse(input),
+                    Err(RegistryAddressError::PlainHttpOnHttpsPort { .. })
+                ),
+                "{input}"
+            );
+        }
+        assert!(RegistryAddress::parse("http://[::443]").unwrap().plain_http);
+        let kept = RegistryAddress::from_settings(Some("http://registry.example.com:443")).unwrap();
+        assert_eq!(kept.host, "registry.example.com");
+        assert!(!kept.plain_http);
+    }
+
+    #[test]
     fn a_password_in_the_address_is_not_repeated() {
         let error = RegistryAddress::parse("https://me:hunter2@registry.example.com").unwrap_err();
         assert!(!error.to_string().contains("hunter2"), "{error}");
@@ -242,6 +287,7 @@ mod tests {
             ("registry.example.com:443/app", "registry.example.com"),
             ("registry.example.com:5000/app", "registry.example.com:5000"),
             ("localhost:5000/app@sha256:00", "localhost:5000"),
+            ("Builds/team/app:1", "builds"),
             (
                 "registry.example.com.evil.test/app",
                 "registry.example.com.evil.test",

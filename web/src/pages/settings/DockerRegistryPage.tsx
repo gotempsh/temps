@@ -49,9 +49,11 @@ export function DockerRegistryPage() {
 
   useEffect(() => {
     if (settings) {
-      reset({
-        registry_mirror_prefix: settings.registry_mirror_prefix ?? null,
-      })
+      // Saving a login reads the settings again; an unsaved mirror stays.
+      reset(
+        { registry_mirror_prefix: settings.registry_mirror_prefix ?? null },
+        { keepDirtyValues: true }
+      )
     }
   }, [settings, reset])
 

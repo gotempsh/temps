@@ -306,7 +306,7 @@ impl RegistryLoginService {
             set_projects(&txn, login_id, &address.host, projects).await?;
         }
         if row.from_settings {
-            self.write_settings_copy(&txn, &row, new_password.as_deref())
+            self.write_settings_copy(&txn, &before.row, &row, new_password.as_deref())
                 .await?;
         }
         txn.commit()

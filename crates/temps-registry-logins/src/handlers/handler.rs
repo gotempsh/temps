@@ -93,7 +93,7 @@ impl From<RegistryLoginError> for Problem {
             RegistryLoginError::RegistryTaken { .. } | RegistryLoginError::ProjectTaken { .. } => {
                 (StatusCode::CONFLICT, "Registry Already Has a Login")
             }
-            RegistryLoginError::StaleWrite { .. } => {
+            RegistryLoginError::StaleWrite { .. } | RegistryLoginError::SettingsDiffer { .. } => {
                 (StatusCode::CONFLICT, "Registry Login Changed")
             }
             RegistryLoginError::Encryption { .. }

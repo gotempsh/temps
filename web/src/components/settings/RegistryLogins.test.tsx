@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
@@ -35,10 +35,11 @@ function page(items: object[]) {
   return jsonResponse({ items, total: items.length, page: 1, page_size: 20 })
 }
 
-function renderLogins() {
-  const client = new QueryClient({
+function renderLogins(
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
+) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -131,6 +132,124 @@ test('an edit is sent with the revision it is based on', async () => {
   expect(await view.findByText('It changed.')).toBeTruthy()
   expect(sent).toEqual([{ username: 'robot-2', expected_revision: 3 }])
   api.restore()
+})
+
+test('an edit refused because someone else saved can be put on top of theirs', async () => {
+  const sent: unknown[] = []
+  const theirs = { ...LOGIN, name: 'Their name', revision: 4 }
+  let stored: object = LOGIN
+  const api = mockApi({
+    'GET /registry-logins': () => page([stored]),
+    'GET /registry-logins/7': () => jsonResponse(stored),
+    'PATCH /registry-logins/7': async (request) => {
+      const body = (await request.json()) as { expected_revision: number }
+      sent.push(body)
+      if (body.expected_revision === 4)
+        return jsonResponse({ ...theirs, enabled: false })
+      stored = theirs
+      return jsonResponse({ title: 'Changed', detail: 'It changed.' }, 409)
+    },
+  })
+  const view = renderLogins()
+  fireEvent.click(await view.findByRole('button', { name: 'Edit' }))
+  fireEvent.change(view.getByLabelText('Username'), {
+    target: { value: 'robot-2' },
+  })
+  const save = () =>
+    act(async () => {
+      fireEvent.click(view.getByRole('button', { name: 'Save login' }))
+    })
+  await save()
+
+  fireEvent.click(
+    await view.findByRole('button', { name: 'Load and keep my changes' })
+  )
+  const value = (label: string) =>
+    (view.getByLabelText(label) as HTMLInputElement).value
+  expect(value('Name (optional)')).toBe('Their name')
+  expect(value('Username')).toBe('robot-2')
+  await save()
+
+  expect(sent).toEqual([
+    { username: 'robot-2', expected_revision: 3 },
+    { username: 'robot-2', expected_revision: 4 },
+  ])
+  api.restore()
+})
+
+test('another login starts another draft', async () => {
+  const api = mockApi({
+    'GET /registry-logins': () =>
+      page([LOGIN, { ...LOGIN, id: 8, name: 'Other', username: 'other' }]),
+  })
+  const view = renderLogins()
+  await view.findByText('Other')
+  const [first, second] = view.getAllByRole('button', { name: 'Edit' })
+  const username = () => view.getByLabelText('Username') as HTMLInputElement
+  fireEvent.click(first)
+  fireEvent.change(username(), { target: { value: 'half-typed' } })
+  fireEvent.change(view.getByLabelText('Password or token'), {
+    target: { value: 'half-typed-too' },
+  })
+  fireEvent.click(second)
+
+  expect(username().value).toBe('other')
+  expect(
+    (view.getByLabelText('Password or token') as HTMLInputElement).value
+  ).toBe('')
+  fireEvent.click(view.getByRole('button', { name: 'Cancel' }))
+  expect(view.queryByLabelText('Username')).toBeNull()
+  fireEvent.click(first)
+  expect(username().value).toBe('robot')
+  api.restore()
+})
+
+test('the logins stay in view when reading them again fails', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  let broken = false
+  const api = mockApi({
+    'GET /registry-logins': () =>
+      broken
+        ? jsonResponse({ title: 'Down', detail: 'Try later.' }, 500)
+        : page([LOGIN]),
+  })
+  const view = renderLogins(client)
+  await view.findByText('CI robot')
+  broken = true
+  await act(() => client.invalidateQueries())
+
+  expect(await view.findByRole('button', { name: 'Retry' })).toBeTruthy()
+  expect(view.getByText('CI robot')).toBeTruthy()
+  api.restore()
+})
+
+test('a login expires while the page is open', async () => {
+  const ticks: Array<() => void> = []
+  const realSetInterval = globalThis.setInterval
+  globalThis.setInterval = ((tick: () => void, ms?: number) => {
+    if (ms === 60_000) ticks.push(tick)
+    return realSetInterval(tick, ms)
+  }) as typeof setInterval
+  const api = mockApi({
+    'GET /registry-logins': () =>
+      page([
+        { ...LOGIN, status: 'working', expires_at: '2030-01-31T10:00:00Z' },
+      ]),
+  })
+  try {
+    setSystemTime(new Date('2030-01-31T09:59:00Z'))
+    const view = renderLogins()
+    expect(await view.findByText('Expires soon')).toBeTruthy()
+    setSystemTime(new Date('2030-01-31T10:01:00Z'))
+    act(() => ticks.forEach((tick) => tick()))
+    expect(view.getByText('Expired')).toBeTruthy()
+  } finally {
+    setSystemTime()
+    globalThis.setInterval = realSetInterval
+    api.restore()
+  }
 })
 
 test('deleting the last login of the last page shows the page before it', async () => {

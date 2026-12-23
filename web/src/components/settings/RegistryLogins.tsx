@@ -27,6 +27,7 @@ import { ReadFailure } from '@/components/ui/read-failure'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
+import { useNow } from '@/hooks/useNow'
 import { problemDetail } from '@/lib/api-problem'
 import { isForbiddenRead } from '@/lib/read-failure'
 import {
@@ -46,6 +47,7 @@ function usedBy(login: RegistryLoginResponse): string {
 
 function RegistryLoginRow({
   login,
+  now,
   busy,
   onEdit,
   onCheck,
@@ -53,13 +55,13 @@ function RegistryLoginRow({
   onDelete,
 }: {
   login: RegistryLoginResponse
+  now: number
   busy: boolean
   onEdit: () => void
   onCheck: () => void
   onToggle: () => void
   onDelete: () => void
 }) {
-  const [now] = useState(() => Date.now())
   const state = registryLoginState(login, now)
   return (
     <li className="flex items-start gap-3 px-4 py-3">
@@ -127,6 +129,7 @@ function RegistryLoginRow({
 /** The accounts private images are pulled with, and adding one. */
 export function RegistryLogins() {
   const queryClient = useQueryClient()
+  const now = useNow(60_000)
   const [page, setPage] = useState(1)
   const [editing, setEditing] = useState<RegistryLoginResponse | 'new' | null>(
     null
@@ -190,19 +193,16 @@ export function RegistryLogins() {
         </h2>
         {editing === null && total > 0 && add}
       </div>
-      {editing !== null && (
-        <RegistryLoginForm
-          key={editing === 'new' ? 'new' : editing.id}
-          login={editing === 'new' ? null : editing}
-          onDone={() => setEditing(null)}
-        />
-      )}
-      {logins.isPending ? (
-        <Skeleton className="h-28 w-full" />
-      ) : logins.isError ? (
+      <RegistryLoginForm
+        open={editing !== null}
+        login={editing === 'new' ? null : editing}
+        onDone={() => setEditing(null)}
+      />
+      {logins.isError && (
         <ReadFailure
           resource="registry logins"
           error={logins.error}
+          cached={logins.data !== undefined}
           onRetry={
             isForbiddenRead(logins.error)
               ? undefined
@@ -210,7 +210,10 @@ export function RegistryLogins() {
           }
           retrying={logins.isFetching}
         />
-      ) : total === 0 ? (
+      )}
+      {logins.isPending ? (
+        <Skeleton className="h-28 w-full" />
+      ) : logins.data === undefined ? null : total === 0 ? (
         editing === null && (
           <EmptyState
             size="compact"
@@ -227,6 +230,7 @@ export function RegistryLogins() {
               <RegistryLoginRow
                 key={login.id}
                 login={login}
+                now={now}
                 busy={check.isPending || toggle.isPending}
                 onEdit={() => setEditing(login)}
                 onCheck={() => check.mutate({ path: { login_id: login.id } })}

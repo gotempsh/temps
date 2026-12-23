@@ -29,10 +29,17 @@ const PAGE: u64 = 50;
 /// How long before its expiry a login is announced.
 pub const EXPIRY_NOTICE_DAYS: i64 = 7;
 
+/// How many logins can record and announce an answer at once, at most.
+const ANNOUNCERS: usize = 16;
+
 pub struct RegistryLoginWatch {
     logins: Arc<RegistryLoginService>,
     checker: Arc<dyn LoginChecker>,
     notifications: Option<Arc<dyn NotificationService>>,
+    /// Held from storing an answer until it is announced, by login ID modulo
+    /// the length: without it a check on request and the hourly one could
+    /// store "working" last and leave the "rejected" of the other announced.
+    announcing: [tokio::sync::Mutex<()>; ANNOUNCERS],
 }
 
 impl RegistryLoginWatch {
@@ -45,6 +52,7 @@ impl RegistryLoginWatch {
             logins,
             checker,
             notifications,
+            announcing: Default::default(),
         }
     }
 
@@ -71,14 +79,32 @@ impl RegistryLoginWatch {
                 return Ok(());
             };
             after = last.id();
-            for login in &page {
-                self.announce_expiry(login, now).await;
+            for listed in &page {
                 // One login that cannot be read does not hide the others.
-                if let Err(error) = self.check(login).await {
-                    warn!(login_id = login.id(), "Registry login not checked: {error}");
+                if let Err(error) = self.watch(listed.id(), now).await {
+                    warn!(
+                        login_id = listed.id(),
+                        "Registry login not checked: {error}"
+                    );
                 }
             }
         }
+    }
+
+    /// Read again, since the checks before it on the page took their time: a
+    /// login changed, turned off or deleted meanwhile is not announced as it
+    /// was.
+    async fn watch(&self, login_id: i32, now: DateTime<Utc>) -> Result<(), RegistryLoginError> {
+        let login = match self.logins.get(login_id).await {
+            Ok(login) => login,
+            Err(RegistryLoginError::NotFound { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !login.row().enabled {
+            return Ok(());
+        }
+        self.announce_expiry(&login, now).await;
+        self.check(&login).await
     }
 
     /// Try one login now, store the answer and return the login with it.
@@ -105,6 +131,9 @@ impl RegistryLoginWatch {
             status = result.status.as_str(),
             "Checked a registry login"
         );
+        let _announcing = self.announcing[row.id.unsigned_abs() as usize % ANNOUNCERS]
+            .lock()
+            .await;
         if self.logins.record_check(login, &result).await? {
             self.announce_check(login, &result).await;
         }
