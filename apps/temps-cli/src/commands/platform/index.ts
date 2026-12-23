@@ -24,6 +24,7 @@ import {
 import { platformAlertRulesList, platformAlertRulesSet } from './alert-rules.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { registerPlatformExtraCommands } from './extra.js'
+import { platformImagesAction } from './images.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, info, keyValue, success, warning, error, formatDate, failure, cancelled } from '../../ui/output.js'
 import type { PlatformVersion } from '../../api/types.gen.js'
@@ -52,6 +53,13 @@ export function registerPlatformCommands(program: Command): void {
     .description('Show which capabilities the server process actually provides')
     .option('--json', 'Output in JSON format')
     .action(platformFeaturesAction)
+
+  platform
+    .command('images')
+    .description('List the database and helper images this release runs, by digest')
+    .option('--plain', 'Print one image reference per line, to feed a mirroring script')
+    .option('--json', 'Output in JSON format')
+    .action(platformImagesAction)
 
   platform
     .command('access')

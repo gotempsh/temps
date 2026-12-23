@@ -25,6 +25,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { UpdateNowDialog } from '@/components/alerts/UpdateNowDialog'
+import { ReleaseImagesCard } from './ReleaseImagesCard'
 import { UpdateAvailability } from './UpdateAvailability'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -147,6 +148,7 @@ export function VersionPage() {
               />
             </CardContent>
           </Card>
+          <ReleaseImagesCard />
         </div>
       </SettingsSurface>
     )
@@ -369,6 +371,8 @@ export function VersionPage() {
         {capability?.last_attempt && (
           <LastAttemptCard attempt={capability.last_attempt} />
         )}
+
+        <ReleaseImagesCard />
 
         <UpdateNowDialog
           open={updateOpen}
