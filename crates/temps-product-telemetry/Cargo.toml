@@ -30,6 +30,7 @@ sea-orm = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 tokio = { workspace = true }
 temps-entities = { path = "../temps-entities" }
 
