@@ -1291,6 +1291,57 @@ mod tests {
         assert_eq!(other_requests, Vec::<String>::new());
     }
 
+    /// The saved volume expires while the helper is downloaded, and the hourly
+    /// sweep removes it. Going on would replace the live volume with nothing.
+    #[tokio::test]
+    async fn a_rollback_whose_saved_volume_is_swept_meanwhile_is_refused() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("fake Docker");
+        let now = chrono::Utc::now();
+        let saved = postgres_major_upgrades::Model {
+            rollback_volume_name: Some("postgres-7_data_rollback_3".to_string()),
+            rollback_volume_expires_at: Some(now + chrono::Duration::days(1)),
+            ..sample_upgrade(3, 7, now)
+        };
+        let swept = postgres_major_upgrades::Model {
+            rollback_volume_name: None,
+            rollback_volume_expires_at: None,
+            ..saved.clone()
+        };
+        // Before and after the download; a status write would fail the mock.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![saved], vec![swept]])
+                .into_connection(),
+        );
+        let logs = tempfile::tempdir().expect("create log tempdir");
+        let service = PostgresUpgradeService::new(
+            db,
+            Arc::new(DockerHandle::available(Arc::new(fake.docker()))),
+            Arc::new(StubProvider),
+            Arc::new(UpgradedLifecycle),
+            Arc::new(LogService::new(logs.path().to_path_buf())),
+        );
+
+        let error = service
+            .rollback_major_upgrade(3)
+            .await
+            .expect_err("there is nothing left to roll back to");
+
+        assert!(
+            matches!(&error, PostgresUpgradeError::NotRollbackable { upgrade_id: 3, reason }
+                if reason.contains("already been cleared")),
+            "{error}"
+        );
+        assert!(
+            fake.calls()
+                .iter()
+                .any(|call| call.path.contains("/images/")),
+            "the download came first"
+        );
+    }
+
     /// The major-upgrade route works on the derived container too, so it
     /// refuses an imported service before inserting a row or starting a task.
     #[tokio::test]
