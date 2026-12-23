@@ -128,7 +128,7 @@ pub struct ClearedMfaEnrollment {
 /// state (replay watermark, failure counter and any lockout, all of which
 /// describe the removed factor), and deletes every session of the user:
 /// signed-in sessions, sign-in challenges still waiting for a code, and with
-/// them any step-up grant.
+/// them any step-up grant and the Temps-login ingress grants minted from them.
 ///
 /// This is the recovery path for a user who lost both their authenticator
 /// and their recovery codes. It deliberately does not take a code: callers
@@ -153,14 +153,11 @@ pub async fn clear_mfa_enrollment<C: sea_orm::ConnectionTrait>(
         .exec(conn)
         .await?;
 
-    let sessions = temps_entities::sessions::Entity::delete_many()
-        .filter(temps_entities::sessions::Column::UserId.eq(user_id))
-        .exec(conn)
-        .await?;
+    let revoked = revoke_sessions_except(conn, user_id, None).await?;
 
     Ok(ClearedMfaEnrollment {
         user,
-        sessions_revoked: sessions.rows_affected,
+        sessions_revoked: revoked.sessions,
     })
 }
 
@@ -2718,6 +2715,47 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn resetting_mfa_ends_ingress_grants_with_the_sessions() {
+        let Some(db) = mfa_db().await else {
+            return;
+        };
+        let mut users = Vec::new();
+        for name in ["lost-factor", "bystander"] {
+            let user = temps_entities::users::ActiveModel {
+                email: Set(format!("{name}@example.com")),
+                name: Set(name.to_string()),
+                email_verified: Set(true),
+                mfa_enabled: Set(true),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .unwrap();
+            temps_entities::sessions::ActiveModel {
+                user_id: Set(user.id),
+                session_token: Set(format!("session-of-{name}")),
+                expires_at: Set(Utc::now() + chrono::Duration::days(1)),
+                mfa_pending: Set(false),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .unwrap();
+            let grant = crate::ingress_grants::test_support::live_grant(&db.db, user.id).await;
+            users.push((user.id, grant));
+        }
+
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        let cleared = service.admin_reset_mfa(users[0].0).await.unwrap();
+        assert_eq!(cleared.sessions_revoked, 1);
+        assert!(
+            crate::ingress_grants::test_support::is_revoked(&db.db, users[0].1).await,
+            "the reset ends every session, so the grants minted from them end too"
+        );
+        assert!(!crate::ingress_grants::test_support::is_revoked(&db.db, users[1].1).await);
     }
 
     #[tokio::test]

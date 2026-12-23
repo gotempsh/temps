@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tempfile::{NamedTempFile, TempPath};
 use tracing::{debug, info};
 
+mod offered_release;
 mod release_order;
 mod release_signature;
 mod restart;
@@ -312,6 +313,12 @@ pub struct UpgradeCommand {
     /// command line
     #[arg(long, env = "TEMPS_DATABASE_URL", hide_env_values = true)]
     pub database_url: Option<String>,
+
+    /// Version of the running build among the releases of its download service.
+    /// Not a flag: a build that comes from there sets it, so that a release
+    /// older than itself is not installed as the newest.
+    #[arg(skip)]
+    pub installed_version: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -837,11 +844,7 @@ impl UpgradeCommand {
         let current_version = current_version_tag();
 
         // Resolve version (pinned or latest published) from the proxy.
-        let version = match &self.version {
-            Some(v) if v.starts_with('v') => v.clone(),
-            Some(v) => format!("v{}", v),
-            None => fetch_latest_ee_version(&api).await?,
-        };
+        let version = self.version_to_download(&api).await?;
 
         // EE asset name: temps-ee-<version-without-v>-linux-amd64.tar.gz
         let asset = format!(
@@ -960,6 +963,18 @@ impl UpgradeCommand {
         println!("  The binary will refuse to start without a valid license.");
 
         Ok(())
+    }
+
+    /// The release to download from `api`: the one the operator named, or the
+    /// newest it offers.
+    async fn version_to_download(&self, api: &str) -> anyhow::Result<String> {
+        match &self.version {
+            Some(pinned) => normalize_release_tag(pinned),
+            None => offered_release::checked(
+                &fetch_latest_ee_version(api).await?,
+                self.installed_version.as_deref(),
+            ),
+        }
     }
 
     /// Resolve the EE proxy base URL (flag > default), trailing slash trimmed.
@@ -6140,6 +6155,7 @@ mod tests {
             ee_api: None,
             data_dir: None,
             database_url: None,
+            installed_version: None,
         };
         assert_eq!(
             cmd.resolved_channel("v1.2.0-beta.4").channel,
@@ -6171,6 +6187,7 @@ mod tests {
             ee_api: None,
             data_dir: None,
             database_url: None,
+            installed_version: None,
         };
         assert_eq!(
             cmd.resolved_channel("v1.2.0-beta.4").channel,
@@ -6199,6 +6216,7 @@ mod tests {
             ee_api: None,
             data_dir: None,
             database_url: None,
+            installed_version: None,
         };
         assert_eq!(cmd.resolved_channel("v1.2.0").channel, UpgradeChannel::Beta);
     }
@@ -6222,6 +6240,7 @@ mod tests {
             ee_api: None,
             data_dir: None,
             database_url: None,
+            installed_version: None,
         };
         assert_eq!(cmd.resolved_channel("v1.2.0").channel, UpgradeChannel::Beta);
     }
@@ -6265,6 +6284,7 @@ mod tests {
             ee_api: None,
             data_dir: None,
             database_url: None,
+            installed_version: None,
         }
     }
 
@@ -6280,6 +6300,28 @@ mod tests {
             cmd_with_tier(Some(UpgradeTier::Ee)).resolved_tier(),
             UpgradeTier::Ee
         );
+    }
+
+    #[tokio::test]
+    async fn an_older_release_is_downloaded_only_if_it_is_named() {
+        let app = axum::Router::new().fallback(|| async {
+            axum::Json(serde_json::json!({"releases": [{"tag": "v0.1.0-beta.9"}]}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut cmd = cmd_with_tier(None);
+        cmd.installed_version = Some("0.1.0-beta.10".to_string());
+        let error = cmd.version_to_download(&api).await.unwrap_err();
+        assert!(error.to_string().contains("Nothing was changed"), "{error}");
+
+        cmd.version = Some("0.1.0-beta.9".to_string());
+        let named = cmd.version_to_download(&api).await.unwrap();
+        assert_eq!(named, "v0.1.0-beta.9");
+
+        cmd.version = Some("v0.1.0-beta.9/../../other".to_string());
+        assert!(cmd.version_to_download(&api).await.is_err());
     }
 
     #[test]
