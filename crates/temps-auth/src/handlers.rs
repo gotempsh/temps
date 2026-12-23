@@ -49,6 +49,7 @@ use temps_core::problemdetails::{new as problem_new, Problem};
 mod account_approval;
 mod role_audit;
 mod user_problem;
+use user_problem::mfa_locked_problem;
 
 const MAX_LOGIN_EMAIL_BYTES: usize = 254;
 
@@ -156,22 +157,6 @@ async fn record_pending_login(
             login_method, "Failed to record pending login audit event: {}", error
         );
     }
-}
-
-/// Response for a second-factor attempt refused because the account is in a
-/// lockout window. Deliberately says nothing about whether the code was
-/// right: it was not evaluated.
-fn mfa_locked_problem(retry_after_seconds: i64) -> Problem {
-    temps_core::error_builder::ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
-        .type_("https://temps.sh/probs/mfa-locked")
-        .title("Too Many Verification Attempts")
-        .detail(format!(
-            "Too many incorrect verification codes. Try again in {} seconds.",
-            retry_after_seconds
-        ))
-        .value("error_code", "MFA_LOCKED")
-        .value("retry_after_seconds", retry_after_seconds)
-        .build()
 }
 
 /// Response for a sign-in challenge that can no longer be completed: it is
