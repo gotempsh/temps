@@ -1064,7 +1064,14 @@ pub fn configure_routes() -> Router<Arc<NodeAppState>> {
         )
         // Not on the mesh node API (`is_node_route`): a worker only calls it
         // before it is on the mesh (ADR 055).
-        .route("/internal/nodes/mesh-enroll", post(mesh_enroll))
+        .route(
+            "/internal/nodes/mesh-enroll",
+            // The pairing it creates is always audited, also when the worker
+            // disconnects before the record is written.
+            post(mesh_enroll).layer(axum::middleware::from_fn(
+                temps_core::completed_writes::run_writes_to_completion,
+            )),
+        )
         // Unauthenticated, like the two above: `temps join` reads it before
         // it sends the join token (ADR 060).
         .route("/internal/nodes/plane-identity", get(plane_identity))
@@ -1195,25 +1202,18 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
         .route(
             "/nodes/pairings",
             get(crate::handlers::node_pairings::list_node_pairings)
-                .post(crate::handlers::node_pairings::create_node_pairing),
+                .post(crate::handlers::node_pairings::create_node_pairing)
+                // A pairing that was created is always audited, also when the
+                // console disconnects before the record is written.
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
         )
         .route(
             "/nodes/pairings/{pairing_id}",
             delete(crate::handlers::node_pairings::cancel_node_pairing),
         )
-        .route(
-            "/nodes/ssh/host-key",
-            post(crate::handlers::node_ssh::node_ssh_host_key),
-        )
-        .route(
-            "/nodes/ssh/enrollments",
-            get(crate::handlers::node_ssh::list_node_ssh_enrollments)
-                .post(crate::handlers::node_ssh::create_node_ssh_enrollment),
-        )
-        .route(
-            "/nodes/ssh/enrollments/{enrollment_id}",
-            get(crate::handlers::node_ssh::get_node_ssh_enrollment),
-        )
+        .merge(crate::handlers::node_ssh::configure_ssh_routes())
 }
 
 /// Maximum accepted length of an agent-reported platform string.
@@ -7194,6 +7194,8 @@ mod tests {
             Ok(())
         }
     }
+
+    mod mesh_enroll_disconnect;
 
     /// The node is stored before its record is: a worker that disconnects in
     /// between does not leave a node that joined without one.
