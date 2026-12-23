@@ -871,3 +871,58 @@ async fn a_run_whose_cron_cannot_be_read_after_the_check_is_recorded_as_failed()
         "{failed:?}"
     );
 }
+
+/// A run starts from the same image as the deployment, so the project's
+/// read-only root filesystem holds for it too: as the project has it once
+/// the image was checked, not as it had it when the check began.
+#[tokio::test]
+async fn a_checked_run_gets_the_read_only_root_the_project_has_after_the_check() {
+    /// Lets the image run, in a project that made its root filesystem
+    /// read-only meanwhile.
+    struct MadeReadOnlyMeanwhile(Arc<DatabaseConnection>, i32);
+    #[async_trait]
+    impl ImageCheck for MadeReadOnlyMeanwhile {
+        async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+            let project = projects::Entity::find_by_id(self.1)
+                .one(self.0.as_ref())
+                .await
+                .expect("query")
+                .expect("the project");
+            let mut edit: projects::ActiveModel = project.into();
+            edit.read_only_root_paths = Set(Some(vec!["/data".to_string()]));
+            edit.update(self.0.as_ref()).await.expect("made read-only");
+            Ok(Some("sha256:checked".to_string()))
+        }
+    }
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let plane = nodeless_plane(&db);
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+    service.set_image_check(Arc::new(MadeReadOnlyMeanwhile(db.clone(), cron.project_id)));
+    let due = Utc::now();
+
+    service
+        .dispatch_job(&cron, due, due)
+        .await
+        .expect("dispatched");
+
+    let active = plane.list_active(&owner).await.expect("active");
+    let [run] = active.as_slice() else {
+        panic!("the run started: {active:?}");
+    };
+    assert_eq!(
+        run.spec.artifact,
+        temps_workload::Artifact::oci("sha256:checked")
+    );
+    assert_eq!(
+        run.spec.process.read_only_root,
+        Some(temps_workload::ReadOnlyRoot::parse(&["/data"]).expect("a valid folder")),
+        "{:?}",
+        run.spec.process
+    );
+}
