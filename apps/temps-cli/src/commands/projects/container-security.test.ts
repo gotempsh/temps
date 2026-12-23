@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { nextCapabilities, normalizeCapability } from './container-security.js'
+import { nextCapabilities, normalizeCapability, requestedReadOnlyRoot } from './container-security.js'
 import { registerProjectsCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -32,6 +32,14 @@ describe('nextCapabilities', () => {
   })
 })
 
+test('the read-only root flags', () => {
+  expect(requestedReadOnlyRoot({})).toBeUndefined()
+  expect(requestedReadOnlyRoot({ readOnlyRoot: true })).toEqual([])
+  expect(requestedReadOnlyRoot({ writablePath: ['/run'] })).toEqual(['/run'])
+  expect(requestedReadOnlyRoot({ readOnlyRoot: false })).toBeNull()
+  expect(() => requestedReadOnlyRoot({ readOnlyRoot: false, writablePath: ['/run'] })).toThrow(/--writable-path/)
+})
+
 describe('projects container-security --project', () => {
   const security = {
     allowed_capabilities: [],
@@ -39,6 +47,9 @@ describe('projects container-security --project', () => {
     always_enforced: [],
     can_edit: true,
     edit_requirement: 'An instance administrator can change it.',
+    read_only_root_paths: null,
+    always_writable: ['/tmp'],
+    can_edit_read_only_root: true,
   }
 
   test('reads a numeric value as the project ID, never as a slug', async () => {
@@ -86,5 +97,24 @@ describe('projects container-security --project', () => {
       if (saved === undefined) delete process.env.TEMPS_PROJECT
       else process.env.TEMPS_PROJECT = saved
     }
+  })
+
+  test('saves a read-only root filesystem against the value it read', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'container-security', '--project', '12', '--writable-path', '/run', '--json'],
+      {
+        'GET /projects/12': { id: 12, slug: 'web', name: 'web' },
+        'GET /projects/12/container-security': security,
+        'PUT /projects/12/container-security/read-only-root': { ...security, read_only_root_paths: ['/run'] },
+      }
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual([
+      'GET /projects/12',
+      'GET /projects/12/container-security',
+      'PUT /projects/12/container-security/read-only-root',
+    ])
+    expect(JSON.parse(run.stdout).read_only_root_paths).toEqual(['/run'])
   })
 })

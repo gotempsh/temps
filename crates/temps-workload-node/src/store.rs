@@ -169,13 +169,25 @@ impl std::fmt::Debug for KeptEnv {
     }
 }
 
-/// A kept file: the current shape, or the bare variable list written
+/// A kept file: the current shapes, or the bare variable list written
 /// before secret files were kept.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredEnv {
+    ReadOnlyRoot(ReadOnlyRootEnv<KeptEnv>),
     Kept(KeptEnv),
     Variables(Vec<(String, String)>),
+}
+
+/// The environment of an instance with a read-only root filesystem.
+///
+/// An agent from before that setting ignores it, and creates an instance from
+/// its kept environment when the control plane gives it none. It cannot decode
+/// this shape, so an agent that is downgraded creates nothing instead of a
+/// container whose root filesystem is writable.
+#[derive(Serialize, Deserialize)]
+struct ReadOnlyRootEnv<T> {
+    read_only_root: T,
 }
 
 /// Per-instance environment files, `<dir>/secrets/<instance>.env`.
@@ -205,11 +217,24 @@ impl SecretStore {
         Ok(self.dir.join(format!("{instance}.env")))
     }
 
-    /// Keep `env` for `instance`, mode 0400.
-    pub fn save(&self, instance: &str, env: &KeptEnv) -> Result<(), StoreError> {
+    /// Keep `env` for `instance`, mode 0400. With `read_only_root`, only an
+    /// agent that applies that setting can read it back.
+    pub fn save(
+        &self,
+        instance: &str,
+        env: &KeptEnv,
+        read_only_root: bool,
+    ) -> Result<(), StoreError> {
         create_private_dir(&self.dir)?;
         let path = self.path_of(instance)?;
-        let bytes = serde_json::to_vec(env).map_err(|e| StoreError::Decode {
+        let bytes = if read_only_root {
+            serde_json::to_vec(&ReadOnlyRootEnv {
+                read_only_root: env,
+            })
+        } else {
+            serde_json::to_vec(env)
+        }
+        .map_err(|e| StoreError::Decode {
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
@@ -222,7 +247,10 @@ impl SecretStore {
         match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(|stored| match stored {
-                    StoredEnv::Kept(kept) => Some(kept),
+                    StoredEnv::ReadOnlyRoot(ReadOnlyRootEnv {
+                        read_only_root: kept,
+                    })
+                    | StoredEnv::Kept(kept) => Some(kept),
                     StoredEnv::Variables(env) => Some(KeptEnv {
                         env,
                         secret_files: Vec::new(),
@@ -256,12 +284,41 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SecretStore::new(dir.path());
         assert!(matches!(
-            store.save("../escape", &KeptEnv::default()),
+            store.save("../escape", &KeptEnv::default(), false),
             Err(StoreError::UnsafeName { .. })
         ));
         assert!(matches!(
             store.load(".hidden"),
             Err(StoreError::UnsafeName { .. })
+        ));
+    }
+
+    /// The shapes an agent from before the read-only root filesystem reads.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum EarlierStoredEnv {
+        Kept(KeptEnv),
+        Variables(#[allow(dead_code, reason = "only the shape matters")] Vec<(String, String)>),
+    }
+
+    #[test]
+    fn an_earlier_agent_cannot_read_what_was_kept_for_a_read_only_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets = SecretStore::new(dir.path());
+        let env = KeptEnv {
+            env: vec![("A".to_string(), "1".to_string())],
+            secret_files: Vec::new(),
+        };
+        let stored = |name: &str| std::fs::read(dir.path().join(name)).expect("stored");
+
+        secrets.save("web-a1", &env, true).expect("saved");
+        assert_eq!(secrets.load("web-a1").expect("loaded"), Some(env.clone()));
+        assert!(serde_json::from_slice::<EarlierStoredEnv>(&stored("secrets/web-a1.env")).is_err());
+
+        secrets.save("web-a2", &env, false).expect("saved");
+        assert!(matches!(
+            serde_json::from_slice(&stored("secrets/web-a2.env")),
+            Ok(EarlierStoredEnv::Kept(kept)) if kept == env
         ));
     }
 
@@ -278,9 +335,11 @@ mod tests {
                 value: "kept-token".to_string(),
             }],
         };
-        secrets.save("temps-job-1-a1", &env).expect("saved");
+        secrets.save("temps-job-1-a1", &env, false).expect("saved");
         // Saving again replaces a 0400 file.
-        secrets.save("temps-job-1-a1", &env).expect("saved again");
+        secrets
+            .save("temps-job-1-a1", &env, false)
+            .expect("saved again");
         let path = dir.path().join("secrets/temps-job-1-a1.env");
         let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o400);
