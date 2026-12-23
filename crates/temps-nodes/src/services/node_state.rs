@@ -29,7 +29,7 @@ use temps_core::EncryptionService;
 use temps_deployer::remote::RemoteNodeDeployer;
 use temps_deployer::{
     ContainerDeployer, ContainerLogConfig, ContainerStatus, DeployRequest, DeployerError,
-    ImageBuilder, ResourceLimits,
+    ImageBuilder, ImageImportStream, ResourceLimits,
 };
 use temps_docker_util::image_reference::{name_to_export, transferred_name};
 use temps_entities::deployment_config::DeploymentConfig;
@@ -345,6 +345,32 @@ fn oci_reference(artifact: &Artifact) -> Result<String, DriverError> {
     }
 }
 
+/// `archive`, Docker's export of `name`, which breaks off instead of ending
+/// when `name` no longer means `image_id`. Docker exports by name, and a pull
+/// that moved it in the meantime can have put another image into the archive.
+/// The node names what it received only after a complete archive, so a copy it
+/// already has under that name stays what it is.
+fn ends_only_if_unmoved(
+    archive: ImageImportStream,
+    images: Arc<dyn ImageBuilder>,
+    name: String,
+    image_id: String,
+) -> ImageImportStream {
+    use futures::StreamExt;
+
+    let check = futures::stream::once(async move {
+        let problem = match images.inspect_image(&name).await {
+            Ok(image) if image.id == image_id => return None,
+            Ok(_) => "it was replaced on the control plane while it was sent".to_string(),
+            Err(error) => format!("it could not be checked after its export: {error}"),
+        };
+        // The node only sees a broken upload.
+        tracing::warn!(image = %name, "Stopped sending an image to a node: {problem}");
+        Some(Err(std::io::Error::other(format!("'{name}': {problem}"))))
+    });
+    Box::pin(archive.chain(check.filter_map(futures::future::ready)))
+}
+
 /// A worker driven through its `/agent/*` API (agents without the
 /// `state_stream` capability, and every workload holding the ADR-045
 /// socket, whose grant the executing agent decides).
@@ -549,20 +575,10 @@ impl RuntimeDriver for AgentApiDriver {
                     .export_image_stream(&name)
                     .await
                     .map_err(|e| failed(format!("exporting it from the control plane: {e}")))?;
+                let stream = ends_only_if_unmoved(stream, local.clone(), name, image_id);
                 ImageBuilder::import_image_stream(self.remote.as_ref(), stream, &held_as)
                     .await
                     .map_err(|e| failed(format!("importing it on the node: {e}")))?;
-                // Docker exports by name. A pull that moved that name in the
-                // meantime can have sent another image.
-                let sent = local
-                    .inspect_image(&name)
-                    .await
-                    .map_err(|e| failed(format!("checking what was exported: {e}")))?;
-                if sent.id != image_id {
-                    return Err(failed(format!(
-                        "'{name}' was replaced on the control plane while it was sent"
-                    )));
-                }
                 tracing::info!(
                     node_id = self.node_id,
                     image = %reference,
@@ -1187,12 +1203,14 @@ mod tests {
                 .await;
 
             server.abort();
-            assert_eq!(*names.lock().unwrap(), std::slice::from_ref(&held_as));
+            assert_eq!(
+                *names.lock().unwrap(),
+                expected.iter().cloned().collect::<Vec<_>>(),
+                "a name is given to the right image only"
+            );
             match (prepared, expected) {
                 (Ok(prepared), Some(expected)) => assert_eq!(prepared.local_ref, expected),
-                (Err(error), None) => {
-                    assert!(error.to_string().contains("was replaced"), "{error}")
-                }
+                (Err(_), None) => {}
                 (other, expected) => panic!("{other:?}, expected {expected:?}"),
             }
         }

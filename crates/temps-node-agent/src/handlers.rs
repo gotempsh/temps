@@ -2817,23 +2817,29 @@ pub async fn pull_image(
 
     // 7. Inspect to confirm the image landed and obtain its ID and digest. By
     //    the digest that was pulled, when Docker knows it: another pull can
-    //    have moved the tag since.
-    let pulled_reference = pulled_digest
-        .as_deref()
-        .and_then(|digest| pinned_reference(&request.image, digest));
-    let by_digest = match &pulled_reference {
-        Some(reference) => docker.inspect_image(reference).await.ok(),
+    //    have moved the tag since. Otherwise both come from the tag, so they
+    //    always describe one image.
+    let by_digest = match pulled_digest {
+        Some(digest) => match pinned_reference(&request.image, &digest) {
+            Some(reference) => docker
+                .inspect_image(&reference)
+                .await
+                .ok()
+                .map(|info| (info, Some(digest))),
+            None => None,
+        },
         None => None,
     };
     let inspected = match by_digest {
-        Some(info) => Ok(info),
-        None => docker.inspect_image(&request.image).await,
+        Some(found) => Ok(found),
+        None => docker.inspect_image(&request.image).await.map(|info| {
+            let digest = own_digest(&request.image, info.repo_digests.as_deref());
+            (info, digest)
+        }),
     };
     match inspected {
-        Ok(info) => {
+        Ok((info, digest)) => {
             let image_id = info.id.unwrap_or_default();
-            let digest =
-                pulled_digest.or_else(|| own_digest(&request.image, info.repo_digests.as_deref()));
             tracing::info!(
                 image = %request.image,
                 image_id = %image_id,

@@ -88,6 +88,21 @@ impl temps_deployer::ImageBuilder for NoopImageBuilder {
         })
     }
 
+    /// Docker lists the registry digest an image was asked for by.
+    async fn image_identity(
+        &self,
+        image_name: &str,
+    ) -> Result<temps_deployer::LocalImageIdentity, temps_deployer::BuilderError> {
+        Ok(temps_deployer::LocalImageIdentity {
+            id: "sha256:test".to_string(),
+            repo_digests: image_name
+                .contains('@')
+                .then(|| image_name.to_string())
+                .into_iter()
+                .collect(),
+        })
+    }
+
     fn get_native_platform(&self) -> String {
         "linux/amd64".to_string()
     }
@@ -4256,6 +4271,22 @@ async fn test_reuse_image_provenance_classifies_from_origin_deployment(
             "sha256:0d1e2f".to_string()
         ))
     );
+
+    // The tag moved between the registration and the deployment: what the
+    // deployment resolved and ran is what its rollback or promotion starts.
+    let mut resolved_row = rollback_row.clone();
+    resolved_row.resolved_image = Some("ghcr.io/example-org/app@sha256:3a4b5c".to_string());
+    let expected = service
+        .reuse_image_provenance(&project, &resolved_row, origin.id, registry_image)
+        .await?
+        .expected_identity
+        .ok_or("no expected identity")?;
+    let held = |digest: &str| temps_deployer::LocalImageIdentity {
+        id: "sha256:local".to_string(),
+        repo_digests: vec![format!("ghcr.io/example-org/app@{digest}")],
+    };
+    assert!(expected.matches(&held("sha256:3a4b5c")), "{expected}");
+    assert!(!expected.matches(&held("sha256:0d1e2f")), "{expected}");
 
     // Uploaded image at the origin → control-plane-local, even though the
     // upload handler also records it as a docker_image deployment with an
