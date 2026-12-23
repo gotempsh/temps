@@ -655,25 +655,26 @@ async fn a_failure_event_for_a_deployment_that_is_no_longer_failed_raises_nothin
 
 /// The "Email notifications" and "Slack notifications" switches decide
 /// whether the email and Slack providers get a failed deployment's
-/// notification. Slack is off until the operator turns it on.
+/// notification. Both are on until the operator turns one off: a Slack
+/// provider set up and nothing else touched gets the failure.
 #[tokio::test]
 async fn a_channel_that_is_turned_off_is_left_out_of_the_failure_notification() {
-    let both_on = NotificationPreferences {
-        slack_enabled: true,
+    let slack_off = NotificationPreferences {
+        slack_enabled: false,
         ..Default::default()
     };
     let email_off = NotificationPreferences {
         email_enabled: false,
-        slack_enabled: true,
         ..Default::default()
     };
     let both_off = NotificationPreferences {
         email_enabled: false,
+        slack_enabled: false,
         ..Default::default()
     };
     let cases: [(NotificationPreferences, &[&str]); 4] = [
-        (NotificationPreferences::default(), &["slack"]),
-        (both_on, &[]),
+        (NotificationPreferences::default(), &[]),
+        (slack_off, &["slack"]),
         (email_off, &["email"]),
         (both_off, &["email", "slack"]),
     ];
@@ -776,14 +777,14 @@ async fn recoveries_under(
 #[tokio::test]
 async fn a_recovery_follows_the_preferences_as_they_are_when_it_closes() {
     let open = || vec![open_alarm(11, "build"), open_alarm(12, "deployment")];
-    let slack_left_out = vec!["slack".to_string()];
+    let none_left_out = Vec::<String>::new();
 
     let unchanged = recoveries_under(&NotificationPreferences::default(), open(), &[11, 12]).await;
     assert_eq!(
         unchanged,
         [
-            ("Resolved: failure 11".to_string(), slack_left_out.clone()),
-            ("Resolved: failure 12".to_string(), slack_left_out.clone()),
+            ("Resolved: failure 11".to_string(), none_left_out.clone()),
+            ("Resolved: failure 12".to_string(), none_left_out.clone()),
         ]
     );
 
@@ -799,7 +800,7 @@ async fn a_recovery_follows_the_preferences_as_they_are_when_it_closes() {
     };
     assert_eq!(
         recoveries_under(&builds_off, open(), &[12]).await,
-        [("Resolved: failure 12".to_string(), slack_left_out)]
+        [("Resolved: failure 12".to_string(), none_left_out)]
     );
 }
 
@@ -809,7 +810,6 @@ async fn a_recovery_follows_the_preferences_as_they_are_when_it_closes() {
 async fn a_channel_that_is_turned_off_is_left_out_of_the_recovery_notification() {
     let email_off = NotificationPreferences {
         email_enabled: false,
-        slack_enabled: true,
         ..Default::default()
     };
     assert_eq!(
@@ -819,12 +819,24 @@ async fn a_channel_that_is_turned_off_is_left_out_of_the_recovery_notification()
             vec!["email".to_string()]
         )]
     );
-    let both_on = NotificationPreferences {
-        slack_enabled: true,
+    let slack_off = NotificationPreferences {
+        slack_enabled: false,
         ..Default::default()
     };
     assert_eq!(
-        recoveries_under(&both_on, vec![open_alarm(11, "deployment")], &[11]).await,
+        recoveries_under(&slack_off, vec![open_alarm(11, "deployment")], &[11]).await,
+        [(
+            "Resolved: failure 11".to_string(),
+            vec!["slack".to_string()]
+        )]
+    );
+    assert_eq!(
+        recoveries_under(
+            &NotificationPreferences::default(),
+            vec![open_alarm(11, "deployment")],
+            &[11]
+        )
+        .await,
         [("Resolved: failure 11".to_string(), Vec::new())]
     );
 }

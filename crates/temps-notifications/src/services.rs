@@ -4036,7 +4036,11 @@ impl Default for NotificationPreferences {
     fn default() -> Self {
         Self {
             email_enabled: true,
-            slack_enabled: false,
+            // On, like email: a Slack provider has always been sent to
+            // whatever this said, and what reads it (failed deployment
+            // alerts) must not skip one the operator set up and never
+            // turned off.
+            slack_enabled: true,
             batch_similar_notifications: true,
             minimum_severity: "warning".to_string(),
 
@@ -5513,7 +5517,7 @@ mod tests {
 
         // Channel defaults
         assert!(prefs.email_enabled);
-        assert!(!prefs.slack_enabled);
+        assert!(prefs.slack_enabled);
         assert!(prefs.batch_similar_notifications);
         assert_eq!(prefs.minimum_severity, "warning");
 
@@ -5578,7 +5582,7 @@ mod tests {
 
         // Verify defaults
         assert!(prefs.email_enabled);
-        assert!(!prefs.slack_enabled);
+        assert!(prefs.slack_enabled);
         assert_eq!(prefs.minimum_severity, "warning");
 
         // Cleanup
@@ -5709,7 +5713,7 @@ mod tests {
             .await
             .expect("Failed to get preferences");
         assert!(after_delete.email_enabled); // Should still be true from defaults
-        assert!(!after_delete.slack_enabled); // Should be false from defaults
+        assert!(after_delete.slack_enabled); // Back to the default
 
         // Cleanup
         test_db
