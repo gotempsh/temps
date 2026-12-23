@@ -1191,17 +1191,23 @@ async fn test_provider_connection(
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::DnsProvidersWrite);
 
-    let success = state.provider_service.test_connection(id).await?;
-    log_dns_governance_audit(
-        &state,
-        &auth,
-        &metadata,
-        id,
-        "",
-        "DNS_PROVIDER_CONNECTION_TESTED",
-        serde_json::json!({ "success": success }),
-    )
-    .await;
+    let outcome = state.provider_service.test_connection(id).await;
+    // A test that ended in an error (a rejected token, an API that cannot be
+    // reached) was run and failed, the same as one a provider answers with
+    // `false`. Only a provider that does not exist was never tested.
+    if !matches!(outcome, Err(DnsError::ProviderNotFound(_))) {
+        log_dns_governance_audit(
+            &state,
+            &auth,
+            &metadata,
+            id,
+            "",
+            "DNS_PROVIDER_CONNECTION_TESTED",
+            serde_json::json!({ "success": matches!(outcome, Ok(true)) }),
+        )
+        .await;
+    }
+    let success = outcome?;
 
     let response = ConnectionTestResult {
         success,
@@ -1981,6 +1987,97 @@ mod tests {
 
     fn status(error: DnsError) -> StatusCode {
         Problem::from(error).status_code
+    }
+
+    /// A stored provider whose connection test ends in a typed error without
+    /// leaving the machine: the Pebble test provider refuses to be built
+    /// unless it is switched on, and where it is, nothing listens on the
+    /// port its management URL names.
+    fn provider_whose_test_fails() -> temps_entities::dns_providers::Model {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credentials = temps_core::EncryptionService::new_from_password("test")
+            .encrypt_string(
+                &serde_json::json!({
+                    "type": "pebble",
+                    "management_url": format!("http://127.0.0.1:{port}"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let now = chrono::Utc::now();
+        temps_entities::dns_providers::Model {
+            id: 7,
+            name: "Example DNS".to_string(),
+            provider_type: "pebble".to_string(),
+            credentials,
+            is_active: true,
+            description: None,
+            last_used_at: None,
+            last_error: None,
+            record_scope: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    async fn test_connection_of(
+        db: sea_orm::MockDatabase,
+    ) -> (Result<StatusCode, Problem>, Vec<(String, String)>) {
+        use super::domain_delivery::tests::{
+            delivery_writer, metadata, state_with, RecordingAudit,
+        };
+        use axum::response::IntoResponse;
+
+        let audit = std::sync::Arc::new(RecordingAudit::default());
+        let result = super::test_provider_connection(
+            temps_authz::RequireAuth(delivery_writer()),
+            axum::extract::State(state_with(db, audit.clone())),
+            axum::Extension(metadata()),
+            axum::extract::Path(7),
+        )
+        .await
+        .map(|response| response.into_response().status());
+        let entries = audit.entries.lock().unwrap().clone();
+        (result, entries)
+    }
+
+    /// The test was run and failed: the audit trail says so, as it does for
+    /// a provider that answers `false`, whichever typed error it ended in.
+    #[tokio::test]
+    async fn a_connection_test_that_ends_in_an_error_is_audited_as_failed() {
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![provider_whose_test_fails()]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }]);
+
+        let (result, entries) = test_connection_of(db).await;
+
+        let problem = result.expect_err("the connection test fails");
+        assert_ne!(problem.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "DNS_PROVIDER_CONNECTION_TESTED");
+        let details: serde_json::Value = serde_json::from_str(&entries[0].1).unwrap();
+        assert_eq!(details["details"]["success"], false, "{details}");
+        assert_eq!(details["provider_id"], 7, "{details}");
+    }
+
+    /// Nothing was tested where there is no provider to test.
+    #[tokio::test]
+    async fn a_connection_test_of_a_provider_that_does_not_exist_is_not_audited() {
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::dns_providers::Model>::new()]);
+
+        let (result, entries) = test_connection_of(db).await;
+
+        assert_eq!(
+            result.expect_err("no such provider").status_code,
+            StatusCode::NOT_FOUND
+        );
+        assert!(entries.is_empty(), "{entries:?}");
     }
 
     #[test]

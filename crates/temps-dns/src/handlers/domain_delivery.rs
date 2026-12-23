@@ -881,7 +881,7 @@ pub async fn delete_domain_delivery_binding(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::errors::{DeliveryIncomplete, DeliveryOperation};
     use crate::services::{DnsProviderService, DnsRecordService, ManagedDnsRecordService};
@@ -1155,8 +1155,8 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RecordingAudit {
-        entries: Mutex<Vec<(String, String)>>,
+    pub(in crate::handlers) struct RecordingAudit {
+        pub(in crate::handlers) entries: Mutex<Vec<(String, String)>>,
     }
 
     #[async_trait]
@@ -1179,7 +1179,10 @@ mod tests {
         }
     }
 
-    fn state_with(db: MockDatabase, audit: Arc<RecordingAudit>) -> Arc<DnsAppState> {
+    pub(in crate::handlers) fn state_with(
+        db: MockDatabase,
+        audit: Arc<RecordingAudit>,
+    ) -> Arc<DnsAppState> {
         let db = Arc::new(db.into_connection());
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
         let provider_service = Arc::new(DnsProviderService::new(db.clone(), encryption.clone()));
@@ -1203,7 +1206,7 @@ mod tests {
         })
     }
 
-    fn delivery_writer() -> temps_authz::AuthContext {
+    pub(in crate::handlers) fn delivery_writer() -> temps_authz::AuthContext {
         let now = chrono::Utc::now();
         let user = temps_entities::users::Model {
             id: 42,
@@ -1238,7 +1241,7 @@ mod tests {
         )
     }
 
-    fn metadata() -> RequestMetadata {
+    pub(in crate::handlers) fn metadata() -> RequestMetadata {
         RequestMetadata {
             ip_address: "192.0.2.10".into(),
             user_agent: "delivery-handler-test".into(),
