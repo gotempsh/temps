@@ -15264,7 +15264,7 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
 /// and keeps the scan and its counts.
 #[tokio::test]
 async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> anyhow::Result<()> {
-    const MIGRATION: &str = "m20261223_000005_vulnerability_scan_database_state";
+    const MIGRATION: &str = "m20261224_000003_vulnerability_scan_database_state";
     const COLUMNS: [&str; 2] = ["database_updated_at", "database_refresh_error"];
     if external_db_configured() {
         return Ok(());
