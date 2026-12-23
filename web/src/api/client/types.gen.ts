@@ -2499,9 +2499,9 @@ export type AnalyticsIdentitySettings = {
      */
     limitations: Array<string>;
     /**
-     * `persistent` (the default): ids stored in a cookie or `localStorage`,
-     * visitors recognised across days. `cookieless`: nothing stored on the
-     * device; a visitor is a new visitor every day.
+     * `persistent`: ids stored in a cookie or `localStorage`, visitors
+     * recognised across days. `cookieless` (the default for new projects):
+     * nothing stored on the device; a visitor is a new visitor every day.
      */
     mode: AnalyticsIdentityMode;
     project_id: number;
@@ -10959,6 +10959,10 @@ export type CreateMonitorRequest = {
     check_interval_seconds?: number | null;
     check_path?: string | null;
     environment_id: number;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+     */
+    failure_threshold?: number | null;
     monitor_type: string;
     name: string;
 };
@@ -11903,6 +11907,10 @@ export type CreateTargetMonitorRequest = {
      * How often to check, in seconds (default 60, at least 30).
      */
     check_interval_seconds?: number | null;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+     */
+    failure_threshold?: number | null;
     /**
      * Shown in the console and, unless renamed there, on status pages.
      */
@@ -27545,6 +27553,10 @@ export type MonitorResponse = {
     check_path?: string | null;
     created_at: string;
     environment_id?: number | null;
+    /**
+     * Failed checks in a row that open an outage; 1, the default, opens it on the first failed check.
+     */
+    failure_threshold: number;
     id: number;
     is_active: boolean;
     /**
@@ -48224,6 +48236,10 @@ export type UpdateMonitorRequest = {
      */
     check_path?: string | null;
     /**
+     * Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+     */
+    failure_threshold?: number | null;
+    /**
      * Display name; 1 to 255 characters after trimming.
      */
     name?: string | null;
@@ -48937,6 +48953,10 @@ export type UpdateSurveyRequest = {
 export type UpdateTargetMonitorRequest = {
     check?: CheckSpec | null;
     check_interval_seconds?: number | null;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+     */
+    failure_threshold?: number | null;
     /**
      * `false` pauses the monitor.
      */
