@@ -355,6 +355,23 @@ async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
         .after;
     assert_eq!(slower.interval_seconds, 3600);
     assert_eq!(slower.next_scan_at, faster.next_scan_at);
+
+    // Nor does it bring forward a scan that is further out than the new
+    // interval, as one waiting out a failure backoff is.
+    test.connection_arc()
+        .execute_unprepared(
+            "UPDATE environment_image_sources SET next_scan_at = now() + interval '6 hours'",
+        )
+        .await
+        .unwrap();
+    let mut two_hourly = follow_tag("ghcr.io/org/app", "latest");
+    two_hourly.interval_seconds = Some(7200);
+    let slowest = service
+        .put(PROJECT, ENVIRONMENT, two_hourly, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    within(slowest.next_scan_at, 21_600, 10);
 }
 
 #[tokio::test]
