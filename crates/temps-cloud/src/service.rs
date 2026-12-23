@@ -195,20 +195,33 @@ pub struct CloudStatus {
     pub managed_backup_setup: ManagedBackupSetup,
 }
 
-/// What [`CloudService::disconnect`] did.
-#[derive(Debug, Clone)]
+fn saved_cloud_switches(settings: &temps_config::AppSettings) -> CloudFeatureSwitches {
+    CloudFeatureSwitches {
+        telemetry: settings.cloud.telemetry_enabled,
+        backups: settings.cloud.backups_enabled,
+        notifications: settings.cloud.notifications_enabled,
+        console_access: settings.cloud.console_access_enabled,
+    }
+}
+
+/// What [`CloudService::disconnect`] did. The instance is disconnected, and
+/// that must be audited, whatever `status` says.
+#[derive(Debug)]
 pub struct CloudDisconnection {
-    pub status: CloudStatus,
+    /// The status after it, or what failed once Cloud had revoked the link.
+    pub status: Result<CloudStatus, CloudServiceError>,
     /// The switches the link had.
     pub previous: CloudFeatureSwitches,
     pub backup_credential_revoked: bool,
     pub console_oidc_revoked: bool,
 }
 
-/// What [`CloudService::change_feature_switches`] did.
-#[derive(Debug, Clone)]
+/// What [`CloudService::change_feature_switches`] did. The switches are
+/// saved, and that must be audited, whatever `status` says.
+#[derive(Debug)]
 pub struct CloudFeatureChange {
-    pub status: CloudStatus,
+    /// The status after it, or what failed once the switches were saved.
+    pub status: Result<CloudStatus, CloudServiceError>,
     pub previous: CloudFeatureSwitches,
     pub current: CloudFeatureSwitches,
 }
@@ -1076,8 +1089,8 @@ impl CloudService {
             authority,
             async {},
         )
-        .await
-        .map(|change| change.status)
+        .await?
+        .status
     }
 
     /// Only an explicit backup change may reconcile the managed source.
@@ -1085,6 +1098,8 @@ impl CloudService {
     ///
     /// Answers the switches this change found and left, for its audit record:
     /// read outside, they could be of another change made at the same time.
+    /// An error means they were not saved; one that comes later is in
+    /// [`CloudFeatureChange::status`].
     ///
     /// `before_notifications_off` runs first when the change turns Cloud
     /// notifications off, while no other change can turn them on or off.
@@ -1114,8 +1129,34 @@ impl CloudService {
             .config
             .update_cloud_features(telemetry, backups, notifications, console_access)
             .await?;
-        let switches = self.publish_cloud_switches(&updated)?;
-        if backups.is_some() {
+        let current = saved_cloud_switches(&updated);
+        let status = self
+            .apply_saved_switches(
+                &updated,
+                backups.is_some(),
+                backup_guard,
+                console_access,
+                authority,
+            )
+            .await;
+        Ok(CloudFeatureChange {
+            status,
+            previous,
+            current,
+        })
+    }
+
+    /// Make the switches just saved take effect.
+    async fn apply_saved_switches(
+        &self,
+        updated: &temps_config::AppSettings,
+        backups_changed: bool,
+        backup_guard: Option<tokio::sync::MutexGuard<'_, ()>>,
+        console_access: Option<bool>,
+        authority: BackupScheduleAuthority,
+    ) -> Result<CloudStatus, CloudServiceError> {
+        let switches = self.publish_cloud_switches(updated)?;
+        if backups_changed {
             if switches.backups {
                 let outcome = self.provision_managed_backup_source(authority).await;
                 self.set_managed_backup_setup(managed_backup_setup_from_outcome(&outcome));
@@ -1134,11 +1175,7 @@ impl CloudService {
             // persisted switch and relay have already been disabled.
             self.revoke_console_oidc_provider().await?;
         }
-        Ok(CloudFeatureChange {
-            status: self.status().await?,
-            previous,
-            current: switches,
-        })
+        self.status().await
     }
 
     /// Push freshly persisted Cloud settings into the live link and the
@@ -1149,12 +1186,7 @@ impl CloudService {
         &self,
         updated: &temps_config::AppSettings,
     ) -> Result<CloudFeatureSwitches, CloudServiceError> {
-        let switches = CloudFeatureSwitches {
-            telemetry: updated.cloud.telemetry_enabled,
-            backups: updated.cloud.backups_enabled,
-            notifications: updated.cloud.notifications_enabled,
-            console_access: updated.cloud.console_access_enabled,
-        };
+        let switches = saved_cloud_switches(updated);
         if let Err(error) = self.link.set_feature_switches(switches) {
             self.link.block_outbound(
                 "telemetry consent state could not be persisted; repair the Cloud link state",
@@ -1709,6 +1741,8 @@ impl CloudService {
 
     /// Disconnects this instance, releasing everything the link provisioned.
     /// Answers what was revoked, so the caller can audit each independently.
+    /// An error means the link still stands; one that comes after Cloud
+    /// revoked it is in [`CloudDisconnection::status`].
     ///
     /// `before_disconnect` runs first, while the link still works and no
     /// other change can touch the feature switches.
@@ -1759,14 +1793,18 @@ impl CloudService {
             Ok(()) | Err(CloudError::CredentialRejected) => {}
             Err(error) => return Err(CloudServiceError::Client(error)),
         }
-        self.link.disconnect().map_err(CloudServiceError::State)?;
-        let removed = self.remove_managed_backup_source().await?;
-        self.set_managed_backup_setup(default_managed_backup_setup(false));
-        let status = self.status().await?;
+        let mut backup_credential_revoked = false;
+        let status = async {
+            self.link.disconnect().map_err(CloudServiceError::State)?;
+            backup_credential_revoked = self.remove_managed_backup_source().await?;
+            self.set_managed_backup_setup(default_managed_backup_setup(false));
+            self.status().await
+        }
+        .await;
         Ok(CloudDisconnection {
             status,
             previous,
-            backup_credential_revoked: removed,
+            backup_credential_revoked,
             console_oidc_revoked,
         })
     }

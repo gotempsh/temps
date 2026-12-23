@@ -344,7 +344,7 @@ async fn update_cloud_features(
             && state.security_destination.is_approved().await,
     )
     .await;
-    Ok(Json(change.status))
+    change.status.map(Json).map_err(problem)
 }
 
 #[utoipa::path(post, path = "/cloud/enroll", tag = "Cloud", request_body = EnrollCloudRequest, responses((status = 200, body = CloudStatus)), security(("bearer_auth" = [])))]
@@ -757,7 +757,7 @@ async fn disconnect_cloud(
         )
         .await;
     }
-    Ok(Json(disconnection.status))
+    disconnection.status.map(Json).map_err(problem)
 }
 
 fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {
@@ -2145,7 +2145,29 @@ mod tests {
         }
 
         fn cloud_service_on(db: sea_orm::MockDatabase) -> (tempfile::TempDir, Arc<CloudService>) {
+            cloud_service_linked_to(None, db)
+        }
+
+        /// Linked to the Cloud at `backend`, or not linked.
+        fn cloud_service_linked_to(
+            backend: Option<&str>,
+            db: sea_orm::MockDatabase,
+        ) -> (tempfile::TempDir, Arc<CloudService>) {
             let temp = tempfile::tempdir().expect("cloud-link state dir");
+            if let Some(backend) = backend {
+                let state_dir = temp.path().join("cloud-link");
+                std::fs::create_dir_all(&state_dir).expect("state dir");
+                let state = serde_json::json!({
+                    "instance_id": uuid::Uuid::new_v4(),
+                    "base_url": backend,
+                    "allow_loopback_development": true,
+                    "token": "test-link-token",
+                    "tenant_id": null,
+                    "account_email": null,
+                });
+                std::fs::write(state_dir.join("state.json"), state.to_string())
+                    .expect("state file");
+            }
             let db = Arc::new(db.into_connection());
             let link = Arc::new(
                 temps_cloud_client::CloudLink::load_for_loopback_development(
@@ -2364,6 +2386,106 @@ mod tests {
             // Cloud was never approved: no alert about it.
             let (_, payload) = patch_with_notifications_on(false, off).await;
             assert_ne!(payload["receives_security_events"], true, "{payload}");
+        }
+
+        /// Single sign-on settings whose database refuses every query.
+        fn failing_oidc() -> Arc<temps_auth::oidc_service::OidcService> {
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                    .into_connection(),
+            );
+            let encryption = || {
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "failing-oidc-test",
+                ))
+            };
+            Arc::new(temps_auth::oidc_service::OidcService::new(
+                db.clone(),
+                encryption(),
+                Arc::new(temps_auth::UserService::new(db, encryption())),
+            ))
+        }
+
+        /// Notifications and console access are switched off together and
+        /// saved; revoking the console sign-in then fails. The request
+        /// fails, and the change is still audited, which is what tells the
+        /// other destinations.
+        #[tokio::test]
+        async fn a_saved_feature_change_is_audited_when_a_later_step_fails() {
+            let (_temp, service) = cloud_service_on(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![settings_row()], vec![settings_row()]])
+                    .append_query_results(vec![Vec::<temps_entities::settings::Model>::new(); 6]),
+            );
+            service
+                .set_feature_switches(CloudFeatureSwitches {
+                    notifications: true,
+                    ..CloudFeatureSwitches::default()
+                })
+                .expect("switches are stored");
+            service.set_oidc_service(failing_oidc());
+            let audit = Arc::new(PayloadAudit::default());
+            let destination = SecurityDestination::new(&service, true);
+            let (status, _, answer) = call(
+                cloud_routes(service.clone(), audit.clone(), destination, None),
+                Method::PATCH,
+                "/cloud/features",
+                Some(serde_json::json!({
+                    "notifications_enabled": false,
+                    "console_access_enabled": false,
+                })),
+                Some(principal(Role::Admin)),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+            assert!(!service.feature_switches().notifications);
+            let recorded = audit.0.lock().expect("not poisoned").clone();
+            assert_eq!(recorded.len(), 1, "{recorded:?}");
+            assert_eq!(recorded[0].0, "CLOUD_FEATURES_UPDATED");
+            assert_eq!(recorded[0].1["receives_security_events"], true);
+        }
+
+        /// Cloud revoked the link; removing the managed backup source then
+        /// fails. The request fails, and the disconnect is still audited.
+        #[tokio::test]
+        async fn a_disconnect_is_audited_when_a_later_step_fails() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a local port");
+            let backend = format!("http://{}/", listener.local_addr().expect("its address"));
+            let cloud = Router::new().route("/v1/revoke", post(|| async { StatusCode::OK }));
+            tokio::spawn(async move { axum::serve(listener, cloud).await });
+            // No managed schedule to release; then the database goes away.
+            let (_temp, service) = cloud_service_linked_to(
+                Some(&backend),
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([Vec::<temps_entities::s3_sources::Model>::new()])
+                    .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())]),
+            );
+            service
+                .set_feature_switches(CloudFeatureSwitches {
+                    notifications: true,
+                    ..CloudFeatureSwitches::default()
+                })
+                .expect("switches are stored");
+            let audit = Arc::new(PayloadAudit::default());
+            let destination = SecurityDestination::new(&service, true);
+            let (status, _, answer) = call(
+                cloud_routes(service, audit.clone(), destination, None),
+                Method::DELETE,
+                "/cloud",
+                None,
+                Some(principal(Role::Admin)),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+            let recorded = audit.0.lock().expect("not poisoned").clone();
+            assert_eq!(recorded.len(), 1, "{recorded:?}");
+            assert_eq!(recorded[0].0, "CLOUD_LINK_DISCONNECTED");
+            assert_eq!(recorded[0].1["receives_security_events"], true);
         }
 
         #[tokio::test]
