@@ -748,6 +748,14 @@ impl ImportOrchestrator {
         let code_source = CodeSource::of(&session.plan, context.repo_name.is_some());
         let mut plan = session.plan.clone();
         let mut pre_steps: Vec<temps_import_types::StepResult> = Vec::new();
+        let project_name = context.project_name.clone();
+        // Read before anything is created, to tell a project of this run from
+        // one that was already there if the run fails.
+        let last_project_id = if dry_run {
+            None
+        } else {
+            self.last_project_id().await?
+        };
 
         // Phase 1 (real runs only): create managed services BEFORE the
         // project so env vars can point at them from the first deployment.
@@ -835,14 +843,26 @@ impl ImportOrchestrator {
         };
 
         // Delegate project/environment/deployment creation to the importer
-        let mut outcome = importer
+        let mut outcome = match importer
             .execute(
                 context,
                 plan.clone(),
                 self as &dyn temps_import_types::ImportServiceProvider,
             )
             .await
-            .map_err(|e| ImportServiceError::ExecutionFailed(e.to_string()))?;
+        {
+            Ok(outcome) => outcome,
+            Err(cause) => {
+                return Err(self
+                    .roll_back_created_services(
+                        &project_name,
+                        last_project_id,
+                        &created_services,
+                        cause.to_string(),
+                    )
+                    .await);
+            }
+        };
 
         // Phase 3 (real runs only, once the environment exists): custom
         // domains and data population.
@@ -953,6 +973,88 @@ impl ImportOrchestrator {
             deployment_id: outcome.deployment_id,
             step_results,
         })
+    }
+
+    /// The newest project there is, soft-deleted ones included.
+    async fn last_project_id(&self) -> ImportServiceResult<Option<i32>> {
+        use sea_orm::{QueryOrder, QuerySelect};
+        use temps_entities::projects;
+        Ok(projects::Entity::find()
+            .select_only()
+            .column(projects::Column::Id)
+            .order_by_desc(projects::Column::Id)
+            .into_tuple::<i32>()
+            .one(self.db.as_ref())
+            .await?)
+    }
+
+    /// The project the failed run may have left behind: one called
+    /// `project_name` created after `last_project_id`. Someone else creating a
+    /// project of that name meanwhile is indistinguishable, and only makes the
+    /// caller keep services it could have removed.
+    async fn project_left_by_run(
+        &self,
+        project_name: &str,
+        last_project_id: Option<i32>,
+    ) -> Result<Option<i32>, sea_orm::DbErr> {
+        use sea_orm::{ColumnTrait, QueryFilter};
+        use temps_entities::projects;
+        let project = projects::Entity::find()
+            .filter(projects::Column::Name.eq(project_name.trim()))
+            .filter(projects::Column::Id.gt(last_project_id.unwrap_or(0)))
+            .one(self.db.as_ref())
+            .await?;
+        Ok(project.map(|project| project.id))
+    }
+
+    /// Undo the managed services a run created before its importer failed
+    /// with `cause`, and return the error to give the caller.
+    ///
+    /// They are created before the project, so an importer that is refused
+    /// leaves them with no project to use them. Once the project exists its
+    /// variables hold their connection URLs, so removing them would break it:
+    /// they stay, and the error names them, as it does any that could not be
+    /// removed.
+    async fn roll_back_created_services(
+        &self,
+        project_name: &str,
+        last_project_id: Option<i32>,
+        created: &[super::resource_executor::CreatedServiceRecord],
+        cause: String,
+    ) -> ImportServiceError {
+        if created.is_empty() {
+            return ImportServiceError::ExecutionFailed(cause);
+        }
+        let keep_because = match self
+            .project_left_by_run(project_name, last_project_id)
+            .await
+        {
+            Ok(None) => None,
+            Ok(Some(project_id)) => Some(format!("project {project_id} was created and uses it")),
+            Err(error) => Some(format!(
+                "whether a project uses it could not be checked: {error}"
+            )),
+        };
+        let left = match keep_because {
+            Some(reason) => created
+                .iter()
+                .map(|service| super::resource_executor::describe_kept(&service.info, &reason))
+                .collect(),
+            None => self.resource_executor.remove_services(created).await,
+        };
+        if left.is_empty() {
+            return ImportServiceError::ExecutionFailed(cause);
+        }
+        warn!(
+            project_name,
+            services = left.join(", "),
+            "A failed import leaves managed services behind"
+        );
+        ImportServiceError::ExecutionFailedLeavingServices {
+            project_name: project_name.to_string(),
+            cause,
+            services: left.join(", "),
+        }
     }
 
     async fn project_slug(&self, project_id: i32) -> Option<String> {

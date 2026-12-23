@@ -82,6 +82,11 @@ pub struct CreatedServiceRecord {
     pub source_url: Option<String>,
 }
 
+/// How an error names a service a failed import leaves behind.
+pub(super) fn describe_kept(service: &ExternalServiceInfo, reason: &str) -> String {
+    format!("'{}' (id {}; {reason})", service.name, service.id)
+}
+
 /// Executes the platform-generic parts of an import plan.
 pub struct ResourceExecutor {
     external_services: Arc<ExternalServiceManager>,
@@ -103,6 +108,11 @@ impl ResourceExecutor {
             custom_domains,
             docker,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn external_services(&self) -> &ExternalServiceManager {
+        &self.external_services
     }
 
     /// Map a plan's service type string to a temps [`ServiceType`].
@@ -280,6 +290,32 @@ impl ResourceExecutor {
         }
 
         (steps, created, resources)
+    }
+
+    /// Remove services [`Self::create_services`] created, with their containers
+    /// and volumes, after the import they were for failed. Nothing has been
+    /// copied into them by then. Returns the ones still there, each with the
+    /// reason: one a project was linked to meanwhile is refused, not removed.
+    pub async fn remove_services(&self, created: &[CreatedServiceRecord]) -> Vec<String> {
+        let mut left = Vec::new();
+        for service in created {
+            let info = &service.info;
+            match self.external_services.delete_service(info.id).await {
+                Ok(_) => info!(
+                    service_id = info.id,
+                    "Removed managed service '{}': the import it was created for failed", info.name
+                ),
+                Err(e) => {
+                    warn!(
+                        service_id = info.id,
+                        error = %e,
+                        "Could not remove managed service '{}' of a failed import", info.name
+                    );
+                    left.push(describe_kept(info, &e.to_string()));
+                }
+            }
+        }
+        left
     }
 
     /// Build a locally reachable, correctly encoded connection URL for a

@@ -46,6 +46,17 @@ pub enum ImportServiceError {
     #[error("Execution failed: {0}")]
     ExecutionFailed(String),
 
+    /// The import failed after creating managed services, and some of them are
+    /// still there: `services` names each with why it was not removed.
+    #[error(
+        "Importing '{project_name}' failed: {cause}. These managed services were created for it and are still there: {services}. Delete them from Services if you do not need them"
+    )]
+    ExecutionFailedLeavingServices {
+        project_name: String,
+        cause: String,
+        services: String,
+    },
+
     #[error("Internal error: {0}")]
     Internal(String),
 
@@ -84,6 +95,11 @@ impl From<ImportServiceError> for Problem {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Execution Failed")
                     .with_detail(msg)
+            }
+            error @ ImportServiceError::ExecutionFailedLeavingServices { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Execution Failed, Services Left Behind")
+                    .with_detail(error.to_string())
             }
             ImportServiceError::Database(e) => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
