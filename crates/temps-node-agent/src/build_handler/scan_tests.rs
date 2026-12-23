@@ -225,7 +225,7 @@ async fn docker_for_a_scan(stderr: &'static str) -> (bollard::Docker, Scanned) {
 #[tokio::test]
 async fn scan_reads_the_inspected_image_and_not_its_tag() {
     use tower::ServiceExt;
-    let (docker, scanned) = docker_for_a_scan("").await;
+    let (docker, scanned) = docker_for_a_scan(REFRESHED_STDERR).await;
     let (router, _limits) = scan_router(Some(docker));
     let response = router
         .oneshot(scan_request(
@@ -248,7 +248,10 @@ async fn scan_reads_the_inspected_image_and_not_its_tag() {
 /// What a scan leaves on its standard error when it had to use the database
 /// at hand: Trivy's failure, then the scan script's word that the retry worked.
 const STALE_DATABASE_STDERR: &str = "FATAL failed to download vulnerability DB: timeout\n\
-    The vulnerability database could not be refreshed; scanned with the one at hand\n";
+    The vulnerability database could not be refreshed; scanned with what was at hand\n";
+
+/// What a scan that refreshed what was due ends its standard error with.
+const REFRESHED_STDERR: &str = "Scanned with every database refreshed as due\n";
 
 /// A control plane that knows about such a scan says so in its request, and
 /// gets the scan with what was wrong with its database.

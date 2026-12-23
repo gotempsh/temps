@@ -681,7 +681,7 @@ fn scan_failure(scan: &temps_entities::vulnerability_scans::Model) -> Option<Str
 /// What the deployment log says about a completed scan made with a database
 /// that could not be refreshed, and nothing for any other scan. Each database
 /// has its own date: the one given is that of the database that is old, never
-/// that of the other.
+/// that of the other, and both when neither could be refreshed.
 fn stale_database_warning(scan: &temps_entities::vulnerability_scans::Model) -> Option<String> {
     use temps_vulnerability_scanner::StaleDatabase;
     let reason = scan.database_refresh_error.as_deref()?;
@@ -692,27 +692,30 @@ fn stale_database_warning(scan: &temps_entities::vulnerability_scans::Model) -> 
         .stale_database
         .as_deref()
         .and_then(StaleDatabase::from_label);
+    let database = || match published(scan.database_updated_at) {
+        Some(date) => format!("the vulnerability database published {date}"),
+        None => "an older vulnerability database".to_string(),
+    };
+    let index = || match published(scan.java_database_updated_at) {
+        Some(date) => format!("the Java index published {date}"),
+        None => "an older Java index".to_string(),
+    };
     let scanned_with = match stale {
-        Some(StaleDatabase::Vulnerability) => {
-            let database = match published(scan.database_updated_at) {
-                Some(date) => format!("the vulnerability database published {date}"),
-                None => "an older vulnerability database".to_string(),
-            };
-            format!(
-                "Scanned with {database}. It could not be refreshed, so newer advisories are \
-                 missing"
-            )
-        }
-        Some(StaleDatabase::Java) => {
-            let index = match published(scan.java_database_updated_at) {
-                Some(date) => format!("the Java index published {date}"),
-                None => "an older Java index".to_string(),
-            };
-            format!(
-                "Scanned with {index}. It could not be refreshed, so newer Java libraries may \
-                 not be recognised"
-            )
-        }
+        Some(StaleDatabase::Vulnerability) => format!(
+            "Scanned with {}. It could not be refreshed, so newer advisories are missing",
+            database()
+        ),
+        Some(StaleDatabase::Java) => format!(
+            "Scanned with {}. It could not be refreshed, so newer Java libraries may not be \
+             recognised",
+            index()
+        ),
+        Some(StaleDatabase::Both) => format!(
+            "Scanned with {} and {}. Neither could be refreshed, so newer advisories are \
+             missing and newer Java libraries may not be recognised",
+            database(),
+            index()
+        ),
         None => "Scanned with a database that could not be refreshed, so what was added to it \
                  since is missing"
             .to_string(),
@@ -1035,6 +1038,24 @@ mod tests {
         let undated = stale_database_warning(&scan(None)).expect("a warning");
         assert!(undated.contains("an older Java index"), "{undated}");
         assert!(!undated.contains("2025-12-17"), "{undated}");
+
+        // When neither could be refreshed, both are named, each with its date.
+        let both = stale_database_warning(&temps_entities::vulnerability_scans::Model {
+            stale_database: Some("both".to_string()),
+            ..scan(index)
+        })
+        .expect("a warning");
+        assert!(
+            both.contains(
+                "the vulnerability database published 2025-12-17 19:33 UTC and the Java index \
+                 published 2025-09-27 19:06 UTC"
+            ),
+            "{both}"
+        );
+        assert!(
+            both.contains("advisories") && both.contains("Java libraries"),
+            "{both}"
+        );
 
         // A scanner that does not say which database it is gives no date.
         let unnamed = stale_database_warning(&temps_entities::vulnerability_scans::Model {
