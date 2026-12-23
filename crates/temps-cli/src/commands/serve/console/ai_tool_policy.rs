@@ -518,6 +518,9 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "sandbox_set_public_port_rule",
             "set_egress_policy",
             "set_profile",
+            // Decides what every new environment may reach; widening it is
+            // an operator decision, not something a prompt may make.
+            "update_network_policy_settings",
             "update_compose_security",
             "update_direct_access",
             "update_ingress_settings",
@@ -870,6 +873,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "get_challenge_token",
             "get_container_environment_variable",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_or_create_dsn",
             "get_provider_key",
             "get_resolved_environment_variable_value",

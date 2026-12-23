@@ -243,6 +243,20 @@ pub fn container_create_body(
         ..hardened
     };
 
+    // The identity labels are always in the request: Docker would otherwise
+    // take them from the image, and an image must not say whose it is.
+    let mut labels: HashMap<String, String> = spec.labels.clone().into_iter().collect();
+    let owner_is_known = spec.owner.id != 0;
+    if owner_is_known {
+        labels
+            .entry(temps_workload::labels::KIND.to_string())
+            .or_insert_with(|| spec.owner.kind.as_str().to_string());
+        labels
+            .entry(temps_workload::labels::OWNER_ID.to_string())
+            .or_insert_with(|| spec.owner.id.to_string());
+    }
+    temps_workload::labels::pin_identity(&mut labels);
+
     ContainerCreateBody {
         image: Some(spec.image.clone()),
         env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
@@ -252,7 +266,7 @@ pub fn container_create_body(
         entrypoint: docker_entrypoint_override(spec.entrypoint.as_deref()),
         working_dir: spec.workdir.clone(),
         user: spec.user.clone(),
-        labels: (!spec.labels.is_empty()).then(|| spec.labels.clone().into_iter().collect()),
+        labels: Some(labels),
         ..Default::default()
     }
 }
@@ -881,6 +895,42 @@ fn docker_entrypoint_override(entrypoint: Option<&[String]>) -> Option<Vec<Strin
 
 #[cfg(test)]
 mod tests {
+    /// Docker fills a label the request leaves out from the image, so every
+    /// label that says whose container this is must be in the request.
+    #[test]
+    fn the_request_always_says_whose_container_it_is() {
+        use temps_workload::labels::{ENVIRONMENT, KIND, OWNER_ID};
+        let labels = |spec: &InstanceSpec| {
+            container_create_body(spec, &Attachments::default(), vec![])
+                .labels
+                .unwrap()
+        };
+        let mut service = spec();
+        service.owner = temps_workload::WorkloadRef::new(temps_workload::WorkloadKind::Service, 4);
+        service.labels.clear();
+        let of_service = labels(&service);
+        assert_eq!(of_service[KIND], "service");
+        assert_eq!(of_service[OWNER_ID], "4");
+        assert_eq!(of_service[ENVIRONMENT], "", "pinned to nothing");
+
+        // The deployer does not know the deployment's id: the caller's
+        // labels carry it, and without them nothing is claimed.
+        let mut replica = spec();
+        replica.owner =
+            temps_workload::WorkloadRef::new(temps_workload::WorkloadKind::Deployment, 0);
+        replica.labels = [
+            (KIND.to_string(), "deployment".to_string()),
+            (OWNER_ID.to_string(), "42".to_string()),
+            (ENVIRONMENT.to_string(), "7".to_string()),
+        ]
+        .into();
+        let of_replica = labels(&replica);
+        assert_eq!(of_replica[OWNER_ID], "42");
+        assert_eq!(of_replica[ENVIRONMENT], "7");
+        replica.labels.clear();
+        assert!(labels(&replica).values().all(String::is_empty));
+    }
+
     #[test]
     fn container_dns_search_is_internal_only() {
         let mut attach = Attachments::default();
@@ -1245,13 +1295,17 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_pids_cap_overrides_the_default_and_empty_labels_are_omitted() {
+    fn a_spec_pids_cap_overrides_the_default_and_only_identity_labels_are_added() {
         let mut s = spec();
         s.limits.pids = Some(2048);
         s.labels.clear();
         let body = container_create_body(&s, &Attachments::default(), vec![]);
         assert_eq!(body.host_config.as_ref().unwrap().pids_limit, Some(2048));
-        assert_eq!(body.labels, None);
+        let labels = body.labels.as_ref().unwrap();
+        assert_eq!(labels.len(), temps_workload::labels::IDENTITY.len());
+        assert!(temps_workload::labels::IDENTITY
+            .iter()
+            .all(|key| labels.contains_key(*key)));
         assert_eq!(body.host_config.as_ref().unwrap().binds, None);
     }
 
