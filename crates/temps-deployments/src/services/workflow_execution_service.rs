@@ -41,6 +41,7 @@ use crate::services::failure_classifier::{
 
 mod abandoned_cleanup;
 mod job_registry;
+mod recorded_failure;
 mod superseded_cleanup;
 
 pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
@@ -1787,6 +1788,12 @@ impl WorkflowExecutionService {
     ) -> Result<(), WorkflowExecutionError> {
         use sea_orm::{ActiveModelTrait, Set};
 
+        if status == temps_entities::types::PipelineStatus::Failed {
+            return self
+                .record_deployment_failure(deployment_id, cancelled_reason)
+                .await;
+        }
+
         let deployment = self.get_deployment(deployment_id).await?;
         let mut active_deployment: deployments::ActiveModel = deployment.into();
 
@@ -1811,7 +1818,6 @@ impl WorkflowExecutionService {
                 active_deployment.started_at = Set(Some(chrono::Utc::now()));
             }
             temps_entities::types::PipelineStatus::Completed
-            | temps_entities::types::PipelineStatus::Failed
             | temps_entities::types::PipelineStatus::Cancelled => {
                 active_deployment.finished_at = Set(Some(chrono::Utc::now()));
             }
@@ -1900,14 +1906,6 @@ impl WorkflowExecutionService {
                 // are emitted in execute_deployment_workflow's Ok arm instead —
                 // emitting here as well would double-count if this arm ever
                 // gains a caller.
-            }
-            temps_entities::types::PipelineStatus::Failed => {
-                self.announce_deployment_failed(
-                    &updated_deployment,
-                    environment.name.clone(),
-                    cancelled_reason.clone(),
-                )
-                .await;
             }
             temps_entities::types::PipelineStatus::Cancelled => {
                 let event = Job::DeploymentCancelled(temps_core::DeploymentCancelledJob {
@@ -5506,6 +5504,73 @@ pub(crate) mod tests {
             .expect("deployment row must exist");
         assert_eq!(failed_deployment.state, "failed");
 
+        Ok(())
+    }
+
+    /// Every `DeploymentFailed` published until the queue stays quiet.
+    async fn failures_published(
+        events: &mut Box<dyn temps_core::JobReceiver>,
+    ) -> Vec<temps_core::DeploymentFailedJob> {
+        let mut failed = Vec::new();
+        while let Ok(Ok(job)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
+        {
+            if let temps_core::Job::DeploymentFailed(event) = job {
+                failed.push(event);
+            }
+        }
+        failed
+    }
+
+    /// A deployment the operator cancelled while it was pending stays
+    /// cancelled when a failure decided from an earlier read (planning, job
+    /// creation) is recorded afterwards: the state and its reason are kept
+    /// and no `DeploymentFailed` raises an alarm for it.
+    #[tokio::test]
+    async fn a_failure_recorded_after_a_cancellation_keeps_it_cancelled_and_announces_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !temps_test_utils::docker_available().await {
+            println!("Docker not available, skipping");
+            return Ok(());
+        }
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (_project, _environment, deployment) = create_test_data(&db).await?;
+        let mut cancelled: deployments::ActiveModel = deployment.clone().into();
+        cancelled.state = Set("cancelled".to_string());
+        cancelled.cancelled_reason = Set(Some("Cancelled by user".to_string()));
+        let cancelled = cancelled.update(db.as_ref()).await?;
+
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+        let mut events = queue.subscribe();
+        let service = service_publishing_to(db.clone(), queue.clone()).await?;
+        let telemetry = Arc::new(CapturingTelemetryReporter::default());
+        service.set_telemetry(telemetry.clone());
+
+        service
+            .mark_deployment_failed(
+                deployment.id,
+                "Failed to create jobs: no node can run this deployment".to_string(),
+            )
+            .await?;
+
+        let persisted = deployments::Entity::find_by_id(deployment.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("cancelled deployment disappeared")?;
+        assert_eq!(persisted.state, "cancelled");
+        assert_eq!(
+            persisted.cancelled_reason.as_deref(),
+            Some("Cancelled by user")
+        );
+        assert_eq!(persisted.finished_at, cancelled.finished_at);
+        let failed = failures_published(&mut events).await;
+        assert!(failed.is_empty(), "no DeploymentFailed: {failed:?}");
+        assert!(
+            !telemetry.has_event("deploy_failed"),
+            "a cancelled deployment is not counted as a failed one"
+        );
         Ok(())
     }
 
