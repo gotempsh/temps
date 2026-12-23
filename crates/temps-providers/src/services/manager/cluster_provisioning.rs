@@ -1568,6 +1568,7 @@ impl ExternalServiceManager {
         params
             .resource_limits
             .apply_to_host_config(&mut cluster_host_config);
+        crate::utils::limit_service_privileges(&params.image, &mut cluster_host_config);
         let container_config = ContainerCreateBody {
             image: Some(params.image.clone()),
             env: Some(env),

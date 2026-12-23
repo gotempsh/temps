@@ -449,7 +449,9 @@ impl DatabaseProcess {
             ("a working directory", body.working_dir.is_some()),
             (
                 "added capabilities",
-                host.is_some_and(|h| h.cap_add.is_some()),
+                host.is_some_and(|h| {
+                    !temps_workload_docker::adds_only_service_capabilities(&image, h)
+                }),
             ),
             (
                 "privileged mode",
