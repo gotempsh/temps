@@ -9,8 +9,8 @@ use chrono::{Duration, Utc};
 use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, AnalyticsGoalService};
 use temps_entities::{
-    error_events, error_groups, events, performance_metrics, revenue_integrations,
-    revenue_subscriptions_state,
+    error_events, error_groups, events, ip_geolocations, performance_metrics,
+    project_analytics_settings, revenue_integrations, revenue_subscriptions_state,
 };
 
 use super::service::ErrorImpactService;
@@ -349,6 +349,106 @@ async fn slow_loads_are_compared_with_fast_ones_on_the_goal() {
         .await
         .expect_err("foreign goal");
     assert!(error.to_string().contains("Goal"), "{error}");
+}
+
+/// A goal event from a hosting network is excluded at ingest, so its page load
+/// must not count either: the visitor would look like one who never converts.
+#[tokio::test]
+async fn loads_from_excluded_hosting_networks_do_not_lower_the_conversion_rate() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, environment_id) = create_project(db.as_ref(), "hosting-speed").await;
+    let goals = Arc::new(AnalyticsGoalService::new(db.clone()));
+    let service = ErrorImpactService::new(db.clone(), goals.clone());
+    goal(&goals, project_id, "Signup", false).await;
+    let query = PageSpeedQuery {
+        goal_id: None,
+        start: None,
+        end: None,
+        limit: None,
+    };
+
+    // One visitor at home, one on a hosting network. Both loaded the page
+    // fast and signed up; ingest flagged the second one's event.
+    for (key, address, hosting) in [
+        ("home", "192.0.2.10", false),
+        ("hosted", "198.51.100.10", true),
+    ] {
+        let ip = ip_geolocations::ActiveModel {
+            ip_address: Set(address.into()),
+            country: Set("Example".into()),
+            is_eu: Set(false),
+            is_hosting_provider: Set(Some(hosting)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("ip");
+        let visitor =
+            create_visitor(db.as_ref(), project_id, environment_id, key, None, None, 1).await;
+        performance_metrics::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(Some(environment_id)),
+            lcp: Set(Some(1_200.0)),
+            recorded_at: Set(Utc::now() - Duration::minutes(60)),
+            visitor_id: Set(Some(visitor)),
+            ip_address_id: Set(Some(ip.id)),
+            is_crawler: Set(false),
+            pathname: Set(Some("/pricing".into())),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("web vitals");
+        events::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(Some(environment_id)),
+            session_id: Set(Some(format!("s-{visitor}"))),
+            visitor_id: Set(Some(visitor)),
+            event_type: Set("custom".into()),
+            event_name: Set(Some("signup".into())),
+            pathname: Set("/".into()),
+            page_path: Set("/".into()),
+            hostname: Set("site.example".into()),
+            href: Set("https://site.example/".into()),
+            timestamp: Set(Utc::now() - Duration::minutes(30)),
+            is_crawler: Set(hosting),
+            crawler_name: Set(hosting
+                .then(|| temps_analytics_events::services::DATACENTER_CRAWLER_NAME.to_string())),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("event");
+    }
+
+    let response = service
+        .page_speed(project_id, &query, Utc::now())
+        .await
+        .expect("page speed");
+    let page = &response.pages[0];
+    assert_eq!((page.visitors, page.fast_visitors), (1, 1));
+    assert_eq!(page.fast_conversion_rate, Some(1.0));
+
+    // A project that counts datacenter traffic sees those loads, as it does
+    // in the Speed reports.
+    project_analytics_settings::ActiveModel {
+        project_id: Set(project_id),
+        exclude_datacenter_traffic: Set(false),
+        exclude_spam_referrers: Set(true),
+        accept_browser_identify: Set(true),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("settings");
+    let response = service
+        .page_speed(project_id, &query, Utc::now())
+        .await
+        .expect("page speed with datacenter traffic");
+    assert_eq!(response.pages[0].visitors, 2);
 }
 
 #[tokio::test]

@@ -262,12 +262,13 @@ pub struct Model {
     #[sea_orm(default_value = "local")]
     pub cloud_analytics_write_mode: CloudAnalyticsWriteMode,
     /// ADR 109 D3: how this project's visitors are told apart. `persistent`
-    /// (the default for every existing and new project) keeps an id in a
-    /// first-party cookie or `localStorage`; `cookieless` stores nothing on
-    /// the device and counts visitors by a hash with a daily salt. On the
-    /// project row so the proxy reads it from its route table with no lookup
-    /// per request.
-    #[sea_orm(default_value = "persistent")]
+    /// keeps an id in a first-party cookie or `localStorage`; `cookieless`
+    /// (the column default for new projects, so nothing is set before
+    /// consent unless the operator opts in) stores nothing on the device and
+    /// counts visitors by a hash with a daily salt. Projects created before
+    /// that default keep `persistent`. On the project row so the proxy reads
+    /// it from its route table with no lookup per request.
+    #[sea_orm(default_value = "cookieless")]
     #[serde(default)]
     pub analytics_identity_mode: AnalyticsIdentityMode,
     /// Container log ingestion budget for this project's containers, in
