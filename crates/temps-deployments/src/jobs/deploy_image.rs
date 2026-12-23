@@ -800,7 +800,7 @@ pub struct DeployImageJob {
     /// when the deployed image is registry-sourced
     /// ([`DeployImageSource::Registry`]). `None` when the registry needs no
     /// auth, or when the image is control-plane-local and this path is unused.
-    registry_credentials: Option<temps_deployer::remote::RemotePullCredentials>,
+    pub(crate) registry_credentials: Option<temps_deployer::remote::RemotePullCredentials>,
     /// What each registry image's index offered, once asked: `Some` with its
     /// platforms, or `None` when it could not be read or listed none (the
     /// local store answers instead). Scheduling and every replica's node

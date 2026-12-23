@@ -491,6 +491,14 @@ impl BuildRegistryCredentials {
         Some(Self(std::collections::BTreeMap::from([(key, login)])))
     }
 
+    /// Add the credentials for `other`'s registries. A registry both hold
+    /// keeps the credentials it has here.
+    pub fn merge(&mut self, other: Self) {
+        for (registry, login) in other.0 {
+            self.0.entry(registry).or_insert(login);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

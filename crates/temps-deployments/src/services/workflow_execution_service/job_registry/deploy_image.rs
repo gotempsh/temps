@@ -4,14 +4,13 @@
 //! Build a [`DeployImageJob`] from its `deployment_jobs` row.
 
 use super::{FromJobRecord, JobRecord, WorkflowExecutionError};
-use crate::jobs::{
-    DeployImageJob, DeployImageJobBuilder, DeploymentTarget, PullExternalImageJob, ResourceUsage,
-};
+use crate::jobs::pull_external_image::remote_pull_credentials;
+use crate::jobs::{DeployImageJob, DeployImageJobBuilder, DeploymentTarget, ResourceUsage};
 use crate::services::placement_settings::{outgoing_replica_nodes, PlacementSettings};
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use temps_entities::deployments;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 #[async_trait]
 impl FromJobRecord for DeployImageJob {
@@ -478,53 +477,22 @@ async fn apply_docker_settings(
 ) -> DeployImageJobBuilder {
     let service = record.service;
 
-    // Apply container log rotation settings from config, and — for a
-    // registry-sourced image — the same private-registry credentials
-    // `PullExternalImageJob` uses, so a worker node can pull the image
-    // itself via `POST /agent/images/pull` without the control plane
-    // ever needing a Docker daemon. Only forwarded when the image's
-    // registry matches the configured registry (same matching rule as
-    // `PullExternalImageJob`, never send credentials to a registry that
-    // didn't ask for them).
     if let Ok(settings) = service.config_service.get_settings().await {
         builder = builder.container_log_config(temps_deployer::ContainerLogConfig::new(
             settings.container_logs.max_size.clone(),
             settings.container_logs.max_file,
         ));
+    }
 
-        if let Some(image_tag) = external_image_tag {
-            let reg = &settings.docker_registry;
-            if reg.enabled {
-                if let (Some(username), Some(password), Some(registry_url)) = (
-                    reg.username.clone(),
-                    reg.password.clone(),
-                    reg.registry_url.clone(),
-                ) {
-                    let image_registry = PullExternalImageJob::registry_from_image_ref(image_tag);
-                    let configured_registry =
-                        PullExternalImageJob::registry_host_from_url(&registry_url);
-                    if matches!(
-                        (&image_registry, &configured_registry),
-                        (Some(image_registry), Some(configured_registry))
-                            if image_registry == configured_registry
-                    ) {
-                        builder = builder.registry_credentials(
-                            temps_deployer::remote::RemotePullCredentials {
-                                username: Some(username),
-                                password: Some(password),
-                                identity_token: None,
-                                server_address: Some(registry_url),
-                            },
-                        );
-                    } else {
-                        warn!(
-                            image_registry = ?image_registry,
-                            configured_registry = ?configured_registry,
-                            "Skipping Docker registry credentials for remote pull because the image registry does not match"
-                        );
-                    }
-                }
-            }
+    // A worker node pulls a registry image itself (`POST /agent/images/pull`),
+    // with the same login the control plane would use.
+    if let Some(image) = external_image_tag {
+        if let Some(credentials) = service
+            .registry_logins
+            .credentials(record.project.id, image)
+            .await
+        {
+            builder = builder.registry_credentials(remote_pull_credentials(credentials));
         }
     }
 

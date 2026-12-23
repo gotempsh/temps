@@ -113,7 +113,7 @@ fn required_string(
 
 /// A workflow job that can build itself from its `deployment_jobs` row.
 #[async_trait]
-trait FromJobRecord: WorkflowTask + Sized + 'static {
+pub(super) trait FromJobRecord: WorkflowTask + Sized + 'static {
     /// The `deployment_jobs.job_type` strings that mean this job.
     const JOB_TYPES: &'static [&'static str];
 

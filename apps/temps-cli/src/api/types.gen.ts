@@ -2892,11 +2892,6 @@ export type ApiKeyListResponse = {
 };
 
 export type ApiKeyResponse = {
-    /**
-     * The source networks a request presenting this key must come from, as
-     * canonical CIDRs. `null`: the key works from any address.
-     */
-    allowed_cidrs?: Array<string> | null;
     created_at: string;
     /**
      * ID of the instance admin who issued this key for its owner, when applicable.
@@ -9707,19 +9702,10 @@ export type CreateAnalyticsIngestKeyRequest = {
 };
 
 export type CreateApiKeyRequest = {
-    /**
-     * Source networks the key may be used from: IP addresses or IPv4/IPv6
-     * CIDRs, at most 32. A request presenting the key from any other
-     * address is refused with 401. Left out or empty, the key works from
-     * any address. When an API key with such a list creates the key, a list
-     * left out is that key's own, and one given must lie within it.
-     */
-    allowed_cidrs?: Array<string> | null;
     environment_id?: number | null;
     /**
-     * When the key stops working. Must be in the future. Defaults to 90
-     * days after creation when left out: API keys always expire. An API key
-     * cannot create one that outlives it.
+     * When the key stops working. Must be in the future. Defaults to one
+     * year after creation when left out: API keys always expire.
      */
     expires_at?: string | null;
     /**
@@ -9753,11 +9739,6 @@ export type CreateApiKeyRequest = {
 };
 
 export type CreateApiKeyResponse = {
-    /**
-     * The source networks a request presenting this key must come from, as
-     * canonical CIDRs. `null`: the key works from any address.
-     */
-    allowed_cidrs?: Array<string> | null;
     api_key: string;
     created_at: string;
     /**
@@ -9776,10 +9757,9 @@ export type CreateApiKeyResponse = {
     project_id?: number | null;
     role_type: string;
     /**
-     * Set only when rotating: the key took on the stricter networks or
-     * expiry of the API key that rotated it, or the agent proxy has not
-     * confirmed that an agent key's ended sessions are cut. The rotation
-     * stands (this response carries its new secret).
+     * Set only when rotating an agent key whose ended sessions the agent
+     * proxy has not confirmed are cut. The rotation stands (this response
+     * carries its new secret); this says when those sessions stop.
      */
     warning?: string | null;
 };
@@ -11402,6 +11382,35 @@ export type CreateProviderRequest = {
     provider_type: string;
 };
 
+export type CreateRegistryLoginRequest = {
+    /**
+     * Defaults to true
+     */
+    enabled?: boolean | null;
+    /**
+     * When the password stops working, to be warned a week before
+     */
+    expires_at?: string | null;
+    /**
+     * Defaults to the registry host
+     */
+    name?: string | null;
+    /**
+     * Password or access token
+     */
+    password: SecretString;
+    /**
+     * The projects that may use it; leave it out for every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host with an optional port; `http://` in front for a registry
+     * without TLS
+     */
+    registry: string;
+    username: string;
+};
+
 /**
  * Request body for creating an empty repository through a git connection.
  */
@@ -11975,38 +11984,6 @@ export type CredentialDelivery = {
      */
     headers?: Array<RequestHeader>;
 };
-
-/**
- * An environment's credential delivery, and whether `file` can be selected.
- */
-export type CredentialDeliveryStatus = {
-    environment_id: number;
-    /**
-     * Whether `file` can be selected for this environment.
-     */
-    file_supported: boolean;
-    /**
-     * `env`: every variable is in the container's configured environment.
-     * `file`: variables that hold a credential are only files under
-     * `/run/secrets`.
-     */
-    mode: EnvironmentCredentialDelivery;
-    project_id: number;
-    /**
-     * Where the files are mounted in the container.
-     */
-    secrets_dir: string;
-    /**
-     * The same, as a sentence for the operator.
-     */
-    unsupported_reason?: string | null;
-    unsupported_reason_code?: CredentialDeliveryUnsupported | null;
-};
-
-/**
- * Why `file` delivery cannot be selected for an environment.
- */
-export type CredentialDeliveryUnsupported = 'compose_stack' | 'micro_vm';
 
 /**
  * The credential is one stored secret. Formats differ only in how it is sent.
@@ -17163,8 +17140,6 @@ export type EnvironmentConfiguration = {
      */
     subdomain: string;
 };
-
-export type EnvironmentCredentialDelivery = 'env' | 'file';
 
 export type EnvironmentDeliveryOverride = {
     environment_id: number;
@@ -36240,6 +36215,78 @@ export type RegisterWireguardMeshResponse = {
 };
 
 /**
+ * One page of registry logins, newest first.
+ */
+export type RegistryLoginList = {
+    /**
+     * The items on this page.
+     */
+    items: Array<RegistryLoginResponse>;
+    /**
+     * The page served, starting at 1.
+     */
+    page: number;
+    /**
+     * The page size served (at most 100).
+     */
+    page_size: number;
+    /**
+     * Items across all pages.
+     */
+    total: number;
+};
+
+/**
+ * A login to a container registry. The password is never returned.
+ */
+export type RegistryLoginResponse = {
+    checked_at?: string | null;
+    created_at: string;
+    enabled: boolean;
+    expires_at?: string | null;
+    /**
+     * This login was taken over from the Docker registry settings. This
+     * release keeps a copy there, not encrypted, so that the previous
+     * release still pulls private images after a downgrade
+     */
+    from_settings: boolean;
+    /**
+     * Always true: a login cannot be stored without a password
+     */
+    has_password: boolean;
+    id: number;
+    name: string;
+    /**
+     * The registry is reached over HTTP
+     */
+    plain_http: boolean;
+    /**
+     * The projects that may use it; absent when every project may
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host, compared with the one an image names
+     */
+    registry: string;
+    /**
+     * Send it back with a change to have a newer one refused
+     */
+    revision: number;
+    status: RegistryLoginStatus;
+    /**
+     * Why the last check did not succeed
+     */
+    status_detail?: string | null;
+    updated_at: string;
+    username: string;
+};
+
+/**
+ * Whether the registry accepts the login
+ */
+export type RegistryLoginStatus = 'unchecked' | 'working' | 'rejected' | 'unreachable' | 'blocked';
+
+/**
  * Response for `POST /projects/{project_id}/github/reinstall-webhook`
  */
 export type ReinstallGithubWebhookResponse = {
@@ -41284,15 +41331,6 @@ export type SetChatWorkspaceRequest = {
 
 export type SetConnectorNodesRequest = {
     node_ids: Array<number>;
-};
-
-export type SetCredentialDeliveryBody = {
-    /**
-     * `env`: every variable is part of the container's configured
-     * environment. `file`: variables that hold a credential are delivered
-     * only as files under `/run/secrets`.
-     */
-    mode: EnvironmentCredentialDelivery;
 };
 
 /**
@@ -46432,14 +46470,6 @@ export type UpdateAnalyticsIngestKeyRequest = {
 
 export type UpdateApiKeyRequest = {
     /**
-     * Replaces the source networks the key may be used from (IP addresses
-     * or CIDRs, at most 32). An empty list removes the restriction; leave
-     * the field out to keep the stored one. An API key can only narrow the
-     * list; widening or clearing it takes a person signed in to the console,
-     * who may be asked to verify themselves (428).
-     */
-    allowed_cidrs?: Array<string> | null;
-    /**
      * A new expiry, which must be in the future. Leave it out, or send the
      * key's current expiry back unchanged (even one that has passed), to
      * keep it: an expired key can be renamed or deactivated without
@@ -48078,6 +48108,32 @@ export type UpdatePublicIngressSettingsRequest = {
      * What DNS points at, or `None` for the listen address.
      */
     public_address?: string | null;
+};
+
+/**
+ * A field left out keeps its value
+ */
+export type UpdateRegistryLoginRequest = {
+    enabled?: boolean | null;
+    /**
+     * The revision this change is based on; a newer one is refused with 409
+     */
+    expected_revision?: number | null;
+    /**
+     * `null` removes the date
+     */
+    expires_at?: string | null;
+    name?: string | null;
+    password?: SecretString | null;
+    /**
+     * `null` gives it to every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Moving a login to another registry needs its password again
+     */
+    registry?: string | null;
+    username?: string | null;
 };
 
 export type UpdateRouteRequest = {
@@ -60832,7 +60888,7 @@ export type CreateApiKeyData = {
 
 export type CreateApiKeyErrors = {
     /**
-     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
+     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner
      */
     400: unknown;
     /**
@@ -60840,7 +60896,7 @@ export type CreateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden: only instance admins can issue a key for another user, the permissions must be held by the caller and owner, and an API key cannot issue one with wider allowed networks or a later expiry than its own
+     * Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner
      */
     403: unknown;
     /**
@@ -61026,7 +61082,7 @@ export type UpdateApiKeyData = {
 
 export type UpdateApiKeyErrors = {
     /**
-     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
+     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)
      */
     400: unknown;
     /**
@@ -61034,7 +61090,7 @@ export type UpdateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden: also when an API key widens or clears a list of allowed networks, or moves an expiry past its own
+     * Forbidden
      */
     403: unknown;
     /**
@@ -61045,10 +61101,6 @@ export type UpdateApiKeyErrors = {
      * Conflict - API key name already exists
      */
     409: unknown;
-    /**
-     * Recent MFA verification is required to widen or clear the allowed networks
-     */
-    428: unknown;
     /**
      * Internal server error
      */
@@ -61170,7 +61222,7 @@ export type RotateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden: also when the key shares no allowed network with the API key rotating it
+     * Forbidden
      */
     403: unknown;
     /**
@@ -76652,10 +76704,6 @@ export type AdminSetEnvironmentWorkloadIsolationErrors = {
      * Environment not found
      */
     404: ProblemDetails;
-    /**
-     * The environment delivers its credentials as files, which a microVM cannot mount
-     */
-    409: ProblemDetails;
     /**
      * Storage failed
      */
@@ -98358,106 +98406,6 @@ export type StopContainerResponses = {
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
 
-export type GetEnvironmentCredentialDeliveryData = {
-    body?: never;
-    path: {
-        /**
-         * Project ID
-         */
-        project_id: number;
-        /**
-         * Environment ID
-         */
-        environment_id: number;
-    };
-    query?: never;
-    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
-};
-
-export type GetEnvironmentCredentialDeliveryErrors = {
-    /**
-     * Unauthorized
-     */
-    401: ProblemDetails;
-    /**
-     * Insufficient permissions
-     */
-    403: ProblemDetails;
-    /**
-     * Environment not found
-     */
-    404: ProblemDetails;
-    /**
-     * Internal server error
-     */
-    500: ProblemDetails;
-};
-
-export type GetEnvironmentCredentialDeliveryError = GetEnvironmentCredentialDeliveryErrors[keyof GetEnvironmentCredentialDeliveryErrors];
-
-export type GetEnvironmentCredentialDeliveryResponses = {
-    /**
-     * Credential delivery
-     */
-    200: CredentialDeliveryStatus;
-};
-
-export type GetEnvironmentCredentialDeliveryResponse = GetEnvironmentCredentialDeliveryResponses[keyof GetEnvironmentCredentialDeliveryResponses];
-
-export type SetEnvironmentCredentialDeliveryData = {
-    body: SetCredentialDeliveryBody;
-    path: {
-        /**
-         * Project ID
-         */
-        project_id: number;
-        /**
-         * Environment ID
-         */
-        environment_id: number;
-    };
-    query?: never;
-    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
-};
-
-export type SetEnvironmentCredentialDeliveryErrors = {
-    /**
-     * Invalid body
-     */
-    400: ProblemDetails;
-    /**
-     * Unauthorized
-     */
-    401: ProblemDetails;
-    /**
-     * Insufficient permissions
-     */
-    403: ProblemDetails;
-    /**
-     * Environment not found
-     */
-    404: ProblemDetails;
-    /**
-     * File delivery is not available for this environment
-     */
-    422: ProblemDetails;
-    /**
-     * Internal server error
-     */
-    500: ProblemDetails;
-};
-
-export type SetEnvironmentCredentialDeliveryError = SetEnvironmentCredentialDeliveryErrors[keyof SetEnvironmentCredentialDeliveryErrors];
-
-export type SetEnvironmentCredentialDeliveryResponses = {
-    /**
-     * Credential delivery updated
-     */
-    200: CredentialDeliveryStatus;
-};
-
-export type SetEnvironmentCredentialDeliveryResponse = SetEnvironmentCredentialDeliveryResponses[keyof SetEnvironmentCredentialDeliveryResponses];
-
 export type DeployFromImageData = {
     body: DeployFromImageRequest;
     path: {
@@ -114268,6 +114216,253 @@ export type GetProxyLogByIdResponses = {
 };
 
 export type GetProxyLogByIdResponse = GetProxyLogByIdResponses[keyof GetProxyLogByIdResponses];
+
+export type ListRegistryLoginsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number, starting at 1 (default 1).
+         */
+        page?: number;
+        /**
+         * Items per page (default 20, max 100).
+         */
+        page_size?: number;
+    };
+    url: '/registry-logins';
+};
+
+export type ListRegistryLoginsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListRegistryLoginsResponses = {
+    /**
+     * Registry logins, newest first
+     */
+    200: RegistryLoginList;
+};
+
+export type ListRegistryLoginsResponse = ListRegistryLoginsResponses[keyof ListRegistryLoginsResponses];
+
+export type CreateRegistryLoginData = {
+    body: CreateRegistryLoginRequest;
+    path?: never;
+    query?: never;
+    url: '/registry-logins';
+};
+
+export type CreateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateRegistryLoginResponses = {
+    /**
+     * Login stored
+     */
+    201: RegistryLoginResponse;
+};
+
+export type CreateRegistryLoginResponse = CreateRegistryLoginResponses[keyof CreateRegistryLoginResponses];
+
+export type DeleteRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type DeleteRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteRegistryLoginResponses = {
+    /**
+     * Login deleted
+     */
+    204: void;
+};
+
+export type DeleteRegistryLoginResponse = DeleteRegistryLoginResponses[keyof DeleteRegistryLoginResponses];
+
+export type GetRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type GetRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetRegistryLoginResponses = {
+    /**
+     * The login, without its password
+     */
+    200: RegistryLoginResponse;
+};
+
+export type GetRegistryLoginResponse = GetRegistryLoginResponses[keyof GetRegistryLoginResponses];
+
+export type UpdateRegistryLoginData = {
+    body: UpdateRegistryLoginRequest;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type UpdateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project, or the password is needed
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * It changed since it was read, or the registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRegistryLoginResponses = {
+    /**
+     * Login changed
+     */
+    200: RegistryLoginResponse;
+};
+
+export type UpdateRegistryLoginResponse = UpdateRegistryLoginResponses[keyof UpdateRegistryLoginResponses];
+
+export type CheckRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}/check';
+};
+
+export type CheckRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CheckRegistryLoginResponses = {
+    /**
+     * The login with the registry's answer in `status`
+     */
+    200: RegistryLoginResponse;
+};
+
+export type CheckRegistryLoginResponse = CheckRegistryLoginResponses[keyof CheckRegistryLoginResponses];
 
 export type ListSyncedRepositoriesData = {
     body?: never;

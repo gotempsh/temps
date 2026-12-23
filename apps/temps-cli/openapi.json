@@ -6344,20 +6344,6 @@
       },
       "ApiKeyResponse": {
         "properties": {
-          "allowed_cidrs": {
-            "description": "The source networks a request presenting this key must come from, as\ncanonical CIDRs. `null`: the key works from any address.",
-            "example": [
-              "203.0.113.0/24",
-              "2001:db8::/32"
-            ],
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "created_at": {
             "example": "2024-01-01T00:00:00Z",
             "format": "date-time",
@@ -20048,20 +20034,6 @@
       },
       "CreateApiKeyRequest": {
         "properties": {
-          "allowed_cidrs": {
-            "description": "Source networks the key may be used from: IP addresses or IPv4/IPv6\nCIDRs, at most 32. A request presenting the key from any other\naddress is refused with 401. Left out or empty, the key works from\nany address. When an API key with such a list creates the key, a list\nleft out is that key's own, and one given must lie within it.",
-            "example": [
-              "203.0.113.0/24",
-              "2001:db8::/32"
-            ],
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "environment_id": {
             "format": "int32",
             "type": [
@@ -20070,7 +20042,7 @@
             ]
           },
           "expires_at": {
-            "description": "When the key stops working. Must be in the future. Defaults to 90\ndays after creation when left out: API keys always expire. An API key\ncannot create one that outlives it.",
+            "description": "When the key stops working. Must be in the future. Defaults to one\nyear after creation when left out: API keys always expire.",
             "example": "2030-12-31T23:59:59Z",
             "format": "date-time",
             "type": [
@@ -20126,19 +20098,6 @@
       },
       "CreateApiKeyResponse": {
         "properties": {
-          "allowed_cidrs": {
-            "description": "The source networks a request presenting this key must come from, as\ncanonical CIDRs. `null`: the key works from any address.",
-            "example": [
-              "203.0.113.0/24"
-            ],
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "api_key": {
             "type": "string"
           },
@@ -20201,7 +20160,7 @@
             "type": "string"
           },
           "warning": {
-            "description": "Set only when rotating: the key took on the stricter networks or\nexpiry of the API key that rotated it, or the agent proxy has not\nconfirmed that an agent key's ended sessions are cut. The rotation\nstands (this response carries its new secret).",
+            "description": "Set only when rotating an agent key whose ended sessions the agent\nproxy has not confirmed are cut. The rotation stands (this response\ncarries its new secret); this says when those sessions stop.",
             "type": [
               "string",
               "null"
@@ -23155,6 +23114,62 @@
         ],
         "type": "object"
       },
+      "CreateRegistryLoginRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "description": "Defaults to true",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "When the password stops working, to be warned a week before",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Defaults to the registry host",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "$ref": "#/components/schemas/SecretString",
+            "description": "Password or access token"
+          },
+          "project_ids": {
+            "description": "The projects that may use it; leave it out for every project",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "registry": {
+            "description": "Registry host with an optional port; `http://` in front for a registry\nwithout TLS",
+            "example": "registry.example.com",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "registry",
+          "username",
+          "password"
+        ],
+        "type": "object"
+      },
       "CreateRepositoryRequest": {
         "description": "Request body for creating an empty repository through a git connection.",
         "properties": {
@@ -24286,66 +24301,6 @@
           }
         },
         "type": "object"
-      },
-      "CredentialDeliveryStatus": {
-        "description": "An environment's credential delivery, and whether `file` can be selected.",
-        "properties": {
-          "environment_id": {
-            "format": "int32",
-            "type": "integer"
-          },
-          "file_supported": {
-            "description": "Whether `file` can be selected for this environment.",
-            "type": "boolean"
-          },
-          "mode": {
-            "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
-            "description": "`env`: every variable is in the container's configured environment.\n`file`: variables that hold a credential are only files under\n`/run/secrets`."
-          },
-          "project_id": {
-            "format": "int32",
-            "type": "integer"
-          },
-          "secrets_dir": {
-            "description": "Where the files are mounted in the container.",
-            "example": "/run/secrets",
-            "type": "string"
-          },
-          "unsupported_reason": {
-            "description": "The same, as a sentence for the operator.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "unsupported_reason_code": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/CredentialDeliveryUnsupported",
-                "description": "Why `file` cannot be selected, when it cannot."
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "project_id",
-          "environment_id",
-          "mode",
-          "file_supported",
-          "secrets_dir"
-        ],
-        "type": "object"
-      },
-      "CredentialDeliveryUnsupported": {
-        "description": "Why `file` delivery cannot be selected for an environment.",
-        "enum": [
-          "compose_stack",
-          "micro_vm"
-        ],
-        "type": "string"
       },
       "CredentialFormat": {
         "description": "The credential is one stored secret. Formats differ only in how it is sent.",
@@ -35596,13 +35551,6 @@
           "resources"
         ],
         "type": "object"
-      },
-      "EnvironmentCredentialDelivery": {
-        "enum": [
-          "env",
-          "file"
-        ],
-        "type": "string"
       },
       "EnvironmentDeliveryOverride": {
         "properties": {
@@ -76483,6 +76431,153 @@
         ],
         "type": "object"
       },
+      "RegistryLoginList": {
+        "description": "One page of registry logins, newest first.",
+        "properties": {
+          "items": {
+            "description": "The items on this page.",
+            "items": {
+              "$ref": "#/components/schemas/RegistryLoginResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "description": "The page served, starting at 1.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "description": "The page size served (at most 100).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Items across all pages.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "RegistryLoginResponse": {
+        "description": "A login to a container registry. The password is never returned.",
+        "properties": {
+          "checked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from_settings": {
+            "description": "This login was taken over from the Docker registry settings. This\nrelease keeps a copy there, not encrypted, so that the previous\nrelease still pulls private images after a downgrade",
+            "type": "boolean"
+          },
+          "has_password": {
+            "description": "Always true: a login cannot be stored without a password",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "example": "CI robot",
+            "type": "string"
+          },
+          "plain_http": {
+            "description": "The registry is reached over HTTP",
+            "type": "boolean"
+          },
+          "project_ids": {
+            "description": "The projects that may use it; absent when every project may",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "registry": {
+            "description": "Registry host, compared with the one an image names",
+            "example": "registry.example.com",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Send it back with a change to have a newer one refused",
+            "format": "int32",
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RegistryLoginStatus"
+          },
+          "status_detail": {
+            "description": "Why the last check did not succeed",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "registry",
+          "plain_http",
+          "username",
+          "has_password",
+          "enabled",
+          "from_settings",
+          "status",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "RegistryLoginStatus": {
+        "description": "Whether the registry accepts the login",
+        "enum": [
+          "unchecked",
+          "working",
+          "rejected",
+          "unreachable",
+          "blocked"
+        ],
+        "type": "string"
+      },
       "ReinstallGithubWebhookResponse": {
         "description": "Response for `POST /projects/{project_id}/github/reinstall-webhook`",
         "properties": {
@@ -87800,19 +87895,6 @@
         ],
         "type": "object"
       },
-      "SetCredentialDeliveryBody": {
-        "additionalProperties": false,
-        "properties": {
-          "mode": {
-            "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
-            "description": "`env`: every variable is part of the container's configured\nenvironment. `file`: variables that hold a credential are delivered\nonly as files under `/run/secrets`."
-          }
-        },
-        "required": [
-          "mode"
-        ],
-        "type": "object"
-      },
       "SetEgressRecordingBody": {
         "additionalProperties": false,
         "description": "Turn recording of the workload's outbound connections on or off.",
@@ -98619,19 +98701,6 @@
       },
       "UpdateApiKeyRequest": {
         "properties": {
-          "allowed_cidrs": {
-            "description": "Replaces the source networks the key may be used from (IP addresses\nor CIDRs, at most 32). An empty list removes the restriction; leave\nthe field out to keep the stored one. An API key can only narrow the\nlist; widening or clearing it takes a person signed in to the console,\nwho may be asked to verify themselves (428).",
-            "example": [
-              "203.0.113.0/24"
-            ],
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "expires_at": {
             "description": "A new expiry, which must be in the future. Leave it out, or send the\nkey's current expiry back unchanged (even one that has passed), to\nkeep it: an expired key can be renamed or deactivated without\nextending it. API keys always expire, so `null` is refused for a key\nthat has an expiry.",
             "example": "2030-12-31T23:59:59Z",
@@ -101896,6 +101965,75 @@
         "required": [
           "enabled"
         ],
+        "type": "object"
+      },
+      "UpdateRegistryLoginRequest": {
+        "additionalProperties": false,
+        "description": "A field left out keeps its value",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "The revision this change is based on; a newer one is refused with 409",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "`null` removes the date",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_ids": {
+            "description": "`null` gives it to every project",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "registry": {
+            "description": "Moving a login to another registry needs its password again",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UpdateRouteRequest": {
@@ -126507,13 +126645,13 @@
             "description": "API key created successfully"
           },
           "400": {
-            "description": "Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"
+            "description": "Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden: only instance admins can issue a key for another user, the permissions must be held by the caller and owner, and an API key cannot issue one with wider allowed networks or a later expiry than its own"
+            "description": "Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner"
           },
           "404": {
             "description": "API key owner does not exist"
@@ -126732,22 +126870,19 @@
             "description": "API key updated successfully"
           },
           "400": {
-            "description": "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"
+            "description": "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden: also when an API key widens or clears a list of allowed networks, or moves an expiry past its own"
+            "description": "Forbidden"
           },
           "404": {
             "description": "Not found"
           },
           "409": {
             "description": "Conflict - API key name already exists"
-          },
-          "428": {
-            "description": "Recent MFA verification is required to widen or clear the allowed networks"
           },
           "500": {
             "description": "Internal server error"
@@ -126897,7 +127032,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden: also when the key shares no allowed network with the API key rotating it"
+            "description": "Forbidden"
           },
           "404": {
             "description": "Not found"
@@ -151182,16 +151317,6 @@
               }
             },
             "description": "Environment not found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "The environment delivers its credentials as files, which a microVM cannot mount"
           },
           "500": {
             "content": {
@@ -187104,212 +187229,6 @@
         ]
       }
     },
-    "/projects/{project_id}/environments/{environment_id}/credential-delivery": {
-      "get": {
-        "description": "`file_supported: false` says `file` cannot be selected for this\nenvironment, with `unsupported_reason_code` and `unsupported_reason`.",
-        "operationId": "get_environment_credential_delivery",
-        "parameters": [
-          {
-            "description": "Project ID",
-            "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "format": "int32",
-              "type": "integer"
-            }
-          },
-          {
-            "description": "Environment ID",
-            "in": "path",
-            "name": "environment_id",
-            "required": true,
-            "schema": {
-              "format": "int32",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CredentialDeliveryStatus"
-                }
-              }
-            },
-            "description": "Credential delivery"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Unauthorized"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Insufficient permissions"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Environment not found"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Internal server error"
-          }
-        },
-        "security": [
-          {
-            "bearer_auth": []
-          }
-        ],
-        "summary": "How the environment's deployments receive credentials.",
-        "tags": [
-          "Environments"
-        ]
-      },
-      "put": {
-        "description": "With `env` (the default) every variable is part of the container's\nconfigured environment, where anything able to read the container's\nconfiguration sees it.\n\nWith `file`, a variable that holds a credential is delivered only as the\nfile `/run/secrets/<NAME>` (read-only, mode 0400, owned by the image's\nuser), the way secrets already are, and is absent from the configured\nenvironment. A variable holds a credential when its name says so\n(`PASSWORD`, `SECRET`, `TOKEN`, `KEY` or `URL` in the name, except\n`*_FILE` paths and browser-bundle prefixes such as `NEXT_PUBLIC_`), when\nits value is a URL with a password or a private key, or when its value\ncontains another credential. That includes the variables Temps sets\nitself: the deployment's `TEMPS_API_TOKEN`, `CRON_SECRET` and the OTLP\nexporter headers. For each one `<NAME>_FILE` is set to the file's path.\n\nThe application has to read those files: one that only reads its\nenvironment stops finding them. It applies to containers created after\nthe change, so redeploy the environment; the deployment log names every\nvariable delivered as a file. Selecting `file` fails with 422 for a\nDocker Compose environment, whose compose file decides which variable\nreaches which service.",
-        "operationId": "set_environment_credential_delivery",
-        "parameters": [
-          {
-            "description": "Project ID",
-            "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "format": "int32",
-              "type": "integer"
-            }
-          },
-          {
-            "description": "Environment ID",
-            "in": "path",
-            "name": "environment_id",
-            "required": true,
-            "schema": {
-              "format": "int32",
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SetCredentialDeliveryBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CredentialDeliveryStatus"
-                }
-              }
-            },
-            "description": "Credential delivery updated"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Invalid body"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Unauthorized"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Insufficient permissions"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Environment not found"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "File delivery is not available for this environment"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            },
-            "description": "Internal server error"
-          }
-        },
-        "security": [
-          {
-            "bearer_auth": []
-          }
-        ],
-        "summary": "Choose how the environment's deployments receive credentials.",
-        "tags": [
-          "Environments"
-        ]
-      }
-    },
     "/projects/{project_id}/environments/{environment_id}/deploy/image": {
       "post": {
         "description": "Triggers a deployment using a pre-built Docker image from an external registry.\nThe image will be pulled and deployed to the specified environment.",
@@ -213225,6 +213144,326 @@
         ]
       }
     },
+    "/registry-logins": {
+      "get": {
+        "operationId": "list_registry_logins",
+        "parameters": [
+          {
+            "description": "Page number, starting at 1 (default 1).",
+            "example": 1,
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Items per page (default 20, max 100).",
+            "example": 20,
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginList"
+                }
+              }
+            },
+            "description": "Registry logins, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List registry logins",
+        "tags": [
+          "Registry Logins"
+        ]
+      },
+      "post": {
+        "description": "Used from the next pull on, by every project or by those it names, for\nimages of exactly this registry.",
+        "operationId": "create_registry_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRegistryLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "Login stored"
+          },
+          "400": {
+            "description": "Invalid registry, field or project"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The registry already has a login for these projects"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Add a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      }
+    },
+    "/registry-logins/{login_id}": {
+      "delete": {
+        "description": "Running containers are not touched. The next pull from this registry goes\nwithout a login, or with another one that covers the project.",
+        "operationId": "delete_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Login deleted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      },
+      "get": {
+        "operationId": "get_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "The login, without its password"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      },
+      "patch": {
+        "description": "Its stored password is only ever sent to the registry it was saved for:\nmoving a login to another registry needs the password again.",
+        "operationId": "update_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRegistryLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "Login changed"
+          },
+          "400": {
+            "description": "Invalid registry, field or project, or the password is needed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "409": {
+            "description": "It changed since it was read, or the registry already has a login for these projects"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change a registry login",
+        "tags": [
+          "Registry Logins"
+        ]
+      }
+    },
+    "/registry-logins/{login_id}/check": {
+      "post": {
+        "description": "Asks the registry whether it accepts the stored account, and stores the\nanswer. The same check runs by itself every hour.",
+        "operationId": "check_registry_login",
+        "parameters": [
+          {
+            "description": "Registry login ID",
+            "in": "path",
+            "name": "login_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryLoginResponse"
+                }
+              }
+            },
+            "description": "The login with the registry's answer in `status`"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Registry login not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Try a registry login now",
+        "tags": [
+          "Registry Logins"
+        ]
+      }
+    },
     "/repositories": {
       "get": {
         "description": "Lists repositories that have been synced to the database with filtering options.\nThis provides fast access to repository metadata with filtering by connection, search, and other criteria.",
@@ -229480,6 +229719,10 @@
     {
       "description": "Custom domain management for projects",
       "name": "Custom Domains"
+    },
+    {
+      "description": "Accounts used to pull private images from container registries",
+      "name": "Registry Logins"
     },
     {
       "description": "Error tracking data fetching endpoints",

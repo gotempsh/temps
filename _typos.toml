@@ -68,6 +68,9 @@ REFENCE = "REFENCE"
 # A deliberately misspelled `.temps.yaml` key in the unknown-key suggestion
 # test (`helth` must suggest `health`); correcting it removes the case.
 helth = "helth"
+# The read set of Perl's `select()`, as its documentation names it
+# (apps/temps-cli/src/commands/run/pipe.ts).
+rin = "rin"
 
 [default.extend-identifiers]
 # W3C traceparent spec example span-id used in test fixtures
