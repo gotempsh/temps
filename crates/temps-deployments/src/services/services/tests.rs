@@ -4061,6 +4061,77 @@ async fn a_reuse_cancelled_before_its_completion_job_rejected_it_publishes_nothi
     Ok(())
 }
 
+/// A deployment that fails while its cancellation is still on its way (the
+/// cancellation read `running`, then wrote its log line) stays failed: the
+/// failure was already published, and overwriting it left a cancelled
+/// deployment with a failure alarm nothing would close. The cancellation is
+/// refused, and publishes no DeploymentCancelled.
+#[tokio::test]
+async fn a_cancellation_that_loses_to_a_failure_leaves_the_deployment_failed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sea_orm::TransactionTrait;
+
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, _environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("running".to_string());
+    let deployment = active_deployment.update(db.as_ref()).await?;
+
+    // The failure, written but not yet committed: the cancellation still
+    // reads `running`, and its own write waits for this one.
+    let failing = db.begin().await?;
+    let mut failed: deployments::ActiveModel = deployment.clone().into();
+    failed.state = Set("failed".to_string());
+    failed.cancelled_reason = Set(Some("Deploy failed: container exited".to_string()));
+    failed.update(&failing).await?;
+
+    let cancellation = service.cancel_deployment(project.id, deployment.id);
+    let failure_commits = async {
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        failing.commit().await
+    };
+    let (cancelled, committed) = tokio::join!(cancellation, failure_commits);
+    committed?;
+
+    assert!(
+        matches!(&cancelled, Err(DeploymentError::InvalidInput(reason)) if reason.contains("'failed'")),
+        "the cancellation is refused: {cancelled:?}"
+    );
+    let persisted = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("failed deployment disappeared")?;
+    assert_eq!(persisted.state, "failed");
+    assert_eq!(
+        persisted.cancelled_reason.as_deref(),
+        Some("Deploy failed: container exited")
+    );
+    let mut cancellations = 0;
+    while let Ok(Ok(job)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
+    {
+        if matches!(job, temps_core::Job::DeploymentCancelled(_)) {
+            cancellations += 1;
+        }
+    }
+    assert_eq!(
+        cancellations, 0,
+        "no DeploymentCancelled for a failed deployment"
+    );
+    Ok(())
+}
+
 /// Cancels the deployment created after `previous_id` once its deploy step
 /// probes the candidate, as recorded in `probes`.
 async fn cancel_in_deploy_step(

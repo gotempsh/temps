@@ -231,6 +231,7 @@ impl DeploymentService {
         project_id: i32,
         deployment_id: i32,
     ) -> Result<(), DeploymentError> {
+        use sea_orm::sea_query::Expr;
         use temps_entities::{deployment_jobs, types::JobStatus};
 
         info!(
@@ -296,17 +297,42 @@ impl DeploymentService {
             }
         }
 
-        // Snapshot fields we'll need *after* the move into ActiveModel for
-        // the queue event below — the active model takes ownership of the row.
         let environment_id = deployment.environment_id;
 
-        // Update deployment to cancelled state
-        let mut active_deployment: deployments::ActiveModel = deployment.into();
-        active_deployment.state = Set("cancelled".to_string());
-        active_deployment.cancelled_reason = Set(Some("Cancelled by user".to_string()));
-        active_deployment.finished_at = Set(Some(chrono::Utc::now()));
-        active_deployment.updated_at = Set(chrono::Utc::now());
-        active_deployment.update(self.db.as_ref()).await?;
+        // Cancel it only while it is still cancellable. The state was read
+        // before the log writes above: the deployment can have failed or
+        // completed since, and that outcome, already published, must not
+        // be overwritten with a cancellation nor followed by a
+        // `DeploymentCancelled`.
+        let now = chrono::Utc::now();
+        let cancelled = deployments::Entity::update_many()
+            .col_expr(deployments::Column::State, Expr::value("cancelled"))
+            .col_expr(
+                deployments::Column::CancelledReason,
+                Expr::value(Some("Cancelled by user".to_string())),
+            )
+            .col_expr(deployments::Column::FinishedAt, Expr::value(Some(now)))
+            .col_expr(deployments::Column::UpdatedAt, Expr::value(now))
+            .filter(deployments::Column::Id.eq(deployment_id))
+            .filter(deployments::Column::ProjectId.eq(project_id))
+            .filter(deployments::Column::State.is_in(["pending", "running"]))
+            .exec(self.db.as_ref())
+            .await?;
+        if cancelled.rows_affected == 0 {
+            let state = deployments::Entity::find_by_id(deployment_id)
+                .filter(deployments::Column::ProjectId.eq(project_id))
+                .one(self.db.as_ref())
+                .await?
+                .ok_or_else(|| DeploymentError::NotFound("Deployment not found".to_string()))?
+                .state;
+            info!(
+                "Cannot cancel deployment {} - it reached '{}' state while being cancelled",
+                deployment_id, state
+            );
+            return Err(DeploymentError::InvalidInput(format!(
+                "Cannot cancel deployment in '{state}' state. Only 'pending' or 'running' deployments can be cancelled."
+            )));
+        }
 
         // Publish a DeploymentCancelled event so downstream listeners (PR
         // commenter, notifications, audit consumers) can react. The workflow

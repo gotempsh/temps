@@ -158,6 +158,10 @@ pub enum DeploymentFailureAlarmOutcome {
     FailoverRecovery,
     /// The deployment no longer exists.
     DeploymentGone,
+    /// The deployment is not failed (any more): the event is stale. A
+    /// cancellation that raced the failure left it cancelled, or it was
+    /// started again.
+    NotFailed,
     /// A newer deployment of the environment already completed: it runs
     /// again, so the alarm would only stay open with nothing to fix. Its
     /// success may have been handled before this failure was published. A
@@ -481,6 +485,18 @@ impl DeploymentFailureAlarms {
             debug!(deployment_id, "Failed deployment no longer exists");
             return Ok(DeploymentFailureAlarmOutcome::DeploymentGone);
         };
+        // Every publisher marks the deployment failed before it publishes.
+        // One that is not failed now was cancelled as it failed, or started
+        // again: there is nothing to fix, and no later success would close
+        // the alarm of a deployment the operator stopped.
+        if deployment.state != "failed" {
+            info!(
+                deployment_id,
+                state = %deployment.state,
+                "Deployment is no longer failed; no alarm raised for its failure event"
+            );
+            return Ok(DeploymentFailureAlarmOutcome::NotFailed);
+        }
         if recovery_of(&deployment).is_some() {
             return Ok(DeploymentFailureAlarmOutcome::FailoverRecovery);
         }

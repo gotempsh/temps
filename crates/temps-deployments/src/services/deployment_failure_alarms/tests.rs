@@ -601,6 +601,30 @@ fn a_failed_compose_build_is_a_build_error_whatever_its_cause() {
     );
 }
 
+/// A failure event can outlive the failure: a cancellation that raced the
+/// deploy error leaves the deployment cancelled. Nothing is left to fix,
+/// and no later success would close the alarm.
+#[tokio::test]
+async fn a_failure_event_for_a_deployment_that_is_no_longer_failed_raises_nothing() {
+    for state in ["cancelled", "running", "completed"] {
+        let mut row = deployment(42, None, Some("Cancelled by user"));
+        row.state = state.to_string();
+        let handled = handle(
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![row]]),
+            failed_event(42),
+        )
+        .await;
+        assert_eq!(
+            handled.outcome,
+            DeploymentFailureAlarmOutcome::NotFailed,
+            "{state}"
+        );
+        assert!(!handled.sql.contains("INSERT INTO"), "{}", handled.sql);
+        assert!(handled.jobs.is_empty(), "{state}");
+        assert!(handled.notifications.is_empty(), "{state}");
+    }
+}
+
 /// The "Email notifications" and "Slack notifications" switches decide
 /// whether the email and Slack providers get a failed deployment's
 /// notification. Slack is off until the operator turns it on.
