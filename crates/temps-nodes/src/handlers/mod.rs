@@ -11,6 +11,7 @@ pub mod node_pairings;
 pub mod node_public_ingress;
 pub mod node_ssh;
 pub mod node_state;
+pub mod node_transport;
 pub mod nodes;
 pub mod primary_endpoints;
 pub mod types;

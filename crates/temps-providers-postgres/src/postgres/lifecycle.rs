@@ -539,7 +539,7 @@ impl PostgresService {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from(["5432/tcp".to_string()])),
             env: Some(env_vars),
-            labels: Some(container_labels),
+            labels: Some(crate::utils::pinned_labels(container_labels)),
             // archive_mode is computed from on-disk truth, not stored state:
             // `/var/lib/postgresql/walg.env` exists on the volume iff WAL-G
             // archiving has been configured for this service. The
