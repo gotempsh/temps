@@ -14,6 +14,7 @@ import { toast } from 'sonner'
 import {
   Button,
   DataTable,
+  HelpPopover,
   PageHeader,
   PageState,
   type DataTableColumn,
@@ -90,9 +91,14 @@ function NodeModesSummary() {
       aria-labelledby="np-where-it-applies"
       className="space-y-2 rounded-lg border bg-card p-4 text-card-foreground"
     >
-      <h2 id="np-where-it-applies" className="text-base font-semibold">
-        Where it applies
-      </h2>
+      <div className="flex items-center gap-1">
+        <h2 id="np-where-it-applies" className="text-base font-semibold">
+          Where it applies
+        </h2>
+        <HelpPopover label="What Enforce mode does not cover yet">
+          {ENFORCEMENT_LIMITS}
+        </HelpPopover>
+      </div>
       <p className="text-sm text-muted-foreground">
         Rules take effect only on nodes in Enforce mode. Shadow computes and
         logs the policy without applying it. Change a node&apos;s mode on its
@@ -136,9 +142,6 @@ function NodeModesSummary() {
           ))}
         </ul>
       )}
-      {/* Whatever the default egress is: these qualify every rule and profile
-          an Enforce node applies, so they are stated here and only here. */}
-      <p className="text-sm text-muted-foreground">{ENFORCEMENT_LIMITS}</p>
     </section>
   )
 }

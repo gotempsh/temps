@@ -216,7 +216,7 @@ Network access is part of the workload spec, so it is chosen when the workload i
 - *A new container on the nftables backend.* The start-event wake below is attached only for eBPF. With nftables a container is unfiltered until the next pass, up to about 15 s after it starts, and connections it opens before that stay open, since established traffic is accepted.
 - *Published ports on one bridge.* A workload can reach another's published port from the same Docker network past the receiver's ingress rules.
 
-A container on the host's network (`network_mode: host`) has no address of its own and is never filtered. The node reports it, and its workload reads as not enforced.
+A container on the host's network (`network_mode: host`) has no address of its own, so nftables never filters it. eBPF filters it by its cgroup, except for loopback, which is the host's with every port published there. On both, the node reports it and its workload reads as not enforced.
 
 **Three gaps this design closes:**
 

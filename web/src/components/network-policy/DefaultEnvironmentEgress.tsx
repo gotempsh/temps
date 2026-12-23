@@ -11,6 +11,7 @@ import { problemDetail } from '@/lib/api-problem'
 import {
   applyingRefetchInterval,
   egressProfileSummary,
+  ENFORCEMENT_LIMITS,
   getNetworkPolicySettings,
   networkPolicyKeys,
   updateNetworkPolicySettings,
@@ -184,6 +185,9 @@ function DefaultEgressOptions({
           </button>
         ))}
       </div>
+      {current === 'restricted' ? (
+        <p className="text-sm text-muted-foreground">{ENFORCEMENT_LIMITS}</p>
+      ) : null}
       {settings.enforcement ? null : (
         <p className="text-sm text-muted-foreground" role="status">
           Saved, but whether every node enforces it could not be checked. It is

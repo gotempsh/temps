@@ -17,9 +17,10 @@
 //!
 //! A node filters a container from the first pass after it started; what a
 //! node confirmed covers the policy, not a container younger than that pass.
-//! One on the host's network (`network_mode: host`) is never filtered: a node
-//! that finds one says so with its confirmation, and the workload then never
-//! reads as enforced.
+//! One on the host's network (`network_mode: host`) is never filtered
+//! completely: nftables has no address to match it by, and the eBPF programs
+//! let the host's loopback through. A node that finds one says so with its
+//! confirmation, and the workload then never reads as enforced.
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 use temps_workload::{WorkloadKind, WorkloadRef};
@@ -111,9 +112,9 @@ impl Enforcement {
     fn on_host_network(noun: &str, placed: bool, nodes: Vec<EnforcementNode>) -> Self {
         let reason = format!(
             "This {noun} runs at least one container on the host's network (network_mode: \
-             host). It has no address of its own, so its network policy does not filter that \
-             container: it can open and accept any connection. Remove network_mode: host and \
-             deploy again."
+             host), where its network policy does not hold: that container can open and accept \
+             connections the policy refuses, such as to ports published on the host. Remove \
+             network_mode: host and deploy again."
         );
         Self {
             configured: false,
@@ -748,6 +749,10 @@ mod tests {
         assert!(!answer.applying, "waiting does not fix it");
         let reason = answer.reason.clone().unwrap();
         assert!(reason.contains("network_mode: host"), "{reason}");
+        assert!(
+            !reason.contains("any connection"),
+            "an eBPF node still refuses some of them: {reason}"
+        );
         assert_eq!(answer.setup_path, None, "no node mode fixes it");
         let withheld = answer.without_nodes();
         assert!(!withheld.configured);

@@ -134,10 +134,15 @@ describe('NetworkPolicyPage', () => {
     client.clear()
   })
 
-  // Rules apply under either default, so the limits do not depend on it.
-  test.each(['open', 'restricted', null] as const)(
-    'states the enforcement limits once with the default egress %p',
-    (default_environment_egress) => {
+  // Rules apply under either default, so what Enforce does not cover is always
+  // one click away, and is spelled out next to the choice it qualifies.
+  test.each([
+    ['open', false],
+    ['restricted', true],
+    [null, false],
+  ] as const)(
+    'offers the enforcement limits with the default egress %p',
+    (default_environment_egress, spelledOut) => {
       const client = createClient()
       client.setQueryData(networkPolicyKeys.nodes, nodes)
       if (default_environment_egress) {
@@ -149,7 +154,8 @@ describe('NetworkPolicyPage', () => {
       }
       const html = render(client, 'admin')
 
-      expect(html.split('15 seconds after it starts')).toHaveLength(2)
+      expect(html).toContain('What Enforce mode does not cover yet')
+      expect(html.includes('15 seconds after it starts')).toBe(spelledOut)
       client.clear()
     }
   )
