@@ -256,9 +256,25 @@ reads the source through the gate as a save naming a repository does. It is
 saved in the same transaction as the source when the save writes the source,
 and is compared with the source read under its own lock when it does not; a
 refused source write leaves it unsaved. With approvals off the gate answers
-before reading the project, and the save compares nothing, as before. The
+before reading the project, and the save compares no source, as before. The
 toggle's own value, like the other fields, is not gated and stays
 last-writer-wins.
+
+An approved change to an account or an identity provider is compared the same
+way: the write locks the account, or the provider (also for one of its role
+mappings), builds the fingerprint again and answers `409
+APPROVED_CHANGE_STALE` on a difference. An approved change that enables a
+provider therefore never undoes a disable that committed just before it.
+
+That nobody had to be asked can go out of date too. Checking a repository
+takes as long as its host likes, and approvals may be turned on, or an
+environment protected, meanwhile. A project save nobody approved asks again
+in the transaction that writes: when it changes the source while approvals
+are on, or the build while one of the project's environments is also
+protected, it answers `409 APPROVAL_NOW_REQUIRED` and writes nothing; sent
+again, it is held. A save that protects an environment and a project save take
+the same advisory lock first, so one of them always sees the other. A save
+that changes neither reads nothing more.
 
 ### D6. Who can approve
 
