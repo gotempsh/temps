@@ -1604,6 +1604,29 @@ pub trait SandboxProvider: Send + Sync {
         })
     }
 
+    /// [`Self::attach_pty`] for a terminal whose input carries credentials
+    /// (variables for the program it starts). On a worker node every byte of
+    /// input is encrypted to that node, and the attach fails before anything
+    /// is sent when that is not possible.
+    ///
+    /// Default: a sandbox on this host has no network in between and attaches
+    /// normally; one on a worker is refused, so a provider that forgets to
+    /// forward this never sends credentials unencrypted.
+    async fn attach_pty_sealed(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
+        if handle.node_id.is_none() {
+            return self.attach_pty(handle).await;
+        }
+        Err(AgentError::SandboxExecFailed {
+            run_id: 0,
+            sandbox_id: handle.sandbox_name.clone(),
+            reason: format!(
+                "sandbox provider '{}' cannot encrypt a terminal's credentials to the worker node \
+                 this sandbox runs on, so nothing was sent",
+                self.name()
+            ),
+        })
+    }
+
     /// Capture the current state of `handle` as a reusable [`SnapshotArtifact`].
     ///
     /// The sandbox should be stopped before calling this (the service layer is

@@ -15,7 +15,8 @@ pub struct Model {
     pub project_id: Option<i32>,
     pub service_id: String,
     pub assignment_id: Option<String>,
-    pub sandbox_id: i32,
+    /// The sandbox consumer; `None` for a grant of an API-key consumer.
+    pub sandbox_id: Option<i32>,
     pub service_version: i32,
     pub policy_snapshot: Json,
     pub created_by: Option<i32>,

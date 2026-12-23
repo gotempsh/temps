@@ -1917,3 +1917,138 @@ async fn another_integrations_subscription_with_the_same_id_is_kept() {
         "the other customer's payments are untouched"
     );
 }
+
+/// Erasing a person deletes their own project's Speed samples and nothing
+/// else. Another project's samples that point at the person's visitor row
+/// or session (a session carries no project, so nothing in the schema stops
+/// that link) or that share the person's visitor key survive, as does a
+/// sample of another visitor of the same project.
+#[tokio::test]
+async fn erasing_a_person_keeps_speed_samples_of_other_projects_and_visitors() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-speed-own").await;
+    let (q, q_env) = create_project(&db, "deletion-speed-other").await;
+    let laptop = create_visitor(&db, p, env, "shared-key", Some("u-1"), None, 3).await;
+    let neighbour = create_visitor(&db, p, env, "neighbour", None, None, 3).await;
+    // Same visitor key in the other project: a different person.
+    let twin = create_visitor(&db, q, q_env, "shared-key", None, None, 3).await;
+    exec(
+        &db,
+        "INSERT INTO request_sessions (session_id, started_at, last_accessed_at, data, visitor_id) \
+         VALUES ('speed-sess', now() - interval '1 hour', now(), '{}', $1)",
+        vec![laptop.into()],
+    )
+    .await;
+    let sample = "INSERT INTO performance_metrics (project_id, recorded_at, is_crawler, visitor_id, session_id, pathname, lcp) \
+         VALUES ($1, now() - interval '20 minutes', false, $2, \
+                 (SELECT id FROM request_sessions WHERE session_id = $3), $4, 1200)";
+    // The person's own sample, linked by visitor and session.
+    exec(
+        &db,
+        sample,
+        vec![
+            p.into(),
+            Some(laptop).into(),
+            Some("speed-sess").into(),
+            "/own".into(),
+        ],
+    )
+    .await;
+    // Another project's samples: one linked to the person's session, one to
+    // the person's visitor row, one to its own visitor with the same key.
+    exec(
+        &db,
+        sample,
+        vec![
+            q.into(),
+            Option::<i32>::None.into(),
+            Some("speed-sess").into(),
+            "/q-session".into(),
+        ],
+    )
+    .await;
+    exec(
+        &db,
+        sample,
+        vec![
+            q.into(),
+            Some(laptop).into(),
+            Option::<&str>::None.into(),
+            "/q-visitor".into(),
+        ],
+    )
+    .await;
+    exec(
+        &db,
+        sample,
+        vec![
+            q.into(),
+            Some(twin).into(),
+            Option::<&str>::None.into(),
+            "/q-twin".into(),
+        ],
+    )
+    .await;
+    // Same project, a different visitor.
+    exec(
+        &db,
+        sample,
+        vec![
+            p.into(),
+            Some(neighbour).into(),
+            Option::<&str>::None.into(),
+            "/neighbour".into(),
+        ],
+    )
+    .await;
+
+    let done = delete_person(&db, p, "u-1").await;
+    assert_eq!(done.performance_metrics_deleted, 1, "{done:?}");
+
+    let left = |project: i32, path: &'static str| {
+        let db = db.clone();
+        async move {
+            scalar(
+                &db,
+                "SELECT COUNT(*)::bigint AS n FROM performance_metrics WHERE project_id = $1 AND pathname = $2",
+                vec![project.into(), path.into()],
+            )
+            .await
+        }
+    };
+    assert_eq!(left(p, "/own").await, 0, "the person's sample is erased");
+    assert_eq!(
+        left(p, "/neighbour").await,
+        1,
+        "another visitor's sample survives"
+    );
+    assert_eq!(
+        left(q, "/q-session").await,
+        1,
+        "another project's sample survives"
+    );
+    assert_eq!(
+        left(q, "/q-visitor").await,
+        1,
+        "another project's sample survives"
+    );
+    assert_eq!(
+        left(q, "/q-twin").await,
+        1,
+        "the same key in another project survives"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM performance_metrics \
+             WHERE project_id = $1 AND (session_id IS NOT NULL OR visitor_id = $2)",
+            vec![q.into(), laptop.into()],
+        )
+        .await,
+        0,
+        "the survivors no longer point at the erased session or visitor"
+    );
+}

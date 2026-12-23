@@ -20,6 +20,42 @@ import uuid
 ROOT = Path(__file__).parent.resolve()
 
 
+def fetch(action, attempts=3, wait=10):
+    """Run `action`, which downloads images, again when it fails: a registry
+    dropping one layer says nothing about the templates. The last failure is
+    raised."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return action()
+        except subprocess.SubprocessError as error:
+            if attempt == attempts:
+                raise
+            print(f"Fetching images failed (attempt {attempt} of {attempts}), trying again: {error}", flush=True)
+            time.sleep(wait * attempt)
+
+
+class Fetch(unittest.TestCase):
+    def failing(self, times):
+        self.calls = 0
+
+        def action():
+            self.calls += 1
+            if self.calls <= times:
+                raise subprocess.CalledProcessError(1, ["docker", "compose", "pull"])
+            return "fetched"
+
+        return action
+
+    def test_a_dropped_download_is_tried_again(self):
+        self.assertEqual(fetch(self.failing(2), wait=0), "fetched")
+        self.assertEqual(self.calls, 3)
+
+    def test_an_image_that_never_arrives_fails(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            fetch(self.failing(9), wait=0)
+        self.assertEqual(self.calls, 3)
+
+
 class EngineTemplates(unittest.TestCase):
     def exercise(self, engine):
         if not shutil.which("docker") or subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
@@ -45,7 +81,11 @@ class EngineTemplates(unittest.TestCase):
                     self.assertTrue(service.get("mem_limit"), name)
                     if name != "gateway":
                         self.assertFalse(service.get("ports"), f"{name} must stay private")
-                run("up", "--build", "-d", timeout=600)
+                # Only the downloads are tried again; a template that does not
+                # start fails at once.
+                fetch(lambda: run("pull", "--ignore-buildable"))
+                fetch(lambda: run("build"))
+                run("up", "-d", timeout=600)
                 address = run("port", "gateway", "8080", capture=True).stdout.strip()
                 base = "http://" + address
                 auth = "Basic " + base64.b64encode((env["ENGINE_USER"] + ":" + env["ENGINE_PASSWORD"]).encode()).decode()

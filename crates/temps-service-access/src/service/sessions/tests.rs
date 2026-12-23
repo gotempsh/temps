@@ -123,6 +123,7 @@ async fn sessions_are_atomic_scoped_expiring_revocable_and_retry_safe() {
                         methods: vec![AccessMethod::Get],
                         github_repository: None,
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 900,
                     enabled: true,
@@ -371,6 +372,7 @@ async fn sessions_reference_their_consumer_and_read_approved_revisions() {
                         methods: vec![AccessMethod::Get],
                         github_repository: None,
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 900,
                     enabled: true,
@@ -624,6 +626,7 @@ async fn revocation_commits_when_the_approved_name_cannot_be_read() {
                     methods: vec![AccessMethod::Get],
                     github_repository: None,
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 900,
                 enabled: true,
@@ -734,7 +737,7 @@ async fn assert_batched_session_query_budget(
         .await
         .unwrap()
         .unwrap();
-    let sandbox = sandboxes::Entity::find_by_id(session.sandbox_id)
+    let sandbox = sandboxes::Entity::find_by_id(session.sandbox_id.unwrap())
         .one(db)
         .await
         .unwrap()
@@ -805,6 +808,7 @@ async fn assert_batched_session_query_budget(
                 vault_id: vault.id.clone(),
                 project_id: sandbox.project_id,
                 sandbox_id: None,
+                access_consumer_id: None,
                 created_at: Utc::now(),
                 revoked_at: None,
             }]])

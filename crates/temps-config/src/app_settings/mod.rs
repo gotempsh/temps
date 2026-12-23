@@ -192,6 +192,12 @@ pub struct AppSettings {
     /// stored value.
     pub blob: BlobSettings,
 
+    /// The agent proxy listener (ADR-132). Owned by
+    /// `PATCH /vault-agent/proxy-settings`; the generic settings update
+    /// preserves the stored value.
+    #[serde(default)]
+    pub vault_agent_proxy: VaultAgentProxySettings,
+
     /// Instance-wide defaults for the Docker healthcheck of managed service
     /// containers. Owned by `PUT /external-services/healthcheck-defaults`,
     /// which validates and audits them; the generic settings update
@@ -1888,6 +1894,60 @@ pub struct BlobSettings {
     pub container_name: String,
 }
 
+/// The listener that lets an outside agent's `temps vault run` reach the
+/// credential proxy (ADR-132). Off until an administrator turns it on, since
+/// it is a public port.
+///
+/// A row-stored setting, not an environment variable: it changes at runtime
+/// through `PATCH /vault-agent/proxy-settings`, which audits it and restarts
+/// the listener; the generic settings update preserves the stored value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct VaultAgentProxySettings {
+    /// Whether the listener accepts connections.
+    #[schema(example = true)]
+    pub enabled: bool,
+    /// TCP port the listener binds.
+    #[schema(example = 7443)]
+    pub port: u16,
+    /// Host name agents connect to. Empty means the host of the external URL.
+    #[schema(example = "temps.example.com")]
+    pub public_host: String,
+    /// The local IP address the listener binds: `0.0.0.0` (the default,
+    /// every IPv4 interface), `::` (every interface), or one address of this
+    /// server, such as a private or VPN interface's. A stored value that is
+    /// not an IP address does not parse, so the section falls back to its
+    /// default (off) rather than opening a port somewhere unintended.
+    #[schema(value_type = String, example = "0.0.0.0")]
+    pub bind_address: std::net::IpAddr,
+}
+
+/// The listener's port when an administrator has not chosen one.
+pub const DEFAULT_VAULT_AGENT_PROXY_PORT: u16 = 7443;
+
+/// The listener's address when an administrator has not chosen one: every
+/// IPv4 interface, as before the setting existed.
+pub const DEFAULT_VAULT_AGENT_PROXY_BIND_ADDRESS: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
+impl VaultAgentProxySettings {
+    /// The socket address the listener binds.
+    pub fn listen_address(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.bind_address, self.port)
+    }
+}
+
+impl Default for VaultAgentProxySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_VAULT_AGENT_PROXY_PORT,
+            public_host: String::new(),
+            bind_address: DEFAULT_VAULT_AGENT_PROXY_BIND_ADDRESS,
+        }
+    }
+}
+
 /// Instance-wide defaults for the Docker healthcheck every managed database
 /// and storage container is created with. `None` inherits Temps' built-in
 /// value for the engine; a service can override each value again. Bounds and
@@ -2624,6 +2684,7 @@ impl Default for AppSettings {
             kv: KvSettings::default(),
             blob: BlobSettings::default(),
             managed_service_healthchecks: ManagedServiceHealthcheckSettings::default(),
+            vault_agent_proxy: VaultAgentProxySettings::default(),
             // New installations opt in: stable environment URLs not covered by
             // a wildcard certificate are ordered over HTTP-01 without any setup
             // step. It still does nothing until a public zone can be derived and
@@ -2930,6 +2991,14 @@ impl AppSettings {
                     serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // An unrelated bad section must not reopen or move a public
+            // listener an administrator configured.
+            let vault_agent_proxy = value
+                .get("vault_agent_proxy")
+                .and_then(|section| {
+                    serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
+                })
+                .unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
                 expose_platform_identity,
@@ -2938,6 +3007,7 @@ impl AppSettings {
                 shield,
                 managed_service_healthchecks,
                 preview_gateway,
+                vault_agent_proxy,
                 ..Self::default()
             }
         })

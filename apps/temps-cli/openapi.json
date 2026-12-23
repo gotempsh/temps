@@ -158,6 +158,26 @@
         ],
         "type": "string"
       },
+      "AccessLogCoverage": {
+        "description": "What the access log records for a filter.",
+        "properties": {
+          "reason": {
+            "description": "Why the requests are not recorded, when they are not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recorded": {
+            "description": "`false` when the filter names a sandbox whose requests are not\nrecorded (it runs on a worker node).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recorded"
+        ],
+        "type": "object"
+      },
       "AccessMethod": {
         "enum": [
           "GET",
@@ -2570,6 +2590,10 @@
             "description": "True when the config is writable through this API. False when env\nvars are dictating the active config.",
             "type": "boolean"
           },
+          "open": {
+            "description": "True when neither list restricts anything: anyone who reaches this\nserver gets the console's sign-in page.",
+            "type": "boolean"
+          },
           "source": {
             "$ref": "#/components/schemas/AdminGateSource",
             "description": "Where the active config came from."
@@ -2584,7 +2608,8 @@
           "allowed_hosts",
           "trust_forwarded_for",
           "source",
-          "editable"
+          "editable",
+          "open"
         ],
         "type": "object"
       },
@@ -2785,6 +2810,208 @@
           "deliverable",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "AgentKeyList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AgentKeyResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "AgentKeyResponse": {
+        "description": "An agent key as listed on its vault. The secret is never included.",
+        "properties": {
+          "active": {
+            "description": "False once the key is revoked; it then cannot be used again.",
+            "type": "boolean"
+          },
+          "bundle_id": {
+            "type": "string"
+          },
+          "bundle_name": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "key_prefix": {
+            "description": "The first characters of the key, to tell keys apart.",
+            "example": "tkv_Ab3d",
+            "type": "string"
+          },
+          "last_used_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live_sessions": {
+            "description": "Sessions this key holds that have not ended or expired.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "vault_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "key_prefix",
+          "vault_id",
+          "bundle_id",
+          "bundle_name",
+          "active",
+          "live_sessions",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AgentPlaceholder": {
+        "properties": {
+          "name": {
+            "example": "ANTHROPIC_API_KEY",
+            "type": "string"
+          },
+          "value": {
+            "description": "Not a secret: the proxy replaces it with the real credential.",
+            "example": "temps-vault-placeholder",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ],
+        "type": "object"
+      },
+      "AgentProxyEndpoint": {
+        "description": "Where `temps vault run` relays the agent's connections.",
+        "properties": {
+          "certificate_pem": {
+            "description": "The listener's own certificate (PEM). Trust exactly this certificate.",
+            "type": "string"
+          },
+          "host": {
+            "example": "temps.example.com",
+            "type": "string"
+          },
+          "port": {
+            "example": 7443,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "server_name": {
+            "description": "The name the listener's certificate is issued for; connect with it as\nthe TLS server name.",
+            "example": "vault-agent-proxy.temps.invalid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "server_name",
+          "certificate_pem"
+        ],
+        "type": "object"
+      },
+      "AgentProxyStatus": {
+        "description": "The agent proxy listener: its settings and whether it runs.",
+        "properties": {
+          "bind_address": {
+            "description": "The local IP address the listener binds; `0.0.0.0` is every IPv4\ninterface.",
+            "example": "0.0.0.0",
+            "type": "string"
+          },
+          "effective_host": {
+            "description": "The host agents are told to connect to, when one is known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "listening": {
+            "description": "Whether the listener is accepting connections now.",
+            "type": "boolean"
+          },
+          "port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "public_host": {
+            "description": "The host name configured for agents; empty uses the external URL's.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why agents cannot connect yet, when they cannot.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Where an administrator fixes it.",
+            "example": "/settings/vault-agent-proxy",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "port",
+          "bind_address",
+          "public_host",
+          "listening"
         ],
         "type": "object"
       },
@@ -3312,6 +3539,95 @@
           "memory_limit_mb",
           "network_mode",
           "sandbox_backend"
+        ],
+        "type": "object"
+      },
+      "AgentSessionResponse": {
+        "description": "A started or renewed agent session. `token` is shown here once.",
+        "properties": {
+          "bundle_id": {
+            "type": "string"
+          },
+          "bundle_version": {
+            "description": "The bundle version this session is pinned to.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ca_certificate_pem": {
+            "description": "The certificate authority the proxy signs intercepted connections\nwith (PEM). The agent must trust it, on top of the system roots.",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "placeholders": {
+            "items": {
+              "$ref": "#/components/schemas/AgentPlaceholder"
+            },
+            "type": "array"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/AgentProxyEndpoint"
+          },
+          "services": {
+            "items": {
+              "$ref": "#/components/schemas/AgentSessionService"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "token": {
+            "description": "Sent as `Proxy-Authorization: Bearer <token>` on each connection to\nthe proxy listener. Never give it to the agent process.",
+            "type": "string"
+          },
+          "vault_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "token",
+          "expires_at",
+          "vault_id",
+          "bundle_id",
+          "bundle_version",
+          "proxy",
+          "ca_certificate_pem",
+          "placeholders",
+          "services"
+        ],
+        "type": "object"
+      },
+      "AgentSessionService": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "example": "https://api.anthropic.com",
+            "type": "string"
+          },
+          "provider": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AccessServiceProvider"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "origin"
         ],
         "type": "object"
       },
@@ -5233,7 +5549,7 @@
           },
           "mode": {
             "$ref": "#/components/schemas/AnalyticsIdentityMode",
-            "description": "`persistent` (the default): ids stored in a cookie or `localStorage`,\nvisitors recognised across days. `cookieless`: nothing stored on the\ndevice; a visitor is a new visitor every day."
+            "description": "`persistent`: ids stored in a cookie or `localStorage`, visitors\nrecognised across days. `cookieless` (the default for new projects):\nnothing stored on the device; a visitor is a new visitor every day."
           },
           "project_id": {
             "format": "int32",
@@ -6980,6 +7296,16 @@
               "block": true
             },
             "description": "What a hostname under `preview_domain` that no application uses\nanswers: a 404, or the console for the hosts listed here."
+          },
+          "vault_agent_proxy": {
+            "$ref": "#/components/schemas/VaultAgentProxySettings",
+            "default": {
+              "bind_address": "0.0.0.0",
+              "enabled": false,
+              "port": 7443,
+              "public_host": ""
+            },
+            "description": "The agent proxy listener (ADR-132). Owned by\n`PATCH /vault-agent/proxy-settings`; the generic settings update\npreserves the stored value."
           }
         },
         "type": "object"
@@ -19832,6 +20158,13 @@
           },
           "role_type": {
             "type": "string"
+          },
+          "warning": {
+            "description": "Set only when rotating an agent key whose ended sessions the agent\nproxy has not confirmed are cut. The rotation stands (this response\ncarries its new secret); this says when those sessions stop.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -28040,6 +28373,10 @@
       },
       "DeploymentTokenResponse": {
         "properties": {
+          "auto_injected": {
+            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's\ncredential). Its state is respected on every deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\nTemps injects no token in its place (a `TEMPS_API_TOKEN` the project set\nitself is left as it is). An environment's own injected token is used\nbefore a project-wide one, so withholding or deleting the project-wide\none does not affect an environment that has its own. When a deploy finds\nneither (the environment's was deleted and there is no project-wide\none, or the project-wide one was deleted and the environment has none\nof its own), it mints a new full-access token for the environment. At\nmost one token per project and environment (or project-wide) carries\nit.",
+            "type": "boolean"
+          },
           "created_at": {
             "example": "2024-01-01T00:00:00Z",
             "format": "date-time",
@@ -28115,7 +28452,8 @@
           "name",
           "token_prefix",
           "is_active",
-          "created_at"
+          "created_at",
+          "auto_injected"
         ],
         "type": "object"
       },
@@ -31816,6 +32154,21 @@
           "domain": {
             "type": "string"
           },
+          "duplicate_of": {
+            "description": "Set when this domain duplicates another of the same name (they differ\nonly in case, from before names were stored lowercase): the name it\nduplicates, the one that is used. A duplicate is never served,\nrenewed or issued for; delete it by id. `None` for a domain in use.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duplicate_of_id": {
+            "description": "The id of the domain this one duplicates, while it exists.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "expiration_time": {
             "format": "date-time",
             "type": [
@@ -31868,8 +32221,23 @@
               "null"
             ]
           },
+          "original_domain": {
+            "description": "The spelling this domain had before it was stored lowercase, when it\nhad another.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "type": "string"
+          },
+          "superseded_at": {
+            "description": "When this domain was set aside as a duplicate.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "updated_at": {
             "format": "date-time",
@@ -52142,6 +52510,33 @@
         ],
         "type": "string"
       },
+      "IssueAgentKeyRequest": {
+        "additionalProperties": false,
+        "description": "Issue an agent key for one bundle of a vault.",
+        "properties": {
+          "bundle_id": {
+            "description": "The bundle of this vault the key may start sessions for.",
+            "example": "bundle_0f9c2d5e7a8b4c1d9e0f1a2b3c4d5e6f",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the key stops working: required, at most 90 days ahead.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "description": "A name to recognise the key by, such as the machine or agent using it.",
+            "example": "Laptop coding agent",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "bundle_id",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "IssueLinkList": {
         "description": "The issues of a group.",
         "properties": {
@@ -52235,6 +52630,30 @@
           "url",
           "title",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "IssuedAgentKeyResponse": {
+        "description": "A newly issued agent key. `api_key` is shown here once and never again.",
+        "properties": {
+          "api_key": {
+            "description": "The key itself. Store it where the agent runs; Temps keeps only a hash.",
+            "example": "tkv_Ab3dEf5gHi7jKl9mNo1pQr3sTu5vWx7yZa9bCd1e",
+            "type": "string"
+          },
+          "command": {
+            "description": "The command that runs an agent with this key, once the key is in\n`TEMPS_API_KEY`. It does not contain the key.",
+            "example": "TEMPS_URL=https://temps.example.com bunx @temps-sdk/cli vault run -- claude",
+            "type": "string"
+          },
+          "key": {
+            "$ref": "#/components/schemas/AgentKeyResponse"
+          }
+        },
+        "required": [
+          "key",
+          "api_key",
+          "command"
         ],
         "type": "object"
       },
@@ -52471,7 +52890,8 @@
           "pending",
           "done",
           "absent",
-          "conflict"
+          "conflict",
+          "kept"
         ],
         "type": "string"
       },
@@ -65043,6 +65463,40 @@
         ],
         "type": "object"
       },
+      "PatchAgentProxySettings": {
+        "additionalProperties": false,
+        "properties": {
+          "bind_address": {
+            "description": "An IP address of this server to listen on: `0.0.0.0` (every IPv4\ninterface), `::` (every interface) or one interface's address.",
+            "example": "0.0.0.0",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "public_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "PatchSettingsRequest": {
         "properties": {
           "auto_upgrade": {
@@ -67640,6 +68094,71 @@
         ],
         "type": "object"
       },
+      "PostgresLoginDatabasePreview": {
+        "description": "What the next deployment would do to one linked database.",
+        "properties": {
+          "administrator_extensions": {
+            "description": "Installed extensions that only the service administrator can update.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "environment": {
+            "description": "Absent when every environment of the project shares the database.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "objects": {
+            "description": "Tables, functions and other objects whose owner would change.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PostgresLoginPreviewOutcome"
+          },
+          "reasons": {
+            "description": "Why the database is blocked, unsupported or could not be read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "database",
+          "outcome",
+          "reasons",
+          "objects",
+          "administrator_extensions"
+        ],
+        "type": "object"
+      },
+      "PostgresLoginPreviewOutcome": {
+        "enum": [
+          "new",
+          "ready",
+          "already_scoped",
+          "unsupported",
+          "blocked",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "PostgresWalHealth": {
         "properties": {
           "archive_backlog": {
@@ -70159,6 +70678,26 @@
         "required": [
           "team_id",
           "team_name"
+        ],
+        "type": "object"
+      },
+      "ProjectPostgresLoginPreview": {
+        "description": "What using the project's PostgreSQL login would do, before switching.",
+        "properties": {
+          "databases": {
+            "items": {
+              "$ref": "#/components/schemas/PostgresLoginDatabasePreview"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "The project has more databases than one preview inspects.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "databases",
+          "truncated"
         ],
         "type": "object"
       },
@@ -74143,6 +74682,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "enabled": {
+            "description": "Whether these rate limits apply. `true` replaces the instance limits;\na limit left unset comes from the project for an environment, and then\nfrom the instance. `false` lifts the instance limits too; the instance\nblacklist still applies while instance rate limiting is on. When absent,\nthe older shared `security.enabled` decides if it is set: `true` applies\nthese limits and `false` leaves only the instance's. Otherwise an\nenvironment inherits from its project and a project from the instance.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxRequestsPerHour": {
             "description": "Override rate limit per hour",
@@ -79211,9 +79757,17 @@
             "type": "object"
           },
           {
+            "description": "The `domains` row the run created for `domain`. Undo deletes the row\nwith id `domain_id` and nothing else, so a row created later under\nany spelling of the name is never removed. `None` only in journals\nwritten before the id was kept; undo then keeps the row, since a name\nalone cannot prove which row the run made.",
             "properties": {
               "domain": {
                 "type": "string"
+              },
+              "domain_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "type": {
                 "enum": [
@@ -80286,6 +80840,10 @@
                 "type": "null"
               }
             ]
+          },
+          "log_path": {
+            "description": "Record the request paths this rule allows in the access log. Off by\ndefault: every path segment is stored as `*`. On, only this rule's\nown literal prefix segments are kept; whatever a request adds past\nthem is still `*`. Turn it on only for prefixes that name no secret.",
+            "type": "boolean"
           },
           "methods": {
             "items": {
@@ -83142,7 +83700,7 @@
             ]
           },
           "enabled": {
-            "description": "Enable/disable security features at this level\nIf None, inherits from parent level",
+            "description": "Older switch shared by security headers and rate limiting, kept for\nconfigurations saved before each had its own. It is only read for a\nfeature whose own `enabled` is not set. Its `false` then adds no\nsecurity headers at all: not a preset's, not headers set here, and not\nthe instance's that a missing `headers` would otherwise inherit. For\nrate limiting it withholds the limits stored here but not the\ninstance's. Its `true` switches on a `rateLimiting` object stored here.\nPrefer `headers.enabled` and `rateLimiting.enabled`.",
             "type": [
               "boolean",
               "null"
@@ -83199,35 +83757,42 @@
         "description": "Security headers configuration (subset of global SecurityHeadersSettings)",
         "properties": {
           "contentSecurityPolicy": {
-            "description": "Custom CSP (only used if preset is \"custom\")",
+            "description": "Content-Security-Policy. Setting it, or any other header here,\nreplaces the preset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
             ]
           },
+          "enabled": {
+            "description": "Whether a project's security headers are added. `true` with no preset\nand no header of its own uses the instance's headers; `false` adds\nnone, even when the instance does, and so does the preset \"disabled\".\nWhen absent, the older shared `security.enabled: false` adds none, an\nempty `headers` object adds none whatever that switch says, a `headers`\nobject with a preset or a header of its own adds those (none for a\n\"custom\" or unknown preset with no header set), and no `headers` at\nall inherits from the instance. An environment's headers\nare stored but not applied: the proxy uses the project's.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "preset": {
-            "description": "Use a preset: \"strict\", \"moderate\", \"permissive\", \"disabled\", \"custom\"",
+            "description": "Use a preset: \"strict\", \"moderate\", \"permissive\", \"disabled\", \"custom\".\nIts headers are sent only while none of the four headers below is\nset: setting any of them replaces the whole preset, so only the\nheaders set here are sent. \"disabled\" sends none, even then.\n\"custom\", or a name not listed here, has no headers of its own: with\nnone of the four set it sends none, not the instance's.",
             "type": [
               "string",
               "null"
             ]
           },
           "referrerPolicy": {
-            "description": "Referrer-Policy override",
+            "description": "Referrer-Policy. Setting it, or any other header here, replaces the\npreset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
             ]
           },
           "strictTransportSecurity": {
-            "description": "HSTS override",
+            "description": "Strict-Transport-Security (HSTS). Setting it, or any other header\nhere, replaces the preset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
             ]
           },
           "xFrameOptions": {
-            "description": "X-Frame-Options override",
+            "description": "X-Frame-Options. Setting it, or any other header here, replaces the\npreset's headers rather than overriding this one.",
             "type": [
               "string",
               "null"
@@ -90178,6 +90743,20 @@
         ],
         "type": "object"
       },
+      "StartAgentSessionRequest": {
+        "additionalProperties": false,
+        "description": "Start a session for the calling agent key's bundle.",
+        "properties": {
+          "env": {
+            "description": "Environment variable names the agent reads its credentials from, such\nas `ANTHROPIC_API_KEY`. Each gets a placeholder value: the proxy\nreplaces whatever the agent sends with the real credential. Names for\nthe bundle's known providers are added without asking.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "StartAnalysisRequest": {
         "properties": {
           "branch": {
@@ -96885,9 +97464,16 @@
         "type": "object"
       },
       "UndoResult": {
-        "description": "What undoing one resource did.",
+        "description": "What undoing one resource did. Built only through [`UndoResult::done`],\n[`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a\nresource left in place on purpose always carries its reason in `kept`,\nso the run, the console and the audit never count it as removed.",
         "properties": {
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kept": {
+            "description": "Set when undo left the resource in place on purpose, with why and\nwhat the user can do about it; it was not removed.",
             "type": [
               "string",
               "null"
@@ -96897,6 +97483,7 @@
             "type": "string"
           },
           "ok": {
+            "description": "The resource is settled: removed, put back, or kept on purpose.",
             "type": "boolean"
           },
           "resource": {
@@ -97977,7 +98564,7 @@
           },
           "update_path": {
             "$ref": "#/components/schemas/SelfUpdatePath",
-            "description": "How the new binary is put into service: `socket_handoff` (the public\nports never close), `restart` (they close for the restart) or\n`install` (nothing changes until the operator restarts). ADR-130."
+            "description": "How the new binary is put into service: `socket_handoff` (the public\nports never close), `restart` (they close for the restart) or\n`install` (nothing changes until the operator restarts). ADR-132."
           },
           "update_path_reason": {
             "description": "Operator-facing explanation of `update_path`, naming the specific\nthing that decided it.",
@@ -103095,6 +103682,10 @@
       },
       "VaultAccessEventList": {
         "properties": {
+          "coverage": {
+            "$ref": "#/components/schemas/AccessLogCoverage",
+            "description": "Whether the log records what this filter asks about, so an empty\nlist can be told apart from requests that are not recorded."
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/VaultAccessEventResponse"
@@ -103121,7 +103712,8 @@
           "items",
           "page",
           "page_size",
-          "total"
+          "total",
+          "coverage"
         ],
         "type": "object"
       },
@@ -103131,6 +103723,20 @@
           "action": {
             "description": "e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or\n`access_log.dropped` where events could not be recorded.",
             "type": "string"
+          },
+          "api_key_issuer_name": {
+            "description": "For an agent key's events: who issued the key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_key_name": {
+            "description": "For an agent key's events: the key's name, kept after it is deleted.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "at": {
             "format": "date-time",
@@ -103259,6 +103865,38 @@
           "outcome",
           "detail"
         ],
+        "type": "object"
+      },
+      "VaultAgentProxySettings": {
+        "description": "The listener that lets an outside agent's `temps vault run` reach the\ncredential proxy (ADR-132). Off until an administrator turns it on, since\nit is a public port.\n\nA row-stored setting, not an environment variable: it changes at runtime\nthrough `PATCH /vault-agent/proxy-settings`, which audits it and restarts\nthe listener; the generic settings update preserves the stored value.",
+        "properties": {
+          "bind_address": {
+            "default": "0.0.0.0",
+            "description": "The local IP address the listener binds: `0.0.0.0` (the default,\nevery IPv4 interface), `::` (every interface), or one address of this\nserver, such as a private or VPN interface's. A stored value that is\nnot an IP address does not parse, so the section falls back to its\ndefault (off) rather than opening a port somewhere unintended.",
+            "example": "0.0.0.0",
+            "type": "string"
+          },
+          "enabled": {
+            "default": false,
+            "description": "Whether the listener accepts connections.",
+            "example": true,
+            "type": "boolean"
+          },
+          "port": {
+            "default": 7443,
+            "description": "TCP port the listener binds.",
+            "example": 7443,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "public_host": {
+            "default": "",
+            "description": "Host name agents connect to. Empty means the host of the external URL.",
+            "example": "temps.example.com",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "VaultLinkList": {
@@ -110110,6 +110748,198 @@
         ],
         "tags": [
           "Vault"
+        ]
+      }
+    },
+    "/access-vaults/{vault_id}/agent-keys": {
+      "get": {
+        "operationId": "list_agent_keys",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "vault_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Keys per page: 20 by default, at most 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentKeyList"
+                }
+              }
+            },
+            "description": "The vault's agent keys, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "404": {
+            "description": "Vault not found"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      },
+      "post": {
+        "operationId": "issue_agent_key",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "vault_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueAgentKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedAgentKeyResponse"
+                }
+              }
+            },
+            "description": "Issued; the key is shown once"
+          },
+          "400": {
+            "description": "Invalid name or expiry (required, at most 90 days)"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "404": {
+            "description": "Vault or bundle not found"
+          },
+          "409": {
+            "description": "A key with this name exists"
+          },
+          "428": {
+            "description": "Recent MFA verification is required first"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/access-vaults/{vault_id}/agent-keys/{key_id}": {
+      "delete": {
+        "operationId": "revoke_agent_key",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "vault_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "key_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentKeyResponse"
+                }
+              }
+            },
+            "description": "Revoked, with its link and sessions"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "404": {
+            "description": "No such key on this vault"
+          },
+          "500": {
+            "description": "Storage failure"
+          },
+          "503": {
+            "description": "Revoked, but the agent proxy has not confirmed its sessions are cut: they stop within 30 seconds at the latest, and revoking again confirms"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
         ]
       }
     },
@@ -125285,6 +126115,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"
           }
         },
         "security": [
@@ -125395,6 +126228,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"
           }
         },
         "security": [
@@ -125493,6 +126329,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"
           }
         },
         "security": [
@@ -125529,7 +126368,7 @@
                 }
               }
             },
-            "description": "API key rotated successfully; the response contains the new plaintext secret, shown only once"
+            "description": "API key rotated successfully; the response contains the new plaintext secret, shown only once. For an agent key whose ended sessions the agent proxy did not confirm are cut in time, `warning` says so"
           },
           "401": {
             "description": "Unauthorized"
@@ -133195,6 +134034,49 @@
         ]
       }
     },
+    "/domains/by-id/{domain_id}": {
+      "delete": {
+        "operationId": "delete_domain_by_id",
+        "parameters": [
+          {
+            "description": "Domain id",
+            "in": "path",
+            "name": "domain_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Domain deleted successfully"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Domain not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a domain by id: the way to remove a duplicate set aside for\nanother domain of the same name, which no name reaches.",
+        "tags": [
+          "Domains"
+        ]
+      }
+    },
     "/domains/on-demand-certs": {
       "get": {
         "description": "Returns rows from the append-only `on_demand_cert_attempts` audit log\n(ADR-018 §5), newest first, each joined with the current authoritative cert\nstate (`status`, `expiration_time`, `backoff_until`) from the `domains` row.\nThis backs the console \"Certificates\" surface. No certificate or private-key\nmaterial is returned — only audit metadata.",
@@ -133660,6 +134542,16 @@
           "404": {
             "description": "Domain not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -133752,6 +134644,16 @@
           "404": {
             "description": "Domain not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate or order was stored for the domain while this order was being placed, and kept"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -133807,7 +134709,7 @@
             "description": "Domain or order not found"
           },
           "409": {
-            "description": "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action"
+            "description": "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept, or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name"
           },
           "500": {
             "description": "Internal server error"
@@ -133880,7 +134782,7 @@
             "description": "Domain or DNS provider not found"
           },
           "409": {
-            "description": "Ambiguous managed DNS zone"
+            "description": "Ambiguous managed DNS zone, the order can no longer be finalized, or the domain is a duplicate of the live domain of its name"
           },
           "500": {
             "description": "Internal server error"
@@ -133920,6 +134822,16 @@
           },
           "404": {
             "description": "Domain not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Duplicates share this name; nothing was deleted. The problem lists every row (`rows`: id, domain, status, live); delete the one you mean by id"
           },
           "500": {
             "description": "Internal server error"
@@ -134178,6 +135090,16 @@
           },
           "404": {
             "description": "Domain not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The renewal's order was invalidated, or replaced or cancelled by another request, or another certificate or order for the domain was stored meanwhile and kept"
           },
           "500": {
             "description": "Internal server error"
@@ -187158,7 +188080,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/reachability/runs/{run_id}/undo": {
       "post": {
-        "description": "What the run found already there stays, and a hostname choice it changed\nis put back as it was. Refused while Temps is still recovering an\ninterrupted run. Removing a certificate needs a recent password or\npasskey confirmation.",
+        "description": "What the run found already there stays, and a hostname choice it changed\nis put back as it was. The DNS provider account and zones it added stay\ntoo, for you to remove under DNS providers. Refused while Temps is still\nrecovering an interrupted run. Removing a certificate needs a recent\npassword or passkey confirmation.",
         "operationId": "undo_reachability_run",
         "parameters": [
           {
@@ -187217,7 +188139,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Remove exactly what a run created, newest first.",
+        "summary": "Remove what a run created, newest first; its DNS account and zones stay.",
         "tags": [
           "Reachability"
         ]
@@ -202865,6 +203787,56 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
+    "/projects/{project_id}/postgres-login/preview": {
+      "get": {
+        "operationId": "preview_project_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPostgresLoginPreview"
+                }
+              }
+            },
+            "description": "What the next deployment would do to each linked database"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Report what using the project login would change, without changing it",
         "tags": [
           "External Services"
         ]
@@ -224934,6 +225906,15 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "description": "Wait for a first text frame {\"type\":\"env\",\"vars\":{...}} and pass those variables to the program the tab starts (never logged or stored)",
+            "in": "query",
+            "name": "session_env",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -225144,6 +226125,247 @@
         "summary": "List requests sandboxes made with vault credentials",
         "tags": [
           "Vault"
+        ]
+      }
+    },
+    "/vault-agent/proxy": {
+      "get": {
+        "operationId": "get_agent_proxy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProxyStatus"
+                }
+              }
+            },
+            "description": "Whether agents can connect, and why not"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      },
+      "patch": {
+        "operationId": "update_agent_proxy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchAgentProxySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProxyStatus"
+                }
+              }
+            },
+            "description": "Saved and applied to the listener"
+          },
+          "400": {
+            "description": "Invalid port, host or bind address"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an administrator"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/vault-agent/sessions": {
+      "post": {
+        "operationId": "start_agent_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartAgentSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionResponse"
+                }
+              }
+            },
+            "description": "Started; the session token is shown once"
+          },
+          "400": {
+            "description": "Invalid variable names, or the key expires within a minute"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an agent key, or the key or its link is revoked"
+          },
+          "404": {
+            "description": "The key's bundle is retired"
+          },
+          "409": {
+            "description": "The bundle holds a service agents cannot use, or the key holds too many sessions"
+          },
+          "500": {
+            "description": "Storage failure"
+          },
+          "503": {
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/vault-agent/sessions/{session_id}": {
+      "delete": {
+        "operationId": "end_agent_session",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended; its connections are closed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an agent key"
+          },
+          "404": {
+            "description": "No such session of this key"
+          },
+          "500": {
+            "description": "Storage failure"
+          },
+          "503": {
+            "description": "Ended, but the agent proxy has not confirmed its connections are closed: end it again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
+        ]
+      }
+    },
+    "/vault-agent/sessions/{session_id}/renew": {
+      "post": {
+        "operationId": "renew_agent_session",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartAgentSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSessionResponse"
+                }
+              }
+            },
+            "description": "The replacing session; the old one serves its open connections until it expires"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an agent key, or the key or its link is revoked"
+          },
+          "404": {
+            "description": "No such session of this key"
+          },
+          "409": {
+            "description": "The session has ended"
+          },
+          "500": {
+            "description": "Storage failure"
+          },
+          "503": {
+            "description": "The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Vault agent access"
         ]
       }
     },
@@ -227345,6 +228567,10 @@
     {
       "description": "Saved service policies and time-limited access requests; runtime integration is not installed",
       "name": "Sandbox service access"
+    },
+    {
+      "description": "Agent keys scoped to one vault bundle, the sessions they start, and the proxy listener `temps vault run` connects to (ADR-132)",
+      "name": "Vault agent access"
     },
     {
       "description": "Log search, context, live tail, and retention management",

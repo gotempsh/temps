@@ -184,6 +184,20 @@ export function VaultAccessLog({
             </div>
           ))}
         </div>
+      ) : total === 0 && events.data?.coverage.recorded === false ? (
+        // A sandbox on a worker node: an empty list would read as one that
+        // made no requests.
+        <div className="rounded-lg border bg-card text-card-foreground">
+          <EmptyState
+            size="compact"
+            icon={ScrollText}
+            title="Requests not recorded"
+            description={
+              events.data.coverage.reason ??
+              'Requests from this sandbox are not recorded in the access log yet.'
+            }
+          />
+        </div>
       ) : total === 0 ? (
         <div className="rounded-lg border bg-card text-card-foreground">
           <EmptyState
@@ -193,7 +207,7 @@ export function VaultAccessLog({
             description={
               filtered
                 ? 'Widen the time range or show all outcomes.'
-                : 'Each request a sandbox makes with these credentials appears here for 30 days.'
+                : 'Each request made with these credentials appears here for 30 days.'
             }
           />
         </div>
@@ -223,7 +237,7 @@ export function VaultAccessLog({
             },
             {
               key: 'via',
-              header: sandboxId ? 'Vault' : 'Sandbox',
+              header: sandboxId ? 'Vault' : 'Consumer',
               className: 'hidden @xl:table-cell',
               render: (row) =>
                 sandboxId ? (
@@ -326,6 +340,19 @@ function SandboxCell({ event }: { event: VaultAccessEventResponse }) {
       >
         {event.sandbox_name ?? event.sandbox_id}
       </Link>
+    )
+  }
+  if (event.api_key_name) {
+    return (
+      <span className="[overflow-wrap:anywhere]">
+        {event.api_key_name}
+        <span className="text-muted-foreground">
+          {' · agent key'}
+          {event.api_key_issuer_name
+            ? `, issued by ${event.api_key_issuer_name}`
+            : ''}
+        </span>
+      </span>
     )
   }
   return (

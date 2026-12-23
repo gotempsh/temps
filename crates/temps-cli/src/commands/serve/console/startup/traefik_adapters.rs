@@ -5,8 +5,9 @@
 //! cannot depend on the monitoring and domains crates directly.
 
 use super::*;
+use sea_orm::DatabaseTransaction;
 use temps_deployments::services::traefik_discovery_service::{
-    DiscoveredHostTlsProvisioner, TlsProvisionerError,
+    DiscoveredHostTlsProvisioner, EnsuredDomain, ImportedCert, TlsProvisionerError,
 };
 use temps_domains::tls::models::{Certificate, CertificateStatus};
 use temps_domains::tls::repository::CertificateRepository;
@@ -86,54 +87,62 @@ impl TraefikTlsProvisioner {
 
 #[async_trait::async_trait]
 impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
+    async fn ensure_acme_domain(
+        &self,
+        txn: &DatabaseTransaction,
+        host: &str,
+        challenge_type: &str,
+    ) -> Result<EnsuredDomain, TlsProvisionerError> {
+        let host = temps_domains::normalize_domain_name(host);
+        let failed = |reason: String| TlsProvisionerError::Failed {
+            host: host.clone(),
+            reason,
+        };
+        let existing = temps_entities::domains::find_live(txn, &host)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        match existing {
+            // No row yet: create one with the declared challenge type. If the
+            // ACME challenge request fails later, it is deliberately left in
+            // place, linked to the route's claim, so a retry reuses it.
+            None => {
+                let created = self
+                    .domain_service
+                    .create_domain_on(txn, &host, challenge_type)
+                    .await
+                    .map_err(|e| match e {
+                        temps_domains::DomainServiceError::AlreadyExists { domain } => {
+                            TlsProvisionerError::NameTaken { host: domain }
+                        }
+                        other => failed(other.to_string()),
+                    })?;
+                Ok(EnsuredDomain {
+                    id: created.id,
+                    created: true,
+                })
+            }
+            // Row exists with a matching method: reuse it as-is.
+            Some(row) if row.verification_method == challenge_type => Ok(EnsuredDomain {
+                id: row.id,
+                created: false,
+            }),
+            // Row exists but the stored method differs: 409.
+            Some(row) => Err(TlsProvisionerError::VerificationMethodConflict {
+                host: host.clone(),
+                stored: row.verification_method,
+                declared: challenge_type.to_string(),
+            }),
+        }
+    }
+
     async fn request_acme_cert(
         &self,
         host: &str,
-        challenge_type: &str,
+        domain_id: i32,
     ) -> Result<(), TlsProvisionerError> {
         let email = self.get_acme_email().await;
-
-        // Check whether a domains row already exists for this host.
-        let existing = self.cert_repo.find_certificate(host).await.map_err(|e| {
-            TlsProvisionerError::Failed {
-                host: host.to_string(),
-                reason: e.to_string(),
-            }
-        })?;
-
-        match existing {
-            None => {
-                // No row yet — create one with the declared challenge
-                // type. If the ACME challenge request below fails, this
-                // row is deliberately left in place rather than rolled
-                // back: `TraefikDiscoveryAdminService::authorize_acme_cert`
-                // already wrote a `traefik_route_certificates` claim for
-                // this host before calling here, so a retry is never
-                // blocked by the host-ownership check, and it reuses
-                // this same pending row via the branch below.
-                self.domain_service
-                    .create_domain(host, challenge_type)
-                    .await
-                    .map_err(|e| TlsProvisionerError::Failed {
-                        host: host.to_string(),
-                        reason: e.to_string(),
-                    })?;
-            }
-            Some(cert) if cert.verification_method == challenge_type => {
-                // Row exists with a matching method — reuse it as-is.
-            }
-            Some(cert) => {
-                // Row exists but the stored method differs — 409.
-                return Err(TlsProvisionerError::VerificationMethodConflict {
-                    host: host.to_string(),
-                    stored: cert.verification_method,
-                    declared: challenge_type.to_string(),
-                });
-            }
-        };
-
         self.domain_service
-            .request_challenge(host, &email)
+            .request_challenge_for_id(domain_id, &email)
             .await
             .map_err(|e| TlsProvisionerError::Failed {
                 host: host.to_string(),
@@ -145,30 +154,29 @@ impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
 
     async fn save_imported_cert(
         &self,
-        host: &str,
-        certificate_pem: &str,
-        key_pem: &str,
-        renewal_method: &str,
-        not_after: chrono::DateTime<chrono::Utc>,
+        txn: &DatabaseTransaction,
+        imported: ImportedCert<'_>,
+        owned: Option<i32>,
     ) -> Result<i32, TlsProvisionerError> {
         let cert = Certificate {
             id: 0,
-            domain: host.to_string(),
-            certificate_pem: certificate_pem.to_string(),
-            private_key_pem: key_pem.to_string(),
-            expiration_time: not_after,
+            domain: imported.host.to_string(),
+            certificate_pem: imported.certificate_pem.to_string(),
+            private_key_pem: imported.key_pem.to_string(),
+            expiration_time: imported.not_after,
             last_renewed: Some(chrono::Utc::now()),
             is_wildcard: false,
-            verification_method: renewal_method.to_string(),
+            verification_method: imported.renewal_method.to_string(),
             status: CertificateStatus::Active,
         };
-        let saved = self.cert_repo.save_certificate(cert).await.map_err(|e| {
-            TlsProvisionerError::Failed {
-                host: host.to_string(),
+        self.cert_repo
+            .save_certificate_owned(txn, cert, owned)
+            .await
+            .map(|saved| saved.id)
+            .map_err(|e| TlsProvisionerError::Failed {
+                host: imported.host.to_string(),
                 reason: e.to_string(),
-            }
-        })?;
-        Ok(saved.id)
+            })
     }
 
     async fn dns_zone_is_auto_managed(&self, host: &str) -> Result<bool, TlsProvisionerError> {

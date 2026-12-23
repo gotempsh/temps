@@ -224,12 +224,46 @@ fn relative_api_path(path: &str) -> &str {
         .unwrap_or_else(|| path.strip_prefix('/').unwrap_or(path))
 }
 
-/// Shared by both middleware adapters and extractors used by in-process API callers.
+/// The only requests an agent key (`tkv_`) may make: `POST` to start a
+/// session, `POST` to renew one and `DELETE` to end one, of its own bundle
+/// (ADR-132). This is an allowlist of method and route checked before any
+/// handler runs, so a route that accepts any authenticated caller
+/// (`user/me`, `platform/version`) refuses an agent key too, and so does a
+/// route added later. `method` is the upper-case HTTP method.
+pub fn agent_key_allows(method: &str, path: &str) -> bool {
+    let segments: Vec<&str> = relative_api_path(path).split('/').collect();
+    match (method, segments.as_slice()) {
+        ("POST", ["vault-agent", "sessions"]) => true,
+        ("POST", ["vault-agent", "sessions", id, "renew"]) => !id.is_empty(),
+        ("DELETE", ["vault-agent", "sessions", id]) => !id.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether an API key's scope lets it make this request. Shared by both
+/// middleware adapters, the extractors and in-process API callers.
 pub fn enforce_api_key_request(
     auth: &crate::AuthContext,
     method: &Method,
     path: &str,
 ) -> Result<(), temps_core::problemdetails::Problem> {
+    if let Some(bundle_id) = auth.api_key_bundle() {
+        if !agent_key_allows(method.as_str(), path) {
+            return Err(temps_core::error_builder::ErrorBuilder::new(
+                axum::http::StatusCode::FORBIDDEN,
+            )
+            .type_("https://temps.sh/probs/api-key-scope-denied")
+            .title("API Key Scope Denied")
+            .detail(format!(
+                "This agent key is confined to the sessions of vault bundle {bundle_id}: \
+                 it can only start (POST /api/vault-agent/sessions), renew \
+                 (POST /api/vault-agent/sessions/{{id}}/renew) and end \
+                 (DELETE /api/vault-agent/sessions/{{id}}) them, not {method} {path}"
+            ))
+            .build());
+        }
+        return Ok(());
+    }
     if let Some(scope) = auth.api_key_scope() {
         if !scope.allows_request(method, path) {
             return Err(temps_core::error_builder::ErrorBuilder::new(
@@ -255,6 +289,47 @@ pub fn enforce_api_key_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_key_makes_only_its_three_session_requests() {
+        for (method, path) in [
+            ("POST", "/api/vault-agent/sessions"),
+            ("POST", "/api/vault-agent/sessions/session_abc/renew"),
+            ("DELETE", "/api/vault-agent/sessions/session_abc"),
+            ("POST", "vault-agent/sessions"),
+        ] {
+            assert!(agent_key_allows(method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            // Routes any authenticated caller reaches.
+            ("GET", "/api/user/me"),
+            ("GET", "/api/platform/version"),
+            ("GET", "/api/api-keys"),
+            ("GET", "/api/vaults"),
+            ("GET", "/api/projects/1/deployments"),
+            // The session routes, with any other method.
+            ("GET", "/api/vault-agent/sessions"),
+            ("PUT", "/api/vault-agent/sessions"),
+            ("DELETE", "/api/vault-agent/sessions"),
+            ("GET", "/api/vault-agent/sessions/session_abc"),
+            ("PATCH", "/api/vault-agent/sessions/session_abc"),
+            ("POST", "/api/vault-agent/sessions/session_abc"),
+            ("GET", "/api/vault-agent/sessions/session_abc/renew"),
+            ("DELETE", "/api/vault-agent/sessions/session_abc/renew"),
+            ("HEAD", "/api/vault-agent/sessions"),
+            ("OPTIONS", "/api/vault-agent/sessions"),
+            // Neighbouring and malformed paths.
+            ("POST", "/api/vault-agent"),
+            ("POST", "/api/vault-agent/sessions/"),
+            ("DELETE", "/api/vault-agent/sessions/"),
+            ("POST", "/api/vault-agent/sessions//renew"),
+            ("POST", "/api/vault-agent/sessions/session_abc/grants"),
+            ("POST", "/api/vault-agent/sessions/session_abc/renew/again"),
+            ("post", "/api/vault-agent/sessions"),
+        ] {
+            assert!(!agent_key_allows(method, path), "{method} {path}");
+        }
+    }
 
     #[test]
     fn scope_errors_say_what_is_wrong_in_plain_words() {

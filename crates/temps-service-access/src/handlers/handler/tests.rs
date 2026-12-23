@@ -15,6 +15,7 @@ use temps_authz::{
 };
 use temps_entities::users;
 use tower::ServiceExt;
+mod agent_access;
 mod session_success;
 #[derive(Default)]
 struct Audit(Mutex<Vec<String>>);
@@ -71,6 +72,19 @@ fn state(db: MockDatabase, audit: Arc<Audit>) -> Arc<AccessAppState> {
     // with the foundation copy known to be complete.
     state_for(Arc::new(db.into_connection()), audit, true)
 }
+/// Decides every sensitive action the same way.
+struct StepUp(temps_core::SensitiveActionDecision);
+#[async_trait::async_trait]
+impl temps_core::SensitiveActionAuthorizer for StepUp {
+    async fn authorize(
+        &self,
+        _action: &temps_core::SensitiveAction,
+        _principal: &temps_core::SensitiveActionPrincipal,
+    ) -> Result<temps_core::SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
+    {
+        Ok(self.0.clone())
+    }
+}
 fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc<AccessAppState> {
     state_for(db, audit, false)
 }
@@ -81,6 +95,19 @@ fn state_for(
 ) -> Arc<AccessAppState> {
     let encryption = Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap());
     let db_for_log = db.clone();
+    let agent = Arc::new(crate::agent::AgentAccessService::new(
+        db.clone(),
+        crate::agent::test_config(db.clone()),
+        Arc::new(
+            crate::agent::AgentGateway::new(
+                db.clone(),
+                encryption.clone(),
+                audit.clone(),
+                Arc::new(temps_service_access_runtime::AuditSlot::default()),
+            )
+            .unwrap(),
+        ),
+    ));
     let service = ServiceAccessService::new(
         db.clone(),
         encryption.clone(),
@@ -105,8 +132,10 @@ fn state_for(
     Arc::new(AccessAppState {
         coordinator,
         access_log: Arc::new(crate::access_log::AccessLogService::new(db_for_log)),
+        agent,
         service,
         audit_service: audit,
+        sensitive_action_authorizer: Arc::new(StepUp(temps_core::SensitiveActionDecision::Allow)),
         project_access_checker: None,
     })
 }
@@ -444,6 +473,7 @@ fn policy() -> SandboxAccessPolicy {
         path_prefixes: vec!["/v1".into()],
         methods: vec![AccessMethod::Get],
         delivery: None,
+        log_path: false,
     }
 }
 fn row() -> services::Model {
@@ -468,7 +498,7 @@ fn grant() -> grants::Model {
         id: "grant_test".into(),
         project_id: Some(7),
         service_id: "svc_test".into(),
-        sandbox_id: 42,
+        sandbox_id: Some(42),
         service_version: 1,
         policy_snapshot: serde_json::to_value(policy()).unwrap(),
         created_by: Some(1),
@@ -981,6 +1011,7 @@ async fn postgres_approval_route_is_fresh_scoped_idempotent_and_audited() {
                     path_prefixes: vec!["/user".into()],
                     methods: vec![AccessMethod::Get],
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 900,
                 enabled: true,
@@ -1479,8 +1510,15 @@ async fn general_management_http_contracts_mask_secrets_and_audit_resource_ids()
     definition.as_object_mut().unwrap().remove("vault_id");
     definition["expected_version"] = serde_json::json!(1);
     definition["name"] = serde_json::json!("Updated API");
+    // Turning path logging on is a policy change, saved and audited.
+    definition["policy"]["log_path"] = serde_json::json!(true);
     let updated = call(&state, "PUT", &service_path, definition, StatusCode::OK).await;
     assert_eq!(updated["version"], 2);
+    assert_eq!(updated["policy"]["log_path"], true);
+    assert!(
+        service["policy"].get("log_path").is_none(),
+        "off by default"
+    );
     assert_eq!(updated["project_id"], 9917);
     let detail = call(
         &state,
@@ -1569,12 +1607,16 @@ async fn general_management_http_contracts_mask_secrets_and_audit_resource_ids()
         assert!(events
             .iter()
             .all(|event| !event.contains("fixture-bearer-secret")));
-        for (operation, version) in [("CREATE_ACCESS_SERVICE", 1), ("UPDATE_ACCESS_SERVICE", 2)] {
+        for (operation, version, log_path) in [
+            ("CREATE_ACCESS_SERVICE", 1, false),
+            ("UPDATE_ACCESS_SERVICE", 2, true),
+        ] {
             assert!(events
                 .iter()
                 .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
                 .any(|event| event["operation"] == operation
-                    && event["service_scope_key"] == format!("{service_id}:{version}")));
+                    && event["service_scope_key"] == format!("{service_id}:{version}")
+                    && event["log_path"] == log_path));
         }
     }
     drop(state);

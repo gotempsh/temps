@@ -14,6 +14,8 @@ temps-git = { path = "../temps-git" }
 temps-core = { path = "../temps-core" }
 temps-alarms = { path = "../temps-alarms" }
 temps-authz = { path = "../temps-authz" }
+temps-auth = { path = "../temps-auth" }
+temps-config = { path = "../temps-config" }
 temps-entities = { path = "../temps-entities" }
 temps-sandbox-providers = { path = "../temps-sandbox-providers" }
 temps-agent-core = { path = "../temps-agent-core" }
@@ -35,6 +37,12 @@ utoipa.workspace = true
 sea-orm.workspace = true
 async-trait.workspace = true
 url.workspace = true
+arc-swap.workspace = true
+sha2.workspace = true
+hex.workspace = true
+httparse.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 # Pin the audited SDK contract while upstream enforcement work continues.
 tokenless-core = { git = "https://github.com/gotempsh/tokenless", rev = "5cba9089fa247bfdacd8295006684d18d4941ad8" }
 

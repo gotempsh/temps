@@ -25,6 +25,12 @@ pub struct SandboxAccessPolicy {
     /// bearer token in `Authorization`, the shape every older policy has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<CredentialDelivery>,
+    /// Record the request paths this rule allows in the access log. Off by
+    /// default: every path segment is stored as `*`. On, only this rule's
+    /// own literal prefix segments are kept; whatever a request adds past
+    /// them is still `*`. Turn it on only for prefixes that name no secret.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_path: bool,
 }
 
 /// How a stored credential is presented to the destination, plus any fixed

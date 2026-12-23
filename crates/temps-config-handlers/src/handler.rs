@@ -2186,7 +2186,7 @@ pub struct UpdateCapabilityResponse {
     pub restart_mode: temps_core::SelfUpdateRestartMode,
     /// How the new binary is put into service: `socket_handoff` (the public
     /// ports never close), `restart` (they close for the restart) or
-    /// `install` (nothing changes until the operator restarts). ADR-130.
+    /// `install` (nothing changes until the operator restarts). ADR-132.
     pub update_path: temps_core::SelfUpdatePath,
     /// Operator-facing explanation of `update_path`, naming the specific
     /// thing that decided it.
@@ -8325,13 +8325,15 @@ mod tests {
         // Written by their own endpoints or by the system; the generic save
         // keeps the stored values (`update_settings_checked`,
         // `preserve_self_recorded_fields`).
-        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 6] = [
+        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 7] = [
             "anonymous_telemetry_enabled",
             "blob",
             "console_version",
             "kv",
             "managed_service_healthchecks",
             "shield",
+            // Written only by PATCH /vault-agent/proxy.
+            "vault_agent_proxy",
         ];
         let schema = <AppSettings as utoipa::PartialSchema>::schema();
         let response = <AppSettingsResponse as utoipa::PartialSchema>::schema();

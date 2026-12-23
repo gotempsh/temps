@@ -111,12 +111,13 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 9] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
     "preview_gateway",
     "kv",
     "blob",
+    "vault_agent_proxy",
     "managed_service_healthchecks",
     "shield",
     "trusted_private_networks",
@@ -2268,6 +2269,9 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // from an older snapshot must not rename a running service's container.
         settings.kv = locked_settings.kv.clone();
         settings.blob = locked_settings.blob.clone();
+        // The agent proxy listener is a public port: only its own audited
+        // write path opens, moves or closes it.
+        settings.vault_agent_proxy = locked_settings.vault_agent_proxy.clone();
         // The managed-service healthcheck defaults are owned by
         // `update_managed_service_healthcheck_settings`, whose handler
         // validates and audits them.
@@ -2699,6 +2703,21 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         F: FnOnce(&mut KvSettings),
     {
         self.update_settings_section("kv", update_fn).await
+    }
+
+    /// Change the agent proxy listener settings (ADR-132) under the
+    /// settings-row lock and return them as saved. Generic settings saves
+    /// restore this section from the locked row, so this is its only write
+    /// path.
+    pub async fn update_vault_agent_proxy_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::VaultAgentProxySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::VaultAgentProxySettings),
+    {
+        self.update_settings_section("vault_agent_proxy", update_fn)
+            .await
     }
 
     /// Change the managed Blob service settings under the settings-row lock
@@ -5590,6 +5609,59 @@ mod tests {
             .await
             .expect("settings after the saves");
         assert_eq!(stored.managed_service_healthchecks, saved);
+    }
+
+    #[tokio::test]
+    async fn the_agent_proxy_listener_changes_only_through_its_own_write_path() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping agent proxy settings test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("agent proxy settings test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+        let stale = service.get_settings().await.expect("initial settings");
+        assert_eq!(
+            stale.vault_agent_proxy,
+            crate::VaultAgentProxySettings::default()
+        );
+        assert!(!stale.vault_agent_proxy.enabled);
+
+        let saved = service
+            .update_vault_agent_proxy_settings(|proxy| {
+                proxy.enabled = true;
+                proxy.port = 7555;
+            })
+            .await
+            .expect("save the agent proxy settings");
+        assert!(saved.enabled);
+
+        // A settings-page save built before the change neither closes the
+        // listener nor, when it sets the section itself, opens or moves it.
+        service
+            .update_settings(stale.clone())
+            .await
+            .expect("stale bulk save");
+        let mut rewrite = stale;
+        rewrite.vault_agent_proxy.port = 1;
+        service.update_settings(rewrite).await.expect("bulk save");
+        let stored = settings::Entity::find_by_id(1)
+            .one(database.db.as_ref())
+            .await
+            .expect("read settings")
+            .expect("settings row");
+        let stored = AppSettings::from_json(stored.data);
+        assert_eq!(stored.vault_agent_proxy, saved);
+
+        // An unrelated malformed section does not reset it to the default.
+        let mut document = AppSettings::default().to_json();
+        document["vault_agent_proxy"] = serde_json::to_value(&saved).unwrap();
+        document["kv"] = serde_json::json!("not an object");
+        assert_eq!(AppSettings::from_json(document).vault_agent_proxy, saved);
     }
 
     #[tokio::test]

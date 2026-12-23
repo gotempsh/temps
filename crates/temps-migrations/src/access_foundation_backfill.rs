@@ -431,6 +431,11 @@ ORDER BY 1
             .unwrap();
         let db = test.connection();
         // Phase 2 references these tables, so it comes off first.
+        crate::migration::m20261221_000003_vault_agent_keys::roll_back_if_applied(
+            &SchemaManager::new(db),
+        )
+        .await
+        .unwrap();
         crate::migration::m20261221_000002_access_data_model_references::Migration
             .down(&SchemaManager::new(db))
             .await
@@ -628,6 +633,11 @@ ORDER BY 1
             .unwrap();
         let db = test.connection();
         // Phase 2 references these tables, so it comes off first.
+        crate::migration::m20261221_000003_vault_agent_keys::roll_back_if_applied(
+            &SchemaManager::new(db),
+        )
+        .await
+        .unwrap();
         crate::migration::m20261221_000002_access_data_model_references::Migration
             .down(&SchemaManager::new(db))
             .await

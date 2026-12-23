@@ -12,6 +12,10 @@ pub struct AccessAudit {
     pub vault_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_scope_key: Option<String>,
+    /// A saved service's `log_path`: whether the access log keeps the
+    /// literal path segments of its rule, so turning it on is on record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<bool>,
     pub version: i32,
     pub operation: &'static str,
 }
@@ -38,6 +42,7 @@ pub(super) struct AuditResource<'a> {
     pub id: &'a str,
     pub vault_id: Option<&'a str>,
     pub service_scope_key: Option<String>,
+    pub log_path: Option<bool>,
 }
 impl<'a> AuditResource<'a> {
     pub(super) fn service(id: &'a str, version: i32) -> Self {
@@ -45,6 +50,15 @@ impl<'a> AuditResource<'a> {
             id,
             vault_id: None,
             service_scope_key: Some(crate::service::service_audit_scope_key(id, version)),
+            log_path: None,
+        }
+    }
+
+    /// A service as saved, with its path logging setting.
+    pub(super) fn saved_service(id: &'a str, version: i32, log_path: bool) -> Self {
+        Self {
+            log_path: Some(log_path),
+            ..Self::service(id, version)
         }
     }
 }
@@ -54,6 +68,7 @@ impl<'a> From<&'a String> for AuditResource<'a> {
             id,
             vault_id: None,
             service_scope_key: None,
+            log_path: None,
         }
     }
 }
@@ -63,6 +78,7 @@ impl<'a> From<&'a str> for AuditResource<'a> {
             id,
             vault_id: None,
             service_scope_key: None,
+            log_path: None,
         }
     }
 }
@@ -72,6 +88,7 @@ impl<'a> From<(&'a String, &'a String)> for AuditResource<'a> {
             id,
             vault_id: Some(vault_id),
             service_scope_key: None,
+            log_path: None,
         }
     }
 }

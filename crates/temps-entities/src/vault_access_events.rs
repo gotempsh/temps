@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! One request a sandbox made through the credential proxy (ADR-130 §4).
+//! One request a sandbox made through the credential proxy (ADR-132 §4).
 //! A TimescaleDB hypertable on `at` with 30-day retention. It has no foreign
 //! keys: the history outlives the sandbox, session and vault it names.
 

@@ -70,6 +70,7 @@ export const SETTING_FIELDS = {
   trusted_private_networks: 'Private networks user-configured outbound requests may reach',
   trusted_proxy_cidrs: 'Reverse proxies trusted to set forwarded client-IP headers',
   unrouted_hosts: 'What a hostname under the preview domain that no app uses answers',
+  vault_agent_proxy: 'The listener temps vault run connects agents to (changed through /vault-agent/proxy)',
 } as const satisfies Record<keyof AppSettingsWritable, string>
 
 /**

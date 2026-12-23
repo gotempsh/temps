@@ -50,8 +50,14 @@ pub async fn lock_node_placements<C: sea_orm::ConnectionTrait>(
 #[serde(rename_all = "camelCase")]
 #[derive(Default)]
 pub struct SecurityConfig {
-    /// Enable/disable security features at this level
-    /// If None, inherits from parent level
+    /// Older switch shared by security headers and rate limiting, kept for
+    /// configurations saved before each had its own. It is only read for a
+    /// feature whose own `enabled` is not set. Its `false` then adds no
+    /// security headers at all: not a preset's, not headers set here, and not
+    /// the instance's that a missing `headers` would otherwise inherit. For
+    /// rate limiting it withholds the limits stored here but not the
+    /// instance's. Its `true` switches on a `rateLimiting` object stored here.
+    /// Prefer `headers.enabled` and `rateLimiting.enabled`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 
@@ -81,35 +87,132 @@ pub struct SecurityConfig {
     pub password_protection: Option<PasswordProtectionConfig>,
 }
 
+/// What a [`SecurityConfig`] says about one of its features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityFeature<'a, T> {
+    /// Nothing of its own: the instance setting decides.
+    Inherit,
+    /// Switched on, with this configuration. What it leaves unset comes from
+    /// the instance setting.
+    On(&'a T),
+    /// Switched off, whatever the instance setting says.
+    Off,
+}
+
+impl SecurityConfig {
+    /// Whether security headers apply, and which.
+    ///
+    /// The feature's own `enabled` decides. Without one, the configuration
+    /// was saved when [`SecurityConfig::enabled`] covered both features, and
+    /// it keeps meaning what it meant then: `false` is off, a configuration
+    /// with values is on unless that says otherwise, and an empty one, which
+    /// the console used to save on every edit, gets no headers.
+    pub fn headers_feature(&self) -> SecurityFeature<'_, SecurityHeadersConfig> {
+        let own = self.headers.as_ref().and_then(|headers| headers.enabled);
+        match (own.or(self.enabled), &self.headers) {
+            (Some(false), _) => SecurityFeature::Off,
+            (_, None) => SecurityFeature::Inherit,
+            (_, Some(headers)) if own.is_none() && headers.is_unset() => SecurityFeature::Off,
+            (_, Some(headers)) => SecurityFeature::On(headers),
+        }
+    }
+
+    /// Whether rate limiting applies, and with which limits.
+    ///
+    /// The feature's own `enabled` decides. Without one, the older shared
+    /// [`SecurityConfig::enabled`] does, and its `false` only ever withheld
+    /// these limits: the instance limits still applied, and still do.
+    pub fn rate_limit_feature(&self) -> SecurityFeature<'_, RateLimitConfig> {
+        let Some(rate_limiting) = &self.rate_limiting else {
+            return SecurityFeature::Inherit;
+        };
+        match (rate_limiting.enabled, self.enabled) {
+            (Some(false), _) => SecurityFeature::Off,
+            (Some(true), _) | (None, Some(true)) => SecurityFeature::On(rate_limiting),
+            (None, Some(false) | None) => SecurityFeature::Inherit,
+        }
+    }
+}
+
 /// Security headers configuration (subset of global SecurityHeadersSettings)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, FromJsonQueryResult)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, FromJsonQueryResult,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityHeadersConfig {
-    /// Use a preset: "strict", "moderate", "permissive", "disabled", "custom"
+    /// Whether a project's security headers are added. `true` with no preset
+    /// and no header of its own uses the instance's headers; `false` adds
+    /// none, even when the instance does, and so does the preset "disabled".
+    /// When absent, the older shared `security.enabled: false` adds none, an
+    /// empty `headers` object adds none whatever that switch says, a `headers`
+    /// object with a preset or a header of its own adds those (none for a
+    /// "custom" or unknown preset with no header set), and no `headers` at
+    /// all inherits from the instance. An environment's headers
+    /// are stored but not applied: the proxy uses the project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+
+    /// Use a preset: "strict", "moderate", "permissive", "disabled", "custom".
+    /// Its headers are sent only while none of the four headers below is
+    /// set: setting any of them replaces the whole preset, so only the
+    /// headers set here are sent. "disabled" sends none, even then.
+    /// "custom", or a name not listed here, has no headers of its own: with
+    /// none of the four set it sends none, not the instance's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
 
-    /// Custom CSP (only used if preset is "custom")
+    /// Content-Security-Policy. Setting it, or any other header here,
+    /// replaces the preset's headers rather than overriding this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_security_policy: Option<String>,
 
-    /// X-Frame-Options override
+    /// X-Frame-Options. Setting it, or any other header here, replaces the
+    /// preset's headers rather than overriding this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_frame_options: Option<String>,
 
-    /// HSTS override
+    /// Strict-Transport-Security (HSTS). Setting it, or any other header
+    /// here, replaces the preset's headers rather than overriding this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_transport_security: Option<String>,
 
-    /// Referrer-Policy override
+    /// Referrer-Policy. Setting it, or any other header here, replaces the
+    /// preset's headers rather than overriding this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub referrer_policy: Option<String>,
 }
 
+impl SecurityHeadersConfig {
+    /// No preset and no header of its own.
+    pub fn is_unset(&self) -> bool {
+        self.preset.is_none() && !self.has_own_headers()
+    }
+
+    /// Whether any header is set here, rather than left to the preset.
+    pub fn has_own_headers(&self) -> bool {
+        self.content_security_policy.is_some()
+            || self.x_frame_options.is_some()
+            || self.strict_transport_security.is_some()
+            || self.referrer_policy.is_some()
+    }
+}
+
 /// Rate limiting configuration (subset of global RateLimitSettings)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, FromJsonQueryResult)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, FromJsonQueryResult,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitConfig {
+    /// Whether these rate limits apply. `true` replaces the instance limits;
+    /// a limit left unset comes from the project for an environment, and then
+    /// from the instance. `false` lifts the instance limits too; the instance
+    /// blacklist still applies while instance rate limiting is on. When absent,
+    /// the older shared `security.enabled` decides if it is set: `true` applies
+    /// these limits and `false` leaves only the instance's. Otherwise an
+    /// environment inherits from its project and a project from the instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+
     /// Override rate limit per minute
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_requests_per_minute: Option<u32>,
@@ -900,5 +1003,103 @@ mod tests {
         );
         assert!(snapshot.automatic_deploy);
         assert_eq!(snapshot.replicas, 2);
+    }
+
+    fn security(json: serde_json::Value) -> SecurityConfig {
+        serde_json::from_value(json).expect("security config")
+    }
+
+    #[test]
+    fn each_security_feature_reads_its_own_switch() {
+        let on_off = security(serde_json::json!({
+            "headers": { "enabled": true }, "rateLimiting": { "enabled": false }
+        }));
+        assert!(matches!(on_off.headers_feature(), SecurityFeature::On(_)));
+        assert_eq!(on_off.rate_limit_feature(), SecurityFeature::Off);
+
+        let off_on = security(serde_json::json!({
+            "headers": { "enabled": false, "preset": "strict" }, "rateLimiting": { "enabled": true }
+        }));
+        assert_eq!(off_on.headers_feature(), SecurityFeature::Off);
+        assert!(matches!(
+            off_on.rate_limit_feature(),
+            SecurityFeature::On(_)
+        ));
+
+        // A feature's own switch outranks the older shared one.
+        for shared in [true, false] {
+            let own = security(serde_json::json!({
+                "enabled": shared,
+                "headers": { "enabled": !shared },
+                "rateLimiting": { "enabled": !shared }
+            }));
+            assert_eq!(
+                matches!(own.headers_feature(), SecurityFeature::On(_)),
+                !shared
+            );
+            assert_eq!(
+                matches!(own.rate_limit_feature(), SecurityFeature::On(_)),
+                !shared
+            );
+        }
+    }
+
+    #[test]
+    fn configurations_saved_before_the_switches_were_split_keep_their_meaning() {
+        let unset = SecurityConfig::default();
+        assert_eq!(unset.headers_feature(), SecurityFeature::Inherit);
+        assert_eq!(unset.rate_limit_feature(), SecurityFeature::Inherit);
+
+        let with = |enabled: Option<bool>| {
+            let mut config = security(serde_json::json!({
+                "headers": { "preset": "strict" }, "rateLimiting": { "maxRequestsPerMinute": 5 }
+            }));
+            config.enabled = enabled;
+            config
+        };
+        assert!(matches!(
+            with(Some(true)).headers_feature(),
+            SecurityFeature::On(_)
+        ));
+        assert!(matches!(
+            with(Some(true)).rate_limit_feature(),
+            SecurityFeature::On(_)
+        ));
+        // Off removed the headers but left the instance's rate limits.
+        assert_eq!(with(Some(false)).headers_feature(), SecurityFeature::Off);
+        assert_eq!(
+            with(Some(false)).rate_limit_feature(),
+            SecurityFeature::Inherit
+        );
+        // Without the switch, the headers applied and the limits did not.
+        assert!(matches!(
+            with(None).headers_feature(),
+            SecurityFeature::On(_)
+        ));
+        assert_eq!(with(None).rate_limit_feature(), SecurityFeature::Inherit);
+
+        // An empty headers object got none, not even the instance's.
+        for enabled in [None, Some(true)] {
+            let config = SecurityConfig {
+                enabled,
+                headers: Some(SecurityHeadersConfig::default()),
+                ..Default::default()
+            };
+            assert_eq!(config.headers_feature(), SecurityFeature::Off);
+        }
+    }
+
+    #[test]
+    fn a_feature_switch_left_unset_is_not_stored() {
+        let stored = serde_json::to_value(SecurityConfig {
+            headers: Some(SecurityHeadersConfig::default()),
+            rate_limiting: Some(RateLimitConfig::default()),
+            ..Default::default()
+        })
+        .expect("security config serializes");
+        assert_eq!(
+            stored,
+            serde_json::json!({ "headers": {}, "rateLimiting": {} })
+        );
     }
 }

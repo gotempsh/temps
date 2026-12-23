@@ -1151,6 +1151,7 @@ mod tests {
         let api_key = temps_entities::api_keys::Model {
             project_id: None,
             environment_id: None,
+            bundle_id: None,
             id: 9,
             name: "CLI login".to_string(),
             key_hash: "hash".to_string(),

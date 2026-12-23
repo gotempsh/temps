@@ -29,6 +29,7 @@ pub(crate) fn policy(protocol: GithubAccessProtocol) -> SandboxAccessPolicy {
             protocol,
         }),
         delivery: None,
+        log_path: false,
     }
 }
 

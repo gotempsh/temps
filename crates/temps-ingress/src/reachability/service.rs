@@ -18,12 +18,13 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::future::join_all;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde_json::Value;
 
 use super::probe_cache::{ProbeMode, Probes};
+use temps_config::domain_ownership::{generated_address_owners, GeneratedAddress};
 use temps_config::ConfigService;
 use temps_core::public_hostname::PublicHostnameStrategy;
 use temps_core::tailnet::TailscaleReport;
@@ -45,14 +46,14 @@ use temps_dns::{
 use temps_domains::DomainService;
 use temps_entities::audience::via;
 use temps_entities::{
-    deployment_containers, dns_managed_record_states, domains, environment_domains, environments,
-    ingress_connectors, node_public_ingress, nodes, project_custom_domains,
-    project_ip_access_rules, projects, reachability_plans, reachability_runs,
-    tailnet_serve_entries, teams, users,
+    custom_routes, deployment_containers, dns_managed_record_states, domains, environment_domains,
+    environments, ingress_connectors, node_public_ingress, nodes, project_custom_domains,
+    project_ip_access_rules, projects, reachability_plans, reachability_runs, status_page_domains,
+    tailnet_serve_entries, teams, traefik_discovered_routes, users,
 };
-use temps_projects::CustomDomainService;
+use temps_projects::{CustomDomainService, OwnedDomainDelete};
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
@@ -68,10 +69,10 @@ use super::edge_rules::HttpPolicy;
 use super::model::ServiceDefinition;
 use super::model::{
     AccessBinding, AddressAudience, AddressReachability, AddressSource, ApplyRequest, Audience,
-    DecideRequest, DnsRecordState, EnvironmentReachability, GateAllowList, GateKind, Intent,
-    JournalEntry, PlanOptionKind, PlanRequest, PlannedRecord, PreviousChoice, ReachabilityChoices,
-    ReachabilityPlan, ResumeRequest, RunResource, RunState, RunStep, RunStepStatus, RunView,
-    StepKind,
+    DecideRequest, Decision, DnsRecordState, EnvironmentReachability, GateAllowList, GateKind,
+    Intent, JournalEntry, JournalState, PlanOptionKind, PlanRequest, PlannedRecord, PreviousChoice,
+    ReachabilityChoices, ReachabilityPlan, ResumeRequest, RunResource, RunState, RunStep,
+    RunStepStatus, RunView, StepKind, UndoResult,
 };
 use super::plan::{
     access_choice, access_policy_answer, AccessChoice, AccessProviderFact, FIELD_ACCESS_PROVIDER,
@@ -85,9 +86,10 @@ use super::plan::{
     FIELD_DNS_PROVIDER, FIELD_DNS_PROXY, FIELD_HTTP_POLICY, FIELD_TOKEN,
 };
 use super::run::{
-    created, decide, execute, reconcile_journal, resume, undo, AccessRun, CertificateState,
-    NewTunnel, ProviderRun, RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop,
-    Timing, TunnelStatus, WriteError, ZoneState,
+    created, decide, execute, reconcile_journal, resume, undo, undo_conflict_message, AccessRun,
+    CertificateState, CertificateUndo, DomainDetach, KeptPolicy, NewTunnel, NotOurs, ProviderRun,
+    RunAddress, RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop, Timing,
+    TunnelStatus, UndoOutcome, WriteError, ZoneState,
 };
 use super::token_check::{
     check_token, check_token_matching, TokenCheckRequest, TokenCheckResult, ZoneMatch,
@@ -289,6 +291,10 @@ pub struct ReachabilityService {
     /// What addresses answered lately, for reads of an environment's
     /// reachability (see [`super::probe_cache`]).
     probes: Arc<Probes>,
+    /// Tests stop an undo just before its last save here (signalling the
+    /// first, waiting for the second) to run something in between.
+    #[cfg(test)]
+    before_undo_save: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 /// The environment and project a request is about.
@@ -314,6 +320,25 @@ pub(super) struct Gathered {
     pub(super) deployed: bool,
 }
 
+/// Whether `address` is still for whom it was when the person applying was
+/// authorized (`checked`). A run writes over what it finds at its start, so
+/// a list or gate someone chose in between would otherwise go without the
+/// confirmation that changing it takes.
+fn still_as_checked(
+    address: &str,
+    now: &AddressAudience,
+    checked: Option<&(String, AddressAudience, AddressAudience)>,
+) -> Result<(), ReachabilityError> {
+    match checked {
+        Some((host, before, _)) if host == address && before == now => Ok(()),
+        _ => Err(ReachabilityError::Conflict(format!(
+            "Who {address} is for changed while this was being applied (it is {} now), so Temps \
+             left it as it is. Plan again to change it.",
+            now.describe()
+        ))),
+    }
+}
+
 impl ReachabilityService {
     pub fn new(deps: ReachabilityDeps) -> Self {
         let http = temps_core::http_client::client_builder()
@@ -328,6 +353,8 @@ impl ReachabilityService {
             timing: Timing::default(),
             providers: ProviderRegistry::builtin(),
             probes: Arc::new(Probes::default()),
+            #[cfg(test)]
+            before_undo_save: None,
         }
     }
 
@@ -339,6 +366,7 @@ impl ReachabilityService {
             tailnet: self.tailnet.clone(),
             project_id,
             environment_id,
+            existing_address: None,
         }
     }
 
@@ -362,7 +390,8 @@ impl ReachabilityService {
     /// A run no task of this process is carrying (Temps restarted during
     /// it) cannot finish by itself: mark it `recovering`, resolve every
     /// pending journal entry by lookup, then mark it `interrupted` so it can
-    /// be resumed or undone. Also purges expired plans.
+    /// be resumed or undone. Also purges expired plans, and Serve entries an
+    /// undo left to an address that no longer uses them.
     pub async fn reconcile(&self) {
         let db = self.deps.db.as_ref();
         match reachability_plans::Entity::delete_many()
@@ -378,6 +407,14 @@ impl ReachabilityService {
             }
             Ok(_) => {}
             Err(error) => warn!(%error, "could not purge expired reachability plans"),
+        }
+        match super::serve_entries::retire_unused(db).await {
+            Ok(retired) if retired > 0 => info!(
+                retired,
+                "taking Serve entries no address uses any more off their workers"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(%error, "could not retire unused Serve entries"),
         }
         let orphans = match reachability_runs::Entity::find()
             .filter(reachability_runs::Column::State.is_in(UNFINISHED))
@@ -418,16 +455,36 @@ impl ReachabilityService {
             }
         };
         let mut active: reachability_runs::ActiveModel = row.clone().into();
+        // Every write is made only over the version this sweep read (or
+        // wrote): an undo or decision saved meanwhile is never overwritten,
+        // and the run is left to the next pass.
+        let mut seen = (row.state.clone(), row.updated_at);
         if was != RunState::Recovering {
             active.state = Set(RunState::Recovering.as_str().to_string());
             active.error = Set(Some(RECOVERING.to_string()));
             active.updated_at = Set(Utc::now());
             active.finished_at = Set(None);
-            if let Err(error) = active.clone().update(db).await {
-                warn!(run_id = id, %error, "could not mark a reachability run recovering");
-                return;
+            match save_if_unchanged(db, id, &seen.0, seen.1, active.clone()).await {
+                Ok(saved) => seen = (saved.state, saved.updated_at),
+                Err(ReachabilityError::Conflict(_)) => {
+                    debug!(
+                        run_id = id,
+                        "a reachability run changed after the reconciler read it; left for the \
+                         next pass"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    warn!(run_id = id, %error, "could not mark a reachability run recovering");
+                    return;
+                }
             }
         }
+        // An undo parked here (waiting on an agent to take a Serve entry
+        // off, or a tunnel to go) carries on as an undo, never as a setup
+        // to resume.
+        let undoing =
+            was == RunState::Undoing || row.undo.is_some() || journal.iter().any(|e| e.deleting);
         let ops = self.ops(row.project_id, row.environment_id);
         let outcome = reconcile_journal(&mut journal, &ops, id, Utc::now()).await;
         active.journal = Set(serde_json::to_value(&journal).unwrap_or(Value::Array(vec![])));
@@ -460,6 +517,47 @@ impl ReachabilityService {
                 pending = outcome.pending,
                 "could not recover a reachability run yet"
             );
+        } else if undoing {
+            // What undo waited on may have been a removal reported as failed.
+            if let Some(Ok(mut results)) = row
+                .undo
+                .clone()
+                .map(serde_json::from_value::<Vec<UndoResult>>)
+            {
+                let undone = created(&journal).is_empty()
+                    && !journal.iter().any(|e| e.state == JournalState::Conflict);
+                forget_settled_failures(&mut results, &journal, undone);
+                active.undo = Set(Some(serde_json::to_value(&results).unwrap_or(Value::Null)));
+            }
+            match journal.iter().find(|e| e.state == JournalState::Conflict) {
+                Some(entry) => {
+                    active.state = Set(RunState::UndoPaused.as_str().to_string());
+                    active.error = Set(Some(format!(
+                        "Undo stopped: {}",
+                        undo_conflict_message(entry)
+                    )));
+                }
+                // What undo waited on was the last of it: undone.
+                None if created(&journal).is_empty() => {
+                    active.state = Set(RunState::Undone.as_str().to_string());
+                    active.error = Set(None);
+                    active.live_url = Set(None);
+                }
+                None => {
+                    active.state = Set(RunState::Failed.as_str().to_string());
+                    active.error = Set(Some(
+                        "Undo was waiting for something to be removed, and it is settled now. \
+                         Undo again to finish removing what this run made."
+                            .to_string(),
+                    ));
+                }
+            }
+            active.finished_at = Set(Some(Utc::now()));
+            info!(
+                run_id = id,
+                conflicts = outcome.conflicts,
+                "recovered a reachability run that was being undone"
+            );
         } else if outcome.conflicts > 0 {
             active.state = Set(RunState::Conflict.as_str().to_string());
             active.error = Set(Some(
@@ -490,8 +588,16 @@ impl ReachabilityService {
                 "recovered an interrupted reachability run"
             );
         }
-        if let Err(error) = active.update(db).await {
-            warn!(run_id = id, %error, "could not save a recovered reachability run");
+        match save_if_unchanged(db, id, &seen.0, seen.1, active).await {
+            Ok(_) => {}
+            Err(ReachabilityError::Conflict(_)) => debug!(
+                run_id = id,
+                "a reachability run changed while the reconciler recovered it; its result was \
+                 not saved over that, and the next pass looks again"
+            ),
+            Err(error) => {
+                warn!(run_id = id, %error, "could not save a recovered reachability run")
+            }
         }
     }
 
@@ -1947,12 +2053,15 @@ impl ReachabilityService {
     // ----- D4: apply ----------------------------------------------------
 
     /// Start a run of a stored plan's option; it continues in the
-    /// background. Nothing is created when the plan no longer holds.
+    /// background. Nothing is created when the plan no longer holds, or when
+    /// who the address is for changed since `checked`, what
+    /// [`Self::audience_change`] answered and the caller was authorized for.
     pub async fn apply(
         &self,
         project_id: i32,
         environment_id: i32,
         request: ApplyRequest,
+        checked: Option<&(String, AddressAudience, AddressAudience)>,
         user_id: Option<i32>,
         user_email: Option<String>,
     ) -> Result<RunView, ReachabilityError> {
@@ -2096,6 +2205,7 @@ impl ReachabilityService {
             tunnel: None,
             new_tunnel: None,
             route_confirmed: option.confirmation.is_some() && request.confirmed,
+            existing_address_id: None,
             // The fingerprint above proved the choices are as planned.
             planned_choice: Some(PreviousChoice::from_choice(
                 facts
@@ -2122,6 +2232,7 @@ impl ReachabilityService {
                 .filter(|e| !e.trim().is_empty())
                 .or(user_email),
             http_policy: None,
+            planned_http_policy: None,
         };
         // ADR 070 D1: the rules the chosen policy wants, and nothing when
         // the user chose to also answer plain HTTP.
@@ -2257,7 +2368,7 @@ impl ReachabilityService {
                         principals: facts.principals.clone(),
                         ..AddressAudience::default()
                     },
-                    self.current_audience(&address).await?,
+                    self.current_audience(&scope.environment, &address).await?,
                 ));
             }
             PlanOptionKind::TailscaleServe => {
@@ -2289,7 +2400,7 @@ impl ReachabilityService {
                         principals: facts.principals.clone(),
                         ..AddressAudience::default()
                     },
-                    self.current_audience(&address).await?,
+                    self.current_audience(&scope.environment, &address).await?,
                 ));
             }
             PlanOptionKind::TailscaleService | PlanOptionKind::TailscaleServiceWithCredential => {
@@ -2345,7 +2456,7 @@ impl ReachabilityService {
                         principals: facts.principals.clone(),
                         ..AddressAudience::default()
                     },
-                    self.current_audience(&address).await?,
+                    self.current_audience(&scope.environment, &address).await?,
                 ));
             }
             PlanOptionKind::DirectManagedDns | PlanOptionKind::DirectManualDns => {
@@ -2404,13 +2515,13 @@ impl ReachabilityService {
             input.access = Some(self.access_run(&facts, &address, &request.answers).await?);
             input.audience = Some((
                 AddressAudience::signed_in(GateKind::CloudflareAccess, None),
-                self.current_audience(&address).await?,
+                self.current_audience(&scope.environment, &address).await?,
             ));
         } else if audience == Audience::SignedIn {
             let allow = self.gate_allow(&request.answers).await?;
             input.audience = Some((
                 AddressAudience::signed_in(GateKind::Temps, allow),
-                self.current_audience(&address).await?,
+                self.current_audience(&scope.environment, &address).await?,
             ));
         }
 
@@ -2420,11 +2531,32 @@ impl ReachabilityService {
         {
             input.audience = Some((
                 AddressAudience::public(),
-                self.current_audience(&address).await?,
+                self.current_audience(&scope.environment, &address).await?,
             ));
         }
 
+        if option.steps.iter().any(|s| s.kind == StepKind::SetAudience) {
+            if let Some((_, before)) = &input.audience {
+                still_as_checked(&address, before, checked)?;
+            }
+        }
+
         let claim = self.claim(environment_id, &scope.environment.name).await?;
+        // Read under the claim, so undo can tell this address from another
+        // one attached under the name later.
+        let existing_address = project_custom_domains::Entity::find()
+            .filter(
+                project_custom_domains::Column::Domain
+                    .eq(temps_domains::normalize_domain_name(&address)),
+            )
+            .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
+            .one(db)
+            .await?;
+        input.existing_address_id = existing_address.as_ref().map(|row| row.id);
+        input.planned_http_policy = Some(KeptPolicy {
+            policy: existing_address
+                .and_then(|row| row.http_policy.as_deref().and_then(HttpPolicy::parse)),
+        });
         // The plan is used once: a second apply of it gets a new plan.
         let used = reachability_plans::Entity::update_many()
             .col_expr(
@@ -2595,17 +2727,39 @@ impl ReachabilityService {
         Ok(Some(list))
     }
 
-    /// Who `host` is for now, as stored: public when it is not attached.
-    async fn current_audience(&self, host: &str) -> Result<AddressAudience, ReachabilityError> {
-        let db = self.deps.db.as_ref();
+    /// Who `host` is for now, as stored: public when it is not attached. An
+    /// address attached to another project or environment is that one's
+    /// business: it is refused without saying who it is for. The address and
+    /// the people it admits are read as of one moment, so an address that
+    /// moves in between is never shown with its new owner's list.
+    async fn current_audience(
+        &self,
+        environment: &environments::Model,
+        host: &str,
+    ) -> Result<AddressAudience, ReachabilityError> {
+        use sea_orm::TransactionTrait;
+        let snapshot = self
+            .deps
+            .db
+            .begin_with_config(
+                Some(sea_orm::IsolationLevel::RepeatableRead),
+                Some(sea_orm::AccessMode::ReadOnly),
+            )
+            .await?;
         let Some(row) = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::Domain.eq(host))
-            .one(db)
+            .one(&snapshot)
             .await?
         else {
             return Ok(AddressAudience::default());
         };
-        Ok(with_principals(db, &row, address_audience_of(&row)).await?)
+        if row.project_id != environment.project_id || row.environment_id != environment.id {
+            return Err(ReachabilityError::Conflict(format!(
+                "{host} is attached to another project or environment now, so Temps left it as \
+                 it is. Plan again to use another address."
+            )));
+        }
+        Ok(with_principals(&snapshot, &row, address_audience_of(&row)).await?)
     }
 
     /// The audience change a stored plan's option makes, for the step-up
@@ -2636,13 +2790,16 @@ impl ReachabilityService {
             .iter()
             .find(|o| o.kind == option)
             .is_some_and(|o| o.steps.iter().any(|s| s.kind == StepKind::SetAudience));
-        let address = answered_address
-            .map(|a| a.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|a| !a.is_empty())
-            .or(stored.address.clone());
+        // The plan's own address first: an apply for another one is refused.
+        let address = stored.address.clone().or_else(|| {
+            answered_address
+                .map(|a| a.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|a| !a.is_empty())
+        });
         match (changes, address) {
             (true, Some(address)) => {
-                let before = self.current_audience(&address).await?;
+                let environment = self.scope(project_id, environment_id).await?.environment;
+                let before = self.current_audience(&environment, &address).await?;
                 let after = match Audience::parse(&stored.audience) {
                     // ADR 065 D9: which app decides is known once the run
                     // has it; the gate changing is what needs the step-up.
@@ -2723,7 +2880,10 @@ impl ReachabilityService {
     /// Carry out `input` in the background, holding `claim` until it is
     /// over: from the start, or on from `record`.
     fn spawn(&self, claim: EnvironmentClaim, input: RunInput, record: Option<RunRecord>) {
-        let ops = self.ops(Some(input.project_id), Some(input.environment_id));
+        let mut ops = self.ops(Some(input.project_id), Some(input.environment_id));
+        ops.existing_address = input
+            .existing_address_id
+            .map(|id| (input.address.clone(), id));
         let sink = DbSink {
             db: self.deps.db.clone(),
             run_id: input.run_id,
@@ -2754,6 +2914,19 @@ impl ReachabilityService {
     ) -> Result<RunView, ReachabilityError> {
         let scope = self.scope(project_id, environment_id).await?;
         let row = self.find_run(project_id, environment_id, run_id).await?;
+        self.resume_from(&scope, row, request).await
+    }
+
+    /// Resume the run as `row` read it. It is reopened only while it is
+    /// still that version: an undo or decision that finished between this
+    /// read and the claim is never undone by starting the run again.
+    pub(super) async fn resume_from(
+        &self,
+        scope: &Scope,
+        row: reachability_runs::Model,
+        request: ResumeRequest,
+    ) -> Result<RunView, ReachabilityError> {
+        let (run_id, project_id, environment_id) = (row.id, scope.project.id, scope.environment.id);
         let state = RunState::parse(&row.state);
         // ADR 065 D4: a Serve slot held by something else, or Funnel on the
         // name, stops the run in conflict with nothing for Temps to
@@ -2849,12 +3022,23 @@ impl ReachabilityService {
             input.tailscale_credential = Some(credential);
         }
         let claim = self.claim(environment_id, &scope.environment.name).await?;
+        let (read_state, read_at) = (row.state.clone(), row.updated_at);
         let mut active: reachability_runs::ActiveModel = row.into();
         active.state = Set(RunState::Running.as_str().to_string());
         active.error = Set(None);
         active.updated_at = Set(Utc::now());
         active.finished_at = Set(None);
-        let row = active.update(self.deps.db.as_ref()).await?;
+        // Written under the claim, only over the version read above.
+        let row = save_if_unchanged(self.deps.db.as_ref(), run_id, &read_state, read_at, active)
+            .await
+            .map_err(|error| match error {
+                ReachabilityError::Conflict(_) => ReachabilityError::Conflict(format!(
+                    "Run {run_id} changed after this resume read it (an undo or a decision \
+                     finished first), so it was not started again. Reload the run to see where \
+                     it stands."
+                )),
+                other => other,
+            })?;
         info!(
             run_id,
             project_id, environment_id, "resuming a reachability run"
@@ -2864,7 +3048,10 @@ impl ReachabilityService {
         Ok(view)
     }
 
-    async fn find_run(
+    /// The run as it is now. A request that authorizes what it is about to
+    /// do passes the row it authorized on, so a run changed meanwhile is
+    /// refused rather than acted on unseen.
+    pub(crate) async fn find_run(
         &self,
         project_id: i32,
         environment_id: i32,
@@ -2905,27 +3092,34 @@ impl ReachabilityService {
         Ok(rows.iter().take(20).map(run_view).collect())
     }
 
-    /// What undo of `run_id` would still remove: what its journal says it
+    /// What undo of `row` would still remove: what its journal says it
     /// created and was not removed yet.
-    pub async fn undo_pending(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        run_id: i32,
-    ) -> Result<Vec<RunResource>, ReachabilityError> {
-        let row = self.find_run(project_id, environment_id, run_id).await?;
-        Ok(record_of(&row).created())
+    pub(crate) fn undo_pending(row: &reachability_runs::Model) -> Vec<RunResource> {
+        record_of(row).created()
     }
 
-    /// Remove exactly what the run created, newest first. A hostname choice
-    /// it changed is put back as it was.
-    pub async fn undo(
+    /// [`Self::undo_from`] the run as it is now.
+    #[cfg(test)]
+    pub(crate) async fn undo(
         &self,
         project_id: i32,
         environment_id: i32,
         run_id: i32,
-    ) -> Result<RunView, ReachabilityError> {
+    ) -> Result<UndoAttempt, ReachabilityError> {
         let row = self.find_run(project_id, environment_id, run_id).await?;
+        self.undo_from(environment_id, row).await
+    }
+
+    /// Undo the run as `row` read it: remove exactly what it created, newest
+    /// first, and put a hostname choice it changed back as it was. Refused
+    /// when the run changed since, and what it saves is written only over
+    /// that version, or what this undo wrote since: a decision recorded
+    /// meanwhile is never overwritten, and this undo is refused instead.
+    pub(crate) async fn undo_from(
+        &self,
+        environment_id: i32,
+        row: reachability_runs::Model,
+    ) -> Result<UndoAttempt, ReachabilityError> {
         let state = RunState::parse(&row.state);
         let record = record_to_change(&row)?;
         if state == RunState::Recovering || record.has_pending() {
@@ -2941,8 +3135,9 @@ impl ReachabilityService {
                 "Nothing is left to undo: everything this run created is already gone.".into(),
             ));
         }
-        // Held until the undo ends: done, failed, or cancelled with its
-        // request after removing some of what the run created.
+        // Held until the undo's last write is saved: done, failed, or
+        // cancelled with its request after removing some of what the run
+        // created. The reconciler leaves a claimed environment alone.
         let claim = EnvironmentClaim::for_run(
             self.deps.db.as_ref(),
             &self.active,
@@ -2951,54 +3146,65 @@ impl ReachabilityService {
             "Another run on this environment is going. Wait for it to finish.",
         )
         .await?;
-        let ops = self.ops(row.project_id, row.environment_id);
+        // Read again under the claim: a resume or decision may have ended
+        // between the read this undo planned from and the claim. Nothing is
+        // removed unless the run is still exactly that version.
+        let current = reachability_runs::Entity::find_by_id(row.id)
+            .one(self.deps.db.as_ref())
+            .await?
+            .ok_or_else(|| ReachabilityError::NotFound(format!("Run {} not found", row.id)))?;
+        if current.state != row.state || current.updated_at != row.updated_at {
+            return Err(ReachabilityError::Conflict(format!(
+                "Run {} changed after this undo read it (it is {} now): nothing was removed. \
+                 Reload the run to see where it stands, then undo again if it still applies.",
+                row.id, current.state
+            )));
+        }
+        let mut ops = self.ops(row.project_id, row.environment_id);
+        // Read on its own: a run whose context cannot be resumed can still
+        // be undone.
+        ops.existing_address = row.address.clone().zip(
+            row.context
+                .get("existing_address_id")
+                .and_then(Value::as_i64)
+                .and_then(|id| i32::try_from(id).ok()),
+        );
         let mut journal = record.journal.clone();
-        let sink = DbSink {
+        let sink = UndoSink {
             db: self.deps.db.clone(),
             run_id: row.id,
+            seen: Mutex::new((row.state.clone(), row.updated_at)),
         };
         let outcome = undo(&mut journal, &ops, row.id, &sink).await;
-        drop(claim);
+        let settled = settle_undo(state, &outcome);
         let mut all = record.undo.clone();
-        let failed: Vec<String> = outcome
-            .results
-            .iter()
-            .filter(|r| !r.ok)
-            .map(|r| format!("{}: {}", r.label, r.error.clone().unwrap_or_default()))
-            .collect();
-        all.extend(outcome.results);
+        merge_undo_results(&mut all, outcome.results.iter().cloned());
+        forget_settled_failures(&mut all, &journal, settled.undone);
         let mut active: reachability_runs::ActiveModel = row.into();
         active.journal = Set(serde_json::to_value(&journal).unwrap_or(Value::Array(vec![])));
         active.undo = Set(Some(serde_json::to_value(&all).unwrap_or(Value::Null)));
-        if let Some(stopped) = outcome.stopped {
-            let (state, why) = match stopped {
-                Stop::Conflict(why) => (RunState::UndoPaused, why),
-                Stop::Pending(why) => (RunState::Recovering, why),
-                Stop::Failed(why) => (state, why),
-            };
-            active.state = Set(state.as_str().to_string());
-            active.error = Set(Some(if failed.is_empty() {
-                format!("Undo stopped: {why}")
-            } else {
-                format!(
-                    "Undo stopped: {why} Also not removed: {}.",
-                    failed.join("; ")
-                )
-            }));
-        } else if failed.is_empty() {
-            active.state = Set(RunState::Undone.as_str().to_string());
-            active.error = Set(None);
+        active.state = Set(settled.state.as_str().to_string());
+        active.error = Set(settled.error);
+        if settled.undone {
             active.live_url = Set(None);
-        } else {
-            active.error = Set(Some(format!(
-                "Could not remove everything: {}. Undo again to retry those.",
-                failed.join("; ")
-            )));
         }
-        active.updated_at = Set(Utc::now());
-        active.finished_at = Set(Some(Utc::now()));
-        let saved = active.update(self.deps.db.as_ref()).await?;
-        Ok(run_view(&saved))
+        let now = Utc::now();
+        active.updated_at = Set(now);
+        active.finished_at = Set((!settled.state.is_active()).then_some(now));
+        #[cfg(test)]
+        if let Some(pause) = &self.before_undo_save {
+            pause.0.notify_one();
+            pause.1.notified().await;
+        }
+        // Written only over what this undo read and wrote itself: a
+        // decision made meanwhile is never overwritten.
+        let saved = sink.write(active).await;
+        drop(claim);
+        let saved = saved?;
+        Ok(UndoAttempt {
+            run: run_view(&saved),
+            results: outcome.results,
+        })
     }
 
     /// Answer a run's conflict (ADR 064 D4), journaled with its entry.
@@ -3007,22 +3213,16 @@ impl ReachabilityService {
     /// When `request` confirms deleting a Tailscale Service while undoing
     /// (ADR 065 D4): its tailnet, name and the definition the user was
     /// shown, for the step-up and the audit record.
-    pub async fn service_to_delete(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        run_id: i32,
+    pub(crate) fn service_to_delete(
+        row: &reachability_runs::Model,
         request: &DecideRequest,
-    ) -> Result<Option<(String, String, ServiceDefinition)>, ReachabilityError> {
-        if request.decision != super::model::Decision::Overwrite {
-            return Ok(None);
+    ) -> Option<(String, String, ServiceDefinition)> {
+        if request.decision != Decision::Overwrite
+            || RunState::parse(&row.state) != RunState::UndoPaused
+        {
+            return None;
         }
-        let row = self.find_run(project_id, environment_id, run_id).await?;
-        if RunState::parse(&row.state) != RunState::UndoPaused {
-            return Ok(None);
-        }
-        let record = record_of(&row);
-        Ok(record
+        record_of(row)
             .journal
             .iter()
             .find(|e| e.key == request.key)
@@ -3031,17 +3231,36 @@ impl ReachabilityService {
                     Some((tailnet.clone(), name.clone(), shown.clone()))
                 }
                 _ => None,
-            }))
+            })
     }
 
-    pub async fn decide(
+    /// [`Self::decide_from`] the run as it is now.
+    #[cfg(test)]
+    pub(crate) async fn decide(
         &self,
         project_id: i32,
         environment_id: i32,
         run_id: i32,
         request: DecideRequest,
-    ) -> Result<RunView, ReachabilityError> {
+    ) -> Result<Decided, ReachabilityError> {
         let row = self.find_run(project_id, environment_id, run_id).await?;
+        self.decide_from(project_id, environment_id, row, request)
+            .await
+    }
+
+    /// Answer a conflict on `row` as it was read. The answer is written only
+    /// while the run is still in the state and version it was read in, so of
+    /// two answers to the same conflict only the first counts; the other is
+    /// refused and changes nothing. While a run or undo on the environment is
+    /// going, it is refused too.
+    pub(crate) async fn decide_from(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        row: reachability_runs::Model,
+        request: DecideRequest,
+    ) -> Result<Decided, ReachabilityError> {
+        let run_id = row.id;
         let state = RunState::parse(&row.state);
         let undoing = match state {
             RunState::Conflict => false,
@@ -3052,6 +3271,19 @@ impl ReachabilityService {
                 ))
             }
         };
+        // Held until the answer is saved: an undo that is already removing
+        // what the run made finishes and saves first, and one that starts
+        // later reads this answer. Without it an answer could be saved over
+        // a run whose address is being removed, for a resume to carry on.
+        let claim = EnvironmentClaim::take(&self.active, &self.probes, environment_id)?
+            .ok_or_else(|| {
+                ReachabilityError::Conflict(
+                    "Another run or undo on this environment is going, and this answer was not \
+                     saved. Wait for it to finish, then reload the run and answer again if it \
+                     still asks."
+                        .into(),
+                )
+            })?;
         let mut record = record_to_change(&row)?;
         let ops = self.ops(Some(project_id), Some(environment_id));
         decide(
@@ -3062,11 +3294,28 @@ impl ReachabilityService {
             &ops.providers(),
         )
         .map_err(ReachabilityError::Validation)?;
+        let kept = kept_by_decision(&record.journal, &request.key, request.decision, undoing);
         let left = record.conflicts().len();
+        // The decision settled the last of it: nothing is left for undo to
+        // carry on with, so the run is undone here.
+        let settled = undoing && left == 0 && record.created().is_empty() && !record.has_pending();
+        let now = Utc::now();
+        let (read_state, read_at) = (row.state.clone(), row.updated_at);
         let mut active: reachability_runs::ActiveModel = row.into();
         active.journal = Set(serde_json::to_value(&record.journal).unwrap_or(Value::Array(vec![])));
-        active.updated_at = Set(Utc::now());
-        if left == 0 {
+        if kept.is_some() || settled {
+            let mut all = record.undo.clone();
+            merge_undo_results(&mut all, kept.iter().cloned());
+            forget_settled_failures(&mut all, &record.journal, settled);
+            active.undo = Set(Some(serde_json::to_value(&all).unwrap_or(Value::Null)));
+        }
+        active.updated_at = Set(now);
+        if settled {
+            active.state = Set(RunState::Undone.as_str().to_string());
+            active.error = Set(None);
+            active.live_url = Set(None);
+            active.finished_at = Set(Some(now));
+        } else if left == 0 {
             active.state = Set(if undoing {
                 RunState::Failed.as_str().to_string()
             } else {
@@ -3078,12 +3327,58 @@ impl ReachabilityService {
                 "Decided. Resume the run to carry on, or undo it.".to_string()
             }));
         }
-        let saved = active.update(self.deps.db.as_ref()).await?;
+        let saved =
+            save_if_unchanged(self.deps.db.as_ref(), run_id, &read_state, read_at, active).await?;
+        // Undo, carried on below, takes it for itself.
+        drop(claim);
         info!(run_id, key = %request.key, decision = ?request.decision, "reachability conflict decided");
-        if undoing && left == 0 {
-            return self.undo(project_id, environment_id, run_id).await;
+        let kept: Vec<UndoResult> = kept.into_iter().collect();
+        if settled {
+            info!(
+                run_id,
+                "reachability run undone: the decision settled the last of it"
+            );
+            return Ok(Decided {
+                run: run_view(&saved),
+                undo: Some(kept),
+            });
         }
-        Ok(run_view(&saved))
+        if undoing && left == 0 {
+            let attempt = self.undo_from(environment_id, saved).await?;
+            return Ok(Decided {
+                run: attempt.run,
+                undo: Some(kept.into_iter().chain(attempt.results).collect()),
+            });
+        }
+        Ok(Decided {
+            run: run_view(&saved),
+            undo: None,
+        })
+    }
+
+    /// What undo would remove once `request` is decided: what the run still
+    /// has to undo, plus what the decision turns back into something to
+    /// undo (a restore). What a decision may set in motion is authorized
+    /// before it is made.
+    pub(crate) fn undo_pending_after(
+        &self,
+        row: &reachability_runs::Model,
+        request: &DecideRequest,
+    ) -> Result<Vec<RunResource>, ReachabilityError> {
+        let mut record = record_to_change(row)?;
+        if RunState::parse(&row.state) != RunState::UndoPaused {
+            return Ok(record.created());
+        }
+        let ops = self.ops(row.project_id, row.environment_id);
+        decide(
+            &mut record.journal,
+            &request.key,
+            request.decision,
+            true,
+            &ops.providers(),
+        )
+        .map_err(ReachabilityError::Validation)?;
+        Ok(record.created())
     }
 
     // ----- D8 ----------------------------------------------------------
@@ -3163,7 +3458,12 @@ pub(crate) fn record_of(row: &reachability_runs::Model) -> RunRecord {
         undo: row
             .undo
             .clone()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|v| serde_json::from_value::<Vec<UndoResult>>(v).ok())
+            .map(|stored| {
+                let mut latest = Vec::new();
+                merge_undo_results(&mut latest, stored);
+                latest
+            })
             .unwrap_or_default(),
         error: row.error.clone(),
         live_url: row.live_url.clone(),
@@ -3287,19 +3587,61 @@ pub(super) async fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
     }
 }
 
+/// Where an undo saves the run: every write only over the version this
+/// undo read or last wrote, so an answer recorded meanwhile (a decision, or
+/// another undo) is never overwritten, and the loser is refused.
+struct UndoSink {
+    db: Arc<DatabaseConnection>,
+    run_id: i32,
+    /// The state and `updated_at` the row had when this undo last read or
+    /// wrote it.
+    seen: Mutex<(String, temps_core::DBDateTime)>,
+}
+
+impl UndoSink {
+    async fn write(
+        &self,
+        active: reachability_runs::ActiveModel,
+    ) -> Result<reachability_runs::Model, ReachabilityError> {
+        // A pair of plain values: one left by a panicking holder is still
+        // whole.
+        let (state, at) = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let saved = save_if_unchanged(self.db.as_ref(), self.run_id, &state, at, active).await?;
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (saved.state.clone(), saved.updated_at);
+        Ok(saved)
+    }
+}
+
 #[async_trait]
-impl super::run::JournalSink for DbSink {
+impl super::run::JournalSink for UndoSink {
+    /// A journal with an entry still pending (undo waits on an agent to take
+    /// a Serve entry off, say) is saved with the run `recovering`, in the
+    /// same write: if Temps stops before the undo ends, the reconciler picks
+    /// it up.
     async fn save_journal(&self, journal: &[JournalEntry]) -> Result<(), String> {
-        reachability_runs::ActiveModel {
-            id: Set(self.run_id),
+        let now = Utc::now();
+        let mut active = reachability_runs::ActiveModel {
             journal: Set(serde_json::to_value(journal).map_err(text)?),
-            updated_at: Set(Utc::now()),
+            updated_at: Set(now),
             ..Default::default()
+        };
+        if journal.iter().any(|e| e.state == JournalState::Pending) {
+            active.state = Set(RunState::Recovering.as_str().to_string());
+            active.error = Set(Some(RECOVERING.to_string()));
+            active.finished_at = Set(None);
         }
-        .update(self.db.as_ref())
-        .await
-        .map(|_| ())
-        .map_err(text)
+        self.write(active)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -3346,6 +3688,15 @@ pub struct LiveOps {
     /// The ADR 031 ownership scope of the DNS records a run sets.
     project_id: Option<i32>,
     environment_id: Option<i32>,
+    /// The run's address and the custom domain it was attached as before the
+    /// run, when it was.
+    existing_address: Option<(String, i32)>,
+}
+
+/// The description of a DNS provider run `run_id` added: what tells it from
+/// one a person, or another run, gave the same name.
+fn added_by_run(run_id: i32) -> String {
+    format!("Added by Make it reachable (run {run_id})")
 }
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -3353,22 +3704,263 @@ fn text(error: impl std::fmt::Display) -> String {
 }
 
 impl LiveOps {
+    /// Why `host` is not the run's any more, read on `conn`; see
+    /// [`RunOps::address_not_ours`].
+    async fn not_ours_in<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        host: &str,
+        of_run: &RunAddress,
+    ) -> Result<Option<NotOurs>, sea_orm::DbErr> {
+        let host = temps_domains::normalize_domain_name(host);
+        let known = of_run.id.or_else(|| self.known_address(&host));
+        let row = project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq(host.as_str()))
+            .one(conn)
+            .await?;
+        if let Some(row) = &row {
+            if Some(row.project_id) != self.project_id
+                || Some(row.environment_id) != self.environment_id
+            {
+                return Ok(Some(NotOurs::Moved));
+            }
+            if known.map_or(row.created_at > of_run.changed_at, |id| id != row.id) {
+                return Ok(Some(NotOurs::Reattached));
+            }
+        }
+        // The address went, and not by this undo: whatever answers under the
+        // name now took it over. While it is there, no wildcard does.
+        let gone = row.is_none() && !of_run.detached;
+        Ok(self
+            .hostname_used_elsewhere(conn, &host, known.is_some(), gone, of_run.changed_at)
+            .await?
+            .then_some(NotOurs::OtherUse))
+    }
+
+    /// The id `host` (canonical) was attached under before the run.
+    fn known_address(&self, host: &str) -> Option<i32> {
+        self.existing_address
+            .as_ref()
+            .filter(|(address, _)| temps_domains::normalize_domain_name(address) == host)
+            .map(|(_, id)| *id)
+    }
+
+    /// Whether anything but a custom domain of the name answers under `host`
+    /// (canonical): the console itself, an environment's own address (stored,
+    /// or composed from its name), a custom route, a function, a status page,
+    /// a discovered Traefik route, or a wildcard. What was there before the
+    /// run had what it needed without it, so an address of the run's own
+    /// environment and a wildcard count only when they came after
+    /// `changed_at`, or took over a custom domain (`custom`: the run worked
+    /// on one). A wildcard serves the name only once that is `gone`.
+    async fn hostname_used_elsewhere<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        host: &str,
+        custom: bool,
+        gone: bool,
+        changed_at: temps_core::DBDateTime,
+    ) -> Result<bool, sea_orm::DbErr> {
+        let settings = ConfigService::settings_on(conn).await?;
+        if settings.is_reserved_hostname(host)
+            || status_page_domains::attached_hostname_conflict(conn, host).await?
+        {
+            return Ok(true);
+        }
+        let owners = generated_address_owners(
+            conn,
+            &HashSet::from([host.to_string()]),
+            &settings.preview_domain,
+        )
+        .await?;
+        if owners.values().flatten().any(|owner| {
+            Some(owner.environment_id) != self.environment_id
+                || custom
+                || (!matches!(owner.address, GeneratedAddress::Tunnel)
+                    && owner.since.is_some_and(|since| since > changed_at))
+        }) {
+            return Ok(true);
+        }
+        let wildcard = (!host.starts_with("*."))
+            .then(|| domains::wildcard_covering(host))
+            .flatten();
+        let names: Vec<&str> = std::iter::once(host).chain(wildcard.as_deref()).collect();
+        let took_over =
+            |updated_at: temps_core::DBDateTime| gone && (custom || updated_at > changed_at);
+        let routes = custom_routes::Entity::find()
+            .filter(custom_routes::Column::Domain.is_in(names))
+            .filter(custom_routes::Column::Enabled.eq(true))
+            .all(conn)
+            .await?;
+        if routes
+            .iter()
+            .any(|route| route.domain == host || took_over(route.updated_at))
+        {
+            return Ok(true);
+        }
+        if let Some(wildcard) = &wildcard {
+            let covering = project_custom_domains::Entity::find()
+                .filter(project_custom_domains::Column::Domain.eq(wildcard.as_str()))
+                .one(conn)
+                .await?;
+            if covering.is_some_and(|row| took_over(row.updated_at)) {
+                return Ok(true);
+            }
+        }
+        let discovered = traefik_discovered_routes::Entity::find()
+            .filter(traefik_discovered_routes::Column::Host.eq(host))
+            .filter(traefik_discovered_routes::Column::Enabled.eq(true))
+            .count(conn)
+            .await?;
+        if discovered > 0 {
+            return Ok(true);
+        }
+        // The table belongs to an optional feature: absent without it.
+        let answer = |row: Option<sea_orm::QueryResult>| -> Result<bool, sea_orm::DbErr> {
+            row.map_or(Ok(false), |row| row.try_get("", "found"))
+        };
+        let backend = sea_orm::DatabaseBackend::Postgres;
+        let installed = conn
+            .query_one(sea_orm::Statement::from_string(
+                backend,
+                "SELECT to_regclass('functions') IS NOT NULL AS found",
+            ))
+            .await?;
+        if !answer(installed)? {
+            return Ok(false);
+        }
+        let function = conn
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                backend,
+                "SELECT EXISTS (SELECT 1 FROM functions WHERE hostname = $1) AS found",
+                [host.into()],
+            ))
+            .await?;
+        answer(function)
+    }
+
+    /// The DNS providers run `run_id` added.
+    async fn dns_providers_of(
+        &self,
+        run_id: i32,
+    ) -> Result<Vec<temps_entities::dns_providers::Model>, String> {
+        let marker = added_by_run(run_id);
+        Ok(self
+            .deps
+            .dns_providers
+            .list()
+            .await
+            .map_err(text)?
+            .into_iter()
+            .filter(|p| p.description.as_deref() == Some(marker.as_str()))
+            .collect())
+    }
+
     /// `host` as attached to the run's own environment. An address on any
     /// other environment, or a run without one, is never read or changed
-    /// here: a run, or its undo, only ever acts on its own addresses.
-    async fn own_address(
+    /// here: a run, or its undo, only ever acts on its own addresses. Nor is
+    /// one attached again under the name the run found an address by.
+    pub(crate) async fn own_address(
         &self,
         host: &str,
+    ) -> Result<Option<project_custom_domains::Model>, String> {
+        self.own_address_in(self.deps.db.as_ref(), host, false)
+            .await
+    }
+
+    /// [`Self::own_address`] on `conn`. With `lock`, held until the
+    /// transaction ends: a move that is committing is waited for and seen,
+    /// and none starts before the caller has written.
+    async fn own_address_in<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        host: &str,
+        lock: bool,
     ) -> Result<Option<project_custom_domains::Model>, String> {
         let Some(environment_id) = self.environment_id else {
             return Ok(None);
         };
-        project_custom_domains::Entity::find()
+        let known = self.known_address(&temps_domains::normalize_domain_name(host));
+        let mut query = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::Domain.eq(host))
-            .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
-            .one(self.deps.db.as_ref())
+            .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id));
+        if lock {
+            query = query.lock_exclusive();
+        }
+        Ok(query
+            .one(conn)
             .await
-            .map_err(text)
+            .map_err(text)?
+            .filter(|row| known.is_none_or(|id| id == row.id)))
+    }
+
+    /// The run's own address, locked in `txn` for a write to it.
+    async fn own_address_to_change(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        host: &str,
+    ) -> Result<project_custom_domains::Model, String> {
+        self.own_address_in(txn, host, true)
+            .await?
+            .ok_or_else(|| format!("{host} is not attached to this environment any more."))
+    }
+
+    /// Of `ids` (address ids a run journaled, [`private_address_id`]), the
+    /// ones still the run's: a custom domain still attached to the run's
+    /// project and environment, or a domain of the run's environment.
+    /// Reassigning a custom domain keeps its id, so an id the journal names
+    /// may be another project's address now: it is dropped, and nothing
+    /// that serves it is ever read for this run, or named to its readers.
+    pub(crate) async fn still_own_address_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<String>, String> {
+        use sea_orm::QuerySelect;
+        let (Some(project_id), Some(environment_id)) = (self.project_id, self.environment_id)
+        else {
+            return Ok(Vec::new());
+        };
+        // The numeric ids of `ids` written as `private_address_id(custom, n)`.
+        let numbered = |custom: bool| -> Vec<i32> {
+            ids.iter()
+                .filter_map(|id| {
+                    let (_, n) = id.split_once(':')?;
+                    let n: i32 = n.parse().ok()?;
+                    (private_address_id(custom, n) == *id).then_some(n)
+                })
+                .collect()
+        };
+        let custom = numbered(true);
+        let environment = numbered(false);
+        let mut own = Vec::new();
+        if !custom.is_empty() {
+            let rows: Vec<i32> = project_custom_domains::Entity::find()
+                .select_only()
+                .column(project_custom_domains::Column::Id)
+                .filter(project_custom_domains::Column::Id.is_in(custom))
+                .filter(project_custom_domains::Column::ProjectId.eq(project_id))
+                .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
+                .into_tuple()
+                .all(self.deps.db.as_ref())
+                .await
+                .map_err(text)?;
+            own.extend(rows.into_iter().map(|id| private_address_id(true, id)));
+        }
+        if !environment.is_empty() {
+            let rows: Vec<i32> = environment_domains::Entity::find()
+                .select_only()
+                .column(environment_domains::Column::Id)
+                .filter(environment_domains::Column::Id.is_in(environment))
+                .filter(environment_domains::Column::EnvironmentId.eq(environment_id))
+                .into_tuple()
+                .all(self.deps.db.as_ref())
+                .await
+                .map_err(text)?;
+            own.extend(rows.into_iter().map(|id| private_address_id(false, id)));
+        }
+        own.sort();
+        own.dedup();
+        Ok(own)
     }
 
     fn dns_scope(&self) -> OwnershipScope {
@@ -3400,17 +3992,222 @@ impl LiveOps {
     }
 }
 
+/// Add `new` results to `all`, each replacing what an earlier attempt said
+/// about the same resource: the run shows where each resource stands now,
+/// so a removal that failed and then succeeded shows as removed. Each
+/// attempt's own results are audited as they were.
+pub(crate) fn merge_undo_results(
+    all: &mut Vec<UndoResult>,
+    new: impl IntoIterator<Item = UndoResult>,
+) {
+    for result in new {
+        all.retain(|earlier| earlier.resource != result.resource);
+        all.push(result);
+    }
+}
+
+/// Drop what earlier attempts reported as failed for a resource that is
+/// settled now: its journal entry is gone (`absent`) or kept on purpose,
+/// whether this attempt settled it with a result of its own or found it
+/// already settled (a record a retry finds gone reports nothing). A run that
+/// is undone has nothing left to retry, so no failure of it stands. What
+/// each attempt reported is audited as it was; this is only where the run
+/// stands now.
+pub(crate) fn forget_settled_failures(
+    all: &mut Vec<UndoResult>,
+    journal: &[JournalEntry],
+    undone: bool,
+) {
+    all.retain(|result| {
+        result.ok
+            || (!undone
+                && !journal.iter().any(|entry| {
+                    matches!(entry.state, JournalState::Absent | JournalState::Kept)
+                        && entry.resource.as_ref() == Some(&result.resource)
+                }))
+    });
+}
+
+/// The result a `keep` decision while undoing settles: the resource is left
+/// as it is, on purpose. `None` when nothing of the run's is left there, or
+/// when undo itself still settles it (it reports that).
+fn kept_by_decision(
+    journal: &[JournalEntry],
+    key: &str,
+    decision: Decision,
+    undoing: bool,
+) -> Option<UndoResult> {
+    if !undoing || decision != Decision::Keep {
+        return None;
+    }
+    let entry = journal.iter().find(|e| e.key == key)?;
+    if entry.state != JournalState::Absent {
+        return None;
+    }
+    let resource = entry.resource.clone()?;
+    Some(UndoResult::kept(
+        resource.clone(),
+        format!("Kept {}", resource.describe()),
+        "you chose to keep it as it is",
+    ))
+}
+
+/// Write a run's change only while it is still in the state and version it
+/// was read in, in one conditional update; otherwise refuse it, changing
+/// nothing.
+async fn save_if_unchanged(
+    db: &sea_orm::DatabaseConnection,
+    run_id: i32,
+    read_state: &str,
+    read_at: temps_core::DBDateTime,
+    active: reachability_runs::ActiveModel,
+) -> Result<reachability_runs::Model, ReachabilityError> {
+    let written = reachability_runs::Entity::update_many()
+        .set(active)
+        .filter(reachability_runs::Column::Id.eq(run_id))
+        .filter(reachability_runs::Column::State.eq(read_state))
+        .filter(reachability_runs::Column::UpdatedAt.eq(read_at))
+        .exec(db)
+        .await?;
+    if written.rows_affected == 0 {
+        return Err(ReachabilityError::Conflict(format!(
+            "Run {run_id} changed while this request was working on it: another decision or \
+             undo was recorded first, and this one was not saved over it. Reload the run to see \
+             where it stands, then decide or undo again if it still asks."
+        )));
+    }
+    reachability_runs::Entity::find_by_id(run_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| ReachabilityError::NotFound(format!("Run {run_id} not found")))
+}
+
+/// What one undo attempt did: the run as it is now, and what this attempt
+/// did to each resource (the run's `undo` also holds earlier attempts').
+#[derive(Debug, Clone)]
+pub struct UndoAttempt {
+    pub run: RunView,
+    pub results: Vec<UndoResult>,
+}
+
+/// What answering a conflict did: the run as it is now and, when the
+/// decision carried undo on, what that undo did to each resource (empty when
+/// the decision settled the last of it).
+#[derive(Debug, Clone)]
+pub struct Decided {
+    pub run: RunView,
+    pub undo: Option<Vec<UndoResult>>,
+}
+
+/// Where a run stands after an undo attempt that started in `state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndoSettlement {
+    pub state: RunState,
+    pub error: Option<String>,
+    /// Everything is settled: the run is undone and no longer live.
+    pub undone: bool,
+}
+
+/// Settle a run after an undo attempt. A resource kept on purpose is
+/// settled like one removed: it never keeps the run from being undone, nor
+/// leaves undo to be retried; only a removal that failed does.
+pub(crate) fn settle_undo(state: RunState, outcome: &UndoOutcome) -> UndoSettlement {
+    let failed: Vec<String> = outcome
+        .results
+        .iter()
+        .filter(|r| !r.ok)
+        .map(|r| format!("{}: {}", r.label, r.error.clone().unwrap_or_default()))
+        .collect();
+    if let Some(stopped) = &outcome.stopped {
+        let (state, why) = match stopped {
+            Stop::Conflict(why) => (RunState::UndoPaused, why),
+            Stop::Pending(why) => (RunState::Recovering, why),
+            Stop::Failed(why) => (state, why),
+        };
+        // The resource undo stopped at is named in its results with the
+        // same reason: said once.
+        let failed: Vec<String> = failed
+            .iter()
+            .filter(|f| !f.ends_with(&format!(": {why}")))
+            .cloned()
+            .collect();
+        let error = if failed.is_empty() {
+            format!("Undo stopped: {why}")
+        } else {
+            format!(
+                "Undo stopped: {why} Also not removed: {}.",
+                failed.join("; ")
+            )
+        };
+        return UndoSettlement {
+            state,
+            error: Some(error),
+            undone: false,
+        };
+    }
+    if failed.is_empty() {
+        return UndoSettlement {
+            state: RunState::Undone,
+            error: None,
+            undone: true,
+        };
+    }
+    UndoSettlement {
+        state,
+        error: Some(format!(
+            "Could not remove everything: {}. Undo again to retry those.",
+            failed.join("; ")
+        )),
+        undone: false,
+    }
+}
+
+/// Undo a run's certificate record: delete the `domains` row the run created,
+/// by its id, and its certificates; never a row created later under any
+/// spelling of the name, and never one whose certificate was replaced by an
+/// import since. Those are kept, a settled outcome undo does not retry:
+/// a journal written before the id was kept cannot say which row the run
+/// made (a name proves nothing: the row may have been deleted and
+/// re-created by someone else since), and a replaced row is no longer the
+/// run's. The reason tells the user they can delete it from Domains. The
+/// caller commits `txn`.
+pub(crate) async fn delete_run_certificate(
+    domains: &DomainService,
+    txn: &sea_orm::DatabaseTransaction,
+    host: &str,
+    domain_id: Option<i32>,
+) -> Result<CertificateUndo, String> {
+    let Some(domain_id) = domain_id else {
+        return Ok(CertificateUndo::Kept(format!(
+            "this setup was recorded before Temps kept the id of the record it creates, so it \
+             cannot tell its own record for {host} from one created later under the same \
+             name. Delete it from Domains if you no longer need it."
+        )));
+    };
+    match domains
+        .delete_created_domain_in(txn, domain_id, host)
+        .await
+        .map_err(text)?
+    {
+        temps_domains::CreatedDomainRemoval::Deleted { .. }
+        | temps_domains::CreatedDomainRemoval::AlreadyGone => Ok(CertificateUndo::Removed),
+        temps_domains::CreatedDomainRemoval::Replaced { domain_id, reason } => {
+            Ok(CertificateUndo::Kept(format!(
+                "domain {domain_id} is no longer the record this setup created: {reason}. \
+                 Delete it from Domains if you no longer need it."
+            )))
+        }
+    }
+}
+
 #[async_trait]
 impl RunOps for LiveOps {
-    async fn find(&self, intent: &Intent) -> Result<Option<RunResource>, String> {
+    async fn find(&self, run_id: i32, intent: &Intent) -> Result<Option<RunResource>, String> {
         let db = self.deps.db.as_ref();
         Ok(match intent {
             Intent::DnsProvider { name } => self
-                .deps
-                .dns_providers
-                .list()
-                .await
-                .map_err(text)?
+                .dns_providers_of(run_id)
+                .await?
                 .into_iter()
                 .find(|p| p.name.eq_ignore_ascii_case(name))
                 .map(|p| RunResource::DnsProvider {
@@ -3421,8 +4218,16 @@ impl RunOps for LiveOps {
                 provider_id,
                 domain,
             } => {
+                // Nothing on a zone says who added it, but on the run's own
+                // account.
+                let own = self
+                    .dns_providers_of(run_id)
+                    .await?
+                    .iter()
+                    .any(|p| p.id == *provider_id);
                 self.managed_zone(*provider_id, domain)
                     .await?
+                    .filter(|_| own)
                     .map(|_| RunResource::ManagedDomain {
                         provider_id: *provider_id,
                         domain: domain.clone(),
@@ -3445,23 +4250,16 @@ impl RunOps for LiveOps {
                 .one(db)
                 .await
                 .map_err(text)?
+                .filter(|c| crate::service::created_by_run(c, run_id))
                 .map(|c| RunResource::Connector {
                     id: c.id,
                     name: c.name,
                 }),
-            Intent::CustomDomain {
-                domain,
-                environment_id,
-            } => project_custom_domains::Entity::find()
-                .filter(project_custom_domains::Column::Domain.eq(domain.clone()))
-                .filter(project_custom_domains::Column::EnvironmentId.eq(*environment_id))
-                .one(db)
-                .await
-                .map_err(text)?
-                .map(|d| RunResource::CustomDomain {
-                    id: d.id,
-                    domain: domain.clone(),
-                }),
+            // Never adopted by name (run.rs `look`): only the id its own
+            // create returned is the run's.
+            Intent::CustomDomain { .. } => {
+                return Err("Custom domains are never adopted by name.".to_string())
+            }
             Intent::HostnameChoice {
                 hostname,
                 connector_id,
@@ -3496,14 +4294,11 @@ impl RunOps for LiveOps {
                     },
                     after: after.clone(),
                 }),
-            Intent::Certificate { domain } => domains::Entity::find()
-                .filter(domains::Column::Domain.eq(domain.clone()))
-                .one(db)
-                .await
-                .map_err(text)?
-                .map(|_| RunResource::Certificate {
-                    domain: domain.clone(),
-                }),
+            // Never looked up by name: only the id `start_certificate`
+            // returns proves which row a run made (run.rs `look`).
+            Intent::Certificate { .. } => {
+                return Err("A certificate record is known only by the id its run kept.".to_string())
+            }
             // Looked up in the provider's account (cloudflare/run.rs `look`).
             Intent::AccessApp { .. } => {
                 return Err("Access apps are looked up by Cloudflare.".to_string())
@@ -3533,7 +4328,13 @@ impl RunOps for LiveOps {
         })
     }
 
-    async fn save_dns_provider(&self, name: &str, _zone: &str, token: &str) -> Result<i32, String> {
+    async fn save_dns_provider(
+        &self,
+        run_id: i32,
+        name: &str,
+        _zone: &str,
+        token: &str,
+    ) -> Result<i32, String> {
         let credentials = ProviderCredentials::Cloudflare(CloudflareCredentials {
             api_token: token.to_string(),
             account_id: None,
@@ -3550,16 +4351,12 @@ impl RunOps for LiveOps {
                 name: name.to_string(),
                 provider_type: DnsProviderType::Cloudflare,
                 credentials,
-                description: Some("Added by Make it reachable".to_string()),
+                description: Some(added_by_run(run_id)),
                 record_scope: Vec::new(),
             })
             .await
             .map_err(text)?;
         Ok(provider.id)
-    }
-
-    async fn delete_dns_provider(&self, id: i32) -> Result<(), String> {
-        self.deps.dns_providers.delete(id).await.map_err(text)
     }
 
     async fn managed_zone(
@@ -3623,14 +4420,6 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
-    async fn remove_managed_zone(&self, provider_id: i32, zone: &str) -> Result<(), String> {
-        self.deps
-            .dns_providers
-            .remove_managed_domain(provider_id, zone)
-            .await
-            .map_err(text)
-    }
-
     async fn tunnel_status(&self, id: i32) -> Result<TunnelStatus, String> {
         let view = self.deps.connectors.get(id).await.map_err(text)?;
         Ok(TunnelStatus {
@@ -3685,6 +4474,17 @@ impl RunOps for LiveOps {
         host: &str,
         initial: Option<&AddressAudience>,
     ) -> Result<i32, String> {
+        // The setup is for the address it found: one removed since is not
+        // put back, nor its choices on an address made in its place.
+        if self
+            .known_address(&temps_domains::normalize_domain_name(host))
+            .is_some()
+        {
+            return Err(format!(
+                "{host} was attached when this setup started and was removed since. Make it \
+                 reachable again to attach it."
+            ));
+        }
         let Some(initial) = initial else {
             return self
                 .deps
@@ -3704,25 +4504,56 @@ impl RunOps for LiveOps {
         };
         refuse_signed_in_wildcard(host, initial)?;
         // Tailnet principals live in their own table, keyed by the row's
-        // id: only an audience without them is written with the row.
-        if initial.audience == Audience::TailnetUsers {
-            return Err("A tailnet audience is set after attaching, not with it.".into());
-        }
+        // id: a tailnet row is inserted with none, so it admits nobody
+        // until setting the audience writes who it admits (ADR 065 D6).
+        let restricted = initial.audience != Audience::Public;
         let initial = initial.clone();
-        self.deps
+        let id = self
+            .deps
             .custom_domains
             .create_custom_domain_shaped(project_id, environment_id, host.to_string(), move |row| {
                 set_address_audience_on(row, &AddressAudience::public(), &initial)
             })
             .await
             .map(|d| d.id)
-            .map_err(text)
+            .map_err(text)?;
+        if restricted {
+            // ADR 068 D3, as when an audience is set: a restricted
+            // environment loses its public tunnel host now.
+            let connectors = self.deps.connectors.clone();
+            tokio::spawn(async move { connectors.reconcile_all().await });
+        }
+        Ok(id)
     }
 
-    async fn detach_domain(&self, id: i32) -> Result<(), String> {
-        self.deps
+    async fn detach_domain(&self, id: i32, hostname: &str) -> Result<DomainDetach, String> {
+        let (Some(project_id), Some(environment_id)) = (self.project_id, self.environment_id)
+        else {
+            return Err(format!(
+                "Custom domain {id} cannot be checked against this run's project and \
+                 environment: the run has none, so Temps did not remove it."
+            ));
+        };
+        match self
+            .deps
             .custom_domains
-            .delete_custom_domain(id)
+            .delete_owned_custom_domain(id, project_id, environment_id, hostname)
+            .await
+            .map_err(text)?
+        {
+            OwnedDomainDelete::Deleted => Ok(DomainDetach::Detached),
+            OwnedDomainDelete::Gone => Ok(DomainDetach::Gone),
+            OwnedDomainDelete::Moved { .. } => Ok(DomainDetach::Moved),
+            OwnedDomainDelete::Renamed { .. } => Ok(DomainDetach::Renamed),
+        }
+    }
+
+    async fn address_not_ours(
+        &self,
+        host: &str,
+        of_run: &RunAddress,
+    ) -> Result<Option<NotOurs>, String> {
+        self.not_ours_in(self.deps.db.as_ref(), host, of_run)
             .await
             .map_err(text)
     }
@@ -3906,38 +4737,16 @@ impl RunOps for LiveOps {
         host: &str,
         listener: Listener,
     ) -> Result<CertificateState, String> {
-        let mut names = vec![host.to_string()];
-        if listener == Listener::ControlPlane {
-            names.extend(domains::wildcard_covering(host));
-            names.extend(domains::base_name_wildcard(host));
-        }
-        // Every row, active or not: one named like `host` that covers
-        // nothing is still its record, which the run must not create again.
-        let rows: Vec<StoredCertificateRow> = domains::Entity::find()
-            .select_only()
-            .column(domains::Column::Domain)
-            .column(domains::Column::Certificate)
-            .column(domains::Column::ExpirationTime)
-            .column(domains::Column::Status)
-            .filter(domains::Column::Domain.is_in(names))
-            .into_tuple()
-            .all(self.deps.db.as_ref())
-            .await
-            .map_err(text)?;
-        Ok(certificate_state_of(
-            host,
-            &rows,
-            listener,
-            chrono::Utc::now(),
-        ))
+        certificate_state_in(self.deps.db.as_ref(), host, listener, chrono::Utc::now()).await
     }
 
-    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String> {
+    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<i32, String> {
+        let host = temps_domains::normalize_domain_name(host);
         self.deps
             .domains
-            .create_domain(host, challenge)
+            .create_domain(&host, challenge)
             .await
-            .map(|_| ())
+            .map(|row| row.id)
             .map_err(text)
     }
 
@@ -3947,19 +4756,20 @@ impl RunOps for LiveOps {
         email: &str,
         challenge: &str,
     ) -> Result<(), String> {
+        let host = temps_domains::normalize_domain_name(host);
         if challenge == "dns-01" {
             // The zone's DNS provider publishes the challenge record, public
             // resolvers are waited for, and the record is removed after.
             return self
                 .deps
                 .domains
-                .issue_dns01_through_provider(host, email, &self.deps.dns_providers)
+                .issue_dns01_through_provider(&host, email, &self.deps.dns_providers)
                 .await
                 .map_err(|e| format!("Let's Encrypt could not issue {host} over DNS-01: {e}"));
         }
         self.deps
             .domains
-            .issue_over_http01(host, email)
+            .issue_over_http01(&host, email)
             .await
             .map_err(|e| {
                 format!(
@@ -3969,8 +4779,32 @@ impl RunOps for LiveOps {
             })
     }
 
-    async fn delete_certificate(&self, host: &str) -> Result<(), String> {
-        self.deps.domains.delete_domain(host).await.map_err(text)
+    async fn delete_certificate(
+        &self,
+        host: &str,
+        domain_id: Option<i32>,
+        of_run: &RunAddress,
+    ) -> Result<CertificateUndo, String> {
+        use sea_orm::{QuerySelect, TransactionTrait};
+        let name = temps_domains::normalize_domain_name(host);
+        let txn = self.deps.db.begin().await.map_err(text)?;
+        // Holds off whoever attaches the name, and whoever moves the address
+        // to another project, until the record is gone or kept.
+        status_page_domains::lock_hostname_claim(&txn, &name)
+            .await
+            .map_err(text)?;
+        project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq(name.as_str()))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(text)?;
+        if let Some(other) = self.not_ours_in(&txn, &name, of_run).await.map_err(text)? {
+            return Ok(CertificateUndo::Kept(other.why().to_string()));
+        }
+        let undone = delete_run_certificate(&self.deps.domains, &txn, host, domain_id).await?;
+        txn.commit().await.map_err(text)?;
+        Ok(undone)
     }
 
     async fn resolve(&self, host: &str) -> Vec<IpAddr> {
@@ -3986,6 +4820,8 @@ impl RunOps for LiveOps {
             timing: Timing::default(),
             providers: self.providers.clone(),
             probes: Arc::new(Probes::default()),
+            #[cfg(test)]
+            before_undo_save: None,
         };
         let directs = match service.settings().await {
             Ok(settings) => service.directs(&settings).await,
@@ -4063,32 +4899,43 @@ impl RunOps for LiveOps {
             .map(|row| row.http_policy.as_deref().and_then(HttpPolicy::parse)))
     }
 
-    async fn set_http_policy(&self, host: &str, policy: Option<HttpPolicy>) -> Result<(), String> {
-        let row = self
-            .own_address(host)
-            .await?
-            .ok_or_else(|| format!("{host} is not attached to this environment any more."))?;
+    async fn set_http_policy(
+        &self,
+        host: &str,
+        policy: Option<HttpPolicy>,
+        held: Option<Option<HttpPolicy>>,
+    ) -> Result<(), String> {
+        use sea_orm::TransactionTrait;
+        let txn = self.deps.db.begin().await.map_err(text)?;
+        let row = self.own_address_to_change(&txn, host).await?;
+        let current = row.http_policy.as_deref().and_then(HttpPolicy::parse);
+        if held.is_some_and(|held| held != current) {
+            return Err(format!("{host}'s HTTP choice was just changed."));
+        }
         let mut active: project_custom_domains::ActiveModel = row.into();
         active.http_policy = Set(policy.map(|p| p.as_str().to_string()));
-        active.update(self.deps.db.as_ref()).await.map_err(text)?;
-        Ok(())
+        active.update(&txn).await.map_err(text)?;
+        txn.commit().await.map_err(text)
     }
 
     async fn set_address_audience(
         &self,
         host: &str,
         audience: &AddressAudience,
+        held: Option<&AddressAudience>,
     ) -> Result<(), String> {
-        let row = self
-            .own_address(host)
-            .await?
-            .ok_or_else(|| format!("{host} is not attached to this environment any more."))?;
-        refuse_signed_in_wildcard(&row.domain, audience)?;
-        let current = address_audience_of(&row);
         use sea_orm::TransactionTrait;
+        let txn = self.deps.db.begin().await.map_err(text)?;
+        let row = self.own_address_to_change(&txn, host).await?;
+        refuse_signed_in_wildcard(&row.domain, audience)?;
+        let current = with_principals(&txn, &row, address_audience_of(&row))
+            .await
+            .map_err(text)?;
+        if held.is_some_and(|held| *held != current) {
+            return Err(format!("Who {host} is for was just changed."));
+        }
         // ADR 065 D6: the audience and who it admits change together.
         let address_id = private_address_id(true, row.id);
-        let txn = self.deps.db.begin().await.map_err(text)?;
         let mut active: project_custom_domains::ActiveModel = row.into();
         set_address_audience_on(&mut active, &current, audience);
         active.update(&txn).await.map_err(text)?;
@@ -4835,16 +5682,17 @@ type StoredCertificateRow = (
 );
 
 /// What the certificate step finds for `host` among `rows` (name, PEM,
-/// expiry, status): covered by an active row [`active_rows_cover`] accepts,
-/// else its own record if it has one, whatever its state, else nothing.
+/// expiry, status): covered when the row the listener serves `host` from
+/// ([`served_row`]) is active and [`active_rows_cover`] accepts it, else its
+/// own record if it has one, whatever its state, else nothing.
 fn certificate_state_of(
     host: &str,
     rows: &[StoredCertificateRow],
     listener: Listener,
     now: chrono::DateTime<chrono::Utc>,
 ) -> CertificateState {
-    let active: Vec<CertificateRow> = rows
-        .iter()
+    let active: Vec<CertificateRow> = served_row(host, rows, listener)
+        .into_iter()
         .filter(|(_, _, _, status)| status.starts_with("active"))
         .map(|(domain, certificate, expires, _)| (domain.clone(), certificate.clone(), *expires))
         .collect();
@@ -4858,6 +5706,89 @@ fn certificate_state_of(
     } else {
         CertificateState::Missing
     }
+}
+
+/// The row the listener serves `host` from, in the proxy's order
+/// (`tls_cert_loader`): the host's own row whenever it holds a certificate
+/// with its key, expired or not; else, on the control plane, the wildcard
+/// covering it; else the wildcard named after it when its certificate lists
+/// `host`. A
+/// valid wildcard never stands in for an expired certificate of the host's
+/// own, which is what the listener hands out.
+fn served_row<'a>(
+    host: &str,
+    rows: &'a [StoredCertificateRow],
+    listener: Listener,
+) -> Option<&'a StoredCertificateRow> {
+    let holding = |name: &str| {
+        rows.iter()
+            .find(|row| row.0.eq_ignore_ascii_case(name) && row.1.is_some())
+    };
+    if let Some(own) = holding(host) {
+        return Some(own);
+    }
+    if listener != Listener::ControlPlane {
+        return None;
+    }
+    domains::wildcard_covering(host)
+        .and_then(|wildcard| holding(&wildcard))
+        .or_else(|| {
+            domains::base_name_wildcard(host)
+                .and_then(|wildcard| holding(&wildcard))
+                .filter(|row| {
+                    row.1.as_deref().is_some_and(|pem| {
+                        temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
+                    })
+                })
+        })
+}
+
+/// Where `host` stands for the certificate step, read from `db`.
+async fn certificate_state_in(
+    db: &DatabaseConnection,
+    host: &str,
+    listener: Listener,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<CertificateState, String> {
+    let host = temps_domains::normalize_domain_name(host);
+    let rows = certificate_rows_for(db, &host, listener).await?;
+    Ok(certificate_state_of(&host, &rows, listener, now))
+}
+
+/// The stored rows `certificate_state` judges canonical `host` by: its own,
+/// and on the control plane the wildcards that could serve it. Live rows
+/// only, each the one row of its name.
+///
+/// Every row, active or not: one named like `host` that covers nothing is
+/// still its record, which the run must not create again. A certificate
+/// without its key reads as none, for no listener serves it.
+async fn certificate_rows_for(
+    db: &DatabaseConnection,
+    host: &str,
+    listener: Listener,
+) -> Result<Vec<StoredCertificateRow>, String> {
+    let mut names = vec![host.to_string()];
+    if listener == Listener::ControlPlane {
+        names.extend(domains::wildcard_covering(host));
+        names.extend(domains::base_name_wildcard(host));
+    }
+    let served_certificate: sea_orm::sea_query::SimpleExpr = sea_orm::sea_query::Expr::case(
+        domains::Column::PrivateKey.is_not_null(),
+        sea_orm::sea_query::Expr::col(domains::Column::Certificate),
+    )
+    .into();
+    domains::Entity::find()
+        .select_only()
+        .column(domains::Column::Domain)
+        .column_as(served_certificate, "certificate")
+        .column(domains::Column::ExpirationTime)
+        .column(domains::Column::Status)
+        .filter(domains::live_named(names))
+        .order_by_asc(domains::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .map_err(text)
 }
 
 /// A stored certificate row: its name, PEM and expiry.
@@ -4897,671 +5828,4 @@ fn active_rows_cover(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #2407: the reachability setup does not order a certificate for an apex
-    /// the wildcard named after it already lists, and still orders one when
-    /// that wildcard does not list it.
-    #[test]
-    fn a_base_name_wildcard_covers_a_host_only_when_it_lists_it() {
-        let certificate_for = |names: &[&str]| {
-            let sans: Vec<String> = names.iter().map(|name| name.to_string()).collect();
-            let ca = temps_core::node_pki::generate_cluster_ca().expect("cluster CA");
-            let csr =
-                temps_core::node_pki::generate_node_keypair_csr(names[0], &sans).expect("csr");
-            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
-                .expect("sign")
-                .cert_pem
-        };
-        let now = chrono::Utc::now();
-        let listing = certificate_for(&["*.example.com", "example.com"]);
-        let omitting = certificate_for(&["*.example.com"]);
-
-        assert!(active_rows_cover(
-            "example.com",
-            &[("*.example.com".to_string(), Some(listing), None)],
-            Listener::ControlPlane,
-            now
-        ));
-        assert!(!active_rows_cover(
-            "example.com",
-            &[("*.example.com".to_string(), Some(omitting), None)],
-            Listener::ControlPlane,
-            now
-        ));
-        assert!(!active_rows_cover(
-            "example.com",
-            &[],
-            Listener::ControlPlane,
-            now
-        ));
-        // The host's own row and the covering wildcard need no such check.
-        assert!(active_rows_cover(
-            "example.com",
-            &[("example.com".to_string(), Some("CERT".to_string()), None)],
-            Listener::ControlPlane,
-            now
-        ));
-        assert!(active_rows_cover(
-            "app.example.com",
-            &[("*.example.com".to_string(), None, None)],
-            Listener::ControlPlane,
-            now
-        ));
-
-        // A worker is only sent the certificate named like the address, so a
-        // wildcard, of either kind, never spares it an order.
-        let listing = certificate_for(&["*.example.com", "example.com"]);
-        assert!(!active_rows_cover(
-            "example.com",
-            &[("*.example.com".to_string(), Some(listing), None)],
-            Listener::Worker,
-            now
-        ));
-        assert!(!active_rows_cover(
-            "app.example.com",
-            &[("*.example.com".to_string(), None, None)],
-            Listener::Worker,
-            now
-        ));
-        assert!(active_rows_cover(
-            "app.example.com",
-            &[(
-                "app.example.com".to_string(),
-                Some("CERT".to_string()),
-                None
-            )],
-            Listener::Worker,
-            now
-        ));
-
-        // An expired certificate covers nothing, whatever its row: an
-        // `active_renewal_failed` wildcard keeps that status after it expires.
-        let expired = Some(now - chrono::Duration::hours(1));
-        let current = Some(now + chrono::Duration::days(30));
-        let listing = certificate_for(&["*.example.com", "example.com"]);
-        for (domain, host) in [
-            ("*.example.com", "example.com"),
-            ("*.example.com", "app.example.com"),
-            ("app.example.com", "app.example.com"),
-        ] {
-            let row = |expires| vec![(domain.to_string(), Some(listing.clone()), expires)];
-            assert!(
-                !active_rows_cover(host, &row(expired), Listener::ControlPlane, now),
-                "{domain} for {host}"
-            );
-            assert!(
-                active_rows_cover(host, &row(current), Listener::ControlPlane, now),
-                "{domain} for {host}"
-            );
-        }
-        assert!(!active_rows_cover(
-            "app.example.com",
-            &[(
-                "app.example.com".to_string(),
-                Some("CERT".to_string()),
-                expired
-            )],
-            Listener::Worker,
-            now
-        ));
-
-        // The host's own record that covers nothing is renewed, never
-        // created again: expired, or in a state that is not active.
-        let row = |domain: &str, expires, status: &str| {
-            (
-                domain.to_string(),
-                Some("CERT".to_string()),
-                expires,
-                status.to_string(),
-            )
-        };
-        for listener in [Listener::ControlPlane, Listener::Worker] {
-            assert_eq!(
-                certificate_state_of(
-                    "app.example.com",
-                    &[row("app.example.com", expired, "active_renewal_failed")],
-                    listener,
-                    now
-                ),
-                CertificateState::Recorded
-            );
-            assert_eq!(
-                certificate_state_of(
-                    "app.example.com",
-                    &[row("app.example.com", None, "failed")],
-                    listener,
-                    now
-                ),
-                CertificateState::Recorded
-            );
-            assert_eq!(
-                certificate_state_of(
-                    "app.example.com",
-                    &[row("app.example.com", current, "active")],
-                    listener,
-                    now
-                ),
-                CertificateState::Covered
-            );
-            assert_eq!(
-                certificate_state_of("app.example.com", &[], listener, now),
-                CertificateState::Missing
-            );
-        }
-        // A wildcard alone is no record of the host's.
-        assert_eq!(
-            certificate_state_of(
-                "app.example.com",
-                &[row("*.example.com", expired, "active_renewal_failed")],
-                Listener::ControlPlane,
-                now
-            ),
-            CertificateState::Missing
-        );
-    }
-
-    /// A report built from an earlier consent describes that consent's
-    /// listener (a consent moved from address A to B): planning must not use
-    /// A, however late the report was written, so node 0 counts as not
-    /// having applied the consent until it reports on B.
-    #[test]
-    fn node_0_reports_of_another_consent_are_not_planned_on() {
-        let at = |t: &str| {
-            chrono::DateTime::parse_from_rfc3339(t)
-                .unwrap()
-                .with_timezone(&chrono::Utc)
-        };
-        let consent_a = at("2026-11-24T09:00:00Z");
-        let consent = temps_config::private_ingress::PrivateIngressConsent {
-            listen: "10.8.0.2".into(),
-            admit: vec![],
-            tailscale_serve: false,
-            updated_at: at("2026-11-24T10:00:00Z"),
-        };
-        let row = |https: &str, answers: Option<chrono::DateTime<chrono::Utc>>, written: &str| {
-            let mut listening = serde_json::json!({
-                "https": https,
-                "admit": ["10.8.0.0/24"],
-            });
-            if let Some(answers) = answers {
-                listening[temps_core::private_ingress::REPORT_CONSENT_AT_KEY] =
-                    serde_json::json!(answers);
-            }
-            node_public_ingress::Model {
-                node_id: 0,
-                listen_address: None,
-                http_port: 80,
-                https_port: 443,
-                public_address: None,
-                interfaces: None,
-                listening: Some(listening),
-                mode: Some("private".into()),
-                last_check: None,
-                private_checks: None,
-                tailscale: None,
-                checked_at: None,
-                created_at: at(written),
-                updated_at: at(written),
-            }
-        };
-        let not_applied = |fact: PrivateWorkerFact| {
-            assert_eq!(fact.listener, None);
-            assert_eq!(fact.ready(), None);
-            assert!(fact
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("has not reported applying"));
-        };
-        // Written before B, about A.
-        not_applied(
-            control_plane_private_fact(
-                Some(&consent),
-                Some(&row(
-                    "10.8.0.1:443",
-                    Some(consent_a),
-                    "2026-11-24T09:59:59Z",
-                )),
-            )
-            .expect("consent exists"),
-        );
-        // Written after B by a pass that read A: still about A.
-        not_applied(
-            control_plane_private_fact(
-                Some(&consent),
-                Some(&row(
-                    "10.8.0.1:443",
-                    Some(consent_a),
-                    "2026-11-24T10:00:01Z",
-                )),
-            )
-            .expect("consent exists"),
-        );
-        // A report that answers no consent (an earlier version wrote it).
-        not_applied(
-            control_plane_private_fact(
-                Some(&consent),
-                Some(&row("10.8.0.1:443", None, "2026-11-24T10:00:01Z")),
-            )
-            .expect("consent exists"),
-        );
-        let fresh = control_plane_private_fact(
-            Some(&consent),
-            Some(&row(
-                "10.8.0.2:443",
-                Some(consent.updated_at),
-                "2026-11-24T10:00:01Z",
-            )),
-        )
-        .expect("consent exists");
-        assert_eq!(fresh.ready(), Some("10.8.0.2".parse().unwrap()));
-        assert_eq!(fresh.admit.as_deref(), Some("10.8.0.0/24"));
-        assert!(control_plane_private_fact(
-            None,
-            Some(&row(
-                "10.8.0.2:443",
-                Some(consent.updated_at),
-                "2026-11-24T10:00:01Z"
-            ))
-        )
-        .is_none());
-    }
-
-    /// After consent is withdrawn or changed, serving stops at once while
-    /// the old row 0, with its matching listener and passing inside check,
-    /// is still in the table until the loop's next pass. The address status
-    /// must not read it as bound.
-    #[test]
-    fn node_0_status_trusts_only_the_report_of_the_current_consent() {
-        let at = |t: &str| {
-            chrono::DateTime::parse_from_rfc3339(t)
-                .unwrap()
-                .with_timezone(&chrono::Utc)
-        };
-        let old_consent = at("2026-11-24T09:00:00Z");
-        let new_consent = at("2026-11-24T10:00:00Z");
-        let row = node_public_ingress::Model {
-            node_id: temps_core::CONTROL_PLANE_NODE_ID,
-            listen_address: None,
-            http_port: 80,
-            https_port: 443,
-            public_address: None,
-            interfaces: None,
-            listening: Some(serde_json::json!({
-                "https": "10.8.0.1:443",
-                "admit": ["10.8.0.0/24"],
-                (temps_core::private_ingress::REPORT_CONSENT_AT_KEY): old_consent,
-            })),
-            mode: Some("private".into()),
-            last_check: None,
-            private_checks: Some(serde_json::json!([{
-                "address_id": "custom:1",
-                "listener": "10.8.0.1",
-                "outcome": "passed",
-                "message": "",
-                "received_at": old_consent,
-            }])),
-            tailscale: None,
-            checked_at: None,
-            created_at: old_consent,
-            updated_at: old_consent,
-        };
-        let binding = PrivateBinding {
-            address_id: "custom:1".into(),
-            range: Some("10.8.0.0/24".into()),
-            node_id: Some(temps_core::CONTROL_PLANE_NODE_ID),
-            listener: Some("10.8.0.1".into()),
-            via: None,
-            service: None,
-        };
-        let facts = |row: Option<&node_public_ingress::Model>| {
-            private_facts_of(
-                &binding,
-                temps_core::CONTROL_PLANE_NODE_ID,
-                None,
-                row,
-                old_consent,
-            )
-        };
-        // Under the consent it answers, the row says the address is bound.
-        let current = current_control_plane_report(row.clone(), Some(old_consent));
-        assert!(current.is_some());
-        assert_eq!(facts(current.as_ref()).bound, Ok(()));
-        // Withdrawn, or replaced by a newer consent: the row is not read.
-        for consent_at in [None, Some(new_consent)] {
-            let current = current_control_plane_report(row.clone(), consent_at);
-            assert!(current.is_none(), "{consent_at:?}");
-            let bound = facts(current.as_ref()).bound;
-            assert!(
-                bound
-                    .as_ref()
-                    .is_err_and(|e| e.contains("under its current consent")),
-                "{bound:?}"
-            );
-        }
-    }
-
-    fn run_row(journal: Value, steps: Value) -> reachability_runs::Model {
-        let now = Utc::now();
-        reachability_runs::Model {
-            id: 7,
-            project_id: Some(1),
-            environment_id: Some(1),
-            kind: "apply".into(),
-            audience: "public".into(),
-            address: Some("app.example.com".into()),
-            option: "tunnel".into(),
-            plan_id: None,
-            state: "interrupted".into(),
-            steps,
-            journal,
-            context: serde_json::json!({}),
-            undo: None,
-            error: None,
-            live_url: None,
-            created_by: None,
-            created_at: now,
-            updated_at: now,
-            finished_at: None,
-        }
-    }
-
-    /// A journal or step list a newer Temps wrote is refused before
-    /// anything is written back, never read as empty and saved.
-    #[test]
-    fn a_run_a_newer_temps_wrote_is_refused_not_emptied() {
-        let unknown = serde_json::json!([{
-            "key": "run7/future/app.example.com",
-            "intent": { "type": "a_future_intent", "hostname": "app.example.com" },
-            "state": "done"
-        }]);
-        assert!(stored_journal(&unknown).is_err());
-        let row = run_row(unknown.clone(), serde_json::json!([]));
-        // Shown, it reads as empty; changed, it is refused.
-        assert!(record_of(&row).journal.is_empty());
-        let error = record_to_change(&row).expect_err("refused");
-        assert!(
-            matches!(&error, ReachabilityError::Conflict(m) if m.contains("newer version of Temps")),
-            "{error}"
-        );
-        let steps =
-            serde_json::json!([{ "kind": "a_future_step", "label": "x", "status": "done" }]);
-        assert!(record_to_change(&run_row(serde_json::json!([]), steps.clone())).is_err());
-        // Recovery refuses either before it marks the run recovering: a
-        // known journal does not carry an unknown step list through.
-        assert!(journal_to_recover(&row).is_err());
-        let known_journal = serde_json::json!([]);
-        assert!(stored_journal(&known_journal).is_ok());
-        let error = journal_to_recover(&run_row(known_journal, steps)).expect_err("refused");
-        assert!(
-            matches!(&error, ReachabilityError::Conflict(m) if m.contains("step list")),
-            "{error}"
-        );
-        // What this Temps wrote reads back.
-        let record = record_to_change(&run_row(serde_json::json!([]), serde_json::json!([])))
-            .expect("readable");
-        assert!(record.journal.is_empty() && record.steps.is_empty());
-        assert!(
-            journal_to_recover(&run_row(serde_json::json!([]), serde_json::json!([])))
-                .is_ok_and(|journal| journal.is_empty())
-        );
-    }
-
-    #[test]
-    fn a_wildcard_is_never_made_signed_in() {
-        let signed_in = AddressAudience::signed_in(GateKind::Temps, None);
-        let error = refuse_signed_in_wildcard("*.example.com", &signed_in)
-            .expect_err("a wildcard has no single callback host");
-        assert!(error.contains("*.example.com is a wildcard"), "{error}");
-        assert!(refuse_signed_in_wildcard("app.example.com", &signed_in).is_ok());
-        // Public and private wildcards are unchanged.
-        assert!(refuse_signed_in_wildcard("*.example.com", &AddressAudience::public()).is_ok());
-    }
-
-    /// An environment domain stored as the bare label under the preview
-    /// domain is the same address `gather` expands it to, so lookups by
-    /// address have to try the label too.
-    #[test]
-    fn preview_labels_round_trip_with_their_expansion() {
-        let preview = "apps.example.test";
-        let host = expand_environment_domain("shop", preview);
-        assert_eq!(preview_label(&host, preview).as_deref(), Some("shop"));
-        assert_eq!(
-            names_with_preview_labels(&[host.clone(), "other.example.com".into()], preview),
-            vec![host, "other.example.com".to_string(), "shop".to_string()]
-        );
-        // Deeper names, other domains and an unset preview domain have no
-        // label form.
-        assert_eq!(preview_label("a.shop.apps.example.test", preview), None);
-        assert_eq!(preview_label("shop.example.com", preview), None);
-        assert_eq!(preview_label("shop.apps.example.test", ""), None);
-        assert_eq!(
-            expand_environment_domain("Shop.Example.COM.", preview),
-            "shop.example.com"
-        );
-    }
-
-    /// ADR 065 D9: a Cloudflare Access address stays on its tunnel even
-    /// when its environment domain row holds only the label.
-    #[tokio::test]
-    async fn an_access_address_stored_as_a_label_is_not_moved_off_its_tunnel() {
-        use sea_orm::{ActiveModelTrait, Set};
-
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            eprintln!("Docker/Postgres unavailable; skipping");
-            return;
-        };
-        let db = test_db.connection_arc();
-        let preview = "apps.example.test";
-        let server = temps_config::ServerConfig::new(
-            "127.0.0.1:0".to_string(),
-            test_db.database_url.clone(),
-            None,
-            None,
-        )
-        .expect("server config");
-        let config = Arc::new(ConfigService::new(Arc::new(server), db.clone()));
-        let mut settings = config.get_settings().await.expect("settings");
-        settings.preview_domain = preview.to_string();
-        config
-            .update_settings(settings)
-            .await
-            .expect("save settings");
-
-        let now = Utc::now();
-        let project = projects::ActiveModel {
-            name: Set("Access label".into()),
-            repo_name: Set("access-label".into()),
-            repo_owner: Set("owner".into()),
-            slug: Set("access-label".into()),
-            preset: Set(temps_entities::preset::Preset::NextJs),
-            directory: Set("/".into()),
-            main_branch: Set("main".into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .expect("project");
-        let environment = environments::ActiveModel {
-            project_id: Set(project.id),
-            name: Set("production".into()),
-            slug: Set("production".into()),
-            subdomain: Set("access-label-production".into()),
-            host: Set(String::new()),
-            upstreams: Set(Default::default()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .expect("environment");
-        environment_domains::ActiveModel {
-            environment_id: Set(environment.id),
-            domain: Set("shop".into()),
-            audience: Set(temps_entities::audience::SIGNED_IN.into()),
-            gate: Set(Some(
-                temps_entities::audience::GATE_CLOUDFLARE_ACCESS.into(),
-            )),
-            created_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .expect("label-form environment domain");
-
-        let encryption = Arc::new(
-            temps_core::EncryptionService::new("0123456789abcdef0123456789abcdef").expect("key"),
-        );
-        let providers = Arc::new(temps_dns::DnsProviderService::new(
-            db.clone(),
-            encryption.clone(),
-        ));
-        let records = Arc::new(temps_dns::ManagedDnsRecordService::new(
-            db.clone(),
-            providers.clone(),
-            encryption.clone(),
-        ));
-        let ways_in = WaysIn {
-            db: db.clone(),
-            connectors: Arc::new(IngressConnectorService::new(
-                db.clone(),
-                encryption,
-                providers,
-                records,
-                Arc::new(temps_routes::CachedPeerTable::new(db.clone())),
-            )),
-            config,
-        };
-
-        let host = expand_environment_domain("shop", preview);
-        assert_eq!(
-            ways_in.check_move_off(&host).await,
-            Err(ACCESS_TUNNEL_ONLY.to_string())
-        );
-        assert_eq!(
-            ways_in.check_move_off("unrelated.example.com").await,
-            Ok(())
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_undo_frees_its_environment() {
-        let active = Arc::new(Mutex::new(HashSet::from([7, 8])));
-        let undo = {
-            let claim = EnvironmentClaim {
-                active: Arc::clone(&active),
-                probes: Arc::new(Probes::default()),
-                environment_id: 7,
-            };
-            async move {
-                // The request goes away while the undo waits here.
-                std::future::pending::<()>().await;
-                drop(claim);
-            }
-        };
-        let cancelled = tokio::time::timeout(Duration::from_millis(10), undo).await;
-        assert!(cancelled.is_err(), "the undo should still be waiting");
-
-        let active = active.lock().expect("active environments");
-        assert!(
-            !active.contains(&7),
-            "a cancelled undo kept its environment busy"
-        );
-        assert!(
-            active.contains(&8),
-            "another environment's run was freed too"
-        );
-    }
-
-    /// A run holds its environment from the claim, through the writes that
-    /// record it, to the end of the task that carries it out.
-    #[tokio::test]
-    async fn a_run_frees_its_environment_however_it_ends() {
-        let active = Arc::new(Mutex::new(HashSet::new()));
-        let probes = Arc::new(Probes::default());
-        let take = || EnvironmentClaim::take(&active, &probes, 7).expect("lock");
-
-        // Cancelled with its request while it is being recorded.
-        let claim = take().expect("free");
-        assert!(take().is_none(), "one run at a time");
-        let start = async move {
-            std::future::pending::<()>().await;
-            drop(claim);
-        };
-        assert!(tokio::time::timeout(Duration::from_millis(10), start)
-            .await
-            .is_err());
-
-        // A write fails before the run starts.
-        let start = {
-            let claim = take().expect("a cancelled start kept its environment busy");
-            async move {
-                let _claim = claim;
-                Err::<(), _>("the database went away")
-            }
-        };
-        assert!(start.await.is_err());
-
-        // The task carrying it out panics.
-        let claim = take().expect("a failed start kept its environment busy");
-        let run = tokio::spawn(async move {
-            let _claim = claim;
-            panic!("a step panicked");
-        });
-        assert!(run.await.is_err());
-        assert!(take().is_some(), "a panicked run kept its environment busy");
-    }
-
-    /// A run cancelled after its row was written leaves the row `running`
-    /// with nothing carrying it: the next one waits for the reconciler.
-    #[tokio::test]
-    async fn an_environment_with_an_unfinished_run_nothing_carries_is_not_claimed() {
-        let active = Arc::new(Mutex::new(HashSet::new()));
-        let probes = Arc::new(Probes::default());
-        for state in UNFINISHED {
-            assert!(RunState::parse(state).is_active(), "{state}");
-            let mut orphan = run_row(serde_json::json!([]), serde_json::json!([]));
-            orphan.state = state.to_string();
-            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results([vec![orphan]])
-                .into_connection();
-            let refused = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
-                .await
-                .err();
-            assert!(
-                matches!(
-                    &refused,
-                    Some(ReachabilityError::Conflict(why)) if why.starts_with(RECOVERING)
-                ),
-                "{state}: {refused:?}"
-            );
-            // Not kept: the reconciler skips an environment something holds.
-            assert!(active.lock().expect("lock").is_empty(), "{state}");
-        }
-
-        // Once it is settled the environment is free, and held while one runs.
-        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([Vec::<reachability_runs::Model>::new()])
-            .into_connection();
-        let claim = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
-            .await
-            .expect("free");
-        let refused = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
-            .await
-            .err();
-        assert!(
-            matches!(&refused, Some(ReachabilityError::Conflict(why)) if why == "busy"),
-            "{refused:?}"
-        );
-        drop(claim);
-        let log = format!("{:?}", db.into_transaction_log());
-        for state in UNFINISHED {
-            assert!(log.contains(state), "{log}");
-        }
-    }
-}
+mod tests;
