@@ -591,8 +591,9 @@ fn live_scope(project: &str, environment: &str) -> String {
     format!("EXISTS(SELECT 1 FROM projects WHERE id={project} AND NOT is_deleted AND deleted_at IS NULL) AND ({environment} IS NULL OR EXISTS(SELECT 1 FROM environments WHERE id={environment} AND project_id={project} AND deleted_at IS NULL))")
 }
 /// The monitors a transaction recorded a failure of, each with the severity
-/// of the first one it recorded.
-type RecordedFailures = std::collections::BTreeMap<i32, MonitorSeverity>;
+/// of the first failure that left it failing since it last recovered in that
+/// transaction: `None` when no failure did, or a recovery followed it.
+type RecordedFailures = std::collections::BTreeMap<i32, Option<MonitorSeverity>>;
 
 #[derive(Debug, Default)]
 pub struct CheckInIngestResult {
@@ -895,14 +896,31 @@ impl CronMonitorService {
         count: i32,
         failures: &mut RecordedFailures,
     ) -> Result<(), DbErr> {
-        if !ok {
-            failures.entry(id).or_insert(config.severity);
-        }
         // A failure that leaves the monitor failing records the severity it
         // failed at, so a severity changed before the sweep raises its alarm
         // applies from the next failure. One already waiting is kept, and a
         // recovery clears it.
-        tx.execute(sql("UPDATE cron_monitors SET alarm_pending=true, pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
+        let recorded = tx.query_one(sql("UPDATE cron_monitors SET alarm_pending=true, pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled RETURNING status,pending_alarm_severity IS NULL AS nothing_waiting",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
+        // A disabled monitor records nothing, so no row comes back.
+        let (failing, nothing_waiting) = match &recorded {
+            Some(row) => (
+                row.try_get::<String>("", "status")? == "failing",
+                row.try_get::<bool>("", "nothing_waiting")?,
+            ),
+            None => (false, false),
+        };
+        if !ok {
+            let first = failures.entry(id).or_insert(None);
+            if failing {
+                first.get_or_insert(config.severity);
+            }
+        } else if nothing_waiting {
+            // A recovery settled the failures before it: the next one that
+            // fails the monitor decides the severity, not one of those.
+            if let Some(first) = failures.get_mut(&id) {
+                *first = None;
+            }
+        }
         Ok(())
     }
     /// Drop the link of every monitor in `failures` to an alarm that is
@@ -919,7 +937,9 @@ impl CronMonitorService {
     /// when the check-in arrived, before it waited for its locks.
     ///
     /// A resolution also settled any failure still waiting, so the monitor is
-    /// raised at the severity of the first failure recorded here.
+    /// raised at the severity of the first failure recorded here since it
+    /// last recovered. With none, what waits is from this transaction too
+    /// (a configuration that failed the monitor) and is kept.
     async fn unlink_resolved_alarms(
         tx: &DatabaseTransaction,
         failures: &RecordedFailures,
@@ -945,8 +965,8 @@ impl CronMonitorService {
                 continue;
             }
             let id: i32 = row.try_get("", "monitor_id")?;
-            let severity = failures.get(&id).copied().unwrap_or_default();
-            tx.execute(sql("UPDATE cron_monitors SET alarm_id=NULL,pending_alarm_severity=CASE WHEN status='failing' THEN $2 ELSE pending_alarm_severity END WHERE id=$1 AND enabled",vec![id.into(),severity.as_str().into()])).await?;
+            let severity = failures.get(&id).copied().flatten();
+            tx.execute(sql("UPDATE cron_monitors SET alarm_id=NULL,pending_alarm_severity=CASE WHEN status='failing' AND $2::text IS NOT NULL THEN $2 ELSE pending_alarm_severity END WHERE id=$1 AND enabled",vec![id.into(),severity.map(MonitorSeverity::as_str).into()])).await?;
         }
         Ok(())
     }

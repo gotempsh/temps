@@ -83,6 +83,11 @@ fn pending(status: &str, enabled: bool, linked: Option<i32>, open: bool) -> Vec<
         ("alarm_resolved", (linked.is_some() && !open).into()),
     ])]
 }
+/// What recording a run returns: the status it leaves the monitor in, and
+/// whether no severity waits for the sweep.
+fn recorded(status: &str, nothing_waiting: bool) -> Vec<Row> {
+    with(row("status", status), "nothing_waiting", nothing_waiting)
+}
 /// `rows` with `column` set to `value`.
 fn with(mut rows: Vec<Row>, column: &'static str, value: impl Into<sea_orm::Value>) -> Vec<Row> {
     rows[0].insert(column, value.into());
@@ -238,10 +243,7 @@ async fn a_failure_is_raised_at_the_severity_it_was_recorded_at() {
 #[tokio::test]
 async fn a_failure_records_the_severity_it_failed_at() {
     let db = mock()
-        .append_exec_results([MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
+        .append_query_results([recorded("failing", false)])
         .into_connection();
     let config: MonitorConfig = serde_json::from_value(serde_json::json!({
         "schedule": {"type": "interval", "value": 5, "unit": "minute"},
@@ -253,7 +255,7 @@ async fn a_failure_records_the_severity_it_failed_at() {
     CronMonitorService::record_result(&tx, 4, false, &config, 1, &mut failures)
         .await
         .unwrap();
-    assert_eq!(failures, [(4, MonitorSeverity::Critical)].into());
+    assert_eq!(failures, [(4, Some(MonitorSeverity::Critical))].into());
     tx.commit().await.unwrap();
     let log = db.into_transaction_log();
     let update = log
@@ -271,6 +273,71 @@ async fn a_failure_records_the_severity_it_failed_at() {
         values.ends_with("String(Some(\"critical\"))]))"),
         "{values}"
     );
+}
+/// The severity a transaction's failures are raised at is that of the first
+/// one that left the monitor failing since it last recovered: neither a
+/// failure below the threshold nor one a recovery settled decides it, and a
+/// success short of a recovery changes nothing. A disabled monitor records
+/// no severity. (End to end:
+/// `a_failure_after_a_recovery_in_the_batch_is_raised_at_its_own_severity`.)
+#[tokio::test]
+async fn the_first_failure_since_a_recovery_decides_the_severity() {
+    let config = |severity: &str| -> MonitorConfig {
+        serde_json::from_value(serde_json::json!({
+            "schedule": {"type": "interval", "value": 5, "unit": "minute"},
+            "severity": severity,
+        }))
+        .unwrap()
+    };
+    // Each run of monitor 4: whether it succeeded, the severity configured,
+    // what the monitor is left as, and what the transaction then holds.
+    let runs = [
+        (false, "info", recorded("unknown", true), None),
+        (
+            false,
+            "warning",
+            recorded("failing", false),
+            Some("warning"),
+        ),
+        (
+            false,
+            "critical",
+            recorded("failing", false),
+            Some("warning"),
+        ),
+        (
+            true,
+            "critical",
+            recorded("failing", false),
+            Some("warning"),
+        ),
+        (true, "critical", recorded("ok", true), None),
+        (
+            false,
+            "critical",
+            recorded("failing", false),
+            Some("critical"),
+        ),
+        (false, "info", recorded("failing", false), Some("critical")),
+    ];
+    let db = mock()
+        .append_query_results(runs.iter().map(|run| run.2.clone()))
+        .append_query_results([none()])
+        .into_connection();
+    let tx = db.begin().await.unwrap();
+    let mut failures = RecordedFailures::new();
+    for (ok, severity, _, held) in &runs {
+        CronMonitorService::record_result(&tx, 4, *ok, &config(severity), 1, &mut failures)
+            .await
+            .unwrap();
+        let held: Option<MonitorSeverity> =
+            held.map(|held| serde_json::from_value(held.into()).unwrap());
+        assert_eq!(failures, [(4, held)].into(), "after {ok} at {severity}");
+    }
+    CronMonitorService::record_result(&tx, 5, false, &config("critical"), 1, &mut failures)
+        .await
+        .unwrap();
+    assert_eq!(failures.get(&5), Some(&None), "a disabled monitor");
 }
 /// A monitor whose alarm is open neither pages again nor changes that alarm,
 /// whatever severity it is configured with by now.
@@ -415,29 +482,42 @@ impl Real {
         severity: Option<&str>,
         at: DateTime<Utc>,
     ) {
-        let mut config = serde_json::json!({
-            "schedule": {"type": "interval", "value": 5, "unit": "minute"}
-        });
-        if let Some(severity) = severity {
-            config["severity"] = severity.into();
-        }
-        let check_in = MonitorCheckIn {
-            id: id.to_string().repeat(32),
-            slug: slug.into(),
-            status: status.into(),
-            duration: None,
-            config: Some(serde_json::from_value(config).unwrap()),
-            release: None,
-            environment: None,
-            trace_id: None,
-            span_id: None,
+        self.check_in_batch(slug, &[(id, status, severity)], at)
+            .await;
+    }
+    /// Check-ins `(id, status, severity)` that arrive in one request, so
+    /// they are recorded in one transaction.
+    async fn check_in_batch(
+        &self,
+        slug: &str,
+        batch: &[(char, &str, Option<&str>)],
+        at: DateTime<Utc>,
+    ) {
+        let check_in = |(id, status, severity): &(char, &str, Option<&str>)| {
+            let mut config = serde_json::json!({
+                "schedule": {"type": "interval", "value": 5, "unit": "minute"}
+            });
+            if let Some(severity) = severity {
+                config["severity"] = (*severity).into();
+            }
+            MonitorCheckIn {
+                id: id.to_string().repeat(32),
+                slug: slug.into(),
+                status: (*status).into(),
+                duration: None,
+                config: Some(serde_json::from_value(config).unwrap()),
+                release: None,
+                environment: None,
+                trace_id: None,
+                span_id: None,
+            }
         };
         self.service
             .ingest_at(
                 self.project,
                 Some(self.environment),
                 None,
-                vec![check_in],
+                batch.iter().map(check_in).collect(),
                 at,
             )
             .await
@@ -666,6 +746,47 @@ async fn a_resolution_settles_the_severity_waiting_with_it() {
         let raised = real.alarm_of(slug).await;
         assert_ne!(raised.id, first.id, "{slug}");
         assert_eq!(raised.severity, "critical", "{slug}");
+    }
+}
+/// One request can carry a failure, the recovery from it and a new failure.
+/// When the alarm those follow was resolved, the new failure is raised at its
+/// own severity: the recovery settled the one before it. Without a recovery
+/// in between, the first failure of the request still decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_after_a_recovery_in_the_batch_is_raised_at_its_own_severity() {
+    let Some(real) = Real::new("Synthetic batch severity").await else {
+        return;
+    };
+    for (slug, between, expected) in [
+        ("synthetic-batch-recovered", "ok", "critical"),
+        ("synthetic-batch-failing", "error", "warning"),
+    ] {
+        real.check_in(slug, 'a', "error", Some("info")).await;
+        real.sync().await;
+        let first = real.alarm_of(slug).await;
+        assert_eq!(first.severity, "info", "{slug}");
+        real.alarms
+            .resolve_alarm(first.id, Some(real.project))
+            .await
+            .unwrap();
+
+        real.check_in_batch(
+            slug,
+            &[
+                ('b', "error", Some("warning")),
+                ('c', between, Some("warning")),
+                ('d', "error", Some("critical")),
+            ],
+            epoch(),
+        )
+        .await;
+        let monitor = real.monitor(slug).await;
+        assert_eq!(monitor.status, "failing", "{slug}");
+        assert_eq!(monitor.alarm_id, None, "{slug}: the resolved alarm");
+        real.sync().await;
+        let raised = real.alarm_of(slug).await;
+        assert_ne!(raised.id, first.id, "{slug}");
+        assert_eq!(raised.severity, expected, "{slug}");
     }
 }
 /// A monitor whose environment is deleted between its failure and the sweep
