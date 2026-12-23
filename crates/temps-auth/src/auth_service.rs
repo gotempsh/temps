@@ -1648,7 +1648,10 @@ impl AuthService {
     }
 
     /// Tell an account's previous address that it was replaced; does nothing
-    /// without an email provider.
+    /// when no email provider is configured. A lookup of the providers that
+    /// fails is an error, not an absence: the caller logs that the notice was
+    /// not sent, where treating it as "not configured" would drop the notice
+    /// without a trace on an instance that has mail set up.
     ///
     /// The mail names the instance by its configured URL or not at all, never
     /// by the address the change was requested through: whoever took the
@@ -1658,7 +1661,7 @@ impl AuthService {
         previous_email: &str,
         by_the_account: bool,
     ) -> Result<(), temps_core::notifications::NotificationError> {
-        if !self.email_service.is_email_provider_configured().await {
+        if !self.email_service.email_provider_configured().await? {
             return Ok(());
         }
         let external_url = match self.get_settings().await {
@@ -1918,6 +1921,9 @@ pub struct ResetPasswordRequest {
     pub token: String,
     pub new_password: String,
 }
+
+#[cfg(test)]
+mod previous_address_tests;
 
 #[cfg(test)]
 mod tests {

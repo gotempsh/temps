@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use temps_core::notifications::{DynNotificationService, EmailMessage, NotificationError};
+use tracing::warn;
 
 pub struct AuthEmailService {
     notification_service: DynNotificationService,
@@ -18,11 +19,30 @@ impl AuthEmailService {
     /// (password reset, email verification) is configured. This is
     /// specifically an *email* provider — a Slack-only notification setup
     /// does not count, since those features need a real inbox delivery.
+    ///
+    /// A lookup that fails answers `false`, which is right only for a caller
+    /// that then refuses to act (the reset form says mail is unavailable).
+    /// One that would skip a message on `false` reads
+    /// [`Self::email_provider_configured`] and reports the failure.
     pub async fn is_email_provider_configured(&self) -> bool {
+        match self.email_provider_configured().await {
+            Ok(configured) => configured,
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "could not read whether an email provider is configured; mail is reported as unavailable"
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether an enabled email provider exists, or why that could not be
+    /// read. `Ok(false)` is a confirmed absence, never a failed lookup.
+    pub async fn email_provider_configured(&self) -> Result<bool, NotificationError> {
         self.notification_service
             .is_email_provider_configured()
             .await
-            .unwrap_or(false)
     }
 
     pub async fn send_verification_email(
