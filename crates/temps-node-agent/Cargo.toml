@@ -20,6 +20,7 @@ ebpf = ["temps-workload-netpol/ebpf"]
 # Stops a cancelled cluster WAL-G backup this node runs.
 tokio-util = { workspace = true }
 temps-docker-util = { path = "../temps-docker-util" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-runtime-health = { path = "../temps-runtime-health" }
 temps-uptime-probe = { path = "../temps-uptime-probe" }
 arc-swap = { workspace = true }

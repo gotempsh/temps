@@ -9212,7 +9212,7 @@ export type ContainerSecurityResponse = {
      * `null` (the default): this project's containers can write to their
      * root filesystem. A list: it is read-only, except for these folders,
      * `always_writable` and the volumes of the project. Applies from the
-     * next deployment.
+     * next deployment, and to `job` crons from their next run.
      */
     read_only_root_paths?: Array<string> | null;
 };
@@ -37058,6 +37058,41 @@ export type ReleaseHealthTracking = {
      */
     setup_path?: string | null;
 };
+
+/**
+ * One image this release downloads on its own account.
+ */
+export type ReleaseImage = {
+    /**
+     * The digest of the multi-architecture index.
+     */
+    digest: string;
+    /**
+     * What Temps runs it for.
+     */
+    purpose: string;
+    /**
+     * The full reference, ending in the digest Temps runs.
+     */
+    reference: string;
+    used_as: ReleaseImageUse;
+};
+
+/**
+ * The images pinned by the release this server runs.
+ */
+export type ReleaseImageList = {
+    images: Array<ReleaseImage>;
+    /**
+     * The release tag, as `GET /platform/version` reports it.
+     */
+    version: string;
+};
+
+/**
+ * What Temps runs an image for.
+ */
+export type ReleaseImageUse = 'service' | 'helper' | 'connector' | 'sandbox';
 
 export type ReleaseListResponse = {
     releases: Array<string>;
@@ -86408,6 +86443,33 @@ export type GetHostFactsResponses = {
 
 export type GetHostFactsResponse = GetHostFactsResponses[keyof GetHostFactsResponses];
 
+export type ListReleaseImagesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/images';
+};
+
+export type ListReleaseImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+};
+
+export type ListReleaseImagesResponses = {
+    /**
+     * The images pinned by this release
+     */
+    200: ReleaseImageList;
+};
+
+export type ListReleaseImagesResponse = ListReleaseImagesResponses[keyof ListReleaseImagesResponses];
+
 export type GetPrivateIpData = {
     body?: never;
     path?: never;
@@ -88135,7 +88197,7 @@ export type UpdateReadOnlyRootErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or the assistant tried to loosen the setting without the owner's confirmation
      */
     403: unknown;
     /**

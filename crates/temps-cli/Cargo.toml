@@ -30,6 +30,7 @@ ebpf = ["temps-network-policy/ebpf", "temps-node-agent/ebpf"]
 
 [dependencies]
 temps-docker-util = { path = "../temps-docker-util" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-schema = { path = "../temps-schema" }
 # All library crates
 temps-node-agent = { path = "../temps-node-agent" }

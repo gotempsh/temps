@@ -40,10 +40,12 @@ use bollard::Docker;
 use futures::StreamExt;
 pub mod data;
 pub mod secrets;
+pub mod service_privileges;
 pub mod shape;
 pub mod volume;
 
 pub use data::{data_container_create_body, data_host_config, DataExtras, DATA_DEFAULT_PIDS_LIMIT};
+pub use service_privileges::{adds_only_service_capabilities, limit_service_privileges};
 pub use shape::{diff as shape_diff, ContainerShape, ShapeDifference, ShapeField};
 pub use volume::DockerVolumeProvider;
 
@@ -240,7 +242,7 @@ pub fn container_create_body(
     // project); admission refuses them for every other kind, and a
     // sandbox or function that somehow carried one still gets none.
     let mut hardened = match spec.security {
-        SecurityProfile::Data => data_host_config(binds),
+        SecurityProfile::Data => data_host_config(&spec.image, binds),
         SecurityProfile::Trusted | SecurityProfile::HostPrivileged => {
             hardened_host_config_with_capabilities(binds, &spec.capabilities)
         }
