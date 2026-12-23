@@ -6,7 +6,8 @@ use super::audit::{
     EnvironmentSleepStateChangedAudit, EnvironmentSubdomainUpdatedAudit,
     EnvironmentVariableDeletedAudit, EnvironmentVariablePromotedToSecretAudit,
     EnvironmentVariableSecretSuggestionDismissedAudit, EnvironmentVariableValueRevealedAudit,
-    EnvironmentVariableWrittenAudit, ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
+    EnvironmentVariableValuesRevealedAudit, EnvironmentVariableWrittenAudit,
+    ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
 };
 use super::types::AppState;
 use axum::Router;
@@ -31,9 +32,11 @@ use super::types::{
     AddEnvironmentDomainRequest, CreateEnvironmentRequest, CreateEnvironmentVariableRequest,
     CreateProjectSecretRequest, EnvVarIntegrationInfo, EnvironmentDomainResponse, EnvironmentInfo,
     EnvironmentResponse, EnvironmentVariableResponse, EnvironmentVariableValueResponse,
+    EnvironmentVariableValuesQuery, EnvironmentVariableValuesResponse,
     GetEnvironmentVariablesQuery, GetProjectSecretsQuery, ProjectSecretEnvironmentInfo,
     ProjectSecretList, ProjectSecretResponse, ResolvedEnvVarResponse, ResolvedEnvVarSource,
-    SecretSuggestionResponse, UpdateEnvironmentSettingsRequest, UpdateEnvironmentSubdomainRequest,
+    RevealedEnvironmentVariableResponse, SecretSuggestionResponse,
+    UpdateEnvironmentSettingsRequest, UpdateEnvironmentSubdomainRequest,
     UpdateEnvironmentVariableRequest, UpdateProjectSecretRequest,
 };
 use crate::services::EnvironmentTeardownError;
@@ -1512,6 +1515,123 @@ pub async fn get_environment_variable_value(
     .await?;
 
     Ok(environment_variable_value_response(value))
+}
+
+/// Reveal every regular environment variable value of a project at once
+///
+/// The list (`GET /projects/{project_id}/env-vars`) masks each regular value
+/// as `***`. This returns the same rows with their plaintext, for a caller
+/// that may already reveal them one at a time
+/// (`GET /projects/{project_id}/env-vars/{key}/value`): it needs the same
+/// `secrets:read` or `environments:write` permission and is one audit
+/// record (`ENVIRONMENT_VARIABLE_VALUES_REVEALED`) naming every key, instead
+/// of one request and one record per key. Marked secrets stay write-only:
+/// their keys are listed in `omitted_secret_keys`, never their values.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/env-vars/values",
+    tag = "Projects",
+    responses(
+        (status = 200, description = "Regular variables with their plaintext values", body = EnvironmentVariableValuesResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions to reveal values"),
+        (status = 404, description = "Project not found"),
+        (status = 500, description = "Internal server error, or the reveal could not be audited")
+    ),
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        EnvironmentVariableValuesQuery
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_environment_variable_values(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<i32>,
+    Query(params): Query<EnvironmentVariableValuesQuery>,
+    RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, EnvironmentsRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+    // The same rule as the per-key reveal, checked before anything is read.
+    require_environment_variable_reveal(&auth, false)?;
+    require_project_environment_variable_reveal(
+        state.project_access_checker.as_ref(),
+        &auth,
+        project_id,
+    )
+    .await?;
+
+    state
+        .environment_service
+        .require_project(project_id)
+        .await?;
+    let values = state
+        .env_var_service
+        .get_environment_variable_values(project_id, params.environment_id)
+        .await?;
+
+    let audit_event = EnvironmentVariableValuesRevealedAudit {
+        context: reveal_audit_context(&auth, &metadata),
+        project_id,
+        environment_id: params.environment_id,
+        keys: values.variables.iter().map(|v| v.key.clone()).collect(),
+        var_ids: values.variables.iter().map(|v| v.id).collect(),
+    };
+    // Fail closed, as the per-key reveal does: no audit record, no values.
+    if let Err(audit_error) = state.audit_service.create_audit_log(&audit_event).await {
+        error!(
+            project_id = project_id,
+            environment_id = ?params.environment_id,
+            key_count = audit_event.keys.len(),
+            error = %audit_error,
+            "Failed to audit environment variable bulk reveal"
+        );
+        return Err(temps_core::error_builder::internal_server_error()
+            .title("Environment variables could not be revealed")
+            .detail(format!(
+                "The audit record for revealing {} value(s) of project {} could not be written",
+                audit_event.keys.len(),
+                project_id
+            ))
+            .build());
+    }
+    info!(
+        user_id = auth.user_id(),
+        project_id = project_id,
+        environment_id = ?params.environment_id,
+        key_count = audit_event.keys.len(),
+        omitted_secret_count = values.omitted_secret_keys.len(),
+        "env_var.reveal_bulk"
+    );
+
+    let response = EnvironmentVariableValuesResponse {
+        variables: values
+            .variables
+            .into_iter()
+            .map(|v| RevealedEnvironmentVariableResponse {
+                id: v.id,
+                key: v.key,
+                value: v.value,
+                created_at: v.created_at,
+                updated_at: v.updated_at,
+                environments: v
+                    .environments
+                    .into_iter()
+                    .map(|env| EnvironmentInfo {
+                        id: env.id,
+                        name: env.name,
+                        main_url: env.main_url,
+                        current_deployment_id: env.current_deployment_id,
+                    })
+                    .collect(),
+                include_in_preview: v.include_in_preview,
+            })
+            .collect(),
+        omitted_secret_keys: values.omitted_secret_keys,
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
 }
 
 fn reveal_audit_context(
@@ -3005,6 +3125,10 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             get(get_resolved_environment_variables),
         )
         .route(
+            "/projects/{project_id}/env-vars/values",
+            get(get_environment_variable_values),
+        )
+        .route(
             "/projects/{project_id}/env-vars",
             post(create_environment_variable),
         )
@@ -3068,6 +3192,7 @@ fn secret_routes() -> Router<Arc<AppState>> {
         delete_environment_variable,
         dismiss_environment_variable_secret_suggestion,
         get_environment_variable_value,
+        get_environment_variable_values,
         get_resolved_environment_variable_value,
         list_project_secrets,
         get_project_secret,
@@ -3092,6 +3217,8 @@ fn secret_routes() -> Router<Arc<AppState>> {
             crate::services::generated_value::GeneratedValueKind,
             UpdateEnvironmentVariableRequest,
             EnvironmentVariableValueResponse,
+            EnvironmentVariableValuesResponse,
+            RevealedEnvironmentVariableResponse,
             GetEnvironmentVariablesQuery,
             EnvironmentInfo,
             ResolvedEnvVarResponse,
@@ -3973,7 +4100,7 @@ mod tests {
         use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
         use tower::ServiceExt;
 
-        const ENCRYPTION_KEY: &str =
+        pub(super) const ENCRYPTION_KEY: &str =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         struct NoDeployments;
@@ -4315,7 +4442,11 @@ mod tests {
             .id
         }
 
-        async fn insert_variable(test_db: &TestDatabase, project_id: i32, is_secret: bool) -> i32 {
+        pub(super) async fn insert_variable(
+            test_db: &TestDatabase,
+            project_id: i32,
+            is_secret: bool,
+        ) -> i32 {
             EnvVarService::new(
                 test_db.connection_arc(),
                 Arc::new(EncryptionService::new(ENCRYPTION_KEY).unwrap()),
@@ -4601,6 +4732,9 @@ mod tests {
             assert_eq!(body["items"][0]["key"], "FIRST_TOKEN");
         }
     }
+
+    /// `GET /projects/{project_id}/env-vars/values`, through the router.
+    mod bulk_reveal_route;
 
     /// #2463: `PUT /projects/{project_id}/environments/{env_id}/settings`
     /// with `container_exec_enabled`, through the router. Nothing could turn
