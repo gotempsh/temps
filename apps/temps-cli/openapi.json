@@ -183281,6 +183281,9 @@
           "404": {
             "description": "Project, deployment, or target environment not found"
           },
+          "409": {
+            "description": "`APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -183392,7 +183395,7 @@
             "description": "Project or deployment not found"
           },
           "409": {
-            "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from"
+            "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
           "500": {
             "description": "Internal server error"
@@ -188245,7 +188248,7 @@
             "description": "Project or environment not found"
           },
           "409": {
-            "description": "Claiming a local daemon image needs a local Docker daemon, which this process has none of"
+            "description": "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
           "500": {
             "description": "Internal server error"
@@ -188647,7 +188650,7 @@
             "description": "Project, environment, or bundle not found"
           },
           "409": {
-            "description": "Deployment method unavailable in stateless mode"
+            "description": "Deployment method unavailable in stateless mode, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
           "500": {
             "description": "Internal server error"

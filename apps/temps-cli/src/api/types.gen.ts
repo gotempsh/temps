@@ -96007,6 +96007,10 @@ export type PromoteDeploymentErrors = {
      */
     404: unknown;
     /**
+     * `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -96095,7 +96099,7 @@ export type RollbackToDeploymentErrors = {
      */
     404: unknown;
     /**
-     * The deployment's image is no longer on this server and it records no commit to rebuild it from
+     * The deployment's image is no longer on this server and it records no commit to rebuild it from, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
      */
     409: unknown;
     /**
@@ -99088,7 +99092,7 @@ export type DeployFromImageErrors = {
      */
     404: unknown;
     /**
-     * Claiming a local daemon image needs a local Docker daemon, which this process has none of
+     * Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
      */
     409: unknown;
     /**
@@ -99352,7 +99356,7 @@ export type DeployFromStaticErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
      */
     409: unknown;
     /**
