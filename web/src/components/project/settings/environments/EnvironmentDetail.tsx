@@ -308,9 +308,11 @@ export function EnvironmentDetail({
         onUpdate={storeSavedEnvironment}
       />
 
-      {/* Previews and projects hosted elsewhere cannot follow an image, so
-          the card is not even asked for; the server decides the rest. */}
-      {!environment.is_preview && project.hosting !== 'external' && (
+      {/* A preview cannot follow an image, so the card is not even asked
+          for; the server decides the rest. A project hosted elsewhere is
+          asked: it may still hold the source it had before it moved, and the
+          card is where that is said and removed. */}
+      {!environment.is_preview && (
         <EnvironmentImageSourceCard
           key={`image-source:${environment.id}`}
           projectId={project.id}

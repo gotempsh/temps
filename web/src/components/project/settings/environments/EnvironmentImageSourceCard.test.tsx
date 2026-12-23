@@ -76,10 +76,11 @@ function configured(overrides: Partial<ImageSourceResponse> = {}) {
   }
 }
 
-function renderCard() {
-  const client = new QueryClient({
+function renderCard(
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
+) {
   return render(
     <QueryClientProvider client={client}>
       <EnvironmentImageSourceCard projectId={3} environmentId={8} />
@@ -357,6 +358,49 @@ test('stop following names the image, and removes the source only when confirmed
   ).toBeTruthy()
   // Back to the state it can be followed from.
   expect(await view.findByRole('button', { name: 'Follow image' })).toBeTruthy()
+  api.restore()
+})
+
+test('a read that started before the source was removed does not bring it back', async () => {
+  let reads = 0
+  let answerStaleRead: () => void = () => {}
+  const api = mockApi({
+    [`GET ${SOURCE}`]: async () => {
+      reads += 1
+      if (reads === 2) {
+        // Sent while the source still existed, answered after it was removed.
+        await new Promise<void>((resolve) => {
+          answerStaleRead = resolve
+        })
+      }
+      return jsonResponse(configured())
+    },
+    [`DELETE ${SOURCE}`]: () => new Response(null, { status: 204 }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const view = renderCard(client)
+  await view.findByRole('button', { name: 'Stop following' })
+
+  void client.refetchQueries()
+  await waitFor(() => expect(reads).toBe(2))
+
+  await click(view, 'Stop following')
+  await view.findByText('Stop following image ghcr.io/org/app?')
+  const buttons = view.getAllByRole('button', { name: 'Stop following' })
+  await act(async () => {
+    fireEvent.click(buttons[buttons.length - 1])
+  })
+  expect(await view.findByRole('button', { name: 'Follow image' })).toBeTruthy()
+
+  await act(async () => {
+    answerStaleRead()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
+
+  expect(view.getByRole('button', { name: 'Follow image' })).toBeTruthy()
+  expect(view.queryByRole('button', { name: 'Scan now' })).toBeNull()
   api.restore()
 })
 

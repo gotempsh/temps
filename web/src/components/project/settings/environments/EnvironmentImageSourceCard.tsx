@@ -148,8 +148,13 @@ function ImageSourceForm({
     values: formValuesOf(source),
   })
 
-  const store = (next: ImageSourceStatusResponse) =>
-    queryClient.setQueryData(getImageSourceQueryKey({ path }), next)
+  // A read that started before the change would put the old state back when
+  // it lands, so it is cancelled before the answer to the change is stored.
+  const store = async (next: ImageSourceStatusResponse) => {
+    const queryKey = getImageSourceQueryKey({ path })
+    await queryClient.cancelQueries({ queryKey })
+    queryClient.setQueryData(queryKey, next)
+  }
 
   const save = useMutation({
     mutationFn: async (values: ImageSourceFormValues) =>
@@ -160,8 +165,8 @@ function ImageSourceForm({
           throwOnError: true,
         })
       ).data,
-    onSuccess: (saved) => {
-      store({ ...status, configured: true, source: saved })
+    onSuccess: async (saved) => {
+      await store({ ...status, configured: true, source: saved })
       toast.success(
         source
           ? 'Image source saved'
@@ -183,8 +188,8 @@ function ImageSourceForm({
           throwOnError: true,
         })
       ).data,
-    onSuccess: (synced, redeploy) => {
-      store({ ...status, configured: true, source: synced })
+    onSuccess: async (synced, redeploy) => {
+      await store({ ...status, configured: true, source: synced })
       toast.success(
         redeploy
           ? "Scan requested. The registry's image is deployed unless it is already running."
@@ -201,8 +206,8 @@ function ImageSourceForm({
     mutationFn: async () => {
       await deleteImageSource({ path, throwOnError: true })
     },
-    onSuccess: () => {
-      store({ ...status, configured: false, source: null })
+    onSuccess: async () => {
+      await store({ ...status, configured: false, source: null })
       setConfirmRemove(false)
       toast.success('The environment no longer follows an image')
     },
