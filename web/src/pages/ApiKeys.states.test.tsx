@@ -94,6 +94,7 @@ test('verified empty API key list keeps the create CTA', () => {
     api_keys: [],
     total: 0,
     summary: noSummary,
+    policy: {},
   }
   client.setQueryData(listKey, empty)
   const html = render(client)
@@ -121,6 +122,7 @@ test('cached API keys stay visible when a refresh fails', () => {
     ],
     total: 1,
     summary: { ...noSummary, active: 1 },
+    policy: {},
   }
   client.setQueryData(listKey, cached)
   fail(client, listKey, serverError)
