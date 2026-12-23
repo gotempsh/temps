@@ -186,3 +186,20 @@ impl From<FailureReportError> for Problem {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_the_private_server_setting_stopped_is_a_403_with_another_way() {
+        let blocked = temps_core::outbound::OutboundBlocked {
+            call: temps_core::outbound::OutboundCall::FailureReport,
+        };
+        let problem = Problem::from(FailureReportError::from(blocked));
+        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Outgoing connections"), "{detail}");
+        assert!(detail.contains("open a GitHub issue"), "{detail}");
+    }
+}

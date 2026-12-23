@@ -354,6 +354,17 @@ mod tests {
         )
     }
 
+    /// A key that can read projects and nothing else.
+    fn project_reader() -> temps_auth::AuthContext {
+        temps_auth::AuthContext::new_api_key(
+            user(),
+            None,
+            Some(vec![temps_auth::Permission::ProjectsRead]),
+            "project-reader".to_string(),
+            8,
+        )
+    }
+
     fn metadata() -> RequestMetadata {
         RequestMetadata {
             ip_address: "203.0.113.9".to_string(),
@@ -426,7 +437,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_endpoints_need_authentication_and_the_change_needs_settings_write() {
+    async fn both_endpoints_need_authentication_and_their_own_permission() {
         let private = || Some(serde_json::json!({"enabled": true}));
         for body in [None, private()] {
             let audit = Arc::new(RecordingAudit::default());
@@ -434,16 +445,17 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
             assert!(audit.records.lock().unwrap().is_empty());
         }
-        let audit = Arc::new(RecordingAudit::default());
-        let (status, body) = send(
-            app(empty_db(), audit.clone()),
-            private(),
-            Some(settings_reader()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(body.get("title").is_some(), "Problem Details: {body}");
-        assert!(audit.records.lock().unwrap().is_empty());
+        for (request, caller) in [
+            (None, project_reader()),
+            (private(), project_reader()),
+            (private(), settings_reader()),
+        ] {
+            let audit = Arc::new(RecordingAudit::default());
+            let (status, body) = send(app(empty_db(), audit.clone()), request, Some(caller)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(body.get("title").is_some(), "Problem Details: {body}");
+            assert!(audit.records.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

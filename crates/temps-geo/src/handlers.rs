@@ -490,6 +490,18 @@ mod tests {
     }
 
     #[test]
+    fn a_download_the_private_server_setting_stopped_is_a_409_that_says_so() {
+        let blocked = temps_core::outbound::OutboundBlocked {
+            call: temps_core::outbound::OutboundCall::GeoDatabase,
+        };
+        let problem = Problem::from(GeoIpError::from(blocked));
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Outgoing connections"), "{detail}");
+        assert!(detail.contains("data directory"), "{detail}");
+    }
+
+    #[test]
     fn a_lookup_without_a_database_is_a_503_saying_what_to_do() {
         let problem = Problem::from(GeoIpError::DatabaseNotLoaded {
             ip: "8.8.8.8".parse().unwrap(),

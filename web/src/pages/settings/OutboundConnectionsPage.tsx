@@ -318,10 +318,7 @@ export function OutboundConnectionsPage() {
 
   return (
     <div className="w-full min-w-0 space-y-6">
-      <PageHeader
-        title="Outgoing connections"
-        description="Every address this server contacts, and what stops it."
-      />
+      <PageHeader title="Outgoing connections" />
       {query.isPending ? <LoadingState /> : null}
       {query.isError ? (
         <Callout tone="error" title="Could not load the outgoing connections">

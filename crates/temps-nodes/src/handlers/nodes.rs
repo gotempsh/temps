@@ -3029,14 +3029,29 @@ async fn node_heartbeat(
         }
     }
 
-    Ok(Json(HeartbeatResponse {
-        status: "ok".to_string(),
-        message: "Heartbeat received".to_string(),
+    Ok(Json(HeartbeatResponse::received(
         instances_accepted,
-        labels_pending: changes.labels_pending,
-        labels_refused: changes.labels_refused,
-        private_server: temps_core::outbound::is_private_server(),
-    }))
+        changes.labels_pending,
+        changes.labels_refused,
+    )))
+}
+
+impl HeartbeatResponse {
+    /// The answer to an accepted heartbeat, with the settings a node follows.
+    fn received(
+        instances_accepted: bool,
+        labels_pending: bool,
+        labels_refused: Option<String>,
+    ) -> Self {
+        Self {
+            status: "ok".to_string(),
+            message: "Heartbeat received".to_string(),
+            instances_accepted,
+            labels_pending,
+            labels_refused,
+            private_server: temps_core::outbound::is_private_server(),
+        }
+    }
 }
 
 /// Record a heartbeat's instance reports. `true` only when there were
@@ -6551,6 +6566,18 @@ mod tests {
         let json = r#"{"capacity": {"cpu_percent": 10}}"#;
         let req: HeartbeatApiRequest = serde_json::from_str(json).unwrap();
         assert!(req.dns_resolver.is_none());
+    }
+
+    #[test]
+    fn the_heartbeat_answer_carries_the_private_server_setting() {
+        for private in [true, false] {
+            let _setting = temps_core::outbound::testing::private_server(private);
+            let answer = HeartbeatResponse::received(true, false, None);
+            assert_eq!(
+                serde_json::to_value(answer).unwrap()["private_server"],
+                private
+            );
+        }
     }
 
     #[test]

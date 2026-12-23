@@ -815,7 +815,9 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
-    if let Some(address) = temps_core::outbound::public_address() {
+    // Setup puts the address in A records and generated names, which hold
+    // IPv4 only; an IPv6 address entered in the settings is of no use here.
+    if let Some(address @ std::net::IpAddr::V4(_)) = temps_core::outbound::public_address() {
         return Ok(address.to_string());
     }
     temps_core::outbound::permit(OutboundCall::PublicIpLookup)?;
@@ -3222,6 +3224,20 @@ mod tests {
         let _entered =
             temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
         assert_eq!(detect_public_ip().await.unwrap(), "203.0.113.7");
+    }
+
+    /// Everything setup does with the address needs IPv4, so an entered IPv6
+    /// address does not stand in for it: a private server has none then.
+    #[tokio::test]
+    async fn an_entered_ipv6_address_is_not_used_for_ipv4_names() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let _entered =
+            temps_core::outbound::testing::public_address("2001:4860:4860::8888".parse().unwrap());
+        let error = detect_public_ip().await.unwrap_err();
+        assert!(
+            error.is::<temps_core::outbound::OutboundBlocked>(),
+            "{error}"
+        );
     }
 
     #[test]
