@@ -353,9 +353,8 @@ async fn with_approvals_off_a_change_of_source_is_let_through_without_reading_th
             )
             .await
             .unwrap_or_else(|problem| panic!("{who} was stopped: {problem:?}"));
-            // Nothing was read, so the write compares nothing: with approvals
-            // off it behaves as it did.
-            assert_eq!(checked, None, "{who}");
+            // Nothing was read, so the write compares nothing.
+            assert_eq!(checked, SourceCheck::ApprovalsOff, "{who}");
             assert!(recorded.all().is_empty(), "{who}");
         }
     }
@@ -816,7 +815,7 @@ async fn with_approvals_on_an_update_that_leaves_the_source_alone_is_not_held() 
     // the project no longer has it once it holds the row lock.
     assert_eq!(
         checked,
-        Some(crate::services::CheckedSource {
+        SourceCheck::Against(crate::services::CheckedSource {
             source_type: SourceType::Git,
             git_provider_connection_id: Some(4),
             git_url: None,
@@ -903,7 +902,7 @@ async fn with_approvals_on_a_preview_toggle_save_is_not_held_and_carries_the_sou
     assert!(recorded.all().is_empty());
     assert_eq!(
         checked,
-        Some(crate::services::CheckedSource::from(&git_source("main")))
+        SourceCheck::Against(crate::services::CheckedSource::from(&git_source("main")))
     );
 }
 
@@ -1497,7 +1496,9 @@ async fn an_approved_change_of_source_runs_when_the_project_is_as_it_was_held() 
     assert!(approved.was_claimed());
     // The write compares the whole held state again under its row lock, so
     // an edit landing between this check and the write is not overwritten.
-    let checked = checked.expect("the source the replay was checked against");
+    let SourceCheck::Against(checked) = checked else {
+        panic!("the source the replay was checked against: {checked:?}");
+    };
     assert_eq!(checked.held_state.as_deref(), Some("v1"));
     assert_eq!(checked.main_branch, "main");
 }
@@ -1603,7 +1604,9 @@ async fn a_change_of_the_build_is_held_for_a_project_with_a_protected_environmen
         let recorded = recorded.all();
         assert_eq!(recorded.len(), usize::from(waits), "{protected} {command}");
         if !waits {
-            let checked = result.expect("not held").expect("the source was read");
+            let SourceCheck::Against(checked) = result.expect("not held") else {
+                panic!("the source was read");
+            };
             // The write refuses if an approved change of the build landed
             // after this read.
             assert_eq!(checked.build_state.is_some(), protected > 0);

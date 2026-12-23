@@ -12,7 +12,7 @@
 //! such a project, and is decided here from the settings as they would be
 //! stored, not as they were typed: a console save repeats all of them.
 
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
 use temps_entities::{environments, projects};
 
 use super::super::types::ProjectError;
@@ -78,7 +78,9 @@ impl ProjectService {
         project_id: i32,
         patch: BuildPatch,
     ) -> Result<Option<BuildChange>, ProjectError> {
-        if patch == BuildPatch::default() || !self.has_protected_environment(project_id).await? {
+        if patch == BuildPatch::default()
+            || !has_protected_environment(self.db.as_ref(), project_id).await?
+        {
             return Ok(None);
         }
         let row = projects::Entity::find_by_id(project_id)
@@ -88,16 +90,21 @@ impl ProjectService {
             .ok_or_else(|| ProjectError::NotFound(format!("project {project_id} not found")))?;
         build_change(&row, patch).map(Some)
     }
+}
 
-    async fn has_protected_environment(&self, project_id: i32) -> Result<bool, ProjectError> {
-        Ok(environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::Protected.eq(true))
-            .filter(environments::Column::DeletedAt.is_null())
-            .count(self.db.as_ref())
-            .await?
-            > 0)
-    }
+/// Whether Temps could rebuild a protected environment from the settings of
+/// this project.
+pub(super) async fn has_protected_environment<C: ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+) -> Result<bool, ProjectError> {
+    Ok(environments::Entity::find()
+        .filter(environments::Column::ProjectId.eq(project_id))
+        .filter(environments::Column::Protected.eq(true))
+        .filter(environments::Column::DeletedAt.is_null())
+        .count(conn)
+        .await?
+        > 0)
 }
 
 fn build_change(row: &projects::Model, patch: BuildPatch) -> Result<BuildChange, ProjectError> {
@@ -131,12 +138,23 @@ fn build_change(row: &projects::Model, patch: BuildPatch) -> Result<BuildChange,
         next.preset = resolved.preset;
         next.preset_config = resolved.config;
     }
+    Ok(BuildChange {
+        state: build_state(&current),
+        changed: changed_build_settings(row.clone(), next),
+    })
+}
 
+/// The build settings in which `next` differs from `row`.
+pub(super) fn changed_build_settings(
+    row: projects::Model,
+    next: projects::Model,
+) -> Vec<ChangedBuildSetting> {
     // From the rows: an external project is answered without its preset, which
     // it would still be built with once it has a repository.
     let preset =
         |row: &projects::Model| temps_presets::runtime_slug(row.preset, row.preset_config.as_ref());
-    let (current_preset, wanted_preset) = (preset(row), preset(&next));
+    let (current_preset, wanted_preset) = (preset(&row), preset(&next));
+    let current = ProjectService::map_db_project_to_project(row);
     let wanted = ProjectService::map_db_project_to_project(next);
     let mut changed = Vec::new();
     let mut compare = |name: &str, now: String, next: String| {
@@ -164,10 +182,7 @@ fn build_change(row: &projects::Model, patch: BuildPatch) -> Result<BuildChange,
         current.preset_config.as_ref(),
         wanted.preset_config.as_ref(),
     ));
-    Ok(BuildChange {
-        state: build_state(&current),
-        changed,
-    })
+    changed
 }
 
 fn yes_no(value: bool) -> String {

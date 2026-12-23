@@ -12,7 +12,14 @@
 //! and refuses on a difference. An approved request also carries the whole
 //! project state it was held against, and a write made in one transaction
 //! compares that too, so it never lands over a newer edit of any setting.
+//!
+//! Whether anybody had to be asked is itself a decision that can be out of
+//! date: checking a repository takes as long as its host likes, and an
+//! environment may be protected, or approvals turned on, meanwhile. So a
+//! write nobody approved asks again under its own lock, from what it is
+//! about to leave ([`ensure_nobody_to_ask`]).
 
+use sea_orm::DatabaseTransaction;
 use temps_entities::projects;
 use temps_entities::source_type::SourceType;
 
@@ -35,6 +42,43 @@ pub struct CheckedSource {
     pub build_state: Option<String>,
     /// For a replayed approval, the [`project_state`] it was held against.
     pub held_state: Option<String>,
+}
+
+/// What the approval gate leaves a write of a project's source to check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SourceCheck {
+    /// The gate does not cover this write: Temps makes it itself, or the
+    /// request changes nothing a second person is asked about.
+    #[default]
+    NotGated,
+    /// Approvals were off, so the project was not read.
+    ApprovalsOff,
+    /// The gate decided from this.
+    Against(CheckedSource),
+}
+
+/// What the gate settled without asking anybody, that may no longer hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unasked {
+    /// Approvals were off.
+    Anything,
+    /// The request leaves the source as it is, which the write compares, and
+    /// no environment was protected, so nobody looked at the build.
+    Build,
+}
+
+impl SourceCheck {
+    fn unasked(&self) -> Option<Unasked> {
+        match self {
+            Self::NotGated => None,
+            Self::ApprovalsOff => Some(Unasked::Anything),
+            // Only a replayed approval carries the state it was held against,
+            // and the build was looked at when its state was kept.
+            Self::Against(checked) => (checked.held_state.is_none()
+                && checked.build_state.is_none())
+            .then_some(Unasked::Build),
+        }
+    }
 }
 
 /// Which parts of the project a comparison covers.
@@ -151,13 +195,68 @@ impl CheckedSource {
     }
 }
 
-/// [`CheckedSource::ensure_unchanged`] when the caller checked a source.
+/// [`CheckedSource::ensure_unchanged`] when the gate read a source.
 pub(super) fn ensure_source_unchanged(
-    checked: Option<&CheckedSource>,
+    check: &SourceCheck,
     locked: &projects::Model,
     parts: SourceParts,
 ) -> Result<(), ProjectError> {
-    checked.map_or(Ok(()), |checked| checked.ensure_unchanged(locked, parts))
+    match check {
+        SourceCheck::NotGated | SourceCheck::ApprovalsOff => Ok(()),
+        SourceCheck::Against(checked) => checked.ensure_unchanged(locked, parts),
+    }
+}
+
+/// Order a write of the source with a save that protects one of the project's
+/// environments. First in the transaction, before any row lock.
+pub(super) async fn order_with_protection(
+    transaction: &DatabaseTransaction,
+    check: &SourceCheck,
+    project_id: i32,
+) -> Result<(), ProjectError> {
+    if check.unasked().is_some() {
+        temps_entities::environments::lock_project_protection(transaction, project_id).await?;
+    }
+    Ok(())
+}
+
+/// Refuse a write nobody was asked about when it needs a second person by now:
+/// it turns the locked `before` into `after`, and approvals are on, and that
+/// changes the source, or the build of a project with a protected
+/// environment. What the gate settled itself is not asked again. The transaction that wrote `after` is rolled back by the
+/// error. A write that changes neither reads nothing.
+pub(super) async fn ensure_nobody_to_ask(
+    transaction: &DatabaseTransaction,
+    check: &SourceCheck,
+    before: &projects::Model,
+    after: &projects::Model,
+) -> Result<(), ProjectError> {
+    let Some(unasked) = check.unasked() else {
+        return Ok(());
+    };
+    let changes_source = unasked == Unasked::Anything
+        && CheckedSource::of_row(before) != CheckedSource::of_row(after);
+    let changes_build =
+        || !super::build_change::changed_build_settings(before.clone(), after.clone()).is_empty();
+    if !changes_source && !changes_build() {
+        return Ok(());
+    }
+    let project_id = before.id;
+    let approvals_on = temps_auth::approvals::load_approval_settings(transaction)
+        .await?
+        .enabled;
+    if !approvals_on
+        || (!changes_source
+            && !super::build_change::has_protected_environment(transaction, project_id).await?)
+    {
+        return Ok(());
+    }
+    tracing::warn!(
+        project_id,
+        changes_source,
+        "Refused a project save: it needs a second person since the request was checked"
+    );
+    Err(ProjectError::SourceNeedsSecondPerson { project_id })
 }
 
 #[cfg(test)]
@@ -273,6 +372,156 @@ mod tests {
     fn nothing_checked_compares_nothing() {
         let mut locked = row();
         locked.main_branch = "release".to_string();
-        assert!(ensure_source_unchanged(None, &locked, SourceParts::All).is_ok());
+        assert!(ensure_source_unchanged(&SourceCheck::NotGated, &locked, SourceParts::All).is_ok());
+    }
+
+    /// What [`ensure_nobody_to_ask`] answers for a write of `after`, with
+    /// `stored` in the database and the protected environments it counts.
+    async fn asked_again(
+        check: &SourceCheck,
+        after: &projects::Model,
+        approvals_on: Option<bool>,
+        protected: Option<i64>,
+    ) -> Result<(), ProjectError> {
+        use sea_orm::{DatabaseBackend, MockDatabase, TransactionTrait};
+        use temps_entities::approval_settings;
+        let now = chrono::Utc::now();
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
+        if let Some(enabled) = approvals_on {
+            db = db.append_query_results([vec![approval_settings::Model {
+                id: approval_settings::SETTINGS_ROW_ID,
+                enabled,
+                approver_mfa_min_age_hours: 24,
+                request_ttl_hours: 24,
+                updated_by: None,
+                created_at: now,
+                updated_at: now,
+            }]]);
+        }
+        if let Some(count) = protected {
+            db = db.append_query_results([vec![std::collections::BTreeMap::from([(
+                "num_items",
+                sea_orm::Value::from(count),
+            )])]]);
+        }
+        let db = db.into_connection();
+        let transaction = db.begin().await.unwrap();
+        ensure_nobody_to_ask(&transaction, check, &row(), after).await
+    }
+
+    fn against(held: bool, build_seen: bool) -> SourceCheck {
+        SourceCheck::Against(CheckedSource {
+            held_state: held.then(|| "held".to_string()),
+            build_state: build_seen.then(|| "build".to_string()),
+            ..CheckedSource::of_row(&row())
+        })
+    }
+
+    /// The database holds only the answers a case may ask for, so a case
+    /// that reads more than it should fails.
+    #[tokio::test]
+    async fn a_write_nobody_approved_is_asked_about_again() {
+        let build = projects::Model {
+            directory: "apps/other".to_string(),
+            ..row()
+        };
+        let source = projects::Model {
+            repo_name: "other".to_string(),
+            ..row()
+        };
+        let renamed = projects::Model {
+            name: "Renamed".to_string(),
+            ..row()
+        };
+        let approvals_off = SourceCheck::ApprovalsOff;
+        let unprotected = against(false, false);
+        for (check, what, after, approvals_on, protected, refused) in [
+            (
+                &approvals_off,
+                "build, protected",
+                &build,
+                Some(true),
+                Some(1),
+                true,
+            ),
+            (
+                &approvals_off,
+                "build, not protected",
+                &build,
+                Some(true),
+                Some(0),
+                false,
+            ),
+            (
+                &approvals_off,
+                "build, still off",
+                &build,
+                Some(false),
+                None,
+                false,
+            ),
+            (&approvals_off, "source", &source, Some(true), None, true),
+            (
+                &approvals_off,
+                "source, still off",
+                &source,
+                Some(false),
+                None,
+                false,
+            ),
+            (&approvals_off, "neither", &renamed, None, None, false),
+            (
+                &unprotected,
+                "build, protected",
+                &build,
+                Some(true),
+                Some(1),
+                true,
+            ),
+            (
+                &unprotected,
+                "build, not protected",
+                &build,
+                Some(true),
+                Some(0),
+                false,
+            ),
+            (
+                &unprotected,
+                "build, off by now",
+                &build,
+                Some(false),
+                None,
+                false,
+            ),
+            // The gate read that the source stays, and the write compared it:
+            // asking again could refuse the same request for ever.
+            (&unprotected, "source", &source, None, None, false),
+            (&unprotected, "neither", &renamed, None, None, false),
+        ] {
+            let result = asked_again(check, after, approvals_on, protected).await;
+            match refused {
+                true => assert!(
+                    matches!(
+                        result,
+                        Err(ProjectError::SourceNeedsSecondPerson { project_id: 5 })
+                    ),
+                    "{what}, {check:?}: {result:?}"
+                ),
+                false => assert!(result.is_ok(), "{what}, {check:?}: {result:?}"),
+            }
+        }
+        // Approved, decided with the build in view, or never a matter for the
+        // gate: nothing is read.
+        for check in [
+            against(true, false),
+            against(true, true),
+            against(false, true),
+            SourceCheck::NotGated,
+        ] {
+            for after in [&build, &source] {
+                assert!(asked_again(&check, after, None, None).await.is_ok());
+            }
+        }
     }
 }

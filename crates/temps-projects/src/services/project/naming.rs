@@ -120,7 +120,7 @@ impl ProjectService {
         &self,
         active: projects::ActiveModel,
         inserting: bool,
-        checked_source: Option<&super::CheckedSource>,
+        checked_source: &super::SourceCheck,
     ) -> Result<projects::Model, ProjectError> {
         let name =
             active.name.clone().take().ok_or_else(|| {
@@ -129,7 +129,10 @@ impl ProjectService {
         let id = active.id.clone().take();
         let slug = active.slug.clone().take().unwrap_or_default();
         let txn = self.db.begin().await?;
-        let mut previous_branch = None;
+        if let (false, Some(project_id)) = (inserting, id) {
+            super::source_check::order_with_protection(&txn, checked_source, project_id).await?;
+        }
+        let mut previous = None;
         let changing_name = if !inserting {
             let current = projects::Entity::find_by_id(id.ok_or_else(|| {
                 ProjectError::InvalidInput("Project ID is required for an update".to_string())
@@ -145,8 +148,9 @@ impl ProjectService {
                 &current,
                 super::source_check::SourceParts::All,
             )?;
-            previous_branch = Some(current.main_branch.clone());
-            current.name.to_lowercase() != name.to_lowercase()
+            let changing_name = current.name.to_lowercase() != name.to_lowercase();
+            previous = Some(current);
+            changing_name
         } else {
             true
         };
@@ -177,11 +181,13 @@ impl ProjectService {
         })?;
         // The branch is read from the locked row, so a concurrent change
         // cannot slip between the comparison and this write (#2411).
-        if let Some(previous_branch) = previous_branch {
+        if let Some(previous) = previous {
+            super::source_check::ensure_nobody_to_ask(&txn, checked_source, &previous, &result)
+                .await?;
             production_branch::follow_project_branch(
                 &txn,
                 result.id,
-                &previous_branch,
+                &previous.main_branch,
                 &result.main_branch,
             )
             .await?;

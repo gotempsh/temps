@@ -22,6 +22,7 @@ use temps_entities::compose_security::ComposeSecurityPolicy;
 use temps_entities::source_type::SourceType;
 
 use super::types::{CreateProjectRequest, UpdateProjectSettingsRequest};
+use crate::services::SourceCheck;
 
 /// Who is asking, and on which request: what every gate needs.
 pub(super) struct GateCall<'a> {
@@ -402,17 +403,18 @@ fn source_label(source_type: &SourceType) -> String {
 /// makes of it. Neither runs while the policy lets the action through, so
 /// with approvals off the handler does exactly what it did before.
 ///
-/// Returns the source the decision was made against, when one was read: the
-/// handler hands it to the write, which refuses if the project's source is no
-/// longer that once it holds the row lock. Otherwise a request let through as
-/// "no change" could write back a source an approved change replaced after
-/// this read.
+/// Returns what the decision was made from: the handler hands it to the
+/// write, which refuses if the project's source is no longer that once it
+/// holds the row lock. Otherwise a request let through as "no change" could
+/// write back a source an approved change replaced after this read. A request
+/// nobody approved is also asked about again there, since approvals or an
+/// environment's protection may be turned on before it writes.
 pub(super) async fn change_project_source<L, Fut, W>(
     call: GateCall<'_>,
     project_id: i32,
     load_current: L,
     wanted: W,
-) -> Result<Option<crate::services::CheckedSource>, Problem>
+) -> Result<SourceCheck, Problem>
 where
     L: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<CurrentProject, Problem>>,
@@ -420,7 +422,7 @@ where
 {
     let action = SensitiveAction::ChangeProjectSource { project_id };
     if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
-        return Ok(None);
+        return Ok(SourceCheck::ApprovalsOff);
     }
     let CurrentProject {
         name: project_name,
@@ -443,7 +445,7 @@ where
     // rebuild from the project's settings without anybody deploying.
     let changed_build = build.map(|build| build.changed).unwrap_or_default();
     if call.approved.is_none() && wanted == current && changed_build.is_empty() {
-        return Ok(Some(checked));
+        return Ok(SourceCheck::Against(checked));
     }
     call.gate
         .require(call.auth, call.metadata, call.approved, action, || {
@@ -522,7 +524,7 @@ where
             }
         })
         .await?;
-    Ok(Some(checked))
+    Ok(SourceCheck::Against(checked))
 }
 
 /// Whether `POST /projects/{id}/settings` asks [`change_project_source`],

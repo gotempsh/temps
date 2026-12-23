@@ -1688,7 +1688,7 @@ pub async fn get_project_by_slug(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Projects",
@@ -1808,7 +1808,7 @@ pub async fn update_project(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
-            checked_source.as_ref(),
+            &checked_source,
         )
         .await?;
     // Create audit event
@@ -1862,7 +1862,7 @@ pub async fn update_project(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1913,7 +1913,7 @@ pub async fn change_project_source(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
-            checked_source.as_ref(),
+            &checked_source,
         )
         .await?;
 
@@ -2388,7 +2388,7 @@ async fn settings_save_current(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
     ),
@@ -2440,7 +2440,7 @@ pub async fn update_project_settings(
             )
             .await?
         } else {
-            None
+            crate::services::SourceCheck::NotGated
         };
 
     // Capture the pre-update state only when a field that audits its previous
@@ -2612,7 +2612,7 @@ pub async fn update_automatic_deploy(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
+        (status = 409, description = "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"),
         (status = 400, description = "Invalid git configuration or branch does not exist"),
         (status = 500, description = "Internal server error")
     ),
@@ -2691,7 +2691,7 @@ pub async fn update_git_settings(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
-            checked_source.as_ref(),
+            &checked_source,
         )
         .await
         .map_err(|e| {

@@ -75,7 +75,7 @@ impl ProjectService {
             is_public_repo,
             pull_only_root_directory,
             caller,
-            None,
+            &super::SourceCheck::NotGated,
         )
         .await
     }
@@ -97,7 +97,7 @@ impl ProjectService {
         is_public_repo: Option<bool>,
         pull_only_root_directory: Option<bool>,
         caller: DeployCaller,
-        checked_source: Option<&super::CheckedSource>,
+        checked_source: &super::SourceCheck,
     ) -> Result<Project, ProjectError> {
         // Get the current project (includes the old gitlab_webhook_id / signing_token)
         let project = projects::Entity::find_by_id(project_id)
@@ -553,6 +553,7 @@ impl ProjectService {
         // the reload on the transaction that carries the write, so a failure to
         // signal leaves nothing persisted.
         let txn = self.db.begin().await?;
+        super::source_check::order_with_protection(&txn, checked_source, project_id).await?;
         let locked_project = projects::Entity::find_by_id(project_id)
             .lock_exclusive()
             .one(&txn)
@@ -582,6 +583,13 @@ impl ProjectService {
         let enable_hosting =
             locked_project.source_type == temps_entities::source_type::SourceType::External;
         let updated_project = active_project.update(&txn).await?;
+        super::source_check::ensure_nobody_to_ask(
+            &txn,
+            checked_source,
+            &locked_project,
+            &updated_project,
+        )
+        .await?;
         if enable_hosting {
             self.activate_hosting_domains(&txn, project_id).await?;
             // Telemetry environments start without a repository. Attach the

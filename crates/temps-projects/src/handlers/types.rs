@@ -1231,7 +1231,7 @@ impl From<UpdateProjectSettingsRequest> for crate::services::types::UpdateProjec
             log_ingest_lines_per_sec: request.log_ingest_lines_per_sec,
             log_ingest_kib_per_sec: request.log_ingest_kib_per_sec,
             // Set by the handler from what its approval gate read.
-            checked_source: None,
+            checked_source: Default::default(),
         }
     }
 }
@@ -1512,6 +1512,13 @@ impl From<ProjectError> for Problem {
                     .with_title("Project Source Changed While Saving")
                     .with_detail(err.to_string())
                     .with_value("error_code", "PROJECT_SOURCE_CHANGED")
+            }
+
+            err @ ProjectError::SourceNeedsSecondPerson { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Change Now Needs Approval")
+                    .with_detail(err.to_string())
+                    .with_value("error_code", "APPROVAL_NOW_REQUIRED")
             }
 
             ProjectError::SlugConflict { slug } => problemdetails::new(StatusCode::CONFLICT)

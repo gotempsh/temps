@@ -83,8 +83,13 @@ impl ProjectService {
         source_type: temps_entities::source_type::SourceType,
         caller: DeployCaller,
     ) -> Result<Project, ProjectError> {
-        self.set_source_type_checked(project_id, source_type, caller, None)
-            .await
+        self.set_source_type_checked(
+            project_id,
+            source_type,
+            caller,
+            &super::SourceCheck::NotGated,
+        )
+        .await
     }
 
     /// [`Self::set_source_type`], refused when the locked project no longer
@@ -94,7 +99,7 @@ impl ProjectService {
         project_id: i32,
         source_type: temps_entities::source_type::SourceType,
         caller: DeployCaller,
-        checked_source: Option<&super::CheckedSource>,
+        checked_source: &super::SourceCheck,
     ) -> Result<Project, ProjectError> {
         use temps_entities::source_type::SourceType;
         let project = projects::Entity::find_by_id(project_id)
@@ -145,6 +150,7 @@ impl ProjectService {
         active_project.source_type = Set(source_type);
         active_project.updated_at = Set(chrono::Utc::now());
         let txn = self.db.begin().await?;
+        super::source_check::order_with_protection(&txn, checked_source, project_id).await?;
         let locked_project = projects::Entity::find_by_id(project_id)
             .lock_exclusive()
             .one(&txn)
@@ -158,6 +164,8 @@ impl ProjectService {
         )?;
         let enable_hosting = locked_project.source_type == SourceType::External;
         let updated = active_project.update(&txn).await?;
+        super::source_check::ensure_nobody_to_ask(&txn, checked_source, &locked_project, &updated)
+            .await?;
         if enable_hosting {
             self.activate_hosting_domains(&txn, project_id).await?;
         }

@@ -1399,6 +1399,11 @@ impl EnvironmentService {
         // config read before a removal rewrote it. Rolled back on any error.
         let txn = self.db.begin().await?;
         temps_entities::deployment_config::lock_node_placements(&txn).await?;
+        if settings.protected == Some(true) {
+            // ADR-136: from here on a change of the project's build needs a
+            // second person, so one under way finishes first.
+            environments::lock_project_protection(&txn, project_id_param).await?;
+        }
         let environment = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id_param))
             .filter(environments::Column::Id.eq(env_id))

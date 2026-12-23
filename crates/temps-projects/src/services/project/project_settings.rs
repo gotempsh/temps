@@ -104,7 +104,7 @@ impl ProjectService {
             request,
             build_settings,
             caller,
-            None,
+            &super::SourceCheck::NotGated,
         )
         .await
     }
@@ -117,7 +117,7 @@ impl ProjectService {
         request: CreateProjectRequest,
         build_settings: TopLevelBuildSettings,
         caller: DeployCaller,
-        checked_source: Option<&super::CheckedSource>,
+        checked_source: &super::SourceCheck,
     ) -> Result<Project, ProjectError> {
         refuse_storage_aliases_on_update(project_id, &request.storage_service_env_aliases)?;
         // Find the existing project
@@ -343,7 +343,7 @@ impl ProjectService {
         // any of its several writes; each step that writes the source compares
         // it again under that step's row lock.
         super::source_check::ensure_source_unchanged(
-            checked_source.as_ref(),
+            &checked_source,
             &project,
             super::source_check::SourceParts::All,
         )?;
@@ -633,6 +633,7 @@ impl ProjectService {
         // the source is.
         if let Some(connection_id) = git_provider_connection_id.filter(|_| !needs_git_update) {
             let txn = self.db.begin().await?;
+            super::source_check::order_with_protection(&txn, &checked_source, project_id).await?;
             let project = self
                 .lock_project_for_source_write(
                     &txn,
@@ -642,18 +643,20 @@ impl ProjectService {
                 )
                 .await?;
             super::source_check::ensure_source_unchanged(
-                checked_source.as_ref(),
+                &checked_source,
                 &project,
                 super::source_check::SourceParts::SourceOnly,
             )?;
 
             let connection = Self::connection_to_set(&txn, connection_id).await?;
-            let mut active_project: projects::ActiveModel = project.into();
+            let mut active_project: projects::ActiveModel = project.clone().into();
             active_project.git_provider_connection_id = Set(connection);
             if let Some(enable_preview) = enable_preview_environments {
                 active_project.enable_preview_environments = Set(enable_preview);
             }
-            active_project.update(&txn).await?;
+            let updated = active_project.update(&txn).await?;
+            super::source_check::ensure_nobody_to_ask(&txn, &checked_source, &project, &updated)
+                .await?;
             txn.commit().await?;
         }
 
@@ -783,7 +786,7 @@ impl ProjectService {
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )?;
                 super::source_check::ensure_source_unchanged(
-                    checked_source.as_ref(),
+                    &checked_source,
                     &project,
                     super::source_check::SourceParts::SourceOnly,
                 )?;
@@ -821,6 +824,7 @@ impl ProjectService {
         // config submitted with a new preset is parsed against that new preset.
         if needs_git_update {
             let txn = self.db.begin().await?;
+            super::source_check::order_with_protection(&txn, &checked_source, project_id).await?;
             let project = self
                 .lock_project_for_source_write(
                     &txn,
@@ -830,7 +834,7 @@ impl ProjectService {
                 )
                 .await?;
             super::source_check::ensure_source_unchanged(
-                checked_source.as_ref(),
+                &checked_source,
                 &project,
                 super::source_check::SourceParts::SourceOnly,
             )?;
@@ -868,8 +872,7 @@ impl ProjectService {
             }
 
             let existing_preset_config = project.preset_config.clone();
-            let previous_branch = project.main_branch.clone();
-            let mut active_project: projects::ActiveModel = project.into();
+            let mut active_project: projects::ActiveModel = project.clone().into();
 
             if let Some(connection) = connection {
                 active_project.git_provider_connection_id = Set(connection);
@@ -946,10 +949,17 @@ impl ProjectService {
             }
 
             let updated_project = active_project.update(&txn).await?;
+            super::source_check::ensure_nobody_to_ask(
+                &txn,
+                &checked_source,
+                &project,
+                &updated_project,
+            )
+            .await?;
             production_branch::follow_project_branch(
                 &txn,
                 project_id,
-                &previous_branch,
+                &project.main_branch,
                 &updated_project.main_branch,
             )
             .await?;
