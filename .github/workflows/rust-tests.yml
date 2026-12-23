@@ -1532,6 +1532,7 @@ jobs:
         package(temps-log-aggregator) or package(temps-mcp-server) or
         package(temps-memory) or package(temps-observability) or
         package(temps-product-telemetry) or
+        package(temps-registry-logins) or
         package(temps-revenue) or package(temps-signatures) or
         package(temps-teams) or package(temps-plugin-protocol))
         and kind(=lib)

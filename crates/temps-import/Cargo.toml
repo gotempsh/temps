@@ -49,6 +49,7 @@ percent-encoding = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+temps-registry-logins = { path = "../temps-registry-logins" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }
 temps-deployment-logs = { path = "../temps-deployment-logs" }

@@ -1287,6 +1287,11 @@ impl std::fmt::Debug for BuildImageJob {
 }
 
 impl BuildImageJob {
+    #[cfg(test)]
+    pub(crate) fn registry_credentials(&self) -> &temps_deployer::BuildRegistryCredentials {
+        &self.build_config.registry_credentials
+    }
+
     pub fn new(
         job_id: String,
         download_job_id: String,
