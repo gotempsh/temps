@@ -17,15 +17,13 @@
 //! engine did not fork (a timed-out healthcheck, an orphaned `docker exec`),
 //! which PostgreSQL would otherwise treat as a crashed backend. It
 //! deliberately does **not** drop every capability the way `Trusted` does:
-//! the official database entrypoints start as root and need `CHOWN`,
-//! `SETUID` and `SETGID` to fix the data directory's ownership and step down
-//! to their service user, and no database container has ever run with them
-//! dropped.
+//! the database entrypoints start as root, own their data directory and step
+//! down to their service user. [`crate::service_privileges`] says what is left.
 
 use bollard::models::{ContainerCreateBody, HealthConfig, HostConfig};
 use temps_workload::{Attachments, InstanceSpec, Probe, ProbeKind, Probes};
 
-use crate::container_create_body;
+use crate::{container_create_body, limit_service_privileges};
 
 /// The PID cap a database engine starts from (§4: set per engine).
 pub const DATA_DEFAULT_PIDS_LIMIT: i64 = 512;
@@ -41,14 +39,15 @@ pub struct DataExtras {
 }
 
 /// The `Data` host config, before ports, networks and limits.
-pub fn data_host_config(binds: Vec<String>) -> HostConfig {
-    HostConfig {
-        security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+pub fn data_host_config(image: &str, binds: Vec<String>) -> HostConfig {
+    let mut host = HostConfig {
         pids_limit: Some(DATA_DEFAULT_PIDS_LIMIT),
         init: Some(true),
         binds: (!binds.is_empty()).then_some(binds),
         ..Default::default()
-    }
+    };
+    limit_service_privileges(image, &mut host);
+    host
 }
 
 /// Docker's `Test` for a probe. An exec of `/bin/sh -c <script>` is Docker's
@@ -203,10 +202,8 @@ mod tests {
             Some(vec!["no-new-privileges:true".into()])
         );
         assert_eq!(host.pids_limit, Some(DATA_DEFAULT_PIDS_LIMIT));
-        assert_eq!(
-            host.cap_drop, None,
-            "database entrypoints need their capabilities"
-        );
+        assert_eq!(host.cap_drop, Some(vec!["ALL".into()]));
+        assert!(host.cap_add.as_ref().unwrap().contains(&"SETUID".into()));
         assert_eq!(host.init, Some(true));
         assert_eq!(
             host.restart_policy.as_ref().and_then(|p| p.name),
