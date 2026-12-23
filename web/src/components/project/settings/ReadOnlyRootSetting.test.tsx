@@ -131,7 +131,7 @@ test('a change by someone else is refused once, then replaced knowingly', async 
     [`PUT ${PATH}`]: async (request) => {
       bodies.push(await request.json())
       return bodies.length === 1
-        ? jsonResponse({ title: 'Changed', detail: 'Now: /data' }, 409)
+        ? jsonResponse({ title: 'Changed', detail: 'Now: /cache' }, 409)
         : jsonResponse(security({ read_only_root_paths: ['/run'] }))
     },
   })
@@ -153,13 +153,44 @@ test('a change by someone else is refused once, then replaced knowingly', async 
     '/run'
   )
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-  expect((await screen.findByRole('alert')).textContent).toContain('Now: /data')
+  // What it names is what the next save replaces, not what the answer said.
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    'read-only, with /data writable'
+  )
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() => expect(bodies.length).toBe(2))
   expect(bodies.map((body) => body.expected_writable_paths)).toEqual([
     null,
     ['/data'],
   ])
+})
+
+test('a save keeps what was saved next to it in the meantime', async () => {
+  // The answer still has a capability that another save has since removed.
+  mockApi({
+    [`PUT ${PATH}`]: () =>
+      jsonResponse(
+        security({
+          allowed_capabilities: ['NET_BIND_SERVICE'],
+          read_only_root_paths: [],
+        })
+      ),
+  })
+  const client = new QueryClient()
+  const { queryKey } = getContainerSecurityOptions({ path: { id: 9 } })
+  client.setQueryData(queryKey, security())
+  const screen = render(
+    <QueryClientProvider client={client}>
+      <ReadOnlyRootSetting projectId={9} data={security()} />
+    </QueryClientProvider>
+  )
+  fireEvent.click(screen.getByRole('switch'))
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(client.getQueryData(queryKey)).toEqual(
+      security({ read_only_root_paths: [] })
+    )
+  )
 })
 
 test('a reader sees the setting and cannot change it', () => {

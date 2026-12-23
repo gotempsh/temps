@@ -555,7 +555,7 @@ bunx @temps-sdk/cli projects container-security --project my-app --read-only-roo
 
 `/tmp` and the service's volumes stay writable, and so does every folder you name. A named folder is kept in memory: it starts empty, hides what the image has there, counts towards the memory limit and is gone when the container stops. Use a volume for anything that must last.
 
-It applies from the next deployment, to its replicas and to the cron jobs that run its image. If the app then stops with `Read-only file system` in its log, name the folder it tried to write. Compose services use `read_only: true` in the Compose file instead. A replica that runs in a microVM is refused while the setting is on, and so is one placed on a worker whose agent is too old to apply it.
+It applies from the next deployment. Cron jobs that run in a container of their own follow it from their next run, without a deployment. If the app then stops with `Read-only file system` in its log, name the folder it tried to write. Compose services use `read_only: true` in the Compose file instead. A replica that runs in a microVM is refused while the setting is on, and so is one placed on a worker whose agent is too old to apply it.
 
 ---
 

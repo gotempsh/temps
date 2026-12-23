@@ -77,6 +77,11 @@ pub enum NodeStateError {
     InvalidCursor { node_id: i32, reason: String },
     #[error("instance {instance_id} is not an unfinished instance assigned to node {node_id}")]
     InstanceNotOnNode { node_id: i32, instance_id: i64 },
+    #[error(
+        "the agent of node {node_id} is too old to give instance {instance_id} its read-only \
+         root filesystem: upgrade that agent, or turn the project's setting off and deploy again"
+    )]
+    AgentTooOld { node_id: i32, instance_id: i64 },
     #[error("node {node_id}: {operation} failed: {source}")]
     Plane {
         node_id: i32,
@@ -95,6 +100,13 @@ impl NodeStateError {
                 instance_id,
                 node_id,
             } => NodeStateError::InstanceNotOnNode {
+                node_id,
+                instance_id,
+            },
+            PlaneError::ReadOnlyRootNotApplied {
+                instance_id,
+                node_id,
+            } => NodeStateError::AgentTooOld {
                 node_id,
                 instance_id,
             },
@@ -185,9 +197,10 @@ impl NodeStateService {
         &self,
         node_id: i32,
         instance_id: i64,
+        applies_read_only_root: bool,
     ) -> Result<InstanceEnv, NodeStateError> {
         self.plane(node_id, "read an instance environment")?
-            .instance_env(node_id, instance_id)
+            .instance_env(node_id, instance_id, applies_read_only_root)
             .await
             .map_err(NodeStateError::plane(
                 node_id,

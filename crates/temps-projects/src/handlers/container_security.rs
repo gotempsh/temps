@@ -11,8 +11,9 @@
 //! change is audited with the old and new value.
 //!
 //! `PUT /projects/{id}/container-security/read-only-root`: whether those
-//! containers run with a read-only root filesystem. It only takes away what
-//! the containers can do, so `projects:write` is enough.
+//! containers run with a read-only root filesystem. A writable one is the
+//! default every project may have, so `projects:write` is enough. The
+//! assistant needs the owner's confirmation to loosen it.
 
 use axum::{
     extract::{Extension, Path, State},
@@ -60,6 +61,8 @@ pub fn configure_container_security_routes() -> Router<Arc<ContainerSecurityAppS
 
 /// The operation id of the update, as the assistant's allowlists name it.
 pub const UPDATE_CONTAINER_SECURITY_OPERATION: &str = "update_container_security";
+/// The same for the read-only root filesystem.
+pub const UPDATE_READ_ONLY_ROOT_OPERATION: &str = "update_read_only_root";
 
 /// One capability a project may allow, explained for the console.
 #[derive(Debug, Serialize, ToSchema)]
@@ -107,7 +110,7 @@ pub struct ContainerSecurityResponse {
     /// `null` (the default): this project's containers can write to their
     /// root filesystem. A list: it is read-only, except for these folders,
     /// `always_writable` and the volumes of the project. Applies from the
-    /// next deployment.
+    /// next deployment, and to `job` crons from their next run.
     pub read_only_root_paths: Option<Vec<String>>,
     /// Folders a read-only root filesystem always leaves writable.
     pub always_writable: Vec<&'static str>,
@@ -182,6 +185,16 @@ async fn require_project_write(
     project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
     project_scope_guard!(auth, id);
     Ok(())
+}
+
+/// Whether the containers could write where they cannot now. `from` is the
+/// value the caller loaded, which the save compares with the stored one.
+fn loosens_read_only_root(from: Option<&[String]>, to: Option<&[String]>) -> bool {
+    match (from, to) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(from), Some(to)) => to.iter().any(|path| !from.contains(path)),
+    }
 }
 
 fn can_edit(auth: &temps_auth::AuthContext) -> bool {
@@ -305,7 +318,7 @@ pub async fn update_container_security(
         (status = 200, body = ContainerSecurityResponse),
         (status = 400, description = "A folder that cannot be made writable"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden, or the assistant tried to loosen the setting without the owner's confirmation"),
         (status = 404, description = "Project not found"),
         (status = 409, description = "The setting changed since it was loaded; refresh before retrying"),
         (status = 500, description = "Internal server error")
@@ -316,9 +329,21 @@ pub async fn update_read_only_root(
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
+    confirmation: Option<Extension<temps_core::ai_tool_call::ConfirmedAiWrite>>,
     Json(request): Json<UpdateReadOnlyRootRequest>,
 ) -> Result<Json<ContainerSecurityResponse>, Problem> {
     require_project_write(&state, &auth, id).await?;
+    if loosens_read_only_root(
+        request.expected_writable_paths.as_deref(),
+        request.writable_paths.as_deref(),
+    ) {
+        temps_core::ai_tool_call::require_human_confirmation(
+            ai_call.as_ref().map(|m| &m.0),
+            confirmation.as_ref().map(|m| &m.0),
+            UPDATE_READ_ONLY_ROOT_OPERATION,
+        )?;
+    }
     let change = state
         .container_security_service
         .update_read_only_root(
@@ -722,6 +747,46 @@ mod tests {
             let h = harness_with(empty_db(), allow(), checker);
             let (status, body) = send(h.router, save).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+    }
+
+    /// Turning it on needs nobody; giving a place to write back does.
+    #[tokio::test]
+    async fn the_assistant_loosens_a_read_only_root_only_when_its_owner_confirms() {
+        let ask = |to: serde_json::Value, from: serde_json::Value| Call {
+            uri: "/projects/7/container-security/read-only-root",
+            method: "PUT",
+            body: Some(serde_json::json!({
+                "writable_paths": to,
+                "expected_writable_paths": from,
+            })),
+            auth: Some(admin()),
+            ai: true,
+        };
+        let on = serde_json::json!(["/run"]);
+        for looser in [serde_json::Value::Null, serde_json::json!(["/run", "/srv"])] {
+            let h = harness(empty_db(), allow());
+            let (status, body) = send(h.router, ask(looser, on.clone())).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(h.audit.recorded().is_empty());
+        }
+        for (to, from, before, after) in [
+            (
+                on.clone(),
+                serde_json::Value::Null,
+                locked_root(None),
+                stored_root(&["/run"]),
+            ),
+            (
+                serde_json::json!([]),
+                on.clone(),
+                locked_root(Some(&["/run"])),
+                stored_root(&[]),
+            ),
+        ] {
+            let h = harness(saving_rows(before, after), allow());
+            let (status, body) = send(h.router, ask(to, from)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
         }
     }
 

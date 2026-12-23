@@ -36,7 +36,8 @@ const schema = z
       : folders.length > MAX_FOLDERS
         ? `Name at most ${MAX_FOLDERS} folders.`
         : null
-    if (message) context.addIssue({ code: 'custom', path: ['folders'], message })
+    if (message)
+      context.addIssue({ code: 'custom', path: ['folders'], message })
   })
 
 type FormValues = z.infer<typeof schema>
@@ -48,6 +49,13 @@ function toForm(paths: string[] | null | undefined): FormValues {
 /** What the form asks for: `null` is a writable root filesystem. */
 function writablePaths(values: FormValues): string[] | null {
   return values.readOnly ? folderList(values.folders) : null
+}
+
+/** The saved value in words, for someone about to replace it. */
+function describe(paths: string[] | null | undefined): string {
+  if (paths == null) return 'the root filesystem is writable'
+  if (paths.length === 0) return 'read-only, with no other writable folder'
+  return `read-only, with ${paths.join(', ')} writable`
 }
 
 /**
@@ -99,9 +107,16 @@ export function ReadOnlyRootSetting({
       )
     } catch (error) {
       if ((error as { status?: number })?.status === 409) {
-        // The answer names the saved value: saving again replaces that one.
         const latest = await reload()
-        if (latest) setBase(latest.read_only_root_paths ?? null)
+        if (latest) {
+          // Saving again replaces exactly the value this names.
+          const theirs = latest.read_only_root_paths ?? null
+          setBase(theirs)
+          setError('folders', {
+            message: `someone else changed it. It is now ${describe(theirs)}. Save again to replace that.`,
+          })
+          return
+        }
       }
       setError('folders', { message: problemDetail(error, 'Try again.') })
     }

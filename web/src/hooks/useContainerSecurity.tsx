@@ -66,7 +66,12 @@ export function useContainerSecurity(projectId: number) {
     onSuccess: async (data) => {
       // A read started before the save must not overwrite what it saved.
       await queryClient.cancelQueries({ queryKey: options.queryKey })
-      queryClient.setQueryData(options.queryKey, data)
+      // Only what this saved: the read-only root filesystem can have been
+      // saved at the same time, and its answer can be the newer one.
+      queryClient.setQueryData(options.queryKey, (old) => ({
+        ...(old ?? data),
+        allowed_capabilities: data.allowed_capabilities,
+      }))
     },
     onError: (error) => {
       // A stale editor refreshes to the saved value before trying again.
@@ -88,7 +93,8 @@ export interface ReadOnlyRootChange {
 /** Saves the read-only root filesystem and keeps the answer in the cache. */
 export function useSaveReadOnlyRoot(projectId: number) {
   const queryClient = useQueryClient()
-  const { queryKey } = getContainerSecurityOptions({ path: { id: projectId } })
+  const options = getContainerSecurityOptions({ path: { id: projectId } })
+  const { queryKey } = options
   const save = useMutation({
     retry: false,
     mutationFn: async (
@@ -106,13 +112,19 @@ export function useSaveReadOnlyRoot(projectId: number) {
     },
     onSuccess: async (data) => {
       await queryClient.cancelQueries({ queryKey })
-      queryClient.setQueryData(queryKey, data)
+      queryClient.setQueryData(queryKey, (old) => ({
+        ...(old ?? data),
+        read_only_root_paths: data.read_only_root_paths,
+      }))
     },
   })
-  /** The setting as the server has it now, after a save it refused. */
-  const reload = async () => {
-    await queryClient.refetchQueries({ queryKey, exact: true })
-    return queryClient.getQueryData(queryKey)
-  }
+  /**
+   * The setting as the server has it now, after a save it refused.
+   * `undefined` when it could not be read, never an older copy.
+   */
+  const reload = () =>
+    queryClient
+      .fetchQuery({ ...options, staleTime: 0 })
+      .catch((): undefined => undefined)
   return { save, reload }
 }
