@@ -355,6 +355,37 @@ async fn a_database_failure_answers_500_without_the_database_error() {
         "Security notification settings unavailable"
     );
     assert!(!problem.to_string().contains("10.0.0.5"), "{problem}");
+    assert!(
+        problem["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("Failed to load security notification")),
+        "{problem}"
+    );
+}
+
+/// The answer says what was not changed; the reason, which may quote the
+/// database, is in the server log.
+#[test]
+fn a_change_that_was_not_recorded_names_what_was_not_changed() {
+    let problem = Problem::from(SecurityNotificationSettingsError::NotRecorded {
+        change: Box::new(
+            crate::security_events::settings::SecurityNotificationUpdate {
+                turned_off: vec!["administrator_granted"],
+                destinations_removed: vec!["On-call (slack, provider:3)".to_string()],
+                ..Default::default()
+            },
+        ),
+        source: temps_core::audit::AuditError::Write {
+            operation: "SECURITY_NOTIFICATIONS_UPDATED".to_string(),
+            source: "connection to 10.0.0.5 refused".into(),
+        },
+    });
+    let body = format!("{:?}", problem.body);
+    assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    for named in ["administrator_granted", "On-call (slack, provider:3)"] {
+        assert!(body.contains(named), "{named}: {body}");
+    }
+    assert!(!body.contains("10.0.0.5"), "{body}");
 }
 
 async fn test_db() -> Option<TestDatabase> {

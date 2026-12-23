@@ -283,13 +283,10 @@ async fn run_to_completion<T: Send + 'static>(
 }
 
 /// Right after a change to a provider that receives security notifications
-/// succeeded, before the handler awaits anything else: hand the
-/// channel-change lock and the snapshot to a background task that works out,
-/// still holding the lock, which destinations the change took away, then
-/// releases it and tells them (see [`crate::security_events::departed`]). The task owns all
-/// of it, so a client that disconnects after the change cannot drop the
-/// notice; the request does not wait for it. Does nothing for a provider that
-/// does not receive them.
+/// succeeded, before the handler awaits anything else: tell the destinations
+/// the change took away, in the background
+/// ([`NotificationService::tell_departed_in_background`]). Does nothing for a
+/// provider that does not receive them.
 fn spawn_departed_notice(
     app_state: &NotificationState,
     change: ProviderChange,
@@ -314,32 +311,12 @@ fn spawn_departed_notice(
     ) else {
         return;
     };
-    let service = app_state.notification_service.clone();
-    tokio::spawn(async move {
-        let departures = service.departed_since(before).await;
-        drop(channel_change);
-        let departures = match departures {
-            Ok(departures) if departures.is_empty() => return,
-            Ok(departures) => departures,
-            Err(error) => {
-                warn!(
-                    operation,
-                    error = %error,
-                    "could not work out which destinations a channel change took away"
-                );
-                return;
-            }
-        };
-        // Each destination and each carrier of the administrators' notice
-        // has its own time limit, so this ends.
-        let told = service.tell_departed(departures, &notice).await;
-        if told > 0 {
-            info!(
-                operation,
-                told, "told destinations a channel change took away"
-            );
-        }
-    });
+    app_state.notification_service.tell_departed_in_background(
+        channel_change,
+        before,
+        notice,
+        operation,
+    );
 }
 
 #[derive(OpenApi)]

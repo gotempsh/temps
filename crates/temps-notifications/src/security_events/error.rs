@@ -41,13 +41,8 @@ pub enum SecurityNotificationSettingsError {
     /// The change was not stored: its audit record, which is what tells the
     /// other administrators, could not be written.
     #[error(
-        "Security notification settings not changed (turning on {:?}, off {:?}, \
-         approving {:?}, removing {:?}): \
-         its audit record could not be written: {source}",
-        .change.turned_on,
-        .change.turned_off,
-        .change.destinations_approved,
-        .change.destinations_removed
+        "Security notification settings not changed ({change}): \
+         its audit record could not be written: {source}"
     )]
     NotRecorded {
         change: Box<SecurityNotificationUpdate>,

@@ -279,6 +279,47 @@ impl NotificationService {
         })
     }
 
+    /// Right after a change to who receives security notifications
+    /// (`operation`) succeeded, before anything else is awaited: work out,
+    /// still holding its lock, which destinations it took away, release the
+    /// lock and send them `notice`. On a task of its own, which owns all of
+    /// it, so the request does not wait for it and a client that disconnects
+    /// cannot drop the notice.
+    pub fn tell_departed_in_background(
+        self: &Arc<Self>,
+        channel_change: tokio::sync::OwnedMutexGuard<()>,
+        before: DestinationSnapshot,
+        notice: Notification,
+        operation: &'static str,
+    ) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let departures = service.departed_since(before).await;
+            drop(channel_change);
+            let departures = match departures {
+                Ok(departures) if departures.is_empty() => return,
+                Ok(departures) => departures,
+                Err(error) => {
+                    warn!(
+                        operation,
+                        error = %error,
+                        "could not work out which destinations no longer receive security notifications; they were not told"
+                    );
+                    return;
+                }
+            };
+            // Each destination and each carrier of the administrators' notice
+            // has its own time limit, so this ends.
+            let told = service.tell_departed(departures, &notice).await;
+            if told > 0 {
+                info!(
+                    operation,
+                    told, "told destinations a channel change took away"
+                );
+            }
+        });
+    }
+
     /// Send `notification` to every destination in `departures`, a few at a
     /// time and each within its own time limit, so a slow or dead one holds
     /// up only itself; each is sent with the configuration it had before

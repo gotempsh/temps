@@ -22,7 +22,7 @@
 //!   changed by accounts that may not see who did what on the instance. An
 //!   approved provider can only be changed or deleted by an administrator,
 //!   and never by the assistant.
-//! - **Settings** ([`settings`], [`handlers`]) turn individual notifications
+//! - **Settings** ([`settings`], [`changes`], [`handlers`]) turn individual notifications
 //!   off and approve destinations. Changing them, or changing or deleting an
 //!   approved provider, is itself a security event that cannot be turned off,
 //!   so an administrator can stop a notification but not without the others
@@ -37,6 +37,7 @@
 //! queued events, each one audit payload. Saturation: new events are dropped
 //! and counted; queued events are lost on shutdown.
 
+pub mod changes;
 pub mod departed;
 pub mod destinations;
 pub mod dispatcher;
@@ -46,6 +47,7 @@ pub mod networks;
 pub mod queue;
 pub mod settings;
 
+pub use changes::SecurityNotificationChangeService;
 pub use destinations::{SecurityDestinationId, SecurityEventDelivery};
 pub use dispatcher::{SecurityEventDispatcher, SecurityEventWorker};
 pub use error::{SecurityEventDispatchError, SecurityNotificationSettingsError};

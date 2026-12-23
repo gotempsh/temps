@@ -15,30 +15,26 @@ use temps_audit::AuditService;
 use temps_authz::{permission_guard, RequireAuth};
 use temps_core::ai_tool_call::AiToolCall;
 use temps_core::problemdetails::{self, Problem};
-use temps_core::security_events::NOTIFICATION_SETTINGS_OPERATION;
-use temps_core::{AuditContext, AuditOperation, RequestMetadata};
-use tracing::{error, info, warn};
+use temps_core::{AuditContext, RequestMetadata};
+use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
-use super::departed::{actor_name, departed_destination_notice};
+use super::changes::{log_operational, SecurityNotificationChangeService};
 use super::destinations::SecurityDestinationId;
 use super::error::SecurityNotificationSettingsError;
 use super::networks::MAX_REMEMBERED_NETWORKS_PER_ACCOUNT;
 use super::queue::{SecurityEventStats, SECURITY_EVENT_QUEUE_CAPACITY};
 use super::settings::{
     SecurityDestinationChange, SecurityNotificationChange, SecurityNotificationSetting,
-    SecurityNotificationSettingsService, SecurityNotificationUpdate,
+    SecurityNotificationSettingsService,
 };
-use crate::services::{DestinationSnapshot, NotificationService, SecurityDestination};
+use crate::services::{NotificationService, SecurityDestination};
 
 pub struct SecurityNotificationState {
     settings: Arc<SecurityNotificationSettingsService>,
     notifications: Arc<NotificationService>,
     stats: Arc<SecurityEventStats>,
-    /// The audit writer itself, not the `AuditLogger` indirection: a settings
-    /// change writes its record inside the settings transaction, which only
-    /// the writer can do.
-    audit_service: Arc<AuditService>,
+    changes: Arc<SecurityNotificationChangeService>,
 }
 
 impl SecurityNotificationState {
@@ -49,10 +45,14 @@ impl SecurityNotificationState {
         audit_service: Arc<AuditService>,
     ) -> Self {
         Self {
+            changes: Arc::new(SecurityNotificationChangeService::new(
+                settings.clone(),
+                notifications.clone(),
+                audit_service,
+            )),
             settings,
             notifications,
             stats,
-            audit_service,
         }
     }
 }
@@ -199,30 +199,21 @@ pub struct UpdateSecurityNotificationsRequest {
     pub destinations: Vec<UpdateSecurityNotificationDestination>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct SecurityNotificationSettingsUpdatedAudit {
-    context: AuditContext,
-    turned_on: Vec<&'static str>,
-    turned_off: Vec<&'static str>,
-    destinations_approved: Vec<String>,
-    destinations_removed: Vec<String>,
+impl From<UpdateSecurityNotificationEvent> for SecurityNotificationChange {
+    fn from(event: UpdateSecurityNotificationEvent) -> Self {
+        Self {
+            key: event.key,
+            enabled: event.enabled,
+        }
+    }
 }
 
-impl AuditOperation for SecurityNotificationSettingsUpdatedAudit {
-    fn operation_type(&self) -> String {
-        NOTIFICATION_SETTINGS_OPERATION.to_string()
-    }
-    fn user_id(&self) -> Option<i32> {
-        Some(self.context.user_id)
-    }
-    fn ip_address(&self) -> Option<String> {
-        self.context.ip_address.clone()
-    }
-    fn user_agent(&self) -> &str {
-        &self.context.user_agent
-    }
-    fn serialize(&self) -> temps_core::AuditResult<String> {
-        temps_core::serialize_audit_operation(self)
+impl From<UpdateSecurityNotificationDestination> for SecurityDestinationChange {
+    fn from(destination: UpdateSecurityNotificationDestination) -> Self {
+        Self {
+            key: destination.key,
+            approved: destination.approved,
+        }
     }
 }
 
@@ -271,32 +262,25 @@ impl From<SecurityNotificationSettingsError> for Problem {
                     .with_title("No security notification to change")
                     .with_detail(detail)
             }
-            SecurityNotificationSettingsError::Database { .. } => {
+            // The error's own text ends with the database's, which stays in
+            // the server log.
+            SecurityNotificationSettingsError::Database { operation, .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Security notification settings unavailable")
-                    .with_detail("The security notification settings could not be read or stored")
+                    .with_detail(format!(
+                        "Failed to {operation} security notification settings. \
+                         The server log has the database error."
+                    ))
             }
-            SecurityNotificationSettingsError::NotRecorded { .. } => problemdetails::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-            .with_title("Security notification settings not changed")
-            .with_detail(
-                "The audit record for this change could not be written, so nothing was changed",
-            ),
+            SecurityNotificationSettingsError::NotRecorded { change, .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Security notification settings not changed")
+                    .with_detail(format!(
+                        "Nothing was changed ({change}): the audit record of the change could \
+                         not be written. The server log has the error."
+                    ))
+            }
         }
-    }
-}
-
-/// Log a failure of the server's own (not a refused request). Called where
-/// the failure happens, inside the task that outlives the request, so a
-/// client that disconnected does not take the log line with it.
-fn log_operational(error: &SecurityNotificationSettingsError, user_id: Option<i32>) {
-    if matches!(
-        error,
-        SecurityNotificationSettingsError::Database { .. }
-            | SecurityNotificationSettingsError::NotRecorded { .. }
-    ) {
-        error!(user_id, error = %error, "security notification settings operation failed");
     }
 }
 
@@ -389,163 +373,6 @@ async fn get_security_notifications(
     Ok(Json(load_response(&state).await?))
 }
 
-/// Store the change and record it, or leave nothing changed.
-///
-/// The audit record is what notifies the other administrators that a
-/// notification was turned off. It is written through the settings
-/// transaction, so the change and its record commit together or not at all
-/// on one connection, and it is offered to the notifier only once both are
-/// committed: nobody is told of a change that was rolled back, and the
-/// notifier never acts on a change nobody was told about. Where the request
-/// came from is resolved before the transaction opens, since that lookup
-/// reads the pool.
-async fn apply_update(
-    state: Arc<SecurityNotificationState>,
-    request: UpdateSecurityNotificationsRequest,
-    actor: Option<temps_entities::users::Model>,
-    context: AuditContext,
-) -> Result<(), SecurityNotificationSettingsError> {
-    let user_id = context.user_id;
-    let result = store_update(&state, request, actor, context).await;
-    if let Err(error) = &result {
-        log_operational(error, Some(user_id));
-    }
-    result
-}
-
-async fn store_update(
-    state: &SecurityNotificationState,
-    request: UpdateSecurityNotificationsRequest,
-    actor: Option<temps_entities::users::Model>,
-    context: AuditContext,
-) -> Result<(), SecurityNotificationSettingsError> {
-    let changes: Vec<_> = request
-        .events
-        .into_iter()
-        .map(|event| SecurityNotificationChange {
-            key: event.key,
-            enabled: event.enabled,
-        })
-        .collect();
-    let destination_changes: Vec<_> = request
-        .destinations
-        .into_iter()
-        .map(|destination| SecurityDestinationChange {
-            key: destination.key,
-            approved: destination.approved,
-        })
-        .collect();
-    // A request that will be refused costs nothing, not even the lookup.
-    SecurityNotificationSettingsService::validate(&changes, &destination_changes)?;
-    // Approving Temps Cloud while it delivers nothing would decide now where
-    // notifications go once somebody turns it on.
-    let cloud_key = SecurityDestinationId::TempsCloud.to_string();
-    if !state.notifications.cloud_notifications_available()
-        && destination_changes
-            .iter()
-            .any(|change| change.approved && change.key == cloud_key)
-    {
-        return Err(SecurityNotificationSettingsError::UnknownDestination { key: cloud_key });
-    }
-
-    let user_id = context.user_id;
-    let ip_address = context.ip_address.clone();
-    let audit_service = state.audit_service.clone();
-    let origin = audit_service
-        .resolve_origin(NOTIFICATION_SETTINGS_OPERATION, ip_address.clone())
-        .await;
-    // Taken by provider changes too, so an approval and an edit of the same
-    // provider never overlap, and what this change takes away is its own.
-    let channel_change = if destination_changes.is_empty() {
-        None
-    } else {
-        let lock = state.notifications.lock_channel_changes().await;
-        let before = state.notifications.snapshot_destinations().await.map_err(
-            SecurityNotificationSettingsError::database("load the destinations of"),
-        )?;
-        Some((lock, before))
-    };
-    let writer = audit_service.clone();
-    let (update, stored) = state
-        .settings
-        .update(
-            &changes,
-            &destination_changes,
-            Some(user_id).filter(|id| *id != 0),
-            move |update, txn| {
-                Box::pin(async move {
-                    let audit = SecurityNotificationSettingsUpdatedAudit {
-                        context,
-                        turned_on: update.turned_on,
-                        turned_off: update.turned_off,
-                        destinations_approved: update.destinations_approved,
-                        destinations_removed: update.destinations_removed,
-                    };
-                    writer.insert_audit_log(origin, &audit, txn).await
-                })
-            },
-        )
-        .await?;
-    let Some(stored) = stored else {
-        return Ok(());
-    };
-    audit_service.publish(stored);
-    info!(
-        user_id,
-        turned_on = ?update.turned_on,
-        turned_off = ?update.turned_off,
-        destinations_approved = ?update.destinations_approved,
-        destinations_removed = ?update.destinations_removed,
-        "security notification settings changed"
-    );
-    if let Some((lock, before)) = channel_change {
-        if !update.destinations_removed.is_empty() {
-            tell_removed_destinations(state, lock, before, actor, &update, ip_address);
-        }
-    }
-    Ok(())
-}
-
-/// Tell the destinations a change removed, on a task of its own: they no
-/// longer receive the notification of the change itself.
-fn tell_removed_destinations(
-    state: &SecurityNotificationState,
-    channel_change: tokio::sync::OwnedMutexGuard<()>,
-    before: DestinationSnapshot,
-    actor: Option<temps_entities::users::Model>,
-    update: &SecurityNotificationUpdate,
-    ip_address: Option<String>,
-) {
-    let Some(notice) = departed_destination_notice(
-        NOTIFICATION_SETTINGS_OPERATION,
-        &actor_name(actor.as_ref()),
-        &[(
-            "destinations_removed",
-            update.destinations_removed.join("; "),
-        )],
-        ip_address.as_deref(),
-        Utc::now(),
-    ) else {
-        return;
-    };
-    let notifications = state.notifications.clone();
-    tokio::spawn(async move {
-        let departures = notifications.departed_since(before).await;
-        drop(channel_change);
-        match departures {
-            Ok(departures) if departures.is_empty() => {}
-            // Each destination has its own time limit, so this ends.
-            Ok(departures) => {
-                notifications.tell_departed(departures, &notice).await;
-            }
-            Err(error) => warn!(
-                error = %error,
-                "could not work out which destinations no longer receive security notifications; they were not told"
-            ),
-        }
-    });
-}
-
 /// Turn security notifications on or off, and approve who receives them
 ///
 /// The change is itself a security event: the approved destinations are
@@ -589,12 +416,13 @@ async fn update_security_notifications(
     };
     // Run to completion in its own task: a client that disconnects after the
     // audit record is written must not roll back the change it announces.
-    tokio::spawn(apply_update(
-        state.clone(),
-        request,
-        auth.user.clone(),
-        context,
-    ))
+    let changes = state.changes.clone();
+    let actor = auth.user.clone();
+    tokio::spawn(async move {
+        let events = request.events.into_iter().map(Into::into).collect();
+        let destinations = request.destinations.into_iter().map(Into::into).collect();
+        changes.apply(events, destinations, actor, context).await
+    })
     .await
     .map_err(|join_error| {
         error!(error = %join_error, "security notification settings update task failed");

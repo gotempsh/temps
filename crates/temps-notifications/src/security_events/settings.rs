@@ -103,6 +103,16 @@ pub struct SecurityNotificationUpdate {
     pub destinations_removed: Vec<String>,
 }
 
+impl std::fmt::Display for SecurityNotificationUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "turning on {:?}, off {:?}, approving {:?}, removing {:?}",
+            self.turned_on, self.turned_off, self.destinations_approved, self.destinations_removed
+        )
+    }
+}
+
 impl SecurityNotificationUpdate {
     pub fn is_empty(&self) -> bool {
         !self.changes_notifications()
