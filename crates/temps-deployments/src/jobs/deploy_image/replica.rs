@@ -102,6 +102,18 @@ fn replica_labels(context: &WorkflowContext, service_name: &str) -> HashMap<Stri
         "sh.temps.deploy_id".to_string(),
         context.deployment_id.to_string(),
     );
+    // Said here, not left to the image: Docker copies an image's labels to
+    // its containers, and these two decide whose traffic it is.
+    labels.insert(
+        temps_workload::labels::KIND.to_string(),
+        temps_workload::WorkloadKind::Deployment
+            .as_str()
+            .to_string(),
+    );
+    labels.insert(
+        temps_workload::labels::OWNER_ID.to_string(),
+        context.deployment_id.to_string(),
+    );
     labels
 }
 
@@ -386,6 +398,7 @@ impl DeployImageJob {
             // was built. The executing host applies it in the one hardened
             // host-config function every project container goes through.
             allowed_capabilities: self.config.allowed_capabilities.clone(),
+            read_only_root: self.config.read_only_root.clone(),
             // The names this placement's variables were rewritten to. The
             // host creating the container refuses it if its cluster resolver
             // is not answering at that moment (it may have stopped since

@@ -172,6 +172,8 @@ pub struct DeploymentService {
     docker_handle: Arc<temps_core::DockerHandle>,
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
     encryption_service: Arc<temps_core::EncryptionService>,
+    /// The logins that pull private images for a rollback or promotion.
+    registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     /// Anonymous product telemetry reporter (late-bound, optional). Set via
     /// [`Self::set_telemetry`]; defaults to a no-op when unset.
     telemetry: std::sync::OnceLock<Arc<dyn temps_core::telemetry::TelemetryReporter>>,
@@ -238,6 +240,7 @@ impl DeploymentService {
         deployer: Arc<dyn temps_deployer::ContainerDeployer>,
         image_builder: Arc<dyn temps_deployer::ImageBuilder>,
         encryption_service: Arc<temps_core::EncryptionService>,
+        registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     ) -> Self {
         DeploymentService {
             db,
@@ -249,6 +252,7 @@ impl DeploymentService {
             deployer,
             image_builder,
             encryption_service,
+            registry_logins,
             telemetry: std::sync::OnceLock::new(),
             environment_addresses: std::sync::OnceLock::new(),
             env_resolver: std::sync::OnceLock::new(),

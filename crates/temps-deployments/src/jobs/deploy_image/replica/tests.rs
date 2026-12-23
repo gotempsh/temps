@@ -348,7 +348,6 @@ async fn deploy(
         ReplicaTarget {
             assignment,
             docker_socket_required,
-            image_reference: "test:latest",
         },
     )
     .await
@@ -1794,6 +1793,9 @@ fn labels_identify_the_deployment_for_log_collection_and_reconciliation() {
         labels["sh.temps.environment"],
         context.environment_id.to_string()
     );
+    // Set here so the image's own cannot stand in for them.
+    assert_eq!(labels[temps_workload::labels::KIND], "deployment");
+    assert_eq!(labels[temps_workload::labels::OWNER_ID], "7");
 }
 
 /// #2462: a replica Temps stops (one kept for a failed deployment's

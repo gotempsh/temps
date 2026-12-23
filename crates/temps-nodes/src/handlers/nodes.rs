@@ -935,6 +935,7 @@ pub struct ClusterDnsStatusResponse {
         admin_set_node_build_limits,
         cluster_dns_status,
         node_capability,
+        crate::handlers::node_transport::get_node_transport,
         crate::handlers::wireguard_mesh::wireguard_mesh_status,
         crate::handlers::wireguard_mesh::enable_wireguard_mesh,
         crate::handlers::wireguard_mesh::disable_wireguard_mesh,
@@ -990,6 +991,9 @@ pub struct ClusterDnsStatusResponse {
         crate::services::DeploymentWithoutResolver,
         crate::services::ResolverCoverageHost,
         NodeCapabilityResponse,
+        crate::handlers::node_transport::NodeTransportStatus,
+        crate::handlers::node_transport::NodeTransportCheck,
+        crate::handlers::node_transport::NodeTransportNode,
         crate::handlers::wireguard_mesh::WireguardMeshState,
         crate::handlers::wireguard_mesh::WireguardMeshNodeConnection,
         crate::handlers::wireguard_mesh::WireguardMeshControlPlaneEntry,
@@ -1158,6 +1162,10 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
         // Literal segment, so it can never be shadowed by the `{node_id}`
         // routes below it.
         .route("/nodes/capability", get(node_capability))
+        .route(
+            "/nodes/transport",
+            get(crate::handlers::node_transport::get_node_transport),
+        )
         .route(
             "/nodes/wireguard",
             get(crate::handlers::wireguard_mesh::wireguard_mesh_status)
@@ -8647,6 +8655,7 @@ mod tests {
                     project_slug: None,
                     control_plane_grants_socket: false,
                     allowed_capabilities: Vec::new(),
+                    read_only_root: None,
                     cluster_dns_hosts: Vec::new(),
                 })
                 .await

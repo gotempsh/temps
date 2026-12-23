@@ -1546,6 +1546,18 @@ impl DeployComposeJob {
             self.deployment_id.to_string(),
         );
         labels.insert("sh.temps.managed".to_string(), "true".to_string());
+        // Over anything the Compose file or an image says: these decide which
+        // network policy the containers are under.
+        labels.insert(
+            temps_workload::labels::KIND.to_string(),
+            temps_workload::WorkloadKind::Deployment
+                .as_str()
+                .to_string(),
+        );
+        labels.insert(
+            temps_workload::labels::OWNER_ID.to_string(),
+            self.deployment_id.to_string(),
+        );
 
         // Confine user-supplied paths to the repo checkout / project directory
         // so a project writer cannot escape the intended work directory.
@@ -2161,11 +2173,12 @@ impl DeployComposeJob {
                                 log_id,
                                 "This looks like a Linux capability denial: Temps grants every \
                                  sandboxed Compose service CHOWN, DAC_OVERRIDE, FOWNER, SETUID, \
-                                 SETGID by default — the capabilities official image entrypoints \
-                                 commonly need to fix ownership on a data/socket directory and \
-                                 drop from root to a service user. This failing image needs a \
-                                 capability outside that default set, or hit an unrelated \
-                                 permission problem (e.g. a read-only mount). If it genuinely \
+                                 SETGID and KILL by default — the capabilities official image \
+                                 entrypoints commonly need to fix ownership on a data/socket \
+                                 directory, drop from root to a service user and stop it. This \
+                                 failing image needs a capability outside that default set, or \
+                                 hit an unrelated permission problem (e.g. a read-only mount). \
+                                 If it genuinely \
                                  needs broader permissions, use \"Disable sandbox\" for it in \
                                  Project Settings → Git → Compose services, then redeploy — or, \
                                  if this is a well-known database/storage image, deploy it as a \

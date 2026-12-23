@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
+use super::tests::{
+    configure_test_service_for_http_readiness, create_deployment_service_for_test, setup_test_data,
+};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use temps_database::DbConnection;
 use temps_entities::{deployments, environments, projects, upstream_config::UpstreamList};
 use temps_test_utils::TestDatabase;
-use super::tests::{
-    configure_test_service_for_http_readiness, create_deployment_service_for_test, setup_test_data,
-};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

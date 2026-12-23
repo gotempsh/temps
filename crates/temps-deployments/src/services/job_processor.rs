@@ -1315,14 +1315,9 @@ WHERE d.id = a.deployment_id
 
             // Snapshot the merged project+env deployment config (port, resources)
             // so the planner/deployer resolve the routed container port.
-            let merged_config = if let Some(project_config) = &project.deployment_config {
-                if let Some(env_config) = &environment.deployment_config {
-                    Some(project_config.merge(env_config))
-                } else {
-                    Some(project_config.clone())
-                }
-            } else {
-                environment.deployment_config.clone()
+            let merged_config = match (&project.deployment_config, &environment.deployment_config) {
+                (Some(project_config), Some(env_config)) => Some(project_config.merge(env_config)),
+                (project_config, env_config) => project_config.clone().or(env_config.clone()),
             };
             let deployment_config_snapshot = merged_config
                 .map(|config| DeploymentConfigSnapshot::from_config(&config, HashMap::new()));

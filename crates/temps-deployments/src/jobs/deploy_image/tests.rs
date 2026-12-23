@@ -1668,7 +1668,6 @@ async fn a_gated_replica_whose_host_did_not_mount_the_socket_fails_the_deploymen
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: true,
-                image_reference: "test:latest",
             },
         )
         .await
@@ -2187,7 +2186,6 @@ async fn deployed_container_port_env_matches_image_expose_port() {
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: false,
-                image_reference: "test:latest",
             },
         )
         .await;
@@ -2255,7 +2253,6 @@ async fn dockerfile_runtime_overrides_reach_each_container_request() {
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: false,
-                image_reference: "test:latest",
             },
         )
         .await

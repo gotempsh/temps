@@ -592,6 +592,10 @@ pub struct DeploymentJobConfig {
     /// host config (`projects.allowed_capabilities`). Empty, the default,
     /// keeps every replica fully hardened.
     pub allowed_capabilities: Vec<temps_workload::ContainerCapability>,
+    /// The project's read-only root filesystem opt-in
+    /// (`projects.read_only_root_paths`). `None`, the default, is a writable
+    /// one.
+    pub read_only_root: Option<temps_workload::ReadOnlyRoot>,
     /// Environment variables with connection strings rewritten for remote nodes.
     /// Used instead of `environment_variables` when a replica deploys to a worker node
     /// (linked-service container names are replaced with their internal
@@ -690,6 +694,7 @@ impl Default for DeploymentJobConfig {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             remote_environment_variables: None,
             cross_node_service_blockers: Vec::new(),
             cluster_dns_hosts: Default::default(),
@@ -794,7 +799,7 @@ pub struct DeployImageJob {
     /// when the deployed image is registry-sourced
     /// ([`DeployImageSource::Registry`]). `None` when the registry needs no
     /// auth, or when the image is control-plane-local and this path is unused.
-    registry_credentials: Option<temps_deployer::remote::RemotePullCredentials>,
+    pub(crate) registry_credentials: Option<temps_deployer::remote::RemotePullCredentials>,
     /// What each registry image's index offered, once asked: `Some` with its
     /// platforms, or `None` when it could not be read or listed none (the
     /// local store answers instead). Scheduling and every replica's node
@@ -5280,6 +5285,14 @@ impl DeployImageJobBuilder {
         self
     }
 
+    /// The project's read-only root filesystem opt-in, passed wherever
+    /// [`Self::allowed_capabilities`] is
+    /// (`projects::Model::read_only_root`).
+    pub fn read_only_root(mut self, root: Option<temps_workload::ReadOnlyRoot>) -> Self {
+        self.config.read_only_root = root;
+        self
+    }
+
     /// The isolation `enforce` replicas request (ADR-055 Phase 10).
     pub fn workload_isolation(mut self, isolation: temps_workload::Isolation) -> Self {
         self.config.workload_isolation = isolation;
@@ -5409,13 +5422,8 @@ impl DeployImageJobBuilder {
             WorkflowError::JobValidationFailed("deployment target is required".to_string())
         })?;
 
-        let mut job = DeployImageJob::new(
-            job_id,
-            build_job_id,
-            target,
-            container_deployer,
-        )
-        .with_config(self.config);
+        let mut job = DeployImageJob::new(job_id, build_job_id, target, container_deployer)
+            .with_config(self.config);
 
         if let Some(scheduler) = self.node_scheduler {
             job = job.with_node_scheduler(scheduler);

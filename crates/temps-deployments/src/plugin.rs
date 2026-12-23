@@ -351,6 +351,11 @@ impl TempsPlugin for DeploymentsPlugin {
                 .get_service::<dyn temps_core::telemetry::TelemetryReporter>()
                 .unwrap_or_else(|| Arc::new(temps_core::telemetry::NoopTelemetryReporter));
 
+            // The accounts that pull private images.
+            let registry_logins = context
+                .require_service::<temps_registry_logins::RegistryLoginService>()
+                as Arc<dyn temps_registry_logins::RegistryCredentialSource>;
+
             // Create DeploymentService
             let deployment_service = Arc::new(DeploymentService::new(
                 db.clone(),
@@ -362,6 +367,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 deployer.clone(),
                 image_builder.clone(),
                 encryption_service.clone(),
+                registry_logins.clone(),
             ));
             // Wire telemetry for deploy-funnel events (rollback_triggered).
             deployment_service.set_telemetry(telemetry.clone());
@@ -737,6 +743,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 capture_guard.clone(),
                 docker_handle,
                 context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
+                registry_logins.clone(),
             ));
 
             // Wire SourceMapService for auto-capture during deployments (optional)

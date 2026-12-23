@@ -9068,11 +9068,19 @@ export type ContainerSecurityResponse = {
      */
     always_enforced: Array<string>;
     /**
-     * Whether the caller may change the setting.
+     * Folders a read-only root filesystem always leaves writable.
+     */
+    always_writable: Array<string>;
+    /**
+     * Whether the caller may change the allowed capabilities.
      */
     can_edit: boolean;
     /**
-     * Who may change it, for a caller who cannot.
+     * Whether the caller may change the read-only root filesystem.
+     */
+    can_edit_read_only_root: boolean;
+    /**
+     * Who may change them, for a caller who cannot.
      */
     edit_requirement: string;
     /**
@@ -9080,6 +9088,13 @@ export type ContainerSecurityResponse = {
      * be granted.
      */
     options: Array<ContainerCapabilityOption>;
+    /**
+     * `null` (the default): this project's containers can write to their
+     * root filesystem. A list: it is read-only, except for these folders,
+     * `always_writable` and the volumes of the project. Applies from the
+     * next deployment, and to `job` crons from their next run.
+     */
+    read_only_root_paths?: Array<string> | null;
 };
 
 /**
@@ -11380,6 +11395,35 @@ export type CreateProviderRequest = {
     enabled?: boolean | null;
     name: string;
     provider_type: string;
+};
+
+export type CreateRegistryLoginRequest = {
+    /**
+     * Defaults to true
+     */
+    enabled?: boolean | null;
+    /**
+     * When the password stops working, to be warned a week before
+     */
+    expires_at?: string | null;
+    /**
+     * Defaults to the registry host
+     */
+    name?: string | null;
+    /**
+     * Password or access token
+     */
+    password: SecretString;
+    /**
+     * The projects that may use it; leave it out for every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host with an optional port; `http://` in front for a registry
+     * without TLS
+     */
+    registry: string;
+    username: string;
 };
 
 /**
@@ -13820,6 +13864,10 @@ export type DeploymentResponse = {
     finished_at?: string | null;
     id: number;
     /**
+     * The digest part of `resolved_image` (`sha256:…`).
+     */
+    image_digest?: string | null;
+    /**
      * The `USER` the image declares, as written (`nodejs`, `10001:10001`).
      * `null` when it declares none (it then runs as root) or the deployment
      * was not checked.
@@ -13829,6 +13877,14 @@ export type DeploymentResponse = {
     metadata?: DeploymentMetadata | null;
     project_id: number;
     reachability_warning?: ReachabilityWarning | null;
+    /**
+     * The registry image this deployment runs, by digest
+     * (`registry.example.com/team/app@sha256:…`). A tag it was deployed by
+     * was looked up once; restarts, replicas, other nodes, rollbacks and
+     * promotions all use this. `null` for an image built or uploaded here,
+     * until the image is pulled, and for deployments older than the field.
+     */
+    resolved_image?: string | null;
     /**
      * Whether this deployment's image runs its process as root (uid 0).
      * Resolved once by the deploy pipeline, before any replica started,
@@ -16124,10 +16180,23 @@ export type EffectiveLimits = {
 };
 
 export type EffectivePolicyResponse = {
+    /**
+     * Whether the policy is in force where this workload runs: the same
+     * value as `enforcement.configured`. It was once true as soon as any
+     * node enforced, which implied protection for workloads on other nodes.
+     */
     enforced: boolean;
     /**
-     * Nodes whose mode is `enforce`. Empty: the policy is shown but not
-     * enforced anywhere yet (every node is `off` or `shadow`).
+     * Whether the nodes this workload runs on enforce, with the reason and
+     * where to fix it when they do not.
+     */
+    enforcement: EnforcementResponse;
+    /**
+     * Every node that enforces this kind of workload's policy, wherever
+     * this workload runs: its mode is `enforce`, its enforcer is running,
+     * and it confirmed the latest rules and profiles. The mode alone does
+     * not list a node here. Empty when `enforcement.nodes_withheld`. Use
+     * `enforcement` to know whether *this* workload is covered.
      */
     enforcing_nodes: Array<number>;
     /**
@@ -16707,6 +16776,90 @@ export type EndpointDto = {
     target_ip?: string | null;
     target_port?: number | null;
     ttl: number;
+};
+
+/**
+ * One node in an [`EnforcementResponse`].
+ */
+export type EnforcementNodeResponse = {
+    /**
+     * The mode is `enforce` and the enforcer is running, but the node has
+     * not confirmed the latest rules and profiles. It normally does within
+     * about 30 seconds of a change; one that never does fails to apply the
+     * policy, or runs an agent older than this confirmation. Until then it
+     * may still filter by the policy it had before the change.
+     */
+    applying: boolean;
+    /**
+     * The mode is `enforce`, the node's enforcer is running, and the node
+     * confirmed putting the latest rules and profiles in force. A node that
+     * is neither enforcing nor `applying` filters nothing, whatever a
+     * profile says.
+     */
+    enforcing: boolean;
+    /**
+     * The node's stored mode: `off`, `shadow` or `enforce`.
+     */
+    mode: string;
+    name: string;
+    /**
+     * 0 is the control plane.
+     */
+    node_id: number;
+};
+
+/**
+ * Whether network policy is in force where a workload runs. A profile and
+ * its rules are stored whatever the answer; they filter traffic only on a
+ * node that enforces.
+ *
+ * Two things are not filtered even then. On a node that filters with
+ * nftables, a new container is unfiltered until the node's next pass, up to
+ * about 15 seconds after it starts, and connections it opens before that
+ * stay open. And a port a workload publishes can be reached by others on the
+ * same Docker network past its ingress rules.
+ */
+export type EnforcementResponse = {
+    /**
+     * Every node that does not enforce yet is only `applying` the latest
+     * change: nothing is misconfigured, and this normally becomes
+     * `configured` within about 30 seconds.
+     */
+    applying: boolean;
+    /**
+     * Every node in `nodes` enforces the latest rules and profiles. False
+     * means at least one does not, not that none does: `nodes` says which,
+     * and a `restricted` or `none` profile and every deny rule still apply
+     * on the ones listed as enforcing. Also false, with every node
+     * enforcing, when the workload runs a container on the host's network
+     * (`network_mode: host`), which no node can filter completely, or runs
+     * in a microVM, which nodes do not filter.
+     */
+    configured: boolean;
+    nodes: Array<EnforcementNodeResponse>;
+    /**
+     * `nodes` is empty because the caller may not read instance settings
+     * (`settings:read`), not because there are none. `configured`,
+     * `applying` and `placed` are still about those nodes.
+     */
+    nodes_withheld: boolean;
+    /**
+     * True when `nodes` is where the workload runs; false when it runs
+     * nowhere yet, a deployment in progress can start it on nodes that do
+     * not enforce, or the answer is instance-wide, and `nodes` is every
+     * node it could be on.
+     */
+    placed: boolean;
+    /**
+     * Why the policy is not enforced everywhere, naming the nodes (without
+     * their names when `nodes_withheld`); absent when `configured`.
+     */
+    reason?: string | null;
+    /**
+     * The console path where node modes are set; absent when `configured`
+     * or `nodes_withheld`.
+     */
+    setup_path?: string | null;
 };
 
 /**
@@ -17320,6 +17473,23 @@ export type EnvironmentVariableValueResponse = {
      * Marked secret manual variables never produce this response.
      */
     value: string;
+};
+
+/**
+ * Every regular variable of a project (or of one environment) with its
+ * plaintext, from one audited reveal.
+ */
+export type EnvironmentVariableValuesResponse = {
+    /**
+     * Keys of the marked secrets in the same scope. Secrets are write-only:
+     * they are named here so a copy or a comparison knows they exist, and
+     * their values are never returned.
+     */
+    omitted_secret_keys: Array<string>;
+    /**
+     * Regular variables, in the list's order (by key, then ID).
+     */
+    variables: Array<RevealedEnvironmentVariableResponse>;
 };
 
 export type EnvironmentVolumeListResponse = {
@@ -22677,6 +22847,12 @@ export type ImageInfo = {
      */
     platform: string;
     /**
+     * Registry digests of this image (`repository@sha256:...`). Empty for an
+     * image that never touched a registry, and when the agent that answered
+     * predates this field.
+     */
+    repo_digests?: Array<string>;
+    /**
      * Image size in bytes
      */
     size_bytes: number;
@@ -27814,6 +27990,24 @@ export type NetworkPolicyRuleResponse = {
 };
 
 /**
+ * Instance-wide network policy settings.
+ */
+export type NetworkPolicySettingsResponse = {
+    /**
+     * The egress profile a newly created environment starts with: `open`
+     * (reaches anything) or `restricted` (reaches only what its rules and
+     * service links allow). Existing environments keep their profile.
+     */
+    default_environment_egress: string;
+    enforcement?: EnforcementResponse | null;
+    updated_at: string;
+    /**
+     * The user who last changed the settings, if anyone has.
+     */
+    updated_by?: number | null;
+};
+
+/**
  * Cluster-wide pool which every node must use. This is intentionally sent
  * alongside the local allocation so operators and agents can detect stale or
  * independently configured nodes before routes are changed.
@@ -28681,6 +28875,78 @@ export type NodeStateStatusResponse = {
      * holds back, in milliseconds (an old open transaction holds it).
      */
     watermark_lag_ms: number;
+};
+
+/**
+ * One thing about node transport that is either in its hardened state or
+ * not, and the setting that decides it.
+ */
+export type NodeTransportCheck = {
+    /**
+     * Whether this is in its hardened state.
+     */
+    configured: boolean;
+    /**
+     * The value that hardens it.
+     */
+    hardened_value: boolean;
+    /**
+     * What is still open and what closes it, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * The setting that decides it, as the settings API names it.
+     */
+    setting: string;
+    /**
+     * Console path where it is fixed, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * The setting's current value.
+     */
+    value: boolean;
+};
+
+/**
+ * How one node is reached.
+ */
+export type NodeTransportNode = {
+    /**
+     * Whether the control plane reaches this node over mutual TLS. A node
+     * that is not was registered without a certificate and is reached over
+     * plain HTTP with a bearer token.
+     */
+    mtls: boolean;
+    name: string;
+    node_id: number;
+    /**
+     * `worker` or `control`.
+     */
+    role: string;
+    status: string;
+};
+
+/**
+ * Node transport, for the Worker Nodes page and the API.
+ */
+export type NodeTransportStatus = {
+    /**
+     * Whether a shared join token is stored at all.
+     */
+    has_shared_join_token: boolean;
+    /**
+     * Every node is on mutual TLS and none can register without it.
+     */
+    mtls: NodeTransportCheck;
+    /**
+     * Every registered node, ordered by name.
+     */
+    nodes: Array<NodeTransportNode>;
+    /**
+     * The shared join token is no longer accepted.
+     */
+    shared_join_token: NodeTransportCheck;
 };
 
 /**
@@ -32665,6 +32931,14 @@ export type ProblemDetails = {
     [key: string]: unknown;
 };
 
+/**
+ * The profile now in effect, and whether it is enforced where the workload
+ * runs.
+ */
+export type ProfileChangeResponse = ProfileResponse & {
+    enforcement?: EnforcementResponse | null;
+};
+
 export type ProfileResponse = {
     egress: string;
     /**
@@ -35974,6 +36248,78 @@ export type RegisterWireguardMeshResponse = {
 };
 
 /**
+ * One page of registry logins, newest first.
+ */
+export type RegistryLoginList = {
+    /**
+     * The items on this page.
+     */
+    items: Array<RegistryLoginResponse>;
+    /**
+     * The page served, starting at 1.
+     */
+    page: number;
+    /**
+     * The page size served (at most 100).
+     */
+    page_size: number;
+    /**
+     * Items across all pages.
+     */
+    total: number;
+};
+
+/**
+ * A login to a container registry. The password is never returned.
+ */
+export type RegistryLoginResponse = {
+    checked_at?: string | null;
+    created_at: string;
+    enabled: boolean;
+    expires_at?: string | null;
+    /**
+     * This login was taken over from the Docker registry settings. This
+     * release keeps a copy there, not encrypted, so that the previous
+     * release still pulls private images after a downgrade
+     */
+    from_settings: boolean;
+    /**
+     * Always true: a login cannot be stored without a password
+     */
+    has_password: boolean;
+    id: number;
+    name: string;
+    /**
+     * The registry is reached over HTTP
+     */
+    plain_http: boolean;
+    /**
+     * The projects that may use it; absent when every project may
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host, compared with the one an image names
+     */
+    registry: string;
+    /**
+     * Send it back with a change to have a newer one refused
+     */
+    revision: number;
+    status: RegistryLoginStatus;
+    /**
+     * Why the last check did not succeed
+     */
+    status_detail?: string | null;
+    updated_at: string;
+    username: string;
+};
+
+/**
+ * Whether the registry accepts the login
+ */
+export type RegistryLoginStatus = 'unchecked' | 'working' | 'rejected' | 'unreachable' | 'blocked';
+
+/**
  * Response for `POST /projects/{project_id}/github/reinstall-webhook`
  */
 export type ReinstallGithubWebhookResponse = {
@@ -36135,6 +36481,41 @@ export type ReleaseHealthTracking = {
      */
     setup_path?: string | null;
 };
+
+/**
+ * One image this release downloads on its own account.
+ */
+export type ReleaseImage = {
+    /**
+     * The digest of the multi-architecture index.
+     */
+    digest: string;
+    /**
+     * What Temps runs it for.
+     */
+    purpose: string;
+    /**
+     * The full reference, ending in the digest Temps runs.
+     */
+    reference: string;
+    used_as: ReleaseImageUse;
+};
+
+/**
+ * The images pinned by the release this server runs.
+ */
+export type ReleaseImageList = {
+    images: Array<ReleaseImage>;
+    /**
+     * The release tag, as `GET /platform/version` reports it.
+     */
+    version: string;
+};
+
+/**
+ * What Temps runs an image for.
+ */
+export type ReleaseImageUse = 'service' | 'helper' | 'connector' | 'sandbox';
 
 export type ReleaseListResponse = {
     releases: Array<string>;
@@ -37309,6 +37690,22 @@ export type RetryWorkflowRunRequest = {
      * Defaults to the entry that failed, or the end of the journal.
      */
     from_sequence?: number | null;
+};
+
+/**
+ * A regular environment variable with its plaintext value.
+ */
+export type RevealedEnvironmentVariableResponse = {
+    created_at: string;
+    environments: Array<EnvironmentInfo>;
+    id: number;
+    /**
+     * Include this environment variable in preview environments
+     */
+    include_in_preview: boolean;
+    key: string;
+    updated_at: string;
+    value: string;
 };
 
 /**
@@ -47382,6 +47779,13 @@ export type UpdateMonitorRequest = {
     name?: string | null;
 };
 
+export type UpdateNetworkPolicySettingsRequest = {
+    /**
+     * `open` or `restricted`. Applies to environments created from now on.
+     */
+    default_environment_egress: string;
+};
+
 export type UpdateNotificationEmailProviderRequest = {
     config?: EmailConfig | null;
     enabled?: boolean | null;
@@ -47772,6 +48176,46 @@ export type UpdatePublicIngressSettingsRequest = {
      * What DNS points at, or `None` for the listen address.
      */
     public_address?: string | null;
+};
+
+export type UpdateReadOnlyRootRequest = {
+    /**
+     * The value the editor loaded; the save fails with 409 if it changed.
+     */
+    expected_writable_paths: Array<string> | null;
+    /**
+     * `null`: containers can write to their root filesystem. A list
+     * (possibly empty): it is read-only except for these folders, named
+     * with their full path, and `/tmp`. Each is an in-memory folder that
+     * starts empty and is gone when the container stops.
+     */
+    writable_paths: Array<string> | null;
+};
+
+/**
+ * A field left out keeps its value
+ */
+export type UpdateRegistryLoginRequest = {
+    enabled?: boolean | null;
+    /**
+     * The revision this change is based on; a newer one is refused with 409
+     */
+    expected_revision?: number | null;
+    /**
+     * `null` removes the date
+     */
+    expires_at?: string | null;
+    name?: string | null;
+    password?: SecretString | null;
+    /**
+     * `null` gives it to every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Moving a login to another registry needs its password again
+     */
+    registry?: string | null;
+    username?: string | null;
 };
 
 export type UpdateRouteRequest = {
@@ -79627,6 +80071,76 @@ export type GetRuleResponses = {
 
 export type GetRuleResponse = GetRuleResponses[keyof GetRuleResponses];
 
+export type GetNetworkPolicySettingsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/network-policy/settings';
+};
+
+export type GetNetworkPolicySettingsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetNetworkPolicySettingsError = GetNetworkPolicySettingsErrors[keyof GetNetworkPolicySettingsErrors];
+
+export type GetNetworkPolicySettingsResponses = {
+    /**
+     * Instance-wide network policy settings
+     */
+    200: NetworkPolicySettingsResponse;
+};
+
+export type GetNetworkPolicySettingsResponse = GetNetworkPolicySettingsResponses[keyof GetNetworkPolicySettingsResponses];
+
+export type UpdateNetworkPolicySettingsData = {
+    body: UpdateNetworkPolicySettingsRequest;
+    path?: never;
+    query?: never;
+    url: '/network-policy/settings';
+};
+
+export type UpdateNetworkPolicySettingsErrors = {
+    /**
+     * Not `open` or `restricted`
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type UpdateNetworkPolicySettingsError = UpdateNetworkPolicySettingsErrors[keyof UpdateNetworkPolicySettingsErrors];
+
+export type UpdateNetworkPolicySettingsResponses = {
+    /**
+     * The settings now in effect
+     */
+    200: NetworkPolicySettingsResponse;
+};
+
+export type UpdateNetworkPolicySettingsResponse = UpdateNetworkPolicySettingsResponses[keyof UpdateNetworkPolicySettingsResponses];
+
 export type GetEffectivePolicyData = {
     body?: never;
     path: {
@@ -79712,9 +80226,9 @@ export type SetProfileError = SetProfileErrors[keyof SetProfileErrors];
 
 export type SetProfileResponses = {
     /**
-     * The profile now in effect
+     * The profile now in effect, and whether it is enforced where the workload runs
      */
-    200: ProfileResponse;
+    200: ProfileChangeResponse;
 };
 
 export type SetProfileResponse = SetProfileResponses[keyof SetProfileResponses];
@@ -80178,6 +80692,37 @@ export type NodeSshHostKeyResponses = {
 };
 
 export type NodeSshHostKeyResponse2 = NodeSshHostKeyResponses[keyof NodeSshHostKeyResponses];
+
+export type NodeTransportStatusGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/nodes/transport';
+};
+
+export type NodeTransportStatusGetErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type NodeTransportStatusGetResponses = {
+    /**
+     * Node transport status
+     */
+    200: NodeTransportStatus;
+};
+
+export type NodeTransportStatusGetResponse = NodeTransportStatusGetResponses[keyof NodeTransportStatusGetResponses];
 
 export type WireguardMeshDisableData = {
     body?: never;
@@ -85084,6 +85629,33 @@ export type GetHostFactsResponses = {
 
 export type GetHostFactsResponse = GetHostFactsResponses[keyof GetHostFactsResponses];
 
+export type ListReleaseImagesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/images';
+};
+
+export type ListReleaseImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+};
+
+export type ListReleaseImagesResponses = {
+    /**
+     * The images pinned by this release
+     */
+    200: ReleaseImageList;
+};
+
+export type ListReleaseImagesResponse = ListReleaseImagesResponses[keyof ListReleaseImagesResponses];
+
 export type GetPrivateIpData = {
     body?: never;
     path?: never;
@@ -86788,6 +87360,51 @@ export type UpdateContainerSecurityResponses = {
 };
 
 export type UpdateContainerSecurityResponse = UpdateContainerSecurityResponses[keyof UpdateContainerSecurityResponses];
+
+export type UpdateReadOnlyRootData = {
+    body: UpdateReadOnlyRootRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/read-only-root';
+};
+
+export type UpdateReadOnlyRootErrors = {
+    /**
+     * A folder that cannot be made writable
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to loosen the setting without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The setting changed since it was loaded; refresh before retrying
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateReadOnlyRootResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateReadOnlyRootResponse = UpdateReadOnlyRootResponses[keyof UpdateReadOnlyRootResponses];
 
 export type GetProjectDeploymentsData = {
     body?: never;
@@ -96140,6 +96757,51 @@ export type GetResolvedEnvironmentVariableValueResponses = {
 
 export type GetResolvedEnvironmentVariableValueResponse = GetResolvedEnvironmentVariableValueResponses[keyof GetResolvedEnvironmentVariableValueResponses];
 
+export type GetEnvironmentVariableValuesData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only the variables of this environment, as the list filters them.
+         */
+        environment_id?: number | null;
+    };
+    url: '/projects/{project_id}/env-vars/values';
+};
+
+export type GetEnvironmentVariableValuesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions to reveal values
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error, or the reveal could not be audited
+     */
+    500: unknown;
+};
+
+export type GetEnvironmentVariableValuesResponses = {
+    /**
+     * Regular variables with their plaintext values
+     */
+    200: EnvironmentVariableValuesResponse;
+};
+
+export type GetEnvironmentVariableValuesResponse = GetEnvironmentVariableValuesResponses[keyof GetEnvironmentVariableValuesResponses];
+
 export type DetectEnvCredentialData = {
     body?: never;
     path: {
@@ -98570,6 +99232,52 @@ export type TestEnvironmentIpAccessResponses = {
 };
 
 export type TestEnvironmentIpAccessResponse = TestEnvironmentIpAccessResponses[keyof TestEnvironmentIpAccessResponses];
+
+export type GetEnvironmentNetworkPolicyData = {
+    body?: never;
+    path: {
+        /**
+         * The project the environment belongs to
+         */
+        project_id: number;
+        /**
+         * Environment id
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/network-policy';
+};
+
+export type GetEnvironmentNetworkPolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions on the project
+     */
+    403: ProblemDetails;
+    /**
+     * No such environment in this project
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetEnvironmentNetworkPolicyError = GetEnvironmentNetworkPolicyErrors[keyof GetEnvironmentNetworkPolicyErrors];
+
+export type GetEnvironmentNetworkPolicyResponses = {
+    /**
+     * What this environment may reach, and whether that is enforced where it runs
+     */
+    200: EffectivePolicyResponse;
+};
+
+export type GetEnvironmentNetworkPolicyResponse = GetEnvironmentNetworkPolicyResponses[keyof GetEnvironmentNetworkPolicyResponses];
 
 export type GetEnvironmentReachabilityData = {
     body?: never;
@@ -113663,6 +114371,253 @@ export type GetProxyLogByIdResponses = {
 
 export type GetProxyLogByIdResponse = GetProxyLogByIdResponses[keyof GetProxyLogByIdResponses];
 
+export type ListRegistryLoginsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number, starting at 1 (default 1).
+         */
+        page?: number;
+        /**
+         * Items per page (default 20, max 100).
+         */
+        page_size?: number;
+    };
+    url: '/registry-logins';
+};
+
+export type ListRegistryLoginsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListRegistryLoginsResponses = {
+    /**
+     * Registry logins, newest first
+     */
+    200: RegistryLoginList;
+};
+
+export type ListRegistryLoginsResponse = ListRegistryLoginsResponses[keyof ListRegistryLoginsResponses];
+
+export type CreateRegistryLoginData = {
+    body: CreateRegistryLoginRequest;
+    path?: never;
+    query?: never;
+    url: '/registry-logins';
+};
+
+export type CreateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateRegistryLoginResponses = {
+    /**
+     * Login stored
+     */
+    201: RegistryLoginResponse;
+};
+
+export type CreateRegistryLoginResponse = CreateRegistryLoginResponses[keyof CreateRegistryLoginResponses];
+
+export type DeleteRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type DeleteRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteRegistryLoginResponses = {
+    /**
+     * Login deleted
+     */
+    204: void;
+};
+
+export type DeleteRegistryLoginResponse = DeleteRegistryLoginResponses[keyof DeleteRegistryLoginResponses];
+
+export type GetRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type GetRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetRegistryLoginResponses = {
+    /**
+     * The login, without its password
+     */
+    200: RegistryLoginResponse;
+};
+
+export type GetRegistryLoginResponse = GetRegistryLoginResponses[keyof GetRegistryLoginResponses];
+
+export type UpdateRegistryLoginData = {
+    body: UpdateRegistryLoginRequest;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type UpdateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project, or the password is needed
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * It changed since it was read, or the registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRegistryLoginResponses = {
+    /**
+     * Login changed
+     */
+    200: RegistryLoginResponse;
+};
+
+export type UpdateRegistryLoginResponse = UpdateRegistryLoginResponses[keyof UpdateRegistryLoginResponses];
+
+export type CheckRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}/check';
+};
+
+export type CheckRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CheckRegistryLoginResponses = {
+    /**
+     * The login with the registry's answer in `status`
+     */
+    200: RegistryLoginResponse;
+};
+
+export type CheckRegistryLoginResponse = CheckRegistryLoginResponses[keyof CheckRegistryLoginResponses];
+
 export type ListSyncedRepositoriesData = {
     body?: never;
     path?: never;
@@ -114876,7 +115831,7 @@ export type UpdateSettingsErrors = {
      */
     401: unknown;
     /**
-     * `expected_revision` is stale (the settings changed since they were read), or the public ingress hostname is in use; nothing was saved
+     * `expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, or the public ingress hostname is in use; nothing was saved
      */
     409: unknown;
     /**

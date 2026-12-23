@@ -58,8 +58,7 @@ use super::SensitiveValues;
 /// the pull immutable (Docker verifies it and ignores the tag). The image is
 /// multi-arch, its entrypoint is `rc`, and it ships `/bin/sh` plus busybox
 /// `awk`/`grep`/`sed`/`mktemp`, which the `sh -c` restore script relies on.
-pub const RC_IMAGE: &str =
-    "rustfs/rc:v0.1.36@sha256:ab024bfebee49a750ce886b4c70963ccd9ddaa03f491704a90710641d7a26699";
+pub const RC_IMAGE: &str = temps_image_pins::RUSTFS_CLIENT.reference;
 
 /// Container environment variable carrying the remote (backup) side's STS
 /// session token. Referenced by the scripts below as a shell expansion, so the
