@@ -90,7 +90,11 @@ function PrivateServerSection({
       const queryKey = getOutboundConnectionsQueryKey()
       await queryClient.cancelQueries({ queryKey })
       queryClient.setQueryData(queryKey, saved)
-      form.reset(formValues(saved))
+      // `reset` applies `resetOptions` too, which would keep the edits.
+      form.reset(formValues(saved), {
+        keepDirtyValues: false,
+        keepDirty: false,
+      })
       // What other pages show of this setting.
       for (const key of [
         ['platform-settings'],
@@ -111,6 +115,8 @@ function PrivateServerSection({
       )
     },
   })
+  // Read while rendering: the form only tracks the state that is.
+  const { isDirty, dirtyFields } = form.formState
   const enabled = useWatch({ control: form.control, name: 'enabled' })
   const publicAddress = useWatch({
     control: form.control,
@@ -127,11 +133,10 @@ function PrivateServerSection({
           className="space-y-4"
           onSubmit={form.handleSubmit((values) => {
             // Only what was edited: somebody else may have changed the rest.
-            const { enabled, publicAddress } = form.formState.dirtyFields
             update.mutate({
               body: {
-                ...(enabled && { enabled: values.enabled }),
-                ...(publicAddress && {
+                ...(dirtyFields.enabled && { enabled: values.enabled }),
+                ...(dirtyFields.publicAddress && {
                   public_address: values.publicAddress || null,
                 }),
               },
@@ -176,10 +181,7 @@ function PrivateServerSection({
               DNS checks cannot tell where this server is until you enter one.
             </Callout>
           ) : null}
-          <Button
-            type="submit"
-            disabled={!form.formState.isDirty || update.isPending}
-          >
+          <Button type="submit" disabled={!isDirty || update.isPending}>
             {update.isPending ? 'Saving…' : 'Save'}
           </Button>
         </form>
