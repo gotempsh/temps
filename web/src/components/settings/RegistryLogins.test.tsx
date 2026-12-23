@@ -177,6 +177,45 @@ test('an edit refused because someone else saved can be put on top of theirs', a
   api.restore()
 })
 
+test('a late answer about one login leaves the form of another alone', async () => {
+  let answer = (_: Response) => {}
+  const api = mockApi({
+    'GET /registry-logins': () =>
+      page([LOGIN, { ...LOGIN, id: 8, name: 'Other', username: 'other' }]),
+    'PATCH /registry-logins/7': () =>
+      jsonResponse({ title: 'Changed', detail: 'It changed.' }, 409),
+    'GET /registry-logins/7': () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve
+      }),
+  })
+  const view = renderLogins()
+  await view.findByText('Other')
+  const [first, second] = view.getAllByRole('button', { name: 'Edit' })
+  fireEvent.click(first)
+  fireEvent.change(view.getByLabelText('Username'), {
+    target: { value: 'robot-2' },
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save login' }))
+  })
+  await view.findByText('It changed.')
+  fireEvent.click(second)
+  await act(async () => {
+    answer(jsonResponse({ ...LOGIN, revision: 4 }))
+    await new Promise((done) => setTimeout(done, 20))
+  })
+
+  expect(api.called('GET', '/registry-logins/7')).toBe(true)
+  expect((view.getByLabelText('Username') as HTMLInputElement).value).toBe(
+    'other'
+  )
+  expect(
+    view.queryByRole('button', { name: 'Load and keep my changes' })
+  ).toBeNull()
+  api.restore()
+})
+
 test('another login starts another draft', async () => {
   const api = mockApi({
     'GET /registry-logins': () =>

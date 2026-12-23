@@ -4,7 +4,7 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import { Callout } from '@temps-sdk/ds'
@@ -96,6 +96,12 @@ function LoginServices({
   )
 }
 
+/** What is saved, and the login it changes. */
+interface SavedDraft {
+  login: RegistryLoginResponse | null
+  values: RegistryLoginValues
+}
+
 /**
  * Add a login, or change `login`. Saving also tries it at the registry. Opening
  * it, or giving it another login, starts a new draft.
@@ -124,11 +130,16 @@ export function RegistryLoginForm({
     defaultValues: registryLoginValues(login),
   })
   const { reset } = form
+  // Counts the drafts: an answer that arrives after another login was opened
+  // belongs to none that is on screen.
+  const draftNumber = useRef(0)
   useEffect(() => {
+    draftNumber.current += 1
     reset(registryLoginValues(opened))
   }, [open, opened, reset])
   const save = useMutation({
-    mutationFn: async (values: RegistryLoginValues) => {
+    onMutate: () => draftNumber.current,
+    mutationFn: async ({ login, values }: SavedDraft) => {
       const { data: saved } = login
         ? await updateRegistryLogin({
             path: { login_id: login.id },
@@ -146,7 +157,7 @@ export function RegistryLoginForm({
       })
       return checked ?? saved
     },
-    onSuccess: (saved) => {
+    onSuccess: (saved, _, number) => {
       if (saved.status === 'rejected') {
         toast.warning('Saved, but the registry does not accept this login', {
           description: saved.status_detail ?? undefined,
@@ -154,9 +165,9 @@ export function RegistryLoginForm({
       } else {
         toast.success('Registry login saved')
       }
-      onDone()
+      if (draftNumber.current === number) onDone()
     },
-    onError: async (error) => {
+    onError: async (error, { login }, number) => {
       toast.error('The registry login was not saved', {
         description: problemDetail(error, 'Try again in a moment.'),
       })
@@ -166,7 +177,12 @@ export function RegistryLoginForm({
       const { data: current } = await getRegistryLogin({
         path: { login_id: login.id },
       })
-      if (current && current.revision !== login.revision) setNewer(current)
+      if (
+        current &&
+        current.revision !== login.revision &&
+        draftNumber.current === number
+      )
+        setNewer(current)
     },
     onSettled: () => refreshRegistryLogins(queryClient),
   })
@@ -182,7 +198,7 @@ export function RegistryLoginForm({
     <Form {...form}>
       <form
         className="space-y-4 rounded-lg border p-4"
-        onSubmit={form.handleSubmit((values) => save.mutate(values))}
+        onSubmit={form.handleSubmit((values) => save.mutate({ login, values }))}
       >
         {newer && (
           <Callout
