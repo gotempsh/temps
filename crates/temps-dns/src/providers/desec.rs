@@ -32,6 +32,8 @@ const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LISTING_ITEMS: usize = 25_000;
 const DEFAULT_TTL: u32 = 3600;
+/// Per-request timeout for the deSEC API.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_RETRY_ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 
@@ -107,8 +109,9 @@ impl DeSecProvider {
         base_url.set_query(None);
         base_url.set_fragment(None);
 
-        let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+        let client = temps_core::http_client::client_builder()
+            .timeout(REQUEST_TIMEOUT)
+            // A redirect would carry the API token to wherever it points.
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| {
