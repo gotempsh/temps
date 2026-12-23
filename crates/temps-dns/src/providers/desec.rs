@@ -637,6 +637,22 @@ impl DeSecProvider {
         }
     }
 
+    /// The zone a record operation acts on, which must be `domain` itself.
+    /// deSEC answers a lookup with the zone responsible for a name, so once
+    /// a child zone is deleted its parent answers for it. Record names are
+    /// relative to the zone the caller named: written into the parent they
+    /// would land outside what the provider was set up to manage.
+    async fn resolve_record_zone(&self, domain: &str) -> Result<DeSecDomain, DnsError> {
+        let zone = self.resolve_zone(domain).await?;
+        if !dns_names_equal(&zone.name, domain.trim()) {
+            return Err(DnsError::ZoneNotFound(format!(
+                "{domain} (deSEC has no zone of that name; its parent zone {} answers for it, and its records are not touched in place of it)",
+                zone.name
+            )));
+        }
+        Ok(zone)
+    }
+
     fn to_subname(name: &str, zone: &str) -> Result<String, DnsError> {
         let trimmed = name.trim();
         let is_absolute = trimmed.ends_with('.');
@@ -1229,7 +1245,7 @@ impl DnsProvider for DeSecProvider {
 
     async fn list_records(&self, domain: &str) -> Result<Vec<DnsRecord>, DnsError> {
         Self::operation(async {
-            let zone = self.resolve_zone(domain).await?;
+            let zone = self.resolve_record_zone(domain).await?;
             let url = self.rrsets_endpoint(&zone.name)?;
             let rrsets: Vec<DeSecRrset> = self
                 .list_all(url, &format!("RRset listing for zone {}", zone.name))
@@ -1262,7 +1278,7 @@ impl DnsProvider for DeSecProvider {
         record_type: DnsRecordType,
     ) -> Result<Vec<DnsRecord>, DnsError> {
         Self::operation(async {
-            let zone = self.resolve_zone(domain).await?;
+            let zone = self.resolve_record_zone(domain).await?;
             let subname = Self::to_subname(name, &zone.name)?;
             let type_name = record_type.to_string().to_ascii_uppercase();
             Ok(self
@@ -1280,7 +1296,7 @@ impl DnsProvider for DeSecProvider {
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
         Self::operation(async {
-            let zone = self.resolve_zone(domain).await?;
+            let zone = self.resolve_record_zone(domain).await?;
             self.create_record_in_zone(&zone, request).await
         })
         .await
@@ -1293,7 +1309,7 @@ impl DnsProvider for DeSecProvider {
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
         Self::operation(async {
-            let zone = self.resolve_zone(domain).await?;
+            let zone = self.resolve_record_zone(domain).await?;
             let (old_subname, old_type, old_value) = Self::parse_record_id(record_id)?;
             let new_subname = Self::to_subname(&request.name, &zone.name)?;
             let new_type = request
@@ -1406,7 +1422,7 @@ impl DnsProvider for DeSecProvider {
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
         Self::operation(async {
-            let zone = self.resolve_zone(domain).await?;
+            let zone = self.resolve_record_zone(domain).await?;
             self.set_record_in_zone(&zone, request).await
         })
         .await
@@ -1414,7 +1430,7 @@ impl DnsProvider for DeSecProvider {
 
     async fn delete_record(&self, domain: &str, record_id: &str) -> Result<(), DnsError> {
         Self::operation(async {
-            let zone = self.resolve_zone(domain).await?;
+            let zone = self.resolve_record_zone(domain).await?;
             let (subname, record_type, value) = Self::parse_record_id(record_id)?;
             self.remove_value(&zone.name, &subname, &record_type, &value)
                 .await

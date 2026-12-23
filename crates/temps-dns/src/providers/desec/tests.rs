@@ -214,7 +214,7 @@ async fn create_of_a_new_rrset_raises_the_ttl_to_the_zone_minimum() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/domains/"))
-        .and(query_param("owns_qname", "api.example.com"))
+        .and(query_param("owns_qname", "example.com"))
         .respond_with(ResponseTemplate::new(200).set_body_json(vec![json!({
             "name": "example.com",
             "minimum_ttl": 3600
@@ -242,7 +242,7 @@ async fn create_of_a_new_rrset_raises_the_ttl_to_the_zone_minimum() {
 
     let record = provider(&server)
         .create_record(
-            "api.example.com",
+            "example.com",
             DnsRecordRequest {
                 name: "_acme-challenge.api".into(),
                 content: DnsRecordContent::TXT {
@@ -1636,5 +1636,59 @@ async fn set_record_replaces_a_lone_address_and_refuses_one_of_several() {
     assert_eq!(
         state.lock().unwrap()[&("fresh".to_string(), "A".to_string())],
         (vec!["192.0.2.30".to_string()], 300)
+    );
+}
+
+/// deSEC answers a zone lookup with the zone responsible for the name, so
+/// once a child zone is deleted its parent answers for it. Record names
+/// would then be rebased onto the parent, outside what this provider was
+/// set up to manage: every record operation refuses instead.
+#[tokio::test]
+async fn record_operations_refuse_a_zone_that_now_resolves_to_its_parent() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .and(query_param("owns_qname", "apps.example.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
+        .mount(&server)
+        .await;
+    // Nothing in the parent is read or written.
+    Mock::given(wiremock::matchers::path_regex("^/domains/example\\.com/"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let provider = provider(&server);
+    let zone = "apps.example.com";
+    let id = DeSecProvider::record_id("_acme-challenge", "TXT", "\"value\"");
+    let request = || txt_request("_acme-challenge", "value");
+
+    let refusals = [
+        provider.list_records(zone).await.err(),
+        provider
+            .get_record(zone, "_acme-challenge", DnsRecordType::TXT)
+            .await
+            .err(),
+        provider
+            .get_records(zone, "_acme-challenge", DnsRecordType::TXT)
+            .await
+            .err(),
+        provider.create_record(zone, request()).await.err(),
+        provider.update_record(zone, &id, request()).await.err(),
+        provider.set_record(zone, request()).await.err(),
+        provider.delete_record(zone, &id).await.err(),
+    ];
+    for refusal in refusals {
+        assert!(
+            matches!(&refusal, Some(DnsError::ZoneNotFound(message))
+                if message.contains("apps.example.com") && message.contains("example.com")),
+            "{refusal:?}"
+        );
+    }
+
+    // Verification still sees which zone answers, and compares the apex.
+    assert_eq!(
+        provider.get_zone(zone).await.unwrap().unwrap().name,
+        "example.com"
     );
 }
