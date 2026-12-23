@@ -547,8 +547,9 @@ asks through `ApprovalGate::require`.
 - Both people's permissions count when the change runs: the approver's for the
   gated change, the requester's for everything else it does. An approval does
   not do what neither, or only the approver, was asked about.
-- Lowering a requester's role or narrowing their API key stops their pending
-  requests, even when the permission taken away has nothing to do with them.
+- Lowering a requester's role, which narrows their API keys with it, stops
+  their pending requests, even when the permission taken away has nothing to do
+  with them. A key's own permissions cannot be changed after it is made.
 - A change approved late runs against the present state. It can fail; it
   cannot apply a stale read, and a request that writes a whole record is
   refused with `409 APPROVED_CHANGE_STALE` when that record changed while it
