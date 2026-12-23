@@ -50,7 +50,7 @@ pub async fn anonymous_telemetry_preference(
 /// from `AppSettings`' serde field name.
 const GEO_SETTINGS_KEY: &str = "geo";
 
-use crate::private_server::{PrivateServerSettings, PRIVATE_SERVER_KEY};
+use crate::private_server::{self, PrivateServerChange, PrivateServerSettings, PRIVATE_SERVER_KEY};
 use crate::AgentSandboxSettings;
 use crate::AnalyticsRetentionSettings;
 use crate::AppSettings;
@@ -1103,8 +1103,10 @@ pub struct ConfigService {
 
 /// Publish the settings that sync call sites read from process-wide caches
 /// (TLS verification and the outbound SSRF trust list), so they never await
-/// a DB lookup. Always called under the settings-cache generation guard.
-fn publish_process_wide_settings(settings: &AppSettings) {
+/// a DB lookup. Always called under the settings-cache generation guard, which
+/// orders the reads of one service; `private_server_changes`, taken before the
+/// read, orders the private server setting across the services of a process.
+fn publish_process_wide_settings(settings: &AppSettings, private_server_changes: u64) {
     let proxy_ranges = match temps_core::trusted_proxies::TrustedProxyRanges::parse(
         &settings.trusted_proxy_cidrs,
     ) {
@@ -1124,7 +1126,9 @@ fn publish_process_wide_settings(settings: &AppSettings) {
     temps_core::url_validation::set_trusted_private_networks(trusted_networks_from_settings(
         settings,
     ));
-    settings.private_server.publish();
+    settings
+        .private_server
+        .publish_read_since(private_server_changes);
 }
 
 /// Entries are validated on save; one that fails here was written around the
@@ -1864,6 +1868,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// Load the settings row and cache it.
     async fn load_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
         let generation = self.settings_cache.read().await.generation;
+        let private_server_changes = private_server::published_changes();
 
         // Cache miss or stale: load from the DB and repopulate.
         let record = settings::Entity::find_by_id(1)
@@ -1885,8 +1890,13 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             None => (AppSettings::default(), true),
         };
         let settings = Arc::new(settings);
-        self.cache_settings(generation, Arc::clone(&settings), decoded)
-            .await;
+        self.cache_settings(
+            generation,
+            private_server_changes,
+            Arc::clone(&settings),
+            decoded,
+        )
+        .await;
         Ok(settings)
     }
 
@@ -1984,8 +1994,13 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     #[cfg(test)]
     async fn cache_settings_if_current(&self, generation: u64, settings: AppSettings) -> bool {
-        self.cache_settings(generation, Arc::new(settings), true)
-            .await
+        self.cache_settings(
+            generation,
+            private_server::published_changes(),
+            Arc::new(settings),
+            true,
+        )
+        .await
     }
 
     /// `publish_limits` is false for a snapshot that is a fallback to the
@@ -1993,6 +2008,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     async fn cache_settings(
         &self,
         generation: u64,
+        private_server_changes: u64,
         settings: Arc<AppSettings>,
         publish_limits: bool,
     ) -> bool {
@@ -2008,7 +2024,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             settings.expose_platform_identity(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        publish_process_wide_settings(&settings);
+        publish_process_wide_settings(&settings, private_server_changes);
         if publish_limits {
             self.publish_subscribed_settings(&settings);
         }
@@ -2019,6 +2035,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     async fn publish_committed_settings_if_current(
         &self,
         generation: u64,
+        private_server_changes: u64,
         settings: AppSettings,
     ) -> bool {
         let mut cache = self.settings_cache.write().await;
@@ -2030,7 +2047,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             settings.expose_platform_identity(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        publish_process_wide_settings(&settings);
+        publish_process_wide_settings(&settings, private_server_changes);
         self.publish_subscribed_settings(&settings);
         self.store_settings_snapshot(&cache, Arc::new(settings));
         true
@@ -2146,6 +2163,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         };
         let now = Utc::now();
         let cache_generation = self.settings_cache.read().await.generation;
+        let private_server_changes = private_server::published_changes();
 
         // The settings row can drift from the actual TimescaleDB jobs (for
         // example after a manual policy change). Prefer the live, tiny policy
@@ -2502,7 +2520,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // cache publication. Its generation change prevents this older bulk
         // snapshot from replacing the authoritative cache.
         if !self
-            .publish_committed_settings_if_current(cache_generation, settings)
+            .publish_committed_settings_if_current(
+                cache_generation,
+                private_server_changes,
+                settings,
+            )
             .await
         {
             self.invalidate_settings_cache().await;
@@ -3396,7 +3418,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         Ok(Some(enabled))
     }
 
-    /// Store the private server setting and return it as it was and as it is.
+    /// Change the private server setting and return it as it was and as it
+    /// is. What `change` does not name stays as stored.
     ///
     /// Only its own key is rewritten, under the row lock, for the reasons
     /// given on [`Self::set_anonymous_telemetry_enabled`]. This process
@@ -3404,14 +3427,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// hears of the change.
     pub async fn set_private_server(
         &self,
-        settings: PrivateServerSettings,
+        change: PrivateServerChange,
     ) -> Result<(PrivateServerSettings, PrivateServerSettings), ConfigServiceError> {
-        let after = settings.validated()?;
-        let value = serde_json::to_value(&after).map_err(|_| {
-            ConfigServiceError::MalformedSettingsSection {
-                section: PRIVATE_SERVER_KEY,
-            }
-        })?;
+        // An address that is refused is refused before the row is locked.
+        change.apply(&PrivateServerSettings::default())?;
         let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
         let query = if self.is_postgres() {
@@ -3426,6 +3445,12 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             .map(|model| model.data.clone())
             .unwrap_or_else(|| AppSettings::default().to_json());
         let before = PrivateServerSettings::from_document(&document);
+        let after = change.apply(&before)?;
+        let value = serde_json::to_value(&after).map_err(|_| {
+            ConfigServiceError::MalformedSettingsSection {
+                section: PRIVATE_SERVER_KEY,
+            }
+        })?;
         let fields =
             document
                 .as_object_mut()
@@ -4470,9 +4495,9 @@ mod tests {
 
         // An address alone: publishing `enabled` would reach other tests.
         let (before, after) = svc
-            .set_private_server(PrivateServerSettings {
-                enabled: false,
-                public_address: Some(" 203.0.113.7 ".to_string()),
+            .set_private_server(PrivateServerChange {
+                enabled: None,
+                public_address: Some(Some(" 203.0.113.7 ".to_string())),
             })
             .await
             .expect("private server setting saved");
@@ -4493,14 +4518,40 @@ mod tests {
         assert!(update_sql.contains("not-an-object"), "{update_sql}");
     }
 
+    /// What the change leaves out comes from the locked row, not from what
+    /// the caller last read.
+    #[tokio::test]
+    async fn set_private_server_keeps_what_the_change_does_not_name() {
+        let mut stored = settings_row("kept.example.com");
+        stored.data["private_server"] =
+            serde_json::json!({"enabled": false, "public_address": "203.0.113.7"});
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results(vec![vec![stored.clone()], vec![stored]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let (before, after) = svc
+            .set_private_server(PrivateServerChange {
+                enabled: Some(false),
+                public_address: None,
+            })
+            .await
+            .expect("private server setting saved");
+        assert_eq!(after, before);
+        assert_eq!(after.public_address.as_deref(), Some("203.0.113.7"));
+    }
+
     #[tokio::test]
     async fn an_unusable_public_address_is_refused_before_the_database() {
         let db = Arc::new(MockDatabase::new(DatabaseBackend::Sqlite).into_connection());
         let svc = ConfigService::new(test_config(), db);
         let error = svc
-            .set_private_server(PrivateServerSettings {
-                enabled: true,
-                public_address: Some("127.0.0.1".to_string()),
+            .set_private_server(PrivateServerChange {
+                enabled: Some(true),
+                public_address: Some(Some("127.0.0.1".to_string())),
             })
             .await
             .unwrap_err();
@@ -5189,8 +5240,12 @@ mod tests {
             ..AppSettings::default()
         };
         assert!(
-            !svc.publish_committed_settings_if_current(started_generation, stale)
-                .await
+            !svc.publish_committed_settings_if_current(
+                started_generation,
+                private_server::published_changes(),
+                stale
+            )
+            .await
         );
         assert_eq!(
             svc.get_settings()
@@ -5345,9 +5400,9 @@ mod tests {
             let service = service.clone();
             async move {
                 service
-                    .set_private_server(PrivateServerSettings {
-                        enabled: false,
-                        public_address: Some("203.0.113.7".to_string()),
+                    .set_private_server(PrivateServerChange {
+                        enabled: None,
+                        public_address: Some(Some("203.0.113.7".to_string())),
                     })
                     .await
             }

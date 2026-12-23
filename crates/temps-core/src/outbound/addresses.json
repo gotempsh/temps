@@ -308,6 +308,7 @@
         "temps-cli",
         "temps-config",
         "temps-core",
+        "temps-deployer",
         "temps-deployments",
         "temps-docker-housekeeping",
         "temps-docker-util",
@@ -523,7 +524,8 @@
       "hosts": [
         "s3.amazonaws.com",
         "s3.*.amazonaws.com",
-        "*.s3.*.amazonaws.com"
+        "*.s3.*.amazonaws.com",
+        "sts.*.amazonaws.com"
       ],
       "ports": [
         "443/tcp"

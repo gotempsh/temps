@@ -80,6 +80,8 @@ function PrivateServerSection({
   const form = useForm<PrivateServerForm>({
     resolver: zodResolver(schema),
     values: formValues(status),
+    // Another read of the setting must not wipe what is being typed.
+    resetOptions: { keepDirtyValues: true, keepDirty: true },
   })
   const update = useMutation({
     ...updatePrivateServerMutation(),
@@ -88,6 +90,7 @@ function PrivateServerSection({
       const queryKey = getOutboundConnectionsQueryKey()
       await queryClient.cancelQueries({ queryKey })
       queryClient.setQueryData(queryKey, saved)
+      form.reset(formValues(saved))
       // What other pages show of this setting.
       for (const key of [
         ['platform-settings'],
@@ -122,14 +125,18 @@ function PrivateServerSection({
       <Form {...form}>
         <form
           className="space-y-4"
-          onSubmit={form.handleSubmit((values) =>
+          onSubmit={form.handleSubmit((values) => {
+            // Only what was edited: somebody else may have changed the rest.
+            const { enabled, publicAddress } = form.formState.dirtyFields
             update.mutate({
               body: {
-                enabled: values.enabled,
-                public_address: values.publicAddress || null,
+                ...(enabled && { enabled: values.enabled }),
+                ...(publicAddress && {
+                  public_address: values.publicAddress || null,
+                }),
               },
             })
-          )}
+          })}
         >
           <FormField
             control={form.control}

@@ -46,6 +46,8 @@ struct FakeWorkspaces {
     unreadable: Vec<i32>,
     updates: Mutex<Vec<(String, i32)>>,
     status_checks: Mutex<usize>,
+    /// The server becomes private while the versions are being looked up.
+    goes_private: std::sync::atomic::AtomicBool,
 }
 
 fn status(provider: &str, installed: &str, latest: &str) -> HarnessUpdateStatus {
@@ -88,6 +90,10 @@ impl AiService for FakeWorkspaces {
         _refresh: bool,
     ) -> Result<HarnessUpdateStatus, AiError> {
         *self.status_checks.lock().unwrap() += 1;
+        if self.goes_private.swap(false, Ordering::SeqCst) {
+            // The guard the test holds restores the setting.
+            std::mem::forget(temps_core::outbound::testing::private_server(true));
+        }
         if self.lookup_failing.contains(&principal_id) {
             return Ok(HarnessUpdateStatus {
                 latest_version: None,
@@ -415,6 +421,33 @@ async fn a_private_server_checks_and_updates_no_workspace() {
         assert_eq!(*ai.status_checks.lock().unwrap(), 0);
     }
     let _open = temps_core::outbound::testing::private_server(false);
+    assert_eq!(service.run_auto_update_pass().await.unwrap().updated, 1);
+}
+
+/// The installer does not start, and the workspace is not held back for hours
+/// when the setting is switched off again.
+#[tokio::test]
+async fn a_server_that_becomes_private_during_the_check_installs_nothing() {
+    let Some(db) = test_db().await else { return };
+    let ai = Arc::new(FakeWorkspaces {
+        recent: HashMap::from([("claude_cli", vec![1])]),
+        behind: vec![1],
+        goes_private: std::sync::atomic::AtomicBool::new(true),
+        ..Default::default()
+    });
+    let service = service(
+        db.connection_arc(),
+        ai.clone(),
+        Arc::new(RecordingAudit::default()),
+        "https://registry.invalid/",
+    );
+    enable_auto_update(&service).await;
+    let _open = temps_core::outbound::testing::private_server(false);
+    let pass = service.run_auto_update_pass().await.unwrap();
+    assert_eq!((pass.checked, pass.updated, pass.failed), (1, 0, 0));
+    assert!(ai.updates.lock().unwrap().is_empty());
+
+    let _open_again = temps_core::outbound::testing::private_server(false);
     assert_eq!(service.run_auto_update_pass().await.unwrap().updated, 1);
 }
 

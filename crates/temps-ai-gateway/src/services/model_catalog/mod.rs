@@ -306,6 +306,27 @@ pub(crate) fn next_refresh_at(
     Some(after_success.max(after_failure))
 }
 
+/// What to store after a refresh that brought nothing. `previous_attempt_at`
+/// is the attempt before it.
+fn after_failed_attempt(
+    row: ai_model_catalog_settings::Model,
+    error: &ModelCatalogError,
+    previous_attempt_at: Option<DateTime<Utc>>,
+) -> Option<ai_model_catalog_settings::ActiveModel> {
+    let mut changed: ai_model_catalog_settings::ActiveModel = row.into();
+    if matches!(error, ModelCatalogError::PrivateServer(_)) {
+        // The server became private just before the request: nothing was
+        // asked, so an earlier failure must not wait as if it had been.
+        changed.last_attempt_at = Set(previous_attempt_at);
+        return Some(changed);
+    }
+    if error.is_source_failure() || matches!(error, ModelCatalogError::InvalidSourceUrl { .. }) {
+        changed.last_error = Set(Some(truncate_error(error)));
+        return Some(changed);
+    }
+    None
+}
+
 pub(crate) fn refresh_due(settings: &ai_model_catalog_settings::Model, now: DateTime<Utc>) -> bool {
     next_refresh_at(settings, now).is_some_and(|due| due <= now)
 }
@@ -793,6 +814,7 @@ impl ModelCatalogService {
             .clone()
             .unwrap_or_else(|| DEFAULT_CATALOG_URL.to_string());
         let attempt_at = Utc::now();
+        let previous_attempt_at = row.last_attempt_at;
         let mut attempt: ai_model_catalog_settings::ActiveModel = row.into();
         attempt.last_attempt_at = Set(Some(attempt_at));
         attempt.update(self.db.as_ref()).await?;
@@ -813,12 +835,8 @@ impl ModelCatalogService {
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "AI model catalog refresh failed; the previous catalog stays in use"
                 );
-                if error.is_source_failure()
-                    || matches!(error, ModelCatalogError::InvalidSourceUrl { .. })
-                {
-                    let row = Self::ensure_settings_row(self.db.as_ref()).await?;
-                    let mut failed: ai_model_catalog_settings::ActiveModel = row.into();
-                    failed.last_error = Set(Some(truncate_error(&error)));
+                let row = Self::ensure_settings_row(self.db.as_ref()).await?;
+                if let Some(failed) = after_failed_attempt(row, &error, previous_attempt_at) {
                     failed.update(self.db.as_ref()).await?;
                 }
                 return Err(error);

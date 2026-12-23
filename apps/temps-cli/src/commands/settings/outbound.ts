@@ -10,7 +10,7 @@ import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { client, setupClient } from '../../lib/api-client.js'
 import { getOutboundConnections, updatePrivateServer } from '../../api/sdk.gen.js'
-import type { OutboundConnection, OutboundConnectionsResponse, UpdatePrivateServerRequest } from '../../api/types.gen.js'
+import type { OutboundConnection, UpdatePrivateServerRequest } from '../../api/types.gen.js'
 import { ValidationError } from '../../utils/errors.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { info, json, keyValue, newline, success } from '../../ui/output.js'
@@ -31,21 +31,17 @@ const TRIGGERS: Record<string, string> = {
   on_request: 'Only when asked',
 }
 
-/** The setting to save from the flags over the current one, or `null` when no flag changes it. */
-export function buildPrivateServer(
-  current: Pick<OutboundConnectionsResponse, 'private_server' | 'public_address'>,
-  options: OutboundOptions,
-): UpdatePrivateServerRequest | null {
+/** What the flags change, or `null` when none does. The server keeps what is left out. */
+export function buildPrivateServer(options: OutboundOptions): UpdatePrivateServerRequest | null {
   if (options.private && options.public) throw new ValidationError('Pass --private or --public, not both')
   if (options.publicAddress !== undefined && options.clearPublicAddress) {
     throw new ValidationError('Pass --public-address or --clear-public-address, not both')
   }
-  const enabled = options.private ? true : options.public ? false : undefined
-  if (enabled === undefined && options.publicAddress === undefined && !options.clearPublicAddress) return null
-  return {
-    enabled: enabled ?? current.private_server,
-    public_address: options.clearPublicAddress ? null : (options.publicAddress ?? current.public_address ?? null),
-  }
+  const change: UpdatePrivateServerRequest = {}
+  if (options.private || options.public) change.enabled = Boolean(options.private)
+  if (options.clearPublicAddress) change.public_address = null
+  else if (options.publicAddress !== undefined) change.public_address = options.publicAddress
+  return Object.keys(change).length ? change : null
 }
 
 /** One `host<TAB>ports` line per address this server may contact now, sorted and without repeats. */
@@ -76,13 +72,15 @@ export function registerOutboundCommand(settings: Command): void {
 }
 
 async function outboundAction(options: OutboundOptions): Promise<void> {
+  const body = buildPrivateServer(options)
   await requireAuth()
   await setupClient()
   const { state, changed } = await withSpinner('Outgoing connections...', async () => {
-    const current = await getOutboundConnections({ client })
-    if (current.error || !current.data) fail('Could not read the outgoing connections', current.error)
-    const body = buildPrivateServer(current.data, options)
-    if (!body) return { state: current.data, changed: false }
+    if (!body) {
+      const current = await getOutboundConnections({ client })
+      if (current.error || !current.data) fail('Could not read the outgoing connections', current.error)
+      return { state: current.data, changed: false }
+    }
     const saved = await updatePrivateServer({ client, body })
     if (saved.error || !saved.data) fail('Could not save the private server setting', saved.error)
     return { state: saved.data, changed: true }
@@ -110,6 +108,7 @@ async function outboundAction(options: OutboundOptions): Promise<void> {
       console.log(`  ${destination.title}${destination.stopped ? ' (stopped)' : ''}`)
       console.log(`    ${destination.hosts.join(', ')} (${destination.ports.join(', ')})`)
       console.log(`    ${destination.purpose}`)
+      console.log(`    When: ${destination.when}`)
       console.log(`    Stop it: ${destination.stopped_by}`)
     }
   }

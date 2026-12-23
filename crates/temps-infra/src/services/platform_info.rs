@@ -406,7 +406,12 @@ impl PlatformInfoService {
         let cached_info = self.get_cached_network_info();
 
         if let Some(info) = cached_info {
-            self.determine_mode_from_ips(&info.public_ip, &info.private_ip)
+            // The entered address wins here too: a private server never has a
+            // looked-up one, which would read as a server without any.
+            let public_ip = temps_core::outbound::public_address()
+                .map(|address| address.to_string())
+                .or(info.public_ip);
+            self.determine_mode_from_ips(&public_ip, &info.private_ip)
         } else {
             // Default to Direct if we can't determine
             ServerMode::Direct
@@ -770,6 +775,29 @@ mod tests {
         assert_eq!(
             service.get_public_ip_with_fallback().await.as_deref(),
             Some("203.0.113.7")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_entered_address_decides_the_access_mode() {
+        let service = PlatformInfoService::with_handle(Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )));
+        let _private = temps_core::outbound::testing::private_server(true);
+        // Only the private address was read, as after a restart.
+        service.update_cache_private_ip(Some("10.0.0.5".to_string()));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", "console.example.com".parse().unwrap());
+        assert_eq!(
+            service.get_server_mode_from_headers(&headers).await,
+            ServerMode::Local
+        );
+        let _address =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(
+            service.get_server_mode_from_headers(&headers).await,
+            ServerMode::Nat
         );
     }
 

@@ -100900,23 +100900,23 @@
       },
       "UpdatePrivateServerRequest": {
         "additionalProperties": false,
-        "description": "The setting to store.",
+        "description": "What to change. A field left out stays as it is stored.",
         "properties": {
           "enabled": {
             "description": "Stop the calls Temps makes on its own.",
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "public_address": {
-            "description": "The IPv4 or IPv6 address DNS records should point at. Left out or\n`null`, no address is stored: a private server then has to be told it\nwherever it is needed.",
+            "description": "The IPv4 or IPv6 address DNS records should point at. `null` forgets\nthe stored one: a private server then has to be told it wherever it is\nneeded.",
             "type": [
               "string",
               "null"
             ]
           }
         },
-        "required": [
-          "enabled"
-        ],
         "type": "object"
       },
       "UpdateProjectAccessRequest": {
@@ -216245,8 +216245,8 @@
       }
     },
     "/settings/private-server": {
-      "put": {
-        "description": "While it is on, Temps does not check for updates, send usage statistics,\ndownload lists and databases, or ask a third party for its own address.\nIt applies at once in the process that answers. Other control-plane\nprocesses apply it when they hear of the change, normally within a second,\nand a worker with its next heartbeat. A request already sent is not\ncancelled. What an operator connected keeps working.",
+      "patch": {
+        "description": "While it is on, Temps does not check for updates, send usage statistics,\ndownload lists and databases, or ask a third party for its own address.\nIt applies at once in the process that answers. Other control-plane\nprocesses apply it when they hear of the change, normally within a second,\nand a worker with its next heartbeat. No new check or download starts\nafter that; one already under way may finish, within its own time limit.\nWhat an operator connected keeps working.",
         "operationId": "update_private_server",
         "requestBody": {
           "content": {
@@ -216287,7 +216287,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Switch the private server setting on or off.",
+        "summary": "Change the private server setting or the address entered for this server.",
         "tags": [
           "Settings"
         ]

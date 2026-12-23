@@ -617,7 +617,7 @@ impl TelemetryReporter for TelemetryService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use temps_core::telemetry::TelemetryEventKind;
 
@@ -734,7 +734,7 @@ mod tests {
     /// Every test that reads or writes the variable holds this lock.
     static TELEMETRY_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn lock_telemetry_env() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_telemetry_env() -> std::sync::MutexGuard<'static, ()> {
         // A panicking test poisons the lock; the variable is reset by the next
         // holder anyway, so the poison carries no information.
         TELEMETRY_ENV

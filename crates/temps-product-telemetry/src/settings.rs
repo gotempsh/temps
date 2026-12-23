@@ -393,7 +393,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_private_server_sends_nothing_and_says_why() {
         let dir = std::env::temp_dir().join(format!("temps-private-{}", uuid::Uuid::new_v4()));
-        let reporter = TelemetryService::new(&dir, "0.0.0-test").unwrap();
+        let reporter = {
+            // It reads `TEMPS_TELEMETRY`, which another test sets.
+            let _env = crate::service::tests::lock_telemetry_env();
+            TelemetryService::new(&dir, "0.0.0-test").unwrap()
+        };
         let service = TelemetrySettingsService::new(
             Some(reporter.clone()),
             Arc::new(MemoryStore {

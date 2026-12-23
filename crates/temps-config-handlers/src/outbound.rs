@@ -2,20 +2,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `GET /settings/outbound-connections`: every address Temps contacts and
-//! what stops it; `PUT /settings/private-server`: stop the calls it makes on
+//! what stops it; `PATCH /settings/private-server`: stop the calls it makes on
 //! its own.
 
 use axum::{
     extract::{Extension, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, put},
+    routing::{get, patch},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_auth::{permission_guard, RequireAuth};
-use temps_config::private_server::PrivateServerSettings;
+use temps_config::private_server::{PrivateServerChange, PrivateServerSettings};
 use temps_config::{ConfigService, ConfigServiceError};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::outbound::{OutboundDestination, OutboundTrigger};
@@ -85,17 +85,19 @@ impl OutboundConnection {
     }
 }
 
-/// The setting to store.
+/// What to change. A field left out stays as it is stored.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdatePrivateServerRequest {
     /// Stop the calls Temps makes on its own.
-    pub enabled: bool,
-    /// The IPv4 or IPv6 address DNS records should point at. Left out or
-    /// `null`, no address is stored: a private server then has to be told it
-    /// wherever it is needed.
     #[serde(default)]
-    pub public_address: Option<String>,
+    pub enabled: Option<bool>,
+    /// The IPv4 or IPv6 address DNS records should point at. `null` forgets
+    /// the stored one: a private server then has to be told it wherever it is
+    /// needed.
+    #[serde(default, deserialize_with = "temps_core::nullable::deserialize")]
+    #[schema(value_type = Option<String>, nullable)]
+    pub public_address: Option<Option<String>>,
 }
 
 impl OutboundConnectionsResponse {
@@ -171,7 +173,7 @@ pub fn configure_outbound_routes() -> Router<OutboundRouterState> {
             "/settings/outbound-connections",
             get(get_outbound_connections),
         )
-        .route("/settings/private-server", put(update_private_server))
+        .route("/settings/private-server", patch(update_private_server))
 }
 
 /// Every address Temps contacts by itself or for something connected to it:
@@ -207,17 +209,18 @@ async fn get_outbound_connections(
     )))
 }
 
-/// Switch the private server setting on or off.
+/// Change the private server setting or the address entered for this server.
 ///
 /// While it is on, Temps does not check for updates, send usage statistics,
 /// download lists and databases, or ask a third party for its own address.
 /// It applies at once in the process that answers. Other control-plane
 /// processes apply it when they hear of the change, normally within a second,
-/// and a worker with its next heartbeat. A request already sent is not
-/// cancelled. What an operator connected keeps working.
+/// and a worker with its next heartbeat. No new check or download starts
+/// after that; one already under way may finish, within its own time limit.
+/// What an operator connected keeps working.
 #[utoipa::path(
     tag = "Settings",
-    put,
+    patch,
     path = "/settings/private-server",
     request_body = UpdatePrivateServerRequest,
     responses(
@@ -236,21 +239,46 @@ async fn update_private_server(
     Json(request): Json<UpdatePrivateServerRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
+    let change = PrivateServerChange {
+        enabled: request.enabled,
+        public_address: request.public_address,
+    };
+    let context = AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    };
+    // On its own task, so a client that disconnects after the change was
+    // committed does not leave it unaudited.
+    let after = tokio::spawn(set_and_audit(state, change, context))
+        .await
+        .map_err(|error| {
+            error!(%error, "Changing the private server setting did not complete");
+            ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .type_("https://temps.sh/probs/private-server-change-interrupted")
+                .title("Change Did Not Complete")
+                .detail(
+                    "Changing the private server setting did not complete. \
+                     Check the setting and retry.",
+                )
+                .build()
+        })??;
+    Ok(Json(OutboundConnectionsResponse::new(after)))
+}
+
+async fn set_and_audit(
+    state: OutboundRouterState,
+    change: PrivateServerChange,
+    context: AuditContext,
+) -> Result<PrivateServerSettings, Problem> {
     let (before, after) = state
         .config_service
-        .set_private_server(PrivateServerSettings {
-            enabled: request.enabled,
-            public_address: request.public_address,
-        })
+        .set_private_server(change)
         .await
         .map_err(outbound_problem)?;
     if before != after {
         let audit = PrivateServerUpdatedAudit {
-            context: AuditContext {
-                user_id: auth.user_id(),
-                ip_address: Some(metadata.ip_address.clone()),
-                user_agent: metadata.user_agent.clone(),
-            },
+            context,
             before,
             after: after.clone(),
         };
@@ -258,7 +286,7 @@ async fn update_private_server(
             error!(%error, "Failed to record the private server audit log");
         }
     }
-    Ok(Json(OutboundConnectionsResponse::new(after)))
+    Ok(after)
 }
 
 #[cfg(test)]
@@ -349,7 +377,7 @@ mod tests {
         }
     }
 
-    fn app(db: DatabaseConnection, audit: Arc<RecordingAudit>) -> Router {
+    fn app(db: DatabaseConnection, audit: Arc<dyn AuditLogger>) -> Router {
         let config = Arc::new(
             temps_config::ServerConfig::new(
                 "127.0.0.1:8000".to_string(),
@@ -371,7 +399,7 @@ mod tests {
         auth: Option<temps_auth::AuthContext>,
     ) -> (StatusCode, serde_json::Value) {
         let (method, uri) = match body {
-            Some(_) => ("PUT", "/settings/private-server"),
+            Some(_) => ("PATCH", "/settings/private-server"),
             None => ("GET", "/settings/outbound-connections"),
         };
         let mut request = Request::builder()
@@ -424,7 +452,12 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![row.clone()], vec![row]])
             .into_connection();
-        let (status, body) = send(app(db, Arc::default()), None, Some(settings_reader())).await;
+        let (status, body) = send(
+            app(db, Arc::new(RecordingAudit::default())),
+            None,
+            Some(settings_reader()),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["private_server"], false);
         let destinations = body["destinations"].as_array().expect("a list");
@@ -472,18 +505,22 @@ mod tests {
         }
     }
 
-    /// Stores an address only: publishing `enabled` would reach other tests
-    /// of this process.
-    #[tokio::test]
-    async fn a_change_is_stored_and_audited_with_before_and_after() {
-        let stored = settings_row(serde_json::json!({"external_url": "https://temps.example.com"}));
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
+    fn db_storing(document: serde_json::Value) -> DatabaseConnection {
+        let stored = settings_row(document);
+        MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![stored.clone()], vec![stored.clone()], vec![stored]])
             .append_exec_results([MockExecResult {
                 last_insert_id: 1,
                 rows_affected: 1,
             }])
-            .into_connection();
+            .into_connection()
+    }
+
+    /// Stores an address only: publishing `enabled` would reach other tests
+    /// of this process.
+    #[tokio::test]
+    async fn a_change_is_stored_and_audited_with_before_and_after() {
+        let db = db_storing(serde_json::json!({"external_url": "https://temps.example.com"}));
         let audit = Arc::new(RecordingAudit::default());
         let (status, body) = send(
             app(db, audit.clone()),
@@ -516,5 +553,59 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["title"], "Invalid Public Address");
         assert!(audit.records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_field_left_out_is_not_a_change_and_null_forgets_the_address() {
+        let parse = |body: serde_json::Value| {
+            serde_json::from_value::<UpdatePrivateServerRequest>(body).expect("a request")
+        };
+        let request = parse(serde_json::json!({"enabled": true}));
+        assert_eq!(request.enabled, Some(true));
+        assert_eq!(request.public_address, None);
+        let request = parse(serde_json::json!({"public_address": null}));
+        assert_eq!(request.enabled, None);
+        assert_eq!(request.public_address, Some(None));
+    }
+
+    /// Waits to be released before it records.
+    #[derive(Default)]
+    struct SlowAudit {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        recorded: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditLogger for SlowAudit {
+        async fn create_audit_log(
+            &self,
+            _operation: &dyn AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.recorded.notify_one();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_disconnects_does_not_leave_a_change_unaudited() {
+        let audit = Arc::new(SlowAudit::default());
+        let request = tokio::spawn(send(
+            app(db_storing(serde_json::json!({})), audit.clone()),
+            Some(serde_json::json!({"public_address": "203.0.113.7"})),
+            Some(admin()),
+        ));
+        audit.entered.notified().await;
+        request.abort();
+        assert!(request.await.expect_err("aborted").is_cancelled());
+        audit.release.notify_one();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            audit.recorded.notified(),
+        )
+        .await
+        .expect("the audit is still recorded");
     }
 }

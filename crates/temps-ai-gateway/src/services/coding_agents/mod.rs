@@ -149,6 +149,19 @@ pub struct CodingAgentService {
     pass: tokio::sync::Mutex<()>,
 }
 
+/// Whether the server became private while a workspace was being examined.
+/// The caller then records no attempt, so the workspace is tried again on the
+/// first pass after the setting is switched off.
+fn became_private() -> bool {
+    match temps_core::outbound::permit(OutboundCall::CodingAgentVersions) {
+        Ok(()) => false,
+        Err(blocked) => {
+            debug!("{blocked}");
+            true
+        }
+    }
+}
+
 impl CodingAgentService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -388,6 +401,9 @@ impl CodingAgentService {
         // workspace could not report its version (a broken install). Either
         // is a failed check, not an up-to-date CLI.
         if status.latest_version.is_none() || status.installed_version.is_none() {
+            if became_private() {
+                return;
+            }
             self.record_attempt(provider_id, principal_id, now);
             outcome.failed += 1;
             warn!(
@@ -405,6 +421,10 @@ impl CodingAgentService {
         }
         if !status.update_available {
             self.record_attempt(provider_id, principal_id, now);
+            return;
+        }
+        // The check above can take a while, and the installer downloads.
+        if became_private() {
             return;
         }
         match self

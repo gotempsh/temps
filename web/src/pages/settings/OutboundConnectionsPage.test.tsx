@@ -52,7 +52,7 @@ test('lists the addresses, and saves the setting with the address entered', asyn
   const bodies: unknown[] = []
   mockApi({
     'GET /settings/outbound-connections': () => jsonResponse(open),
-    'PUT /settings/private-server': async (request) => {
+    'PATCH /settings/private-server': async (request) => {
       const body = await request.json()
       bodies.push(body)
       return jsonResponse({
@@ -95,7 +95,7 @@ test('a read that started before the save does not bring the old setting back', 
         : new Promise<Response>((resolve) => {
             answerOldRead = resolve
           }),
-    'PUT /settings/private-server': () =>
+    'PATCH /settings/private-server': () =>
       jsonResponse({
         ...open,
         private_server: true,
@@ -121,6 +121,45 @@ test('a read that started before the save does not bring the old setting back', 
   expect(client.getQueryState(['platform-settings'])?.isInvalidated).toBe(true)
 })
 
+test('saving an address leaves a mode somebody else changed meanwhile alone', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const bodies: unknown[] = []
+  let stored = open
+  mockApi({
+    'GET /settings/outbound-connections': () => jsonResponse(stored),
+    'PATCH /settings/private-server': async (request) => {
+      const body = await request.json()
+      bodies.push(body)
+      stored = { ...stored, ...body }
+      return jsonResponse(stored)
+    },
+  })
+  const page = mount(client)
+  await page.findByText('Update check')
+  fireEvent.change(page.getByLabelText('Public address'), {
+    target: { value: '203.0.113.7' },
+  })
+
+  // The refreshed mode is shown, and what was typed stays.
+  stored = { ...open, private_server: true }
+  await client.refetchQueries({ queryKey: getOutboundConnectionsQueryKey() })
+  await waitFor(() =>
+    expect(page.getByRole('switch').getAttribute('aria-checked')).toBe('true')
+  )
+  expect(
+    (page.getByLabelText('Public address') as HTMLInputElement).value
+  ).toBe('203.0.113.7')
+
+  const save = page.getByRole('button', { name: 'Save' }) as HTMLButtonElement
+  fireEvent.click(save)
+  await waitFor(() =>
+    expect(bodies).toEqual([{ public_address: '203.0.113.7' }])
+  )
+  await waitFor(() => expect(save.disabled).toBe(true))
+})
+
 test('the ports are shown next to the hosts on a narrow screen too', async () => {
   mockApi({
     'GET /settings/outbound-connections': () => jsonResponse(open),
@@ -135,8 +174,8 @@ test('an address that is not one is refused before it is sent', async () => {
   const sent: string[] = []
   mockApi({
     'GET /settings/outbound-connections': () => jsonResponse(open),
-    'PUT /settings/private-server': () => {
-      sent.push('put')
+    'PATCH /settings/private-server': () => {
+      sent.push('patch')
       return jsonResponse(open)
     },
   })

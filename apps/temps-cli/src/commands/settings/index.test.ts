@@ -213,7 +213,8 @@ describe('describeGeoRefreshState', () => {
       last_check_status: 'skipped_private_server',
     })
     expect(state.level).toBe('ok')
-    expect(state.detail).toContain('This server is private')
+    // What happened then: the setting may be off again by now.
+    expect(state.detail).toContain('was private at that time')
     expect(state.detail).not.toContain('MaxMind')
   })
 

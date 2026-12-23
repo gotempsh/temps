@@ -4066,7 +4066,7 @@ async fn update_settings(
             // Anonymous product telemetry consent is owned by the SystemAdmin-only
             // `PATCH /settings/telemetry` endpoint (audit-logged there).
             settings.anonymous_telemetry_enabled = current_settings.anonymous_telemetry_enabled;
-            // Written only by PUT /settings/private-server.
+            // Written only by PATCH /settings/private-server.
             settings.private_server = current_settings.private_server.clone();
             // The `cloud` block was already merged, further up: the ADR-042
             // guard authorization depends on the merged value, so it cannot
@@ -8336,7 +8336,7 @@ mod tests {
             "console_version",
             "kv",
             "managed_service_healthchecks",
-            // Written only by PUT /settings/private-server.
+            // Written only by PATCH /settings/private-server.
             "private_server",
             "shield",
             // Written only by PATCH /vault-agent/proxy.
