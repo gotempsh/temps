@@ -1947,6 +1947,207 @@ mod tests {
         assert!(matches!(error, DnsError::ApiError(_)), "{error:?}");
     }
 
+    type ZoneState = std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<(String, String), (Vec<String>, u32)>>,
+    >;
+
+    /// A stand-in for one deSEC zone that keeps its RRsets between requests
+    /// and answers the single-RRset endpoints the way deSEC does.
+    async fn mount_stateful_zone(server: &MockServer, zone: &'static str, state: ZoneState) {
+        Mock::given(method("GET"))
+            .and(path("/domains/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json(zone)]))
+            .mount(server)
+            .await;
+        let prefix = format!("/domains/{zone}/rrsets/");
+        Mock::given(wiremock::matchers::path_regex(format!(
+            "^{}",
+            prefix.replace('.', "\\.")
+        )))
+        .respond_with(move |request: &wiremock::Request| {
+            let mut rrsets = state.lock().unwrap();
+            let rest = request.url.path().strip_prefix(&prefix).unwrap_or_default();
+            let mut segments = rest.trim_end_matches('/').split('/');
+            let key = match (segments.next(), segments.next()) {
+                (Some(subname), Some(record_type)) => {
+                    let subname = urlencoding::decode(subname).unwrap().into_owned();
+                    let subname = if subname == "@" {
+                        String::new()
+                    } else {
+                        subname
+                    };
+                    Some((subname, record_type.to_string()))
+                }
+                _ => None,
+            };
+            let body = || serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+            let records = |body: &serde_json::Value| -> Vec<String> {
+                serde_json::from_value(body["records"].clone()).unwrap()
+            };
+            match (request.method.as_str(), key) {
+                ("GET", Some(key)) => match rrsets.get(&key) {
+                    Some((records, ttl)) => ResponseTemplate::new(200).set_body_json(json!({
+                        "domain": zone,
+                        "subname": key.0,
+                        "type": key.1,
+                        "records": records,
+                        "ttl": ttl
+                    })),
+                    None => ResponseTemplate::new(404),
+                },
+                ("POST", None) => {
+                    let body = body();
+                    let key = (
+                        body["subname"].as_str().unwrap().to_string(),
+                        body["type"].as_str().unwrap().to_string(),
+                    );
+                    if rrsets.contains_key(&key) {
+                        return ResponseTemplate::new(400)
+                            .set_body_json(json!({"non_field_errors": [DESEC_RRSET_EXISTS]}));
+                    }
+                    rrsets.insert(key, (records(&body), body["ttl"].as_u64().unwrap() as u32));
+                    ResponseTemplate::new(201)
+                }
+                ("PATCH", Some(key)) if rrsets.contains_key(&key) => {
+                    let body = body();
+                    rrsets.insert(key, (records(&body), body["ttl"].as_u64().unwrap() as u32));
+                    ResponseTemplate::new(200)
+                }
+                ("DELETE", Some(key)) => {
+                    rrsets.remove(&key);
+                    ResponseTemplate::new(204)
+                }
+                _ => ResponseTemplate::new(404),
+            }
+        })
+        .mount(server)
+        .await;
+    }
+
+    fn txt_request(name: &str, value: &str) -> DnsRecordRequest {
+        DnsRecordRequest {
+            name: name.into(),
+            content: DnsRecordContent::TXT {
+                content: value.into(),
+            },
+            ttl: Some(120),
+            proxied: false,
+        }
+    }
+
+    /// A wildcard certificate order publishes two values under one
+    /// `_acme-challenge` name and removes each by ID afterwards. Whatever the
+    /// zone held before (another client's challenge, the apex TXT RRset) must
+    /// be there afterwards exactly as it was, TTL included.
+    #[tokio::test]
+    async fn wildcard_dns01_lifecycle_leaves_the_zone_as_it_found_it() {
+        let server = MockServer::start().await;
+        let foreign_challenge = "\"operator \\\"quoted\\\" value\"".to_string();
+        let before = std::collections::BTreeMap::from([
+            (
+                ("_acme-challenge".to_string(), "TXT".to_string()),
+                (vec![foreign_challenge.clone()], 3600),
+            ),
+            (
+                (String::new(), "TXT".to_string()),
+                (vec!["\"v=spf1 -all\"".to_string()], 3600),
+            ),
+        ]);
+        let state: ZoneState = std::sync::Arc::new(std::sync::Mutex::new(before.clone()));
+        mount_stateful_zone(&server, "example.com", state.clone()).await;
+        let provider = provider(&server);
+        let challenge = ("_acme-challenge".to_string(), "TXT".to_string());
+
+        // The two authorizations of `example.com` + `*.example.com`, one
+        // named relative to the zone and one fully qualified.
+        let first = provider
+            .create_record(
+                "example.com",
+                txt_request("_acme-challenge", "token-for-the-apex"),
+            )
+            .await
+            .unwrap();
+        let second = provider
+            .create_record(
+                "example.com",
+                txt_request("_acme-challenge.example.com", "token-for-the-wildcard"),
+            )
+            .await
+            .unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            state.lock().unwrap()[&challenge],
+            (
+                vec![
+                    foreign_challenge.clone(),
+                    "\"token-for-the-apex\"".to_string(),
+                    "\"token-for-the-wildcard\"".to_string(),
+                ],
+                3600
+            )
+        );
+        let published = provider
+            .get_records("example.com", "_acme-challenge", DnsRecordType::TXT)
+            .await
+            .unwrap();
+        assert_eq!(
+            published
+                .iter()
+                .map(|record| record.content.clone())
+                .collect::<Vec<_>>(),
+            [
+                "operator \"quoted\" value",
+                "token-for-the-apex",
+                "token-for-the-wildcard"
+            ]
+            .map(|content| DnsRecordContent::TXT {
+                content: content.to_string()
+            })
+        );
+
+        // A TXT value at the apex and an address under the wildcard name.
+        let apex = provider
+            .create_record("example.com", txt_request("@", "apex-marker"))
+            .await
+            .unwrap();
+        assert_eq!(apex.fqdn, "example.com");
+        let wildcard = provider
+            .create_record(
+                "example.com",
+                DnsRecordRequest {
+                    name: "*".into(),
+                    content: DnsRecordContent::A {
+                        address: "192.0.2.10".into(),
+                    },
+                    ttl: Some(120),
+                    proxied: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(wildcard.fqdn, "*.example.com");
+        assert_eq!(
+            state.lock().unwrap()[&("*".to_string(), "A".to_string())],
+            (vec!["192.0.2.10".to_string()], 120)
+        );
+
+        for record in [&first, &second, &apex, &wildcard] {
+            provider
+                .delete_record("example.com", record.id.as_deref().unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(*state.lock().unwrap(), before);
+
+        // Its value is gone and the RRset is still someone else's.
+        let again = provider
+            .delete_record("example.com", first.id.as_deref().unwrap())
+            .await
+            .expect_err("nothing of this order is left to delete");
+        assert!(matches!(again, DnsError::RecordNotFound(_)), "{again:?}");
+        assert_eq!(*state.lock().unwrap(), before);
+    }
+
     #[tokio::test]
     async fn pagination_rejects_links_to_another_origin() {
         let server = MockServer::start().await;
