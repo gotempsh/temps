@@ -1574,8 +1574,8 @@ impl BuildImageJob {
         )
         .await
         {
-            Ok(super::node_image::NodeImageCopy::AlreadyPresent) => Ok(()),
-            Ok(super::node_image::NodeImageCopy::Transferred) => {
+            Ok(super::node_image::NodeImageCopy::AlreadyPresent(_)) => Ok(()),
+            Ok(super::node_image::NodeImageCopy::Transferred(_)) => {
                 self.log(
                     context,
                     format!(
