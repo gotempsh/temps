@@ -295,7 +295,8 @@ impl Scope {
     }
 
     /// Record an `ARG` instruction's declarations: a build argument wins,
-    /// then the default, then (in a stage) the global value it redeclares.
+    /// then the default, then (in a stage) the global value it redeclares. A
+    /// declaration with none of these keeps the value the name already has.
     fn declare(
         &mut self,
         arguments: &str,
@@ -327,12 +328,15 @@ impl Scope {
                     Ok(_) | Err(ExpandError::Unreadable) => Lookup::Unknown,
                     Err(ExpandError::OverLimit) => return Err(ExpandError::OverLimit),
                 }
-            } else if let Some(inherited) = global.and_then(|global| global.0.get(name)) {
-                inherited.clone()
-            } else if PLATFORM_ARGS.contains(&name) {
-                Lookup::Unknown
             } else {
-                Lookup::Unset
+                // A global declared without a value has none to pass on.
+                let inherited = global
+                    .and_then(|global| global.0.get(name))
+                    .filter(|value| !matches!(value, Lookup::Unset));
+                inherited
+                    .or_else(|| self.0.get(name))
+                    .cloned()
+                    .unwrap_or(Lookup::Unset)
             };
             self.0.insert(name.to_string(), value);
         }
@@ -649,6 +653,58 @@ mod tests {
             &[("HOST", "registry.example.com/x")],
         );
         assert_eq!(pulled.images, set(&["node:22"]));
+    }
+
+    /// Declaring a name again without a default does not clear it. In a stage
+    /// the global value comes first, then the one the stage already has.
+    #[test]
+    fn an_arg_repeated_without_a_default_keeps_its_value() {
+        for (dockerfile, expected) in [
+            (
+                "ARG BASE=registry.example.com/base:1\nARG BASE\nFROM $BASE\n",
+                "registry.example.com/base:1",
+            ),
+            (
+                "FROM scratch\nARG IMG=registry.example.com/x\nARG IMG\nCOPY --from=$IMG /a /b\n",
+                "registry.example.com/x",
+            ),
+            // The global has no value to replace the stage's with.
+            (
+                "ARG IMG\nFROM scratch\nARG IMG=registry.example.com/x\nARG IMG\n\
+                 COPY --from=$IMG /a /b\n",
+                "registry.example.com/x",
+            ),
+            (
+                "ARG IMG=global.example.com/x\nFROM scratch\nARG IMG=registry.example.com/x\n\
+                 ARG IMG\nCOPY --from=$IMG /a /b\n",
+                "global.example.com/x",
+            ),
+            // A platform argument given a value keeps it too.
+            (
+                "ARG TARGETARCH=registry.example.com\nARG TARGETARCH\nFROM $TARGETARCH/x\n",
+                "registry.example.com/x",
+            ),
+        ] {
+            let pulled = images(dockerfile, &[]);
+            assert_eq!(pulled.images, set(&[expected]), "{dockerfile}");
+            assert_eq!(pulled.unresolved, 0, "{dockerfile}");
+        }
+
+        // A build argument still wins over the value kept.
+        let pulled = images(
+            "ARG BASE=registry.example.com/base:1\nARG BASE\nFROM $BASE\n",
+            &[("BASE", "other.example.com/base:2")],
+        );
+        assert_eq!(pulled.images, set(&["other.example.com/base:2"]));
+
+        // An `ENV` in between leaves the value unknown, not the earlier one.
+        let pulled = images(
+            "FROM scratch\nARG IMG=registry.example.com/x\nENV IMG=other.example.com/x\n\
+             ARG IMG\nCOPY --from=$IMG /a /b\n",
+            &[],
+        );
+        assert!(pulled.images.is_empty(), "{:?}", pulled.images);
+        assert_eq!(pulled.unresolved, 1);
     }
 
     #[test]
