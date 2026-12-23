@@ -420,6 +420,31 @@ describe('notifications add credential sources', () => {
   })
 })
 
+describe('notifications add starting route', () => {
+  const telegram = { id: 1, name: 'tg', provider_type: 'telegram', enabled: true, config: {}, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }
+  const add = async (provider: Record<string, unknown>) => {
+    const path = await credentialFile(CREDENTIAL_SENTINEL)
+    return runWithApi(registerNotificationsCommands,
+      ['notifications', 'add', '-t', 'telegram', '-n', 'tg', '--bot-token-file', path, '--chat-id', '-1001234567890', '-y'],
+      { 'POST /notification-providers/telegram': provider })
+  }
+
+  test('says what the server reports about a starting route that is not for every notification', async () => {
+    const notice = 'No route was created for this provider: you can access no project'
+    const run = await add({ ...telegram, route_notice: notice })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('created successfully')
+    expect(run.stderr).toContain(notice)
+  })
+
+  test('says nothing more when the provider got the usual route', async () => {
+    const run = await add(telegram)
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('created successfully')
+    expect(run.stderr).not.toContain('route')
+  })
+})
+
 describe('notification routes against a server without route filters', () => {
   // What a server older than route filters returns: no `projects`,
   // `project_filter` or `sources`, because it dropped them from the request.

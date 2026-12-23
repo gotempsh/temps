@@ -9,6 +9,7 @@ import {
   applyProviderToggles,
   applyRouteProjectEdits,
   cronAlarmCoverageQuery,
+  providerAddedMessage,
   walAlarmCoverageTargets,
   noRouteProjectEdits,
   recordRouteProjectChange,
@@ -402,11 +403,49 @@ describe('route project edits', () => {
   })
 })
 
+describe('providerAddedMessage', () => {
+  it('claims a route for all notifications only when the server made one', () => {
+    expect(providerAddedMessage('Slack', {})).toBe(
+      'Slack provider added with a route for all notifications.'
+    )
+    expect(providerAddedMessage('Slack', { route_notice: null })).toBe(
+      'Slack provider added with a route for all notifications.'
+    )
+  })
+
+  it('says what the server reports about a narrower route, or none', () => {
+    const message = providerAddedMessage('Slack', {
+      route_notice: 'No route was created for this provider',
+    })
+    expect(message).toBe(
+      'Slack provider added. No route was created for this provider.'
+    )
+    expect(message).not.toContain('all notifications')
+  })
+})
+
 describe('alarm coverage queries', () => {
   it('asks about a cron alarm as it is sent: its project and source', () => {
     expect(cronAlarmCoverageQuery(4)).toEqual({
       severity: 'warning',
       project_id: 4,
+      source: 'cron_monitor',
+    })
+  })
+
+  it('asks about a cron alarm with the environment its monitor carries', () => {
+    // A route narrowed to another environment does not deliver it, so the
+    // question names the monitor's own, or says it carries none.
+    expect(cronAlarmCoverageQuery(4, { environment_id: 9 })).toEqual({
+      severity: 'warning',
+      project_id: 4,
+      environment_id: 9,
+      source: 'cron_monitor',
+    })
+    expect(cronAlarmCoverageQuery(4, { environment_id: null })).toEqual({
+      severity: 'warning',
+      project_id: 4,
+      without_environment: true,
       source: 'cron_monitor',
     })
   })

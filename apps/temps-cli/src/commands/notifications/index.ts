@@ -757,6 +757,17 @@ async function addProvider(options: AddOptions): Promise<void> {
   }
 }
 
+/**
+ * A new provider usually starts with a route for every notification. When the
+ * server gave it another one, or none, it says so in `route_notice`: without
+ * it the provider would look ready while it receives less, or nothing.
+ */
+function reportStartingRoute(provider: Pick<NotificationProviderResponse, 'route_notice'> | undefined): void {
+  if (provider?.route_notice) {
+    warning(provider.route_notice)
+  }
+}
+
 async function addSlackProvider(options: AddOptions): Promise<void> {
   let name: string
   let webhookUrl: string
@@ -789,8 +800,8 @@ async function addSlackProvider(options: AddOptions): Promise<void> {
     }) || null
   }
 
-  await withSpinner('Creating Slack notification provider...', async () => {
-    const { error } = await createSlackProvider({
+  const created = await withSpinner('Creating Slack notification provider...', async () => {
+    const { data, error } = await createSlackProvider({
       client,
       body: {
         name,
@@ -804,9 +815,11 @@ async function addSlackProvider(options: AddOptions): Promise<void> {
     if (error) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
   success('Slack notification provider created successfully')
+  reportStartingRoute(created)
   info('Run: temps notifications test --id <id> to send a test notification')
 }
 
@@ -875,8 +888,8 @@ async function addEmailProvider(options: AddOptions): Promise<void> {
     toAddresses = toAddressesInput.split(',').map((a) => a.trim())
   }
 
-  await withSpinner('Creating Email notification provider...', async () => {
-    const { error } = await createNotificationProvider({
+  const created = await withSpinner('Creating Email notification provider...', async () => {
+    const { data, error } = await createNotificationProvider({
       client,
       body: {
         name,
@@ -896,9 +909,11 @@ async function addEmailProvider(options: AddOptions): Promise<void> {
     if (error) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
   success('Email notification provider created successfully')
+  reportStartingRoute(created)
   info('Run: temps notifications test --id <id> to send a test notification')
 }
 
@@ -940,8 +955,8 @@ async function addWebhookProvider(options: AddOptions): Promise<void> {
     })
   }
 
-  await withSpinner('Creating Webhook notification provider...', async () => {
-    const { error } = await createNotificationProvider({
+  const created = await withSpinner('Creating Webhook notification provider...', async () => {
+    const { data, error } = await createNotificationProvider({
       client,
       body: {
         name,
@@ -958,9 +973,11 @@ async function addWebhookProvider(options: AddOptions): Promise<void> {
     if (error) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
   success('Webhook notification provider created successfully')
+  reportStartingRoute(created)
   info('Run: temps notifications test --id <id> to send a test notification')
 }
 
@@ -1014,8 +1031,8 @@ export async function addTelegramProvider(options: AddOptions): Promise<void> {
     }
   }
 
-  await withSpinner('Creating Telegram notification provider...', async () => {
-    const { error } = await createTelegramProvider({
+  const created = await withSpinner('Creating Telegram notification provider...', async () => {
+    const { data, error } = await createTelegramProvider({
       client,
       body: {
         name,
@@ -1030,9 +1047,11 @@ export async function addTelegramProvider(options: AddOptions): Promise<void> {
     if (error) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
   success('Telegram notification provider created successfully')
+  reportStartingRoute(created)
   info('Run: temps notifications test --id <id> to send a test notification')
 }
 

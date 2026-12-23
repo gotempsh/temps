@@ -55,6 +55,15 @@ describe('CoverageMessage', () => {
     )
   })
 
+  test('keeps the reason and the sentence after it apart', () => {
+    expect(render(base)).toContain(
+      'No notification provider is configured. Providers and routes apply to all projects. '
+    )
+    expect(render(base, true)).toContain(
+      'No notification provider is configured. No route forwards this project and kind of alert. '
+    )
+  })
+
   test('points at routes when providers exist but none match', () => {
     const html = render({
       ...base,

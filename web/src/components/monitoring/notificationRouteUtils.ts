@@ -351,13 +351,31 @@ export function environmentsToCheck<T>(environments: T[]): {
   return { checked, unchecked: environments.length - checked.length }
 }
 
+// What the add-provider page says once a provider exists. A provider usually starts with a route
+// for every notification; the server says in `route_notice` when it got a narrower one, or none,
+// and then the page must not claim it receives them all.
+export function providerAddedMessage(
+  kind: string,
+  provider: { route_notice?: string | null }
+): string {
+  return provider.route_notice
+    ? `${kind} provider added. ${provider.route_notice}.`
+    : `${kind} provider added with a route for all notifications.`
+}
+
 // What a cron monitor's missed or failed check-in alarm carries, so coverage counts only the
-// routes that deliver it: the monitor's project, the cron monitor source, warning severity.
-export const cronAlarmCoverageQuery = (projectId: number) =>
+// routes that deliver it: the monitor's project, the cron monitor source, warning severity, and
+// the monitor's own environment (none for a monitor of the whole project). Without a monitor,
+// before one exists, the environment is unknown and a route for any of them counts.
+export const cronAlarmCoverageQuery = (
+  projectId: number,
+  monitor?: { environment_id?: number | null }
+) =>
   coverageQuery({
     severity: 'warning',
     projectId,
     source: 'cron_monitor',
+    environment: monitor ? (monitor.environment_id ?? 'none') : undefined,
   })
 
 // What the WAL archiving alarm of a database linked to no project carries: a critical metric

@@ -176,7 +176,7 @@ export function CoverageMessage({
     const addsProvider = setupPath.startsWith('/settings/notifications/new')
     return (
       <Callout tone="warning" title="This rule won't notify anyone yet">
-        {coverage.reason ?? 'No notification destination is configured'}.
+        {coverage.reason ?? 'No notification destination is configured'}.{' '}
         {scoped
           ? 'No route forwards this project and kind of alert.'
           : 'Providers and routes apply to all projects.'}{' '}

@@ -122,10 +122,11 @@ function Setup({
 }) {
   const coverage = useQuery({
     // What a missed or failed check-in alarm carries: this project, the
-    // cron monitor source, warning severity. A route for another project or
-    // another kind of notification does not deliver it.
+    // monitor's environment, the cron monitor source, warning severity. A
+    // route for another project, environment or kind of notification does
+    // not deliver it.
     ...getNotificationDeliveryCoverageOptions({
-      query: cronAlarmCoverageQuery(project.id),
+      query: cronAlarmCoverageQuery(project.id, monitor),
     }),
     retry: false,
   })
