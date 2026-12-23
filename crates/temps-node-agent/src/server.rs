@@ -185,6 +185,10 @@ pub fn build_router(
             post(handlers::deploy_container_v2),
         )
         .route(
+            "/agent/v3/containers/deploy",
+            post(handlers::deploy_container_v3),
+        )
+        .route(
             "/agent/containers/{id}/stop",
             post(handlers::stop_container),
         )
@@ -868,8 +872,10 @@ fn spawn_heartbeat_loop(
             // last accepted beat.
             let instance_reports = match &node_runtime {
                 Some(runtime) => {
-                    capacity["node_capabilities"] =
-                        serde_json::json!([crate::node_runtime::STATE_STREAM_CAPABILITY]);
+                    capacity["node_capabilities"] = serde_json::json!([
+                        crate::node_runtime::STATE_STREAM_CAPABILITY,
+                        temps_workload::stream::READ_ONLY_ROOT_CAPABILITY,
+                    ]);
                     runtime.pending_reports().await
                 }
                 None => Vec::new(),
@@ -2828,6 +2834,7 @@ pub(crate) mod tests {
                 project_slug: None,
                 control_plane_grants_socket: false,
                 allowed_capabilities: Vec::new(),
+                read_only_root: None,
                 cluster_dns_hosts: Vec::new(),
             })
             .await

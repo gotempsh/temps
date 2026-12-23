@@ -34,7 +34,11 @@ impl TempsPlugin for PerformancePlugin {
 
             let db = context.require_service::<sea_orm::DatabaseConnection>();
 
-            let performance_service = Arc::new(PerformanceService::new(db));
+            // Registered by the events plugin, which registers first: one
+            // visitor-creation budget per project for both ingest paths.
+            let visitor_creation_cap =
+                context.require_service::<temps_analytics_events::VisitorCreationCap>();
+            let performance_service = Arc::new(PerformanceService::new(db, visitor_creation_cap));
             context.register_service(performance_service);
 
             debug!("Performance services registered successfully");
@@ -66,6 +70,8 @@ impl TempsPlugin for PerformancePlugin {
             referrer_excluded_page_views: context.require_service::<
                 temps_analytics_events::traffic_settings::ReferrerExcludedPageViews,
             >(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
         }));
 
         Some(PluginRoutes::new(routes))
@@ -106,6 +112,8 @@ impl TempsPlugin for PerformancePlugin {
             referrer_excluded_page_views: context.require_service::<
                 temps_analytics_events::traffic_settings::ReferrerExcludedPageViews,
             >(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
         }));
 
         Some(PluginRoutes::new(routes))

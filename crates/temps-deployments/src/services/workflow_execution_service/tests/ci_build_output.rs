@@ -68,6 +68,11 @@ async fn registered_context(
     context.register_service(encryption.clone());
     context.register_service(config.clone());
     context.register_service(queue.clone());
+    context.register_service(Arc::new(temps_registry_logins::RegistryLoginService::new(
+        db.clone(),
+        encryption.clone(),
+        config.clone(),
+    )));
     context.register_service(audit.clone());
     context.register_service(Arc::new(LogService::new(data_dir.join("logs"))));
     context.register_service(disabled_docker_handle());

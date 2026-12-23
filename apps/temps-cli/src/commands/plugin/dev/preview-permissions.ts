@@ -78,6 +78,8 @@ export const previewPermissions = {
     "cluster_ca:rotate",
     "dns_providers:read",
     "dns_providers:write",
+    "registry_logins:read",
+    "registry_logins:write",
     "dns_automation:write",
     "secrets:read",
     "speed_insights:read",

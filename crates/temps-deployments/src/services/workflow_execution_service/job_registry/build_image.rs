@@ -8,13 +8,15 @@ use super::super::{
     inlined_variables_allow_offload, resolve_placement_constraints, withheld_inlined_variables,
 };
 use super::{FromJobRecord, JobRecord, WorkflowExecutionError};
+use crate::jobs::pull_external_image::remote_pull_credentials;
 use crate::jobs::{BuildImageJob, BuildImageJobBuilder, OffloadFallback};
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::sync::Arc;
 use temps_config::deployment_config::DeploymentConfigExt;
-use temps_deployer::ImageBuilder;
+use temps_deployer::{BuildRegistryCredentials, ImageBuilder};
 use temps_entities::{deployment_jobs, deployments};
+use temps_registry_logins::address::{RegistryAddress, DOCKER_HUB};
 use tracing::{debug, info, warn};
 
 /// The ownership labels for the image the build of `deployment_id` (of
@@ -41,6 +43,41 @@ async fn build_image_labels<C: sea_orm::ConnectionTrait>(
             std::collections::HashMap::new()
         }
     }
+}
+
+/// The registry logins of a project, for the build's base-image pulls. A build
+/// is sent only those for registries its own Dockerfile pulls from.
+fn build_registry_credentials(
+    logins: Vec<temps_registry_logins::RegistryCredentials>,
+) -> BuildRegistryCredentials {
+    let mut credentials = BuildRegistryCredentials::default();
+    for login in logins {
+        let login_id = login.login_id;
+        let registry = login.server_address.clone();
+        // A login leaves the default HTTPS port out, and a build looks one up
+        // by the host as its `FROM` spells it.
+        let with_default_port = if registry == RegistryAddress::server_address(DOCKER_HUB) {
+            ["docker.io", "index.docker.io", "registry-1.docker.io"]
+                .map(|host| format!("{host}:443"))
+                .to_vec()
+        } else {
+            vec![format!("{registry}:443")]
+        };
+        let login = remote_pull_credentials(login);
+        match BuildRegistryCredentials::for_registry(&registry, login.clone()) {
+            Some(login) => credentials.merge(login),
+            None => warn!(
+                login_id,
+                registry, "This registry login names no usable host; builds do not use it"
+            ),
+        }
+        for host in with_default_port {
+            if let Some(login) = BuildRegistryCredentials::for_registry(&host, login.clone()) {
+                credentials.merge(login);
+            }
+        }
+    }
+    credentials
 }
 
 #[async_trait]
@@ -75,16 +112,21 @@ impl FromJobRecord for BuildImageJob {
         let image_tag = format!("{}:latest", deployment.slug);
 
         // Route implicit Docker Hub base images through the
-        // operator's configured registry mirror/prefix, if any.
-        // Falls back to unconfigured (no rewriting) rather than
-        // failing the build if settings can't be read -- the
-        // existing anonymous-pull behavior is always a safe default.
+        // operator's configured registry mirror/prefix, if any. Falls back
+        // to unconfigured (no rewriting) rather than failing the build if
+        // settings can't be read.
         let registry_mirror_prefix = service
             .config_service
             .get_settings()
             .await
             .ok()
             .and_then(|settings| settings.registry_mirror_prefix);
+        let registry_credentials = build_registry_credentials(
+            service
+                .registry_logins
+                .credentials_for_builds(project.id)
+                .await,
+        );
 
         // Same source of truth as placement: a control-plane profile
         // must select a remote builder before constructing the job.
@@ -102,6 +144,7 @@ impl FromJobRecord for BuildImageJob {
             .log_id(db_job.log_id.clone())
             .log_service(service.log_service.clone())
             .registry_mirror_prefix(registry_mirror_prefix)
+            .registry_credentials(registry_credentials)
             .local_workloads_enabled(local_workloads_enabled);
 
         builder = builder
@@ -565,6 +608,7 @@ async fn offload_image_builder(
                 // image is streamed back once the build is done.
                 builder = builder
                     .remote_builder_node_id(selected.node_id)
+                    .remote_builder_node_name(selected.node_name.clone())
                     .target_platforms(vec![selected.platform.clone()])
                     .copy_image_to_control_plane(
                         service.image_builder.clone(),
@@ -650,6 +694,7 @@ async fn worker_image_builder(
             })?;
             builder = builder
                 .remote_builder_node_id(selected.node_id)
+                .remote_builder_node_name(selected.node_name.clone())
                 .target_platforms(vec![selected.platform.clone()]);
             selected.remote
         }
@@ -696,6 +741,81 @@ mod tests {
                 .all(|key| key.starts_with(temps_deployer::build_protocol::IMAGE_LABEL_PREFIX)),
             "every label must also be accepted by a worker build: {labels:?}"
         );
+    }
+
+    fn login(server_address: &str, password: &str) -> temps_registry_logins::RegistryCredentials {
+        temps_registry_logins::RegistryCredentials {
+            login_id: 1,
+            server_address: server_address.to_string(),
+            username: "builder".to_string(),
+            password: password.into(),
+        }
+    }
+
+    /// The passwords a build with this Dockerfile is sent, by the registry
+    /// name the builder looks them up by.
+    fn sent(
+        credentials: &BuildRegistryCredentials,
+        dockerfile: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        credentials
+            .scoped_to(&temps_deployer::build_protocol::dockerfile_pulled_images(
+                dockerfile,
+                &std::collections::HashMap::new(),
+            ))
+            .docker_credentials()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(registry, login)| Some((registry, login.password?)))
+            .collect()
+    }
+
+    /// Each registry a Dockerfile pulls from gets its own login, and no other
+    /// registry's.
+    #[test]
+    fn a_build_gets_the_login_of_each_registry_it_pulls_from() {
+        let credentials = build_registry_credentials(vec![
+            login("registry.example.com", "pw-one"),
+            login("registry.example.com:5000", "pw-port"),
+            login("https://index.docker.io/v1/", "pw-hub"),
+        ]);
+        for (dockerfile, expected) in [
+            (
+                "FROM registry.example.com/team/base:1\n",
+                vec![("registry.example.com", "pw-one")],
+            ),
+            (
+                "FROM registry.example.com:443/team/base:1\n",
+                vec![("registry.example.com:443", "pw-one")],
+            ),
+            (
+                "FROM registry.example.com:5000/team/base:1 AS a\nFROM registry.example.com/b\n",
+                vec![
+                    ("registry.example.com", "pw-one"),
+                    ("registry.example.com:5000", "pw-port"),
+                ],
+            ),
+            (
+                "FROM team/private:1\n",
+                vec![
+                    ("https://index.docker.io/v1/", "pw-hub"),
+                    ("registry-1.docker.io", "pw-hub"),
+                ],
+            ),
+            (
+                "FROM docker.io:443/team/private:1\n",
+                vec![("docker.io:443", "pw-hub")],
+            ),
+            ("FROM registry.example.com.evil.test/base:1\n", vec![]),
+            ("FROM ghcr.io/team/base:1\n", vec![]),
+        ] {
+            let expected = expected
+                .into_iter()
+                .map(|(registry, password)| (registry.to_string(), password.to_string()))
+                .collect();
+            assert_eq!(sent(&credentials, dockerfile), expected, "{dockerfile}");
+        }
+        assert!(build_registry_credentials(Vec::new()).is_empty());
     }
 
     #[tokio::test]

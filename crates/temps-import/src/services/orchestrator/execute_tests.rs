@@ -154,6 +154,7 @@ impl Harness {
             runtime,
             encryption,
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         ));
         let resource_executor = Arc::new(super::super::ResourceExecutor::new(
             external_services,

@@ -1196,14 +1196,19 @@ impl RemoteNodeDeployer {
                 temps_core::sealed_request::older_agent_message(&self.node_name),
             ));
         }
-        if path == "/agent/v2/containers/deploy"
-            && matches!(
+        let newer = match path {
+            "/agent/v2/containers/deploy" => Some("container entrypoint overrides"),
+            "/agent/v3/containers/deploy" => Some("a read-only root filesystem"),
+            _ => None,
+        };
+        if let Some(feature) = newer.filter(|_| {
+            matches!(
                 status,
                 reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
             )
-        {
+        }) {
             return Err(DeployerError::DeploymentFailed(format!(
-                "Node {} does not support container entrypoint overrides; upgrade its worker agent before deploying this container",
+                "Node {} does not support {feature}; upgrade its worker agent before deploying this container",
                 self.node_name
             )));
         }
@@ -1600,8 +1605,11 @@ impl ContainerDeployer for RemoteNodeDeployer {
     ) -> Result<DeployResult, DeployerError> {
         // Older workers ignore unknown JSON fields. Use a route they cannot
         // accept whenever ENTRYPOINT is set (including an explicit clear),
-        // and never retry that request against the legacy route.
-        let path = if request.entrypoint.is_some() {
+        // and never retry that request against the legacy route. The same
+        // goes for a read-only root filesystem.
+        let path = if request.read_only_root.is_some() {
+            "/agent/v3/containers/deploy"
+        } else if request.entrypoint.is_some() {
             "/agent/v2/containers/deploy"
         } else {
             "/agent/containers/deploy"
@@ -2725,6 +2733,7 @@ mod tests {
         .expect("git config");
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -2900,6 +2909,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", source.path().join("linked")).expect("symlink");
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -2936,6 +2946,7 @@ mod tests {
     fn context_request(root: &Path, dockerfile: Option<PathBuf>) -> BuildRequest {
         BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -4199,6 +4210,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         };
 
@@ -4348,6 +4360,7 @@ mod tests {
         let result = deployer
             .build_image(BuildRequest {
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: Vec::new(),
                 image_name: "test:latest".to_string(),
@@ -4379,6 +4392,7 @@ mod tests {
         let result = deployer
             .build_image(BuildRequest {
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: crate::BuildSecrets::new(
                     [("API_KEY".to_string(), "secret-value-1725".to_string())].into(),
                 ),
@@ -4730,6 +4744,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         }
     }
@@ -4762,6 +4777,48 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&opened).unwrap();
             assert_eq!(body["entrypoint"], serde_json::json!(entrypoint));
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_root_goes_only_to_a_worker_that_applies_it() {
+        let mut request = startup_request(Some(vec!["/custom-entrypoint".into()]));
+        request.read_only_root = temps_workload::ReadOnlyRoot::parse(&["/data"]).ok();
+
+        let (url, server) = spawn_one_shot_agent("200 OK", "application/json",
+            br#"{"success":true,"data":{"container_id":"test-id","container_name":"startup-test","container_port":8080,"host_port":30000,"status":"Running"},"error":null}"#).await;
+        let (private, sealing) = test_node_key();
+        RemoteNodeDeployer::new(url, "token".into(), "worker".into())
+            .unwrap()
+            .with_sealing(sealing)
+            .deploy_container(request.clone())
+            .await
+            .unwrap();
+        let wire = server.await.unwrap();
+        let path = "/agent/v3/containers/deploy";
+        assert!(wire.starts_with(&format!("POST {path} HTTP/1.1")), "{wire}");
+        let sealed = wire.split("\r\n\r\n").nth(1).unwrap();
+        let opened =
+            temps_core::sealed_request::open_request(&private, path, sealed.as_bytes()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+        assert_eq!(body["read_only_root"], serde_json::json!(["/data"]));
+        assert_eq!(
+            body["entrypoint"],
+            serde_json::json!(["/custom-entrypoint"])
+        );
+
+        // An older worker has no such route: refused, never started writable.
+        let (url, _server) = spawn_one_shot_agent("404 Not Found", "text/plain", b"").await;
+        let error = RemoteNodeDeployer::new(url, "token".into(), "legacy-worker".into())
+            .unwrap()
+            .with_sealing(test_node_key().1)
+            .deploy_container(request)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("legacy-worker does not support a read-only root filesystem"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -4812,6 +4869,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         };
 

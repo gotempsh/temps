@@ -120,13 +120,26 @@ export function output(value: unknown, options: JsonOption, title?: string, done
 
 /**
  * Ask before a risky change, unless `yes`. Without a terminal the prompt
- * refuses (so a script must pass `--yes` deliberately).
+ * refuses (so a script must pass `--yes` deliberately). With `json` nothing
+ * is written to stdout, which then holds only the command's result.
  */
-export async function confirmRisk(lines: string[], question: string, yes: boolean | undefined): Promise<boolean> {
+export async function confirmRisk(
+  lines: string[],
+  question: string,
+  yes: boolean | undefined,
+  json = false,
+): Promise<boolean> {
   if (lines.length === 0 || yes) return true
   for (const line of lines) warning(line)
-  const confirmed = await promptConfirm({ message: question, default: false })
-  if (!confirmed) cancelled('Cancelled; nothing was changed.')
+  const confirmed = await promptConfirm({ message: question, default: false, toStderr: json })
+  if (!confirmed) {
+    if (json) {
+      warning('Cancelled; nothing was changed.')
+      process.exitCode = 1
+    } else {
+      cancelled('Cancelled; nothing was changed.')
+    }
+  }
   return confirmed
 }
 

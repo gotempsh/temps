@@ -5293,6 +5293,7 @@ pub(crate) mod tests {
             Arc::new(MockImageBuilder),
             encryption_service.clone(),
             host_policy.clone(),
+            temps_registry_logins::NoRegistryLogins::source(),
         ));
 
         let deployment_token_service = Arc::new(
@@ -5400,6 +5401,7 @@ pub(crate) mod tests {
                 .expect("CI dispatch service"),
             ),
             host_policy,
+            temps_registry_logins::NoRegistryLogins::source(),
         ));
 
         let failure_report_service = Arc::new(

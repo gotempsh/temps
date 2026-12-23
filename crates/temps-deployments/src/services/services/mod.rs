@@ -176,6 +176,8 @@ pub struct DeploymentService {
     /// terminal is opened through this service, locally or by asking a
     /// worker, so a control plane that denies `container_exec` opens none.
     host_policy: temps_host_policy::LocalHostPolicy,
+    /// The logins that pull private images for a rollback or promotion.
+    registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     /// Anonymous product telemetry reporter (late-bound, optional). Set via
     /// [`Self::set_telemetry`]; defaults to a no-op when unset.
     telemetry: std::sync::OnceLock<Arc<dyn temps_core::telemetry::TelemetryReporter>>,
@@ -240,6 +242,7 @@ impl DeploymentService {
         image_builder: Arc<dyn temps_deployer::ImageBuilder>,
         encryption_service: Arc<temps_core::EncryptionService>,
         host_policy: temps_host_policy::LocalHostPolicy,
+        registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     ) -> Self {
         DeploymentService {
             db,
@@ -252,6 +255,7 @@ impl DeploymentService {
             deployer,
             image_builder,
             encryption_service,
+            registry_logins,
             telemetry: std::sync::OnceLock::new(),
             environment_addresses: std::sync::OnceLock::new(),
             env_resolver: std::sync::OnceLock::new(),

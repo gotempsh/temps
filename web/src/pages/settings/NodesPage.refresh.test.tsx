@@ -19,7 +19,7 @@ import { NodesPage } from './NodesPage'
 installBrowserWindow()
 afterEach(cleanup)
 
-test('Refresh also reloads the mesh, cluster network and host policy shown with the nodes', async () => {
+test('Refresh also reloads the mesh, cluster network, node transport and host policy shown with the nodes', async () => {
   const api = mockApi({
     'GET /internal/nodes': () => jsonResponse([]),
     'GET /nodes/wireguard': () =>
@@ -35,6 +35,23 @@ test('Refresh also reloads the mesh, cluster network and host policy shown with 
         },
         nodes: [],
         capabilities: [],
+      }),
+    'GET /nodes/transport': () =>
+      jsonResponse({
+        mtls: {
+          configured: true,
+          setting: 'multi_node.require_mtls',
+          value: true,
+          hardened_value: true,
+        },
+        shared_join_token: {
+          configured: true,
+          setting: 'multi_node.legacy_shared_token_enabled',
+          value: false,
+          hardened_value: false,
+        },
+        has_shared_join_token: false,
+        nodes: [],
       }),
   })
   const reads = (path: string) =>
@@ -59,7 +76,9 @@ test('Refresh also reloads the mesh, cluster network and host policy shown with 
     expect(reads('/nodes/wireguard')).toBe(1)
     expect(reads('/settings/cluster-network')).toBe(1)
     expect(reads('/host-policy')).toBe(1)
+    expect(reads('/nodes/transport')).toBeGreaterThan(0)
   })
+  const transportReads = reads('/nodes/transport')
 
   fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }))
 
@@ -67,5 +86,7 @@ test('Refresh also reloads the mesh, cluster network and host policy shown with 
     expect(reads('/nodes/wireguard')).toBe(2)
     expect(reads('/settings/cluster-network')).toBe(2)
     expect(reads('/host-policy')).toBe(2)
+    // A re-enrolled node shows up on mutual TLS without reloading the page.
+    expect(reads('/nodes/transport')).toBe(transportReads + 1)
   })
 })

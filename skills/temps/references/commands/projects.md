@@ -27,6 +27,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`projects update-compose-security`](#projects-update-compose-security)
 - [`projects update-automatic-deploy`](#projects-update-automatic-deploy)
 - [`projects get-postgres-login`](#projects-get-postgres-login)
+- [`projects preview-postgres-login`](#projects-preview-postgres-login)
 - [`projects set-postgres-login`](#projects-set-postgres-login)
 - [`projects get-resolved-environment-variables`](#projects-get-resolved-environment-variables)
 - [`projects get-resolved-environment-variable-value`](#projects-get-resolved-environment-variable-value)
@@ -62,7 +63,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `git` - Update git repository settings
 - `source` - Show or change how a service is deployed (primary source, and whether it also accepts `drop` uploads)
 - `hosting` - Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, labelled External and never deployed)
-- `container-security` - Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+- `container-security` - Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected) and a read-only root filesystem (Compose services are not affected)
 - `identical-builds` - Show or change what the project's builds do when an identical build (same repository, commit, build path and build-time values) is already running: build in parallel, queue, or build once and share the image
 - `config` - Update deployment configuration (resources, replicas)
 - `delete` (`rm`) - Delete a service
@@ -72,6 +73,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `update-compose-security` - Update compose security
 - `update-automatic-deploy` - Update automatic deployment setting for a project
 - `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
+- `preview-postgres-login` - Show what using the project PostgreSQL login would change, without changing it
 - `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
@@ -396,7 +398,7 @@ Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, 
 
 ### `projects container-security`
 
-Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected) and a read-only root filesystem (Compose services are not affected)
 
 **Options:**
 
@@ -405,6 +407,9 @@ Show or change which Linux capabilities the project's deployment containers get 
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--allow <capabilities...>` | Allow these capabilities, e.g. NET_BIND_SERVICE (asks for confirmation) | - | No |
 | `--remove <capabilities...>` | Stop allowing these capabilities | - | No |
+| `--read-only-root` | Make the root filesystem read-only, except /tmp and volumes (a deployment that runs in a microVM is refused while this is on) | - | No |
+| `--no-read-only-root` | Make the root filesystem writable again | - | No |
+| `--writable-path <paths...>` | Read-only root filesystem with these folders writable too, e.g. /run (replaces the saved ones) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip the confirmation (for automation) | - | No |
 
@@ -564,6 +569,17 @@ Update automatic deployment setting for a project
 ### `projects get-postgres-login`
 
 Show which PostgreSQL login the project will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects preview-postgres-login`
+
+Show what using the project PostgreSQL login would change, without changing it
 
 **Options:**
 

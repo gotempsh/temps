@@ -24,6 +24,7 @@ pub mod driver;
 pub mod egress;
 pub mod labels;
 pub mod public_access;
+pub mod read_only_root;
 pub mod reference;
 pub mod resources;
 pub mod sandbox;
@@ -54,6 +55,7 @@ pub use public_access::{
     PublicPortRule, SandboxPublicAccess, MAX_PUBLIC_PATHS_PER_RULE, MAX_PUBLIC_PATH_LEN,
     MAX_PUBLIC_RULES, RESERVED_PREVIEW_PATH_PREFIX,
 };
+pub use read_only_root::{ReadOnlyRoot, WritablePathError};
 pub use reference::{InvalidWorkloadRef, UnknownWorkloadKind, WorkloadKind, WorkloadRef};
 pub use resources::{ResourceAmounts, Resources};
 pub use sandbox::{

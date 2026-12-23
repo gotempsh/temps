@@ -36,6 +36,7 @@ const openGate: AdminGateResponse = {
   trust_forwarded_for: false,
   source: 'default',
   editable: true,
+  open: true,
 }
 
 describe('adminGateIsOpen', () => {
@@ -82,6 +83,7 @@ describe('AdminGateCard', () => {
       ...openGate,
       allowed_hosts: ['console.example.com'],
       source: 'db',
+      open: false,
     })
     expect(html).not.toContain('The console answers on any hostname')
   })
