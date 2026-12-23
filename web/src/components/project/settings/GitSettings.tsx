@@ -2165,9 +2165,9 @@ function ExcludedServicesInline({
             Uncheck a service to skip deploying it entirely — e.g. a raw
             database container, which won’t have Temps backup/restore. Every
             service runs with all Linux container permissions dropped except a
-            minimal set (CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID) most
+            minimal set (CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL) most
             official images need to fix ownership on their data volume at
-            startup — that&apos;s granted automatically, nothing to configure.
+            startup and to stop cleanly — that&apos;s granted automatically, nothing to configure.
             If a service still fails with “Operation not permitted” errors, it
             may need an exception in Advanced security settings below.
           </p>
