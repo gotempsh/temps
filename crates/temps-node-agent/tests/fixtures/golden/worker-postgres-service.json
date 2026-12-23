@@ -12,7 +12,20 @@
         "Binds": [
           "postgres-golden_data:/var/lib/postgresql/data"
         ],
+        "CapAdd": [
+          "CHOWN",
+          "DAC_OVERRIDE",
+          "FOWNER",
+          "KILL",
+          "SETGID",
+          "SETPCAP",
+          "SETUID"
+        ],
+        "CapDrop": [
+          "ALL"
+        ],
         "NetworkMode": "temps-app-network",
+        "PidsLimit": 4096,
         "PortBindings": {
           "5432/tcp": [
             {
@@ -23,7 +36,10 @@
         },
         "RestartPolicy": {
           "Name": "unless-stopped"
-        }
+        },
+        "SecurityOpt": [
+          "no-new-privileges:true"
+        ]
       },
       "Image": "gotempsh/postgres-walg:18-bookworm",
       "Labels": {

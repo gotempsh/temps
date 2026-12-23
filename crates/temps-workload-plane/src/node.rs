@@ -399,16 +399,23 @@ impl WorkloadPlane {
             // every kind but a deployment, and the driver honours it only
             // for the deployment profiles.
             capabilities: spec.process.capabilities.clone(),
+            read_only_root: spec.process.read_only_root.clone(),
         }
     }
 
     /// The environment of instance `instance_id`, for node `node_id` to
     /// create it. Only an unfinished instance assigned to that node gets
     /// one. The values are never logged.
+    ///
+    /// `applies_read_only_root` is what the agent asking says of itself. The
+    /// instance was assigned to an agent that does, but an older one can have
+    /// replaced it since, and would ignore that part of the template. Without
+    /// the environment it creates no container.
     pub async fn instance_env(
         &self,
         node_id: i32,
         instance_id: i64,
+        applies_read_only_root: bool,
     ) -> Result<InstanceEnv, PlaneError> {
         let found = workload_instances::Entity::find_by_id(instance_id)
             .find_also_related(workloads::Entity)
@@ -439,6 +446,12 @@ impl WorkloadPlane {
                 field: "spec",
                 reason: e.to_string(),
             })?;
+        if spec.process.read_only_root.is_some() && !applies_read_only_root {
+            return Err(PlaneError::ReadOnlyRootNotApplied {
+                instance_id,
+                node_id,
+            });
+        }
         let resolved =
             env::resolve_with_staged(&spec.env, self.env.as_ref(), &|import| self.staged(import))
                 .await
@@ -634,6 +647,7 @@ mod tests {
     use crate::testing::{apply_request, job_spec_with, test_db, FakeDriver, RecordingAudit};
     use crate::{NoEnvSource, NodeDriver, PlaneConfig};
     use chrono::Timelike;
+    use sea_orm::{ActiveModelTrait, Set};
     use temps_workload::stream::{ObjectKind, StateChange, StateObject};
     use temps_workload::{ConditionKind, WorkloadPhase};
 
@@ -740,9 +754,31 @@ mod tests {
             .any(|c| c.kind() == ObjectKind::Workload));
 
         // Only its node gets the environment.
-        assert!(plane.instance_env(5, row.id).await.is_ok());
+        assert!(plane.instance_env(5, row.id, false).await.is_ok());
+
+        // An older agent took the place of the one it was assigned to, and
+        // would create the container with a writable root filesystem.
+        let stored = workloads::Entity::find_by_id(id)
+            .one(db.db.as_ref())
+            .await
+            .expect("read")
+            .expect("the workload");
+        let mut protected: WorkloadSpec =
+            serde_json::from_value(stored.spec.clone()).expect("a spec");
+        protected.process.read_only_root = Some(temps_workload::ReadOnlyRoot::default());
+        let mut changed: workloads::ActiveModel = stored.clone().into();
+        changed.spec = Set(serde_json::to_value(&protected).expect("json"));
+        changed.update(db.db.as_ref()).await.expect("protect it");
         assert!(matches!(
-            plane.instance_env(6, row.id).await,
+            plane.instance_env(5, row.id, false).await,
+            Err(PlaneError::ReadOnlyRootNotApplied { node_id: 5, .. })
+        ));
+        assert!(plane.instance_env(5, row.id, true).await.is_ok());
+        let mut restored: workloads::ActiveModel = stored.clone().into();
+        restored.spec = Set(stored.spec);
+        restored.update(db.db.as_ref()).await.expect("put it back");
+        assert!(matches!(
+            plane.instance_env(6, row.id, false).await,
             Err(PlaneError::InstanceNotOnNode { node_id: 6, .. })
         ));
 
@@ -869,7 +905,7 @@ mod tests {
                 if i.id == row.id && i.phase == "pending"
         )));
         // What the worker fetches when it creates the container.
-        assert!(plane.instance_env(7, row.id).await.is_ok());
+        assert!(plane.instance_env(7, row.id, false).await.is_ok());
 
         let published = temps_workload::PortBinding {
             container_port: 3000,

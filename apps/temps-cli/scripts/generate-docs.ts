@@ -27,6 +27,7 @@ import { registerRuntimeLogsCommand } from '../src/commands/runtime-logs.js'
 import { registerNotificationsCommands } from '../src/commands/notifications/index.js'
 import { registerSecurityNotificationsCommands } from '../src/commands/security-notifications/index.js'
 import { registerDnsCommands } from '../src/commands/dns/index.js'
+import { registerRegistryLoginsCommands } from '../src/commands/registry-logins/index.js'
 import { registerServicesCommands } from '../src/commands/services/index.js'
 import { registerSettingsCommands } from '../src/commands/settings/index.js'
 import { registerPlatformCommands } from '../src/commands/platform/index.js'
@@ -374,6 +375,7 @@ registerProjectsCommands(program)
   registerNotificationsCommands(program)
   registerSecurityNotificationsCommands(program)
   registerDnsCommands(program)
+  registerRegistryLoginsCommands(program)
   registerServicesCommands(program)
   registerSettingsCommands(program)
   registerPlatformCommands(program)

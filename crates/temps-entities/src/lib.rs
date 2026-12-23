@@ -192,6 +192,8 @@ pub mod proxy_route_state;
 pub mod reachability_plans;
 pub mod reachability_runs;
 pub mod reachability_transitions;
+pub mod registry_login_projects;
+pub mod registry_logins;
 pub mod renewal_attempts;
 pub mod repositories;
 pub mod request_sessions;

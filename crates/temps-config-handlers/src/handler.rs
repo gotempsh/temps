@@ -2903,6 +2903,49 @@ fn preserve_masked_secrets(
     }
 }
 
+/// Whether a `PUT /settings` body carries a registry password of its own, not
+/// the mask the GET response shows for the stored one.
+fn registry_password_sent(body: &serde_json::Value) -> bool {
+    body.pointer("/docker_registry/password")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|password| !password.is_empty() && password != "******")
+}
+
+/// A stored registry password belongs to the registry it was saved with. A
+/// save that names another one gives the password again, like a change of a
+/// login through `PATCH /registry-logins/{login_id}`; runs once the merged
+/// document holds the stored password again.
+fn require_password_for_another_registry(
+    merged: &AppSettings,
+    stored: &AppSettings,
+    password_sent: bool,
+) -> Result<(), Problem> {
+    fn registry(settings: &AppSettings) -> String {
+        let url = settings.docker_registry.registry_url.as_deref();
+        url.unwrap_or_default()
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    }
+    let keeps_password = !password_sent
+        && merged
+            .docker_registry
+            .password
+            .as_deref()
+            .is_some_and(|password| !password.is_empty());
+    if !keeps_password || registry(merged) == registry(stored) {
+        return Ok(());
+    }
+    Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
+        .title("Registry Password Needed")
+        .detail(
+            "docker_registry.registry_url names another registry, so docker_registry.password \
+             must be given again: the stored one is only sent to the registry it was saved for. \
+             Nothing was saved.",
+        )
+        .build())
+}
+
 fn discard_plugin_reporting_consent(body: &mut serde_json::Value) {
     if let Some(object) = body.as_object_mut() {
         object.remove("plugin_installation_reporting_enabled");
@@ -4124,6 +4167,7 @@ async fn save_settings(
     let cloud_fields_sent = CloudFieldsSent::from_settings_body(&body);
     let node_failover_sent =
         SettingsWritePresence::from_settings_body(&body).node_failover_after_secs_sent();
+    let registry_password_sent = registry_password_sent(&body);
     let mut settings: AppSettings =
         serde_path_to_error::deserialize(body.clone()).map_err(|e| {
             let field = e.path().to_string();
@@ -4317,6 +4361,7 @@ async fn save_settings(
                 .build()
         })?;
     preserve_masked_secrets(&mut settings, &stored_settings, node_failover_sent);
+    require_password_for_another_registry(&settings, &stored_settings, registry_password_sent)?;
 
     validate_sandbox_backend(settings.agent_sandbox.sandbox_backend.as_deref())?;
     validate_sandbox_limits(&settings.agent_sandbox)?;
@@ -8541,6 +8586,106 @@ mod tests {
             "settings outside the revision: {missing:?}; add each to \
              REVISION_WRITABLE_OUTSIDE_THE_VIEW, or, if a settings save keeps its stored \
              value, to NOT_WRITTEN_BY_A_SETTINGS_SAVE"
+        );
+    }
+
+    /// The stored registry password leaves for no other registry, whether the
+    /// client echoes its mask or leaves it out.
+    #[tokio::test]
+    async fn a_save_that_names_another_registry_gives_the_password_again() {
+        use tower::ServiceExt;
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping registry password save test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let mut stored = AppSettings::default();
+        stored.docker_registry.enabled = true;
+        stored.docker_registry.registry_url = Some("https://registry.example.com".into());
+        stored.docker_registry.username = Some("robot".into());
+        stored.docker_registry.password = Some("stored-pass".into());
+        state.config_service.update_settings(stored).await.unwrap();
+
+        let save = |registry: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .extension(guard_principal(temps_auth::Role::Admin))
+                    .extension(RequestMetadata {
+                        ip_address: "127.0.0.1".to_string(),
+                        user_agent: "test".to_string(),
+                        headers: Default::default(),
+                        visitor_id_cookie: None,
+                        session_id_cookie: None,
+                        base_url: "http://localhost".to_string(),
+                        scheme: "http".to_string(),
+                        host: "localhost".to_string(),
+                        is_secure: false,
+                    })
+                    .body(axum::body::Body::from(
+                        serde_json::json!({ "docker_registry": registry }).to_string(),
+                    ))
+                    .unwrap();
+                let response = configure_routes()
+                    .with_state(state.clone())
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let stored = state.config_service.get_settings_uncached().await.unwrap();
+                let registry = stored.docker_registry;
+                (
+                    response.status(),
+                    registry.registry_url.unwrap_or_default(),
+                    registry.password.unwrap_or_default(),
+                )
+            }
+        };
+        let kept = |status| {
+            (
+                status,
+                "https://registry.example.com".to_string(),
+                "stored-pass".to_string(),
+            )
+        };
+        for body in [
+            serde_json::json!({ "registry_url": "https://other.example.com", "password": "******" }),
+            serde_json::json!({ "registry_url": "https://other.example.com" }),
+            serde_json::json!({ "registry_url": "http://registry.example.com" }),
+            serde_json::json!({ "registry_url": null, "password": "******" }),
+        ] {
+            assert_eq!(
+                save(body.clone()).await,
+                kept(StatusCode::BAD_REQUEST),
+                "{body}"
+            );
+        }
+
+        let same = serde_json::json!({
+            "registry_url": "https://registry.example.com", "username": "other", "password": "******"
+        });
+        assert_eq!(save(same).await, kept(StatusCode::OK));
+
+        let moved = serde_json::json!({
+            "registry_url": "https://other.example.com", "password": "other-pass"
+        });
+        assert_eq!(
+            save(moved).await,
+            (
+                StatusCode::OK,
+                "https://other.example.com".to_string(),
+                "other-pass".to_string()
+            )
+        );
+        let cleared = serde_json::json!({ "registry_url": null, "password": null });
+        assert_eq!(
+            save(cleared).await,
+            (StatusCode::OK, String::new(), String::new())
         );
     }
 

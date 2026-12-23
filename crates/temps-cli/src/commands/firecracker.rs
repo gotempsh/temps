@@ -55,7 +55,7 @@ const KERNEL_SHA256_AARCH64: &str =
 pub(crate) const BRIDGE_NAME: &str = "temps-fc-br0";
 pub(crate) const TAP_NAME_PREFIX: &str = "temps-fc-tap";
 const SMOKE_MARKER: &str = "TEMPS_FC_SMOKE_OK";
-const SMOKE_IMAGE: &str = "busybox:stable";
+const SMOKE_IMAGE: &str = temps_image_pins::BUSYBOX.reference;
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Command that stages the guest terminal agent, shown with the reason when
 /// it is missing.
