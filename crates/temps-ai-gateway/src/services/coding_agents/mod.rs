@@ -149,6 +149,18 @@ pub struct CodingAgentService {
     pass: tokio::sync::Mutex<()>,
 }
 
+fn release_view(package: HarnessPackage, cached: CachedRelease) -> CodingAgentRelease {
+    CodingAgentRelease {
+        provider_id: package.provider_id.to_string(),
+        name: package.name.to_string(),
+        binary: package.binary.to_string(),
+        npm_package: package.npm_package.to_string(),
+        latest_version: cached.latest_version,
+        checked_at: Some(cached.checked_at),
+        error: cached.error,
+    }
+}
+
 /// Whether the server became private while a workspace was being examined.
 /// The caller then records no attempt, so the workspace is tried again on the
 /// first pass after the setting is switched off.
@@ -289,6 +301,20 @@ impl CodingAgentService {
                             error: None,
                             checked_at: now,
                         },
+                        // Not remembered: switching the setting off applies
+                        // to the next read. The last version known stays.
+                        Err(CodingAgentError::PrivateServer(blocked)) => {
+                            return release_view(
+                                package,
+                                CachedRelease {
+                                    latest_version: releases
+                                        .get(package.provider_id)
+                                        .and_then(|previous| previous.latest_version.clone()),
+                                    error: Some(blocked.to_string()),
+                                    checked_at: now,
+                                },
+                            );
+                        }
                         Err(error) => {
                             warn!(
                                 provider_id = package.provider_id,
@@ -310,15 +336,7 @@ impl CodingAgentService {
                 fetched
             }
         };
-        CodingAgentRelease {
-            provider_id: package.provider_id.to_string(),
-            name: package.name.to_string(),
-            binary: package.binary.to_string(),
-            npm_package: package.npm_package.to_string(),
-            latest_version: cached.latest_version,
-            checked_at: Some(cached.checked_at),
-            error: cached.error,
-        }
+        release_view(package, cached)
     }
 
     /// One automatic-update pass. Does nothing unless `auto_update` is on.
@@ -423,13 +441,13 @@ impl CodingAgentService {
             self.record_attempt(provider_id, principal_id, now);
             return;
         }
-        // The check above can take a while, and the installer downloads.
-        if became_private() {
-            return;
-        }
         match self
             .ai_service
-            .update_workspace_harness(provider_id, principal_id)
+            .update_workspace_harness(
+                provider_id,
+                principal_id,
+                temps_ai::HarnessUpdateTrigger::Automatic,
+            )
             .await
         {
             Ok(updated) if !update_took_effect(&status, &updated) => {
@@ -485,6 +503,7 @@ impl CodingAgentService {
                     principal_id, "Workspace busy; automatic update deferred"
                 );
             }
+            Err(_) if became_private() => {}
             Err(error) => {
                 self.record_attempt(provider_id, principal_id, now);
                 outcome.failed += 1;

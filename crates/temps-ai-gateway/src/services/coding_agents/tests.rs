@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use temps_ai::{AiError, AiRequest, AiService, HarnessUpdateStatus};
+use temps_ai::{AiError, AiRequest, AiService, HarnessUpdateStatus, HarnessUpdateTrigger};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -124,7 +124,15 @@ impl AiService for FakeWorkspaces {
         &self,
         provider: &str,
         principal_id: i32,
+        trigger: HarnessUpdateTrigger,
     ) -> Result<HarnessUpdateStatus, AiError> {
+        assert_eq!(trigger, HarnessUpdateTrigger::Automatic);
+        if temps_core::outbound::permit(OutboundCall::CodingAgentVersions).is_err() {
+            return Err(AiError::Provider {
+                purpose: "provider.harness.update.private_server".into(),
+                reason: "this server is private".into(),
+            });
+        }
         if self.busy.contains(&principal_id) {
             return Err(AiError::Provider {
                 purpose: "provider.harness.update.busy".into(),
@@ -321,6 +329,42 @@ async fn a_private_server_does_not_ask_the_registry() {
         matches!(error, CodingAgentError::PrivateServer(_)),
         "{error}"
     );
+}
+
+/// The refusal is not remembered like a failed lookup: once the setting is
+/// off, an ordinary read asks again.
+#[tokio::test]
+async fn a_release_not_looked_up_on_a_private_server_is_asked_for_afterwards() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/opencode-ai/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"name":"opencode-ai","version":"1.19.6"}"#),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let service = service(
+        Arc::new(DatabaseConnection::Disconnected),
+        Arc::new(FakeWorkspaces::default()),
+        Arc::new(RecordingAudit::default()),
+        &format!("{}/", server.uri()),
+    );
+    let package = *harness_packages()
+        .iter()
+        .find(|package| package.npm_package == "opencode-ai")
+        .unwrap();
+    {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let refused = service.release(package, false).await;
+        assert_eq!(refused.latest_version, None);
+        assert!(refused.error.unwrap().contains("Outgoing connections"));
+    }
+    let _open = temps_core::outbound::testing::private_server(false);
+    let asked = service.release(package, false).await;
+    assert_eq!(asked.latest_version.as_deref(), Some("1.19.6"));
+    assert_eq!(asked.error, None);
 }
 
 #[tokio::test]

@@ -120,6 +120,15 @@ mod tests {
     }
 }
 
+/// Who asked for a harness CLI update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessUpdateTrigger {
+    /// A person, for their own workspace.
+    Requested,
+    /// Temps, with automatic updates on.
+    Automatic,
+}
+
 /// Installed and latest version of a provider's harness CLI inside the
 /// caller's persistent workspace.
 ///

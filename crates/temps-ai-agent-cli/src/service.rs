@@ -2124,6 +2124,7 @@ impl AgentCliAiService {
         &self,
         principal_id: i32,
         package: crate::harness_update::HarnessPackage,
+        trigger: temps_ai::HarnessUpdateTrigger,
         mut guard: HarnessUpdateGuard,
     ) -> Result<temps_ai::HarnessUpdateStatus, AiError> {
         use crate::harness_update as hu;
@@ -2202,6 +2203,15 @@ impl AgentCliAiService {
         // the caller keeps both through the version check below: nothing may
         // run in the workspace, or start another update, until the installed
         // version has been read.
+        // Resolving the workspace and probing the install can take a while.
+        // One an administrator asked for is their own request and goes on.
+        if trigger == temps_ai::HarnessUpdateTrigger::Automatic {
+            temps_core::outbound::permit(temps_core::outbound::OutboundCall::CodingAgentVersions)
+                .map_err(|blocked| AiError::Provider {
+                purpose: "provider.harness.update.private_server".to_string(),
+                reason: blocked.to_string(),
+            })?;
+        }
         // From here on the binary may change, confirmed or not.
         guard.installer_started = true;
         let task = tokio::spawn(async move {
@@ -5592,6 +5602,7 @@ impl AiService for AgentCliAiService {
         &self,
         provider: &str,
         principal_id: i32,
+        trigger: temps_ai::HarnessUpdateTrigger,
     ) -> Result<temps_ai::HarnessUpdateStatus, AiError> {
         use crate::harness_update as hu;
 
@@ -5623,7 +5634,7 @@ impl AiService for AgentCliAiService {
                 keep_checked_status: false,
             }
         };
-        self.run_workspace_harness_update(principal_id, package, guard)
+        self.run_workspace_harness_update(principal_id, package, trigger, guard)
             .await
             .map(|status| temps_ai::HarnessUpdateStatus {
                 updating: false,
@@ -8247,7 +8258,7 @@ mod tests {
         let harness = harness_update_service(probe_exit_code, probe_fails_to_run);
         let result = harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await;
         (
             result,
@@ -8363,6 +8374,35 @@ mod tests {
         }));
     }
 
+    /// Checked where the installer starts, so becoming private while the
+    /// workspace was being prepared stops it too. A person's own request
+    /// still goes through.
+    #[tokio::test]
+    async fn a_private_server_starts_no_automatic_install() {
+        let harness = harness_update_service(0, false);
+        let _private = temps_core::outbound::testing::private_server(true);
+        let update = |trigger| {
+            harness
+                .service
+                .update_workspace_harness("claude_cli", 42, trigger)
+        };
+        let error = update(temps_ai::HarnessUpdateTrigger::Automatic)
+            .await
+            .expect_err("stopped");
+        assert!(
+            error.to_string().contains("Outgoing connections"),
+            "{error}"
+        );
+        assert_eq!(harness.user_updates.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.root_updates.load(Ordering::SeqCst), 0);
+
+        // The refused one left the workspace free for the next.
+        update(temps_ai::HarnessUpdateTrigger::Requested)
+            .await
+            .expect("installed");
+        assert_eq!(harness.user_updates.load(Ordering::SeqCst), 1);
+    }
+
     /// A private server reads the installed version and asks nobody for the
     /// latest one, and says so.
     #[tokio::test]
@@ -8411,7 +8451,7 @@ mod tests {
             .expect("the workspace is read");
         harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await
             .expect_err("an inconclusive probe refuses the update");
         assert_eq!(harness.user_updates.load(Ordering::SeqCst), 0);
@@ -8438,7 +8478,7 @@ mod tests {
         *harness.installed.lock().expect("installed lock") = String::new();
         let status = harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await
             .expect("the install itself succeeded");
         assert!(status.installed_version.is_none());
@@ -8562,7 +8602,7 @@ mod tests {
 
         harness
             .service
-            .update_workspace_harness("claude_cli", 42)
+            .update_workspace_harness("claude_cli", 42, temps_ai::HarnessUpdateTrigger::Requested)
             .await
             .expect("update succeeds");
         let resolved_by_update = harness.resolutions.load(Ordering::SeqCst);
