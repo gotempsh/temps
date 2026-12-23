@@ -17,6 +17,7 @@ afterEach(cleanup)
 
 test('changing a login keeps an unsaved registry mirror', async () => {
   let revision = 1
+  const saved: unknown[] = []
   const login = {
     id: 7,
     name: 'CI robot',
@@ -35,8 +36,13 @@ test('changing a login keeps an unsaved registry mirror', async () => {
     'GET /settings': () =>
       jsonResponse({
         registry_mirror_prefix: 'mirror.example.com/stored',
+        preview_domain: 'preview.example.com',
         revision: String(revision),
       }),
+    'PUT /settings': async (request) => {
+      saved.push(await request.json())
+      return jsonResponse({ message: 'ok' })
+    },
     'GET /registry-logins': () =>
       jsonResponse({ items: [login], total: 1, page: 1, page_size: 20 }),
     'PATCH /registry-logins/7': () => {
@@ -76,5 +82,18 @@ test('changing a login keeps an unsaved registry mirror', async () => {
 
   expect(reads().length).toBeGreaterThan(before)
   expect(mirror().value).toBe('mirror.example.com/new')
+
+  // It was typed over the first revision. Another admin may have changed the
+  // mirror since, which the server refuses to overwrite.
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: /^Save/ }))
+  })
+  await act(() => new Promise((done) => setTimeout(done, 50)))
+  expect(saved).toEqual([
+    expect.objectContaining({
+      registry_mirror_prefix: 'mirror.example.com/new',
+      expected_revision: '1',
+    }),
+  ])
   api.restore()
 })

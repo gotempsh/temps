@@ -215,7 +215,7 @@ export function RegistryLoginForm({
               className="mt-2"
               onClick={loadNewer}
             >
-              Load and keep my changes
+              Load latest
             </Button>
           </Callout>
         )}

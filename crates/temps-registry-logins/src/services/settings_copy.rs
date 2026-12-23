@@ -152,7 +152,29 @@ impl RegistryLoginService {
                     "Encrypted the registry login kept in the settings"
                 );
             }
-            (Some(wanted), Some(row)) => self.catch_up(&txn, wanted, row).await?,
+            (Some(wanted), Some(row)) => {
+                let registry = wanted.address.host.clone();
+                let save = RegistryLoginError::database("save");
+                // Nested: a refused write must not end the outer transaction.
+                let attempt = txn.begin().await.map_err(save)?;
+                match self.catch_up(&attempt, wanted, row.clone()).await {
+                    Ok(()) => attempt
+                        .commit()
+                        .await
+                        .map_err(RegistryLoginError::database("save"))?,
+                    Err(RegistryLoginError::RegistryTaken { .. }) => {
+                        attempt
+                            .rollback()
+                            .await
+                            .map_err(RegistryLoginError::database("save"))?;
+                        if !row.enabled {
+                            return Ok(());
+                        }
+                        Self::turn_off(&txn, row, &registry).await?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         txn.commit()
             .await
@@ -220,6 +242,38 @@ impl RegistryLoginService {
         info!(
             login_id,
             registry, "Updating a registry login from the settings"
+        );
+        Ok(())
+    }
+
+    /// The settings moved on to a registry that a login made on purpose
+    /// already serves. The row cannot follow, and must not go on pulling with
+    /// a login the settings no longer hold. It is kept, turned off, because
+    /// the projects it is limited to are known only here.
+    async fn turn_off(
+        txn: &DatabaseTransaction,
+        row: registry_logins::Model,
+        registry: &str,
+    ) -> Result<(), RegistryLoginError> {
+        let (login_id, revision) = (row.id, row.revision + 1);
+        let detail = format!(
+            "Turned off: the platform settings now hold a login for {registry}, \
+             which another login already serves."
+        );
+        let mut row = row.into_active_model();
+        row.enabled = Set(false);
+        row.check_status = Set(CheckStatus::Unchecked.as_str().to_string());
+        row.check_detail = Set(Some(detail));
+        row.checked_at = Set(None);
+        row.revision = Set(revision);
+        row.update(txn)
+            .await
+            .map_err(RegistryLoginError::database("save"))?;
+        warn!(
+            login_id,
+            registry,
+            "Turned off the registry login of the settings: they now name a registry that \
+             another login already serves"
         );
         Ok(())
     }

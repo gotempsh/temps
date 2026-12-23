@@ -646,6 +646,48 @@ async fn a_change_that_fails_leaves_the_copy_alone() {
     assert_eq!(logins.password_of(login.row()).unwrap(), "first");
 }
 
+/// The settings move to a registry that has a login already: the login they
+/// held before stops pulling, and takes its place again when they allow it.
+#[tokio::test]
+async fn a_settings_login_that_cannot_move_is_turned_off() {
+    let Some(database) = database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let logins = logins(db.clone());
+    write_settings(&db, old_login("registry.example.com", "first")).await;
+    logins.try_follow_settings().await.unwrap();
+    let mine = logins
+        .create(named("other.example.com", "mine", None))
+        .await
+        .unwrap();
+    write_settings(&db, old_login("other.example.com", "second")).await;
+
+    for _ in 0..2 {
+        logins.try_follow_settings().await.unwrap();
+        assert_eq!(user_of(&logins, 1, "registry.example.com/a").await, None);
+        assert_eq!(
+            user_of(&logins, 1, "other.example.com/a").await.unwrap(),
+            "mine"
+        );
+    }
+    let (stored, total) = logins.list(PageQuery::default()).await.unwrap();
+    assert_eq!(total, 2);
+    let off = stored.iter().find(|login| login.row().from_settings);
+    let off = off.unwrap().row();
+    assert_eq!((off.enabled, off.revision), (false, 2), "turned off once");
+    let detail = off.check_detail.as_deref().unwrap();
+    assert!(detail.contains("other.example.com"), "{detail}");
+
+    logins.delete(mine.id()).await.unwrap();
+    let credentials = logins
+        .credentials_for(1, "other.example.com/a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(credentials.password.expose(), "second");
+}
+
 /// A section that does not decode is not a login that was removed.
 #[tokio::test]
 async fn unreadable_settings_remove_nothing() {

@@ -7,6 +7,7 @@ import { isForbiddenRead } from '@/lib/read-failure'
 import { RegistryLogins } from '@/components/settings/RegistryLogins'
 import { RegistryMirrorSettings } from '@/components/settings/RegistryMirrorSettings'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
 import { Loader2 } from 'lucide-react'
@@ -21,8 +22,6 @@ interface DockerRegistryFormData {
 export function DockerRegistryPage() {
   const { setBreadcrumbs } = useBreadcrumbs()
   const { data: settings, isLoading, error, refetch } = useSettingsPage()
-  const updateSettings = useUpdateSettings()
-
   const {
     register,
     handleSubmit,
@@ -31,6 +30,17 @@ export function DockerRegistryPage() {
     reset,
   } = useForm<DockerRegistryFormData>({
     defaultValues: { registry_mirror_prefix: null },
+  })
+
+  // An unsaved mirror stays when the settings are read again, so its save says
+  // which settings it started from: it must not undo another admin's change.
+  const { baseRevision, adopt } = useFormBaseRevision(
+    isDirty,
+    settings?.revision
+  )
+  const updateSettings = useUpdateSettings({
+    baseRevision,
+    onLatestLoaded: (latest) => adopt(latest.revision),
   })
 
   const registryMirrorPrefix = useWatch({
@@ -48,14 +58,11 @@ export function DockerRegistryPage() {
   usePageTitle('Docker registry')
 
   useEffect(() => {
-    if (settings) {
-      // Saving a login reads the settings again; an unsaved mirror stays.
-      reset(
-        { registry_mirror_prefix: settings.registry_mirror_prefix ?? null },
-        { keepDirtyValues: true }
-      )
+    // Saving a login reads the settings again; an unsaved mirror stays.
+    if (settings && !isDirty) {
+      reset({ registry_mirror_prefix: settings.registry_mirror_prefix ?? null })
     }
-  }, [settings, reset])
+  }, [settings, isDirty, reset])
 
   const onSubmit = async (data: DockerRegistryFormData) => {
     try {

@@ -83,7 +83,7 @@ function RegistryLoginRow({
             </>
           )}
         </p>
-        {login.status_detail && login.enabled && (
+        {login.status_detail && (
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
             {login.status_detail}
           </p>

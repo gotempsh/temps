@@ -94,6 +94,18 @@ test('without a login the page says what that means, and one can be added', asyn
   api.restore()
 })
 
+test('a login that was turned off by itself says why', async () => {
+  const status_detail = 'Turned off: another login already serves it.'
+  const api = mockApi({
+    'GET /registry-logins': () =>
+      page([{ ...LOGIN, enabled: false, status: 'unchecked', status_detail }]),
+  })
+  const view = renderLogins()
+
+  expect(await view.findByText(status_detail)).toBeTruthy()
+  api.restore()
+})
+
 test('a login says who uses it and that a copy is kept', async () => {
   const api = mockApi({
     'GET /registry-logins': () =>
@@ -161,9 +173,7 @@ test('an edit refused because someone else saved can be put on top of theirs', a
     })
   await save()
 
-  fireEvent.click(
-    await view.findByRole('button', { name: 'Load and keep my changes' })
-  )
+  fireEvent.click(await view.findByRole('button', { name: 'Load latest' }))
   const value = (label: string) =>
     (view.getByLabelText(label) as HTMLInputElement).value
   expect(value('Name (optional)')).toBe('Their name')
@@ -210,9 +220,7 @@ test('a late answer about one login leaves the form of another alone', async () 
   expect((view.getByLabelText('Username') as HTMLInputElement).value).toBe(
     'other'
   )
-  expect(
-    view.queryByRole('button', { name: 'Load and keep my changes' })
-  ).toBeNull()
+  expect(view.queryByRole('button', { name: 'Load latest' })).toBeNull()
   api.restore()
 })
 
