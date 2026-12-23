@@ -501,6 +501,8 @@ async fn run_service_create(
         }
     }
 
+    temps_workload_docker::limit_service_privileges(&request.image, &mut host_config);
+
     let container_config = bollard::models::ContainerCreateBody {
         image: Some(request.image.clone()),
         env: Some(env),

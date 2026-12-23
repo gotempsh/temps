@@ -26,6 +26,18 @@
         "Timeout": 5000000000
       },
       "HostConfig": {
+        "CapAdd": [
+          "CHOWN",
+          "DAC_OVERRIDE",
+          "FOWNER",
+          "KILL",
+          "SETGID",
+          "SETPCAP",
+          "SETUID"
+        ],
+        "CapDrop": [
+          "ALL"
+        ],
         "Init": true,
         "LogConfig": {
           "Config": {

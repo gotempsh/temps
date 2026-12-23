@@ -488,7 +488,6 @@ impl PostgresContainerLifecycle for PostgresLifecycleAdapter {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             init: POSTGRES_CONTAINER_INIT,
             restart_policy: Some(bollard::models::RestartPolicy {
@@ -497,6 +496,7 @@ impl PostgresContainerLifecycle for PostgresLifecycleAdapter {
             }),
             ..Default::default()
         };
+        crate::utils::limit_service_privileges(image, &mut host_config);
         // The same cluster resolver as the provider's own create path.
         temps_providers_core::cluster_dns::apply_to_host_config(
             &mut host_config,
