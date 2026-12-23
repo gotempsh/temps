@@ -58400,6 +58400,10 @@
             "$ref": "#/components/schemas/MonitorSchedule",
             "description": "A five-field crontab (`minute hour day-of-month month day-of-week`),\nor an interval of `minute`, `hour`, `day` or `week` units, at most one\nyear long."
           },
+          "severity": {
+            "$ref": "#/components/schemas/MonitorSeverity",
+            "description": "Severity of the alarm raised when the monitor fails: `info`, `warning`\nor `critical`. Defaults to `warning`."
+          },
           "timezone": {
             "description": "IANA time zone the crontab is read in, e.g. `UTC` or `Europe/Madrid`.\nDefaults to `UTC`.",
             "type": "string"
@@ -58454,6 +58458,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MonitorSchedule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MonitorSeverity"
               },
               {
                 "type": "null"
@@ -58707,6 +58721,15 @@
             "type": "object"
           }
         ]
+      },
+      "MonitorSeverity": {
+        "description": "Severity of a failing cron monitor's alarm, which notification routes\nfilter on.",
+        "enum": [
+          "info",
+          "warning",
+          "critical"
+        ],
+        "type": "string"
       },
       "MonitorStatus": {
         "properties": {
@@ -98764,6 +98787,10 @@
               "boolean",
               "null"
             ]
+          },
+          "expect_unconfigured": {
+            "description": "Refuse the change with a 409 if the monitor already has a\nconfiguration. Set it when `config` was written for a monitor read as\nunconfigured, so it cannot replace what a check-in has configured since.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -109916,6 +109943,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Record performance metrics from client",
@@ -109993,6 +110030,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Update late performance metrics",
@@ -178227,7 +178274,7 @@
             "description": "Not found"
           },
           "409": {
-            "description": "Already exists"
+            "description": "Configured since it was read, with `expect_unconfigured`"
           },
           "429": {
             "description": "Monitor limit reached"
