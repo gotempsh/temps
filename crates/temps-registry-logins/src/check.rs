@@ -9,13 +9,16 @@
 //! private networks. Image pulls are the container engine's and are not
 //! affected by what this refuses.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
 use reqwest::StatusCode;
-use temps_core::url_validation::{resolve_and_validate_domain, validate_external_url};
+use temps_core::url_validation::{
+    resolve_and_validate_domain, validate_external_url, UrlValidationError,
+};
 use url::{Host, Url};
 
 use crate::address::DOCKER_HUB;
@@ -93,6 +96,20 @@ pub trait LoginChecker: Send + Sync {
     async fn check(&self, login: LoginToCheck<'_>) -> CheckResult;
 }
 
+/// A lookup has no limit of its own, and one name server that never answers
+/// would hold up the check of every other login.
+async fn in_time<T>(
+    limit: Duration,
+    lookup: impl Future<Output = Result<T, UrlValidationError>>,
+) -> Result<(), UrlValidationError> {
+    match tokio::time::timeout(limit, lookup).await {
+        Ok(found) => found.map(|_| ()),
+        Err(_) => Err(UrlValidationError::DnsResolutionFailed(
+            "the name server did not answer in time".to_string(),
+        )),
+    }
+}
+
 /// Checks every address of a lookup and hands exactly those to the
 /// connection, so what was allowed is what gets dialled.
 struct OutboundResolver;
@@ -153,21 +170,18 @@ impl RegistryLoginChecker {
         let verdict = match validate_external_url(url.as_str()) {
             Ok(_) => match url.host() {
                 Some(Host::Domain(domain)) => {
-                    resolve_and_validate_domain(domain, url.port_or_known_default().unwrap_or(443))
-                        .await
-                        .map(|_| ())
+                    let port = url.port_or_known_default().unwrap_or(443);
+                    in_time(CHECK_TIMEOUT, resolve_and_validate_domain(domain, port)).await
                 }
                 _ => Ok(()),
             },
             Err(error) => Err(error),
         };
         verdict.map_err(|error| match error {
-            temps_core::url_validation::UrlValidationError::DnsResolutionFailed(_) => {
-                CheckResult::because(
-                    CheckStatus::Unreachable,
-                    format!("{host} does not resolve from this server"),
-                )
-            }
+            UrlValidationError::DnsResolutionFailed(_) => CheckResult::because(
+                CheckStatus::Unreachable,
+                format!("{host} does not resolve from this server"),
+            ),
             _ => CheckResult::because(
                 CheckStatus::Blocked,
                 format!(

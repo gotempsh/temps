@@ -225,3 +225,14 @@ fn a_proxy_of_the_environment_is_not_used() {
     assert!(output.status.success(), "{report}");
     assert!(report.contains("1 passed"), "{report}");
 }
+
+#[tokio::test]
+async fn a_name_server_that_never_answers_ends_the_check() {
+    let silent = std::future::pending::<Result<(), UrlValidationError>>();
+    assert!(matches!(
+        in_time(Duration::from_millis(10), silent).await,
+        Err(UrlValidationError::DnsResolutionFailed(_))
+    ));
+    let found = std::future::ready(Ok::<_, UrlValidationError>(()));
+    assert!(in_time(Duration::from_secs(5), found).await.is_ok());
+}
