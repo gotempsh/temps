@@ -16,9 +16,12 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
 import {
+  applyProfileChange,
+  applyingRefetchInterval,
   describePorts,
   describeSubject,
   effectivePolicyEnforcementText,
+  enforcementNotChecked,
   getEffectivePolicy,
   networkPolicyKeys,
   profileUpdate,
@@ -127,27 +130,48 @@ export function SubjectPolicyPanel({
   const query = useQuery({
     queryKey,
     queryFn: () => getEffectivePolicy(subjectKind, subjectId),
+    refetchInterval: (query) =>
+      applyingRefetchInterval(query.state.data?.enforcement),
     meta: { errorTitle: 'Could not load the effective policy' },
   })
   const update = useMutation({
     mutationFn: (request: SetProfileRequest) =>
       setSubjectProfile(subjectKind, subjectId, request),
     meta: { errorTitle: 'Could not change the profile' },
-    onSuccess: (profile) => {
+    onSuccess: (change) => {
       queryClient.setQueryData<EffectivePolicy>(queryKey, (previous) =>
-        previous ? { ...previous, profile } : previous
+        previous ? applyProfileChange(previous, change) : previous
       )
-      toast.success(
-        `Profiles for ${describeSubject(subjectKind, subjectId)} updated`
-      )
+      const message = `Profiles for ${describeSubject(subjectKind, subjectId)} updated`
+      if (change.enforcement) {
+        toast.success(message)
+      } else {
+        toast.warning(message, {
+          description:
+            'Saved, but whether the nodes it runs on enforce it could not be checked. The panel shows it once it reloads.',
+        })
+      }
     },
     onError: (error) => {
       toast.error('Could not change the profile', {
         description: problemDetail(error, 'The server refused the change.'),
       })
     },
+    // A failed request can still have been applied; read what is stored.
+    onSettled: () => queryClient.invalidateQueries({ queryKey }),
   })
   const title = `Effective policy of ${describeSubject(subjectKind, subjectId)}`
+  const readFailure = (
+    <ReadFailure
+      resource="Effective policy"
+      error={query.error}
+      embedded
+      onRetry={
+        isForbiddenRead(query.error) ? undefined : () => void query.refetch()
+      }
+      retrying={query.isFetching}
+    />
+  )
 
   return (
     <section
@@ -163,27 +187,25 @@ export function SubjectPolicyPanel({
           <Skeleton className="h-9 w-full" />
           <Skeleton className="h-4 w-1/2" />
         </div>
-      ) : query.isError ? (
-        <ReadFailure
-          resource="Effective policy"
-          error={query.error}
-          embedded
-          onRetry={
-            isForbiddenRead(query.error)
-              ? undefined
-              : () => void query.refetch()
-          }
-          retrying={query.isFetching}
-        />
+      ) : !query.data ? (
+        readFailure
       ) : (
         <div className="space-y-4">
+          {/* A failed re-read keeps the policy on screen. */}
+          {query.isError ? readFailure : null}
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <Badge
               variant={
                 query.data.enforced ? 'success-subtle' : 'neutral-subtle'
               }
             >
-              {query.data.enforced ? 'Enforced' : 'Not enforced'}
+              {query.data.enforced
+                ? 'Enforced'
+                : enforcementNotChecked(query.data.enforcement)
+                  ? 'Not checked'
+                  : query.data.enforcement.applying
+                    ? 'Applying'
+                    : 'Not enforced'}
             </Badge>
             <span className="text-muted-foreground">
               {effectivePolicyEnforcementText(query.data)}

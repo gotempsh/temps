@@ -416,15 +416,19 @@ export function providerAddedMessage(
 }
 
 // What a cron monitor's missed or failed check-in alarm carries, so coverage counts only the
-// routes that deliver it: the monitor's project, the cron monitor source, warning severity, and
-// the monitor's own environment (none for a monitor of the whole project). Without a monitor,
-// before one exists, the environment is unknown and a route for any of them counts.
+// routes that deliver it: the monitor's project, the cron monitor source, the severity the
+// monitor's alarm uses (warning unless it chose another), and the monitor's own environment
+// (none for a monitor of the whole project). Without a monitor, before one exists, the
+// environment is unknown and a route for any of them counts.
 export const cronAlarmCoverageQuery = (
   projectId: number,
-  monitor?: { environment_id?: number | null }
+  monitor?: {
+    environment_id?: number | null
+    config?: { severity?: string | null } | null
+  }
 ) =>
   coverageQuery({
-    severity: 'warning',
+    severity: monitor?.config?.severity ?? 'warning',
     projectId,
     source: 'cron_monitor',
     environment: monitor ? (monitor.environment_id ?? 'none') : undefined,

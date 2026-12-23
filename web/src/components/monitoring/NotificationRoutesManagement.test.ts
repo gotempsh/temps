@@ -451,9 +451,29 @@ describe('alarm coverage queries', () => {
     })
   })
 
+  it('asks about a cron alarm at the severity its monitor chose', () => {
+    // Routes filter by severity: a critical monitor's alarm is not delivered
+    // by a route for warnings.
+    expect(
+      cronAlarmCoverageQuery(4, {
+        environment_id: 9,
+        config: { severity: 'critical' },
+      })
+    ).toEqual({
+      severity: 'critical',
+      project_id: 4,
+      environment_id: 9,
+      source: 'cron_monitor',
+    })
+    expect(cronAlarmCoverageQuery(4, { config: {} }).severity).toBe('warning')
+  })
+
   it('keeps the notification types as ticks on top of the saved ones', () => {
     const saved = ['uptime', 'platform']
-    let toggles = recordSourceChange(saved, {}, saved, [...saved, 'cron_monitor'])
+    let toggles = recordSourceChange(saved, {}, saved, [
+      ...saved,
+      'cron_monitor',
+    ])
     expect(toggles).toEqual({ cron_monitor: true })
     // Another operator removed Platform meanwhile: it is not put back.
     expect(applySourceToggles(['uptime'], toggles)).toEqual([

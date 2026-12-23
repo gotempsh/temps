@@ -15030,6 +15030,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
  "uuid",
 ]
@@ -15286,6 +15287,7 @@ dependencies = [
  "sea-orm-migration 1.1.20",
  "serde",
  "serde_json",
+ "temps-alarms",
  "temps-authz",
  "temps-cloud",
  "temps-cloud-protocol",
