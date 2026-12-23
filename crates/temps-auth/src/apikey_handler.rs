@@ -706,6 +706,8 @@ pub async fn rotate_api_key(
         },
         api_key_id: rotated.id,
         api_key_name: rotated.name.clone(),
+        expires_at: rotated.expires_at,
+        allowed_cidrs: rotated.allowed_cidrs.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
@@ -2443,6 +2445,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_rotated_by_a_restricted_key_takes_on_its_limits() {
         let caller = calling_key(Some(&["203.0.113.0/24"]), 10);
+        let expires_at = caller.expires_at;
         let mut limited = harness_key_model(false);
         limited.allowed_cidrs = caller.allowed_cidrs.clone();
         limited.expires_at = caller.expires_at;
@@ -2455,9 +2458,17 @@ mod tests {
                 .append_query_results([vec![limited]])
                 .into_connection(),
         );
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = Arc::new(ApiKeyState {
+            api_key_service: Arc::new(ApiKeyService::new(db.clone())),
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            audit_service: audit.clone(),
+            sensitive_action_authorizer: Arc::new(AllowAuthorizer),
+            agent_key_listener: None,
+        });
         let response = rotate_api_key(
             RequireAuth(api_key_auth(Role::Admin)),
-            State(permissive_state(&db)),
+            State(state),
             Extension(request_metadata()),
             Path(12),
         )
@@ -2472,6 +2483,14 @@ mod tests {
         .unwrap();
         let warning = body.warning.expect("the change is reported");
         assert!(warning.contains("203.0.113.0/24"), "{warning}");
+        // The audit entry says what the key is left with, not only that its
+        // secret changed.
+        let entries = audit.entries.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "API_KEY_ROTATED");
+        let entry: serde_json::Value = serde_json::from_str(&entries[0].1).unwrap();
+        assert_eq!(entry["allowed_cidrs"], serde_json::json!(["203.0.113.0/24"]));
+        assert_eq!(entry["expires_at"], serde_json::json!(expires_at));
         let updated = statements(db)
             .into_iter()
             .find(|sql| sql.contains("UPDATE \"api_keys\""))

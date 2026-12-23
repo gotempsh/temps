@@ -199,6 +199,12 @@ pub struct ApiKeyRotatedAudit {
     pub context: AuditContext,
     pub api_key_id: i32,
     pub api_key_name: String,
+    /// The key's expiry after the rotation, which an API key that rotates it
+    /// can bring forward to its own.
+    pub expires_at: Option<temps_core::UtcDateTime>,
+    /// The source networks the key may be used from after the rotation, which
+    /// an API key that rotates it can narrow to its own; `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key update audit. A rename, deactivation or new expiry changes how
