@@ -513,10 +513,17 @@ impl DeSecProvider {
             return Ok(String::new());
         }
         let suffix = format!(".{zone}");
-        if name.len() > suffix.len()
-            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+        // `split_at_checked` refuses a split inside a multi-byte character,
+        // which a non-ASCII name can put exactly where the suffix would start.
+        if let Some((subname, tail)) = name
+            .len()
+            .checked_sub(suffix.len())
+            .filter(|split| *split > 0)
+            .and_then(|split| name.split_at_checked(split))
         {
-            return Ok(name[..name.len() - suffix.len()].to_string());
+            if tail.eq_ignore_ascii_case(&suffix) {
+                return Ok(subname.to_string());
+            }
         }
         if is_absolute {
             return Err(DnsError::Validation(format!(
@@ -1147,6 +1154,20 @@ mod tests {
                 "TXT".into(),
                 "token|with|separators".into()
             )
+        );
+    }
+
+    #[test]
+    fn a_non_ascii_name_is_a_subname_and_never_splits_inside_a_character() {
+        // The zone suffix is 12 bytes long, and 12 bytes from the end of this
+        // name is the middle of the two-byte `é`.
+        assert_eq!(
+            DeSecProvider::to_subname("caf\u{e9}-eu.example", "example.com").unwrap(),
+            "caf\u{e9}-eu.example"
+        );
+        assert_eq!(
+            DeSecProvider::to_subname("caf\u{e9}.Example.COM.", "example.com").unwrap(),
+            "caf\u{e9}"
         );
     }
 
