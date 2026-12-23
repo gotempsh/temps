@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { useLocation, useNavigate } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Check } from 'lucide-react'
+import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
+import { z } from 'zod'
 import {
   type AvailablePermissions,
   type CreateApiKeyRequest,
@@ -54,7 +57,7 @@ import {
   permissionCeiling,
 } from './api-key-ceiling'
 import { earliestExpiryDate, expiryFromDateInput } from './api-key-expiry'
-import { parseAllowedNetworks } from './api-key-networks'
+import { allowedNetworksField, parseAllowedNetworks } from './api-key-networks'
 import {
   API_KEY_EXPIRY_LABELS,
   API_KEY_EXPIRY_PRESETS,
@@ -228,6 +231,9 @@ function HighRiskBanner({
   )
 }
 
+const networksSchema = z.object({ networks: allowedNetworksField })
+type NetworksValues = z.infer<typeof networksSchema>
+
 interface ApiKeyCreateFormProps {
   catalog: AvailablePermissions
   ceiling: ReadonlySet<string> | undefined
@@ -255,7 +261,14 @@ function ApiKeyCreateForm({
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
-  const [networksText, setNetworksText] = useState(prefill.networks.join('\n'))
+  const networksForm = useForm<NetworksValues>({
+    resolver: zodResolver(networksSchema),
+    defaultValues: { networks: prefill.networks.join('\n') },
+  })
+  const networksText = useWatch({
+    control: networksForm.control,
+    name: 'networks',
+  })
   const networksErrorId = useId()
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
@@ -337,12 +350,15 @@ function ApiKeyCreateForm({
     (customDate !== '' && customDate >= earliestExpiryDate())
   const accessReady =
     access?.kind === 'role' || (access?.kind === 'custom' && selected.size > 0)
-  const networks = parseAllowedNetworks(networksText)
+  // Read from the schema, not `formState.errors`, which is empty until the
+  // first edit: a link can fill the field with a list that is not valid.
+  const networksError =
+    allowedNetworksField.safeParse(networksText).error?.issues[0]?.message
   const canCreate =
     trimmedName !== '' &&
     accessReady &&
     customDateValid &&
-    networks.error === null &&
+    networksError === undefined &&
     (!needsAcknowledgement || isAcknowledged) &&
     !createMutation.isPending
 
@@ -352,15 +368,16 @@ function ApiKeyCreateForm({
       ? 'Choose an access level or at least one permission'
       : !customDateValid
         ? 'Choose an expiration date after today'
-        : networks.error !== null
+        : networksError !== undefined
           ? 'Fix the allowed networks'
           : needsAcknowledgement && !isAcknowledged
             ? 'Confirm you have reviewed the high-risk access above'
             : undefined
 
-  const handleSubmit = () => {
+  const submit = (values: NetworksValues) => {
     if (!canCreate || isSubmittingRef.current || !access) return
     isSubmittingRef.current = true
+    const allowed = parseAllowedNetworks(values.networks).entries
     const body: CreateApiKeyRequest = {
       name: trimmedName,
       project_id: projectId,
@@ -372,7 +389,7 @@ function ApiKeyCreateForm({
           ? (expiryFromDateInput(customDate) ?? undefined)
           : expiryFromPreset(expiry),
       // Left out for an empty field: the key works from any address.
-      allowed_cidrs: networks.entries.length > 0 ? networks.entries : undefined,
+      allowed_cidrs: allowed.length > 0 ? allowed : undefined,
     }
     createMutation.mutate(
       { body },
@@ -395,7 +412,7 @@ function ApiKeyCreateForm({
         : { kind: 'project', projectId, environmentId },
     access,
     permissions,
-    networks: networks.entries,
+    networks: parseAllowedNetworks(networksText).entries,
   })
   const shareLink = `${window.location.origin}${API_KEY_CREATE_PATH}?${linkQuery}`
 
@@ -406,10 +423,7 @@ function ApiKeyCreateForm({
       {verificationDialog}
       <form
         className="space-y-6"
-        onSubmit={(event) => {
-          event.preventDefault()
-          handleSubmit()
-        }}
+        onSubmit={(event) => void networksForm.handleSubmit(submit)(event)}
       >
         <LinkNotice ignored={prefill.ignored} />
 
@@ -519,21 +533,20 @@ function ApiKeyCreateForm({
                 id="allowed-networks"
                 rows={2}
                 placeholder={'203.0.113.0/24\n2001:db8::/32'}
-                value={networksText}
-                onChange={(event) => setNetworksText(event.target.value)}
-                aria-invalid={networks.error !== null}
+                {...networksForm.register('networks')}
+                aria-invalid={networksError !== undefined}
                 aria-describedby={networksErrorId}
                 className="font-mono text-sm md:max-w-md"
               />
               <p
                 id={networksErrorId}
-                role={networks.error ? 'alert' : undefined}
+                role={networksError ? 'alert' : undefined}
                 className={cn(
                   'text-xs',
-                  networks.error ? 'text-destructive' : 'text-muted-foreground'
+                  networksError ? 'text-destructive' : 'text-muted-foreground'
                 )}
               >
-                {networks.error ??
+                {networksError ??
                   'IP addresses or CIDRs the key is accepted from, one per line. Empty: any address.'}
               </p>
             </div>

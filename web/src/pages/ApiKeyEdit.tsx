@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useState } from 'react'
+import { useMemo } from 'react'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { Controller, useForm, useWatch } from 'react-hook-form'
 import { useNavigate, useParams } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -33,7 +35,12 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { format } from 'date-fns'
-import { updateApiKey, type UpdateApiKeyRequest } from '@/api/client'
+import { z } from 'zod'
+import {
+  updateApiKey,
+  type ApiKeyResponse,
+  type UpdateApiKeyRequest,
+} from '@/api/client'
 import {
   getApiKeyOptions,
   getApiKeyQueryKey,
@@ -53,23 +60,49 @@ import {
   expiryForUpdate,
 } from './api-key-expiry'
 import {
+  allowedNetworksField,
   networksForUpdate,
   networksText,
-  parseAllowedNetworks,
 } from './api-key-networks'
+
+function editSchema(hasStoredExpiry: boolean) {
+  return z.object({
+    name: z.string().trim().min(1, 'Name the key'),
+    is_active: z.boolean(),
+    // The server keeps the stored expiry when none is sent, so an emptied
+    // date would report success and change nothing.
+    expires_at: z
+      .string()
+      .refine(
+        (date) => date !== '' || !hasStoredExpiry,
+        'Pick a new date, or create a new key that never expires and revoke this one.'
+      ),
+    allowed_networks: allowedNetworksField,
+  })
+}
+type EditValues = z.infer<ReturnType<typeof editSchema>>
+
+function valuesOf(key: ApiKeyResponse): EditValues {
+  return {
+    name: key.name,
+    is_active: key.is_active,
+    expires_at: expiryDateInput(key.expires_at),
+    allowed_networks: networksText(key.allowed_cidrs),
+  }
+}
+
+/** The toast for a refused submit, by the first field at fault. */
+const INVALID_TITLES = {
+  name: 'The key needs a name',
+  expires_at: 'The expiration date cannot be removed',
+  allowed_networks: 'The allowed networks are not valid',
+} as const
 
 export default function ApiKeyEdit() {
   usePageTitle('Edit API key')
   const navigate = useNavigate()
   const { id } = useParams<{ id: string }>()
   const queryClient = useQueryClient()
-
-  const [formData, setFormData] = useState({
-    name: '',
-    is_active: true,
-    expires_at: '',
-    allowed_networks: '',
-  })
 
   const apiKeyId = Number(id)
   const validId = Number.isInteger(apiKeyId) && apiKeyId > 0
@@ -81,21 +114,26 @@ export default function ApiKeyEdit() {
   })
   const { data: apiKey, isLoading, error: apiKeyError } = apiKeyQuery
 
-  // Starts unset, so a key already in the cache on the first render still
-  // fills the form: otherwise a save would send the empty defaults (no
-  // allowed networks, active) as if the user had chosen them.
-  const [loadedApiKey, setLoadedApiKey] = useState<typeof apiKey>(undefined)
-  if (apiKey !== loadedApiKey) {
-    setLoadedApiKey(apiKey)
-    if (apiKey) {
-      setFormData({
-        name: apiKey.name,
-        is_active: apiKey.is_active,
-        expires_at: expiryDateInput(apiKey.expires_at),
-        allowed_networks: networksText(apiKey.allowed_cidrs),
-      })
-    }
-  }
+  const hasStoredExpiry = Boolean(apiKey?.expires_at)
+  const schema = useMemo(() => editSchema(hasStoredExpiry), [hasStoredExpiry])
+  const form = useForm<EditValues>({
+    resolver: zodResolver(schema),
+    mode: 'onChange',
+    defaultValues: {
+      name: '',
+      is_active: true,
+      expires_at: '',
+      allowed_networks: '',
+    },
+    // Fills the form from the stored key, also one already in the cache on
+    // the first render, and again when its settings change on the server.
+    values: apiKey && valuesOf(apiKey),
+  })
+  const [isActive, expiresAt] = useWatch({
+    control: form.control,
+    name: ['is_active', 'expires_at'],
+  })
+  const networksError = form.formState.errors.allowed_networks?.message
 
   // Widening or clearing the allowed networks is a sensitive action: with MFA
   // on, the dialog verifies the user and then saves without a second submit.
@@ -142,41 +180,29 @@ export default function ApiKeyEdit() {
     },
   })
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault()
-    // The server keeps the stored expiry when none is sent, so an emptied
-    // date would report success and change nothing.
-    if (formData.expires_at === '' && loadedApiKey?.expires_at) {
-      toast.error('The expiration date cannot be removed', {
-        description:
-          'Pick a new date, or create a new key that never expires and revoke this one.',
-      })
-      return
+  const handleSubmit = form.handleSubmit(
+    (values) =>
+      updateMutation.mutate({
+        name: values.name,
+        is_active: values.is_active,
+        // An untouched date keeps the stored expiry, time of day included.
+        expires_at: expiryForUpdate(values.expires_at, apiKey?.expires_at),
+        // An untouched list is not sent, so the stored one stays; an emptied
+        // one removes the restriction.
+        allowed_cidrs: networksForUpdate(
+          values.allowed_networks,
+          apiKey?.allowed_cidrs
+        ),
+      }),
+    (errors) => {
+      for (const field of ['name', 'expires_at', 'allowed_networks'] as const) {
+        const description = errors[field]?.message
+        if (!description) continue
+        toast.error(INVALID_TITLES[field], { description })
+        return
+      }
     }
-    const networks = parseAllowedNetworks(formData.allowed_networks)
-    if (networks.error !== null) {
-      toast.error('The allowed networks are not valid', {
-        description: networks.error,
-      })
-      return
-    }
-    const data: UpdateApiKeyRequest = {
-      name: formData.name,
-      is_active: formData.is_active,
-      // An untouched date keeps the stored expiry, time of day included.
-      expires_at: expiryForUpdate(
-        formData.expires_at,
-        loadedApiKey?.expires_at
-      ),
-      // An untouched list is not sent, so the stored one stays; an emptied
-      // one removes the restriction.
-      allowed_cidrs: networksForUpdate(
-        formData.allowed_networks,
-        loadedApiKey?.allowed_cidrs
-      ),
-    }
-    updateMutation.mutate(data)
-  }
+  )
 
   if (isLoading) {
     return (
@@ -241,12 +267,9 @@ export default function ApiKeyEdit() {
   }
 
   const expiryChanged =
-    formData.expires_at !== '' &&
-    formData.expires_at !== expiryDateInput(apiKey.expires_at)
+    expiresAt !== '' && expiresAt !== expiryDateInput(apiKey.expires_at)
   const isExpired =
     apiKey.expires_at && new Date(apiKey.expires_at) < new Date()
-  const hasStoredExpiry = Boolean(apiKey.expires_at)
-  const networksError = parseAllowedNetworks(formData.allowed_networks).error
 
   return (
     <div className="w-full min-w-0 space-y-6">
@@ -334,14 +357,7 @@ export default function ApiKeyEdit() {
             <div className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="name">Name</Label>
-                <Input
-                  id="name"
-                  value={formData.name}
-                  onChange={(e) =>
-                    setFormData({ ...formData, name: e.target.value })
-                  }
-                  required
-                />
+                <Input id="name" {...form.register('name')} required />
                 <p className="text-sm text-muted-foreground">
                   A descriptive name to help you identify this key
                 </p>
@@ -363,12 +379,18 @@ export default function ApiKeyEdit() {
                       Disable this key to temporarily revoke access
                     </p>
                   </div>
-                  <Switch
-                    id="is_active"
-                    checked={formData.is_active}
-                    onCheckedChange={(checked) =>
-                      setFormData({ ...formData, is_active: checked })
-                    }
+                  <Controller
+                    control={form.control}
+                    name="is_active"
+                    render={({ field }) => (
+                      <Switch
+                        id="is_active"
+                        ref={field.ref}
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                        onBlur={field.onBlur}
+                      />
+                    )}
                   />
                 </div>
               )}
@@ -381,10 +403,7 @@ export default function ApiKeyEdit() {
                 <Input
                   id="expires_at"
                   type="date"
-                  value={formData.expires_at}
-                  onChange={(e) =>
-                    setFormData({ ...formData, expires_at: e.target.value })
-                  }
+                  {...form.register('expires_at')}
                   // Only a newly picked date must be in the future: an
                   // already-expired key can still be renamed or deactivated.
                   min={expiryChanged ? earliestExpiryDate() : undefined}
@@ -421,14 +440,8 @@ export default function ApiKeyEdit() {
                   id="allowed_networks"
                   rows={3}
                   placeholder={'203.0.113.0/24\n2001:db8::/32'}
-                  value={formData.allowed_networks}
-                  onChange={(e) =>
-                    setFormData({
-                      ...formData,
-                      allowed_networks: e.target.value,
-                    })
-                  }
-                  aria-invalid={networksError !== null}
+                  {...form.register('allowed_networks')}
+                  aria-invalid={networksError !== undefined}
                   aria-describedby="allowed_networks_hint"
                   className="font-mono text-sm"
                 />
@@ -518,7 +531,7 @@ export default function ApiKeyEdit() {
                     Status
                   </Label>
                   <div>
-                    {formData.is_active ? (
+                    {isActive ? (
                       <Badge variant="default">Active</Badge>
                     ) : (
                       <Badge variant="secondary">Inactive</Badge>

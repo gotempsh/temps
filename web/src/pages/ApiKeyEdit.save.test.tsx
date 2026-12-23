@@ -291,6 +291,44 @@ test('a save that saved nothing keeps the edits even if the key changed meanwhil
   api.restore()
 })
 
+test('the key being used while the form is open keeps an unsaved list of networks', async () => {
+  let reads = 0
+  const api = mockApi({
+    'GET /api-keys/1': () =>
+      jsonResponse({ ...KEY, last_used_at: `2026-02-0${++reads}T00:00:00Z` }),
+  })
+  const client = createAppQueryClient()
+  const view = renderPage(client)
+  const networks = (await view.findByLabelText(
+    /Allowed networks/
+  )) as HTMLTextAreaElement
+  await act(async () => {
+    fireEvent.change(networks, { target: { value: '203.0.113.0/24' } })
+  })
+  await act(async () => {
+    await client.invalidateQueries({
+      queryKey: getApiKeyQueryKey({ path: { id: 1 } }),
+    })
+  })
+
+  expect(reads).toBe(2)
+  expect(networks.value).toBe('203.0.113.0/24')
+  api.restore()
+})
+
+test('a blank name is refused before anything is sent', async () => {
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(KEY),
+    'PATCH /api-keys/1': () => jsonResponse(KEY),
+  })
+  const view = renderPage()
+  await rename(view, '   ')
+
+  expect(await view.findByText('The key needs a name')).toBeTruthy()
+  expect(api.called('PATCH', '/api-keys/1')).toBe(false)
+  api.restore()
+})
+
 test('an update saved before the agent proxy confirmed its cut shows the stored key', async () => {
   let saved = false
   const api = mockApi({

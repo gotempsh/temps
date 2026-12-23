@@ -8,6 +8,8 @@
  * here only catches a typo before the request is sent.
  */
 
+import { z } from 'zod'
+
 /** The server refuses a longer list. */
 export const MAX_ALLOWED_NETWORKS = 32
 
@@ -71,6 +73,12 @@ export function parseAllowedNetworks(text: string): ParsedNetworks {
         : null
   return { entries, invalid, error }
 }
+
+/** The text field in a form schema: fails with what is wrong with the list. */
+export const allowedNetworksField = z.string().superRefine((text, context) => {
+  const { error } = parseAllowedNetworks(text)
+  if (error !== null) context.addIssue({ code: 'custom', message: error })
+})
 
 /** The field's text for a stored list. */
 export function networksText(allowed: readonly string[] | null | undefined) {
