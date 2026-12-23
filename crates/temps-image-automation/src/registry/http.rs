@@ -525,9 +525,13 @@ impl<'a> Session<'a> {
         Ok(body)
     }
 
+    /// Names the registry the way the image reference and the registry
+    /// setting write it (`docker.io`), not the host its API answers on
+    /// (`registry-1.docker.io`): the message tells the operator which host to
+    /// configure credentials for, and only the first spelling is matched.
     fn unauthorized(&self) -> RegistryError {
         RegistryError::Unauthorized {
-            host: self.host.clone(),
+            host: self.repository.registry_host.clone(),
             repository: self.repository.repository.clone(),
         }
     }

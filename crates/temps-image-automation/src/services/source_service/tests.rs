@@ -345,8 +345,7 @@ async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
     assert_eq!(faster.interval_seconds, 60);
     within(faster.next_scan_at, 60, 5);
 
-    // A longer interval does not push a scan that is already close: the
-    // next claim applies it.
+    // A longer interval moves nothing: the next claim applies it.
     let mut hourly = follow_tag("ghcr.io/org/app", "latest");
     hourly.interval_seconds = Some(3600);
     let slower = service
@@ -356,6 +355,64 @@ async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
         .after;
     assert_eq!(slower.interval_seconds, 3600);
     assert_eq!(slower.next_scan_at, faster.next_scan_at);
+}
+
+#[tokio::test]
+async fn a_changed_interval_does_not_cut_short_a_registrys_wait() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let with_interval = |seconds: i32| {
+        let mut config = follow_tag("ghcr.io/org/app", "latest");
+        config.interval_seconds = Some(seconds);
+        config
+    };
+    let save = |seconds: i32| {
+        let service = &service;
+        async move {
+            service
+                .put(PROJECT, ENVIRONMENT, with_interval(seconds), Some(USER))
+                .await
+                .unwrap()
+                .after
+        }
+    };
+    save(86_400).await;
+    assert_eq!(service.claim_due(8).await.unwrap().len(), 1);
+
+    // The registry answers 429 and asks for an hour.
+    service
+        .defer_registry("ghcr.io", Duration::from_secs(3600))
+        .await
+        .unwrap();
+
+    // A shorter interval comes forward only as far as the wait allows.
+    let shorter = save(60).await;
+    within(shorter.next_scan_at, 3600, 10);
+    within(shorter.registry_wait_until.expect("remembered"), 3600, 10);
+
+    // A longer one moves nothing, in either direction.
+    let longer = save(900).await;
+    assert_eq!(longer.next_scan_at, shorter.next_scan_at);
+
+    // Once the wait is over, a shorter interval applies in full.
+    db.execute_unprepared(
+        "UPDATE environment_image_sources SET registry_wait_until = now() - interval '1 second'",
+    )
+    .await
+    .unwrap();
+    let after_the_wait = save(300).await;
+    within(after_the_wait.next_scan_at, 300, 10);
+
+    // The wait belonged to that registry: another one starts without it.
+    let mut elsewhere = follow_tag("registry.example.com/org/app", "latest");
+    elsewhere.interval_seconds = Some(300);
+    let moved = service
+        .put(PROJECT, ENVIRONMENT, elsewhere, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(moved.registry_wait_until, None);
 }
 
 #[tokio::test]
@@ -686,8 +743,12 @@ async fn a_rate_limited_registry_defers_only_its_own_sources_and_never_brings_on
         .await
         .unwrap();
 
-    within(reload(&db, ghcr.id).await.next_scan_at, 600, 10);
-    assert_eq!(reload(&db, hub.id).await.next_scan_at, hub.next_scan_at);
+    let deferred = reload(&db, ghcr.id).await;
+    within(deferred.next_scan_at, 600, 10);
+    within(deferred.registry_wait_until.expect("remembered"), 600, 10);
+    let untouched = reload(&db, hub.id).await;
+    assert_eq!(untouched.next_scan_at, hub.next_scan_at);
+    assert_eq!(untouched.registry_wait_until, None);
 
     // Already further out than the deferral: untouched.
     db.execute_unprepared(&format!(
@@ -701,7 +762,9 @@ async fn a_rate_limited_registry_defers_only_its_own_sources_and_never_brings_on
         .defer_registry("ghcr.io", Duration::from_secs(600))
         .await
         .unwrap();
-    within(reload(&db, ghcr.id).await.next_scan_at, 7200, 10);
+    let later = reload(&db, ghcr.id).await;
+    within(later.next_scan_at, 7200, 10);
+    within(later.registry_wait_until.expect("remembered"), 600, 10);
 }
 
 #[tokio::test]

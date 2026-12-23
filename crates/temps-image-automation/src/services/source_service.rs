@@ -200,7 +200,8 @@ impl ImageSourceService {
                     || current.semver_range != semver_range
                     || current.tag_pattern != tag_pattern;
                 let resumed = current.paused && !config.paused;
-                let rescheduled = current.interval_seconds != interval_seconds;
+                let shortened = interval_seconds < current.interval_seconds;
+                let moved_registry = current.registry_host != repository.registry_host;
                 let generation = current.generation.wrapping_add(1);
 
                 let mut model = current.into_active_model();
@@ -214,6 +215,10 @@ impl ImageSourceService {
                 model.paused = Set(config.paused);
                 model.generation = Set(generation);
                 model.configured_by = Set(configured_by);
+                if moved_registry {
+                    // The wait was the other registry's.
+                    model.registry_wait_until = Set(None);
+                }
                 if retargeted {
                     model.consecutive_failures = Set(0);
                     model.last_scan_at = Set(None);
@@ -231,7 +236,7 @@ impl ImageSourceService {
                     .map_err(ImageAutomationError::database("update the image source"))?;
                 if retargeted || resumed {
                     Self::make_due(&txn, updated.id).await?
-                } else if rescheduled {
+                } else if shortened {
                     Self::bring_forward(&txn, updated.id).await?
                 } else {
                     updated
@@ -542,18 +547,28 @@ RETURNING s.*
     }
 
     /// A registry asked callers to wait: no source on that host is scanned
-    /// before `wait` has passed. Never brings a scan forward.
+    /// before `wait` has passed, and each of them remembers until when, so
+    /// that a shorter interval saved meanwhile does not cut the wait short
+    /// (see [`Self::bring_forward`]). Never brings a scan forward.
     pub(crate) async fn defer_registry(
         &self,
         registry_host: &str,
         wait: Duration,
     ) -> Result<(), ImageAutomationError> {
-        sources::Entity::update_many()
-            .col_expr(sources::Column::NextScanAt, seconds_from_now(wait))
-            .filter(sources::Column::RegistryHost.eq(registry_host))
-            .filter(sources::Column::Paused.eq(false))
-            .filter(Expr::col(sources::Column::NextScanAt).lt(seconds_from_now(wait)))
-            .exec(self.db.as_ref())
+        let seconds = i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2);
+        // `GREATEST` ignores a NULL, so a source never told to wait takes
+        // this one, and a longer wait already recorded stays.
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                r#"
+UPDATE environment_image_sources
+SET registry_wait_until = GREATEST(registry_wait_until, now() + $2 * interval '1 second'),
+    next_scan_at = GREATEST(next_scan_at, now() + $2 * interval '1 second')
+WHERE registry_host = $1 AND paused = false
+"#,
+                [registry_host.into(), seconds.into()],
+            ))
             .await
             .map_err(ImageAutomationError::database(
                 "defer the sources of a rate-limited registry",
@@ -613,23 +628,30 @@ RETURNING s.*
     // Lookups
     // ------------------------------------------------------------------
 
-    /// Set `next_scan_at` to the database's `now()` and return the row.
-    /// Apply a changed interval to the scan that is already scheduled: it
+    /// Apply a shorter interval to the scan that is already scheduled: it
     /// happens no later than one new interval from now. The scheduled time
-    /// was computed from the old interval (or from a failure backoff), so
-    /// without this a source changed from daily to every minute would still
-    /// wait out the day. A longer interval moves nothing: the next claim
-    /// applies it.
+    /// was computed from the old interval (or from a failure backoff that
+    /// grew out of it), so without this a source changed from daily to every
+    /// minute would still wait out the day.
+    ///
+    /// It never moves a scan later, and never to before the time a
+    /// rate-limited registry asked callers to wait until
+    /// ([`Self::defer_registry`]). The caller does not use it for a longer
+    /// interval: the next claim applies that one.
     async fn bring_forward<C: ConnectionTrait>(
         connection: &C,
         source_id: i32,
     ) -> Result<sources::Model, ImageAutomationError> {
-        const OPERATION: &str = "apply the image source's new interval";
+        const OPERATION: &str = "apply the image source's shorter interval";
+        // `GREATEST` ignores a NULL `registry_wait_until`.
         sources::Model::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"
 UPDATE environment_image_sources
-SET next_scan_at = LEAST(next_scan_at, now() + interval_seconds * interval '1 second')
+SET next_scan_at = LEAST(
+    next_scan_at,
+    GREATEST(now() + interval_seconds * interval '1 second', registry_wait_until)
+)
 WHERE id = $1
 RETURNING *
 "#,
@@ -644,6 +666,7 @@ RETURNING *
         })
     }
 
+    /// Set `next_scan_at` to the database's `now()` and return the row.
     async fn make_due<C: ConnectionTrait>(
         connection: &C,
         source_id: i32,

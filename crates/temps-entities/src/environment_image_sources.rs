@@ -45,6 +45,11 @@ pub struct Model {
     pub generation: i32,
     /// When the source is next due. Claiming a scan moves it ahead.
     pub next_scan_at: DBDateTime,
+    /// Until when the registry asked not to be called (it answered a scan of
+    /// a source on this host with HTTP 429). `None` when it never did; a time
+    /// in the past means nothing. Saving a shorter interval does not schedule
+    /// a scan before it.
+    pub registry_wait_until: Option<DBDateTime>,
     /// Failed scans since the last successful one; drives the backoff.
     pub consecutive_failures: i32,
     pub last_scan_at: Option<DBDateTime>,

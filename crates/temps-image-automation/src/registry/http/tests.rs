@@ -290,6 +290,34 @@ async fn a_token_service_that_refuses_the_credentials_does_not_leak_them() {
 }
 
 #[tokio::test]
+async fn a_refusal_names_docker_hub_the_way_its_credentials_are_configured() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("www-authenticate", r#"Basic realm="Registry""#),
+        )
+        .mount(&server)
+        .await;
+    let hub = ImageRepository::parse("org/app").expect("valid image");
+    assert_ne!(hub.api_host(), hub.registry_host);
+
+    let error = HttpImageRegistry::for_test_server(&server.uri())
+        .resolve(&hub, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("no credentials to send");
+
+    assert_eq!(
+        error,
+        RegistryError::Unauthorized {
+            host: "docker.io".to_string(),
+            repository: "org/app".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
 async fn a_basic_challenge_gets_the_credentials_once() {
     let server = MockServer::start().await;
     Mock::given(method("HEAD"))

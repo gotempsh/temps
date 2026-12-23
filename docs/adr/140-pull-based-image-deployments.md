@@ -93,9 +93,10 @@ environment's current deployment already runs exactly that reference.
 Every tick claims due rows with `FOR UPDATE SKIP LOCKED` and, in the same
 statement, moves `next_scan_at` one interval ahead (±10% jitter). A second
 control-plane process sees no due row, and a crashed one leaves a row that
-becomes due again by itself. No leader election. Saving a different interval
+becomes due again by itself. No leader election. Saving a shorter interval
 brings the scheduled scan forward to at most one new interval from now, so a
-source changed from daily to every minute does not wait out the day. Marking a digest attempted is
+source changed from daily to every minute does not wait out the day; a longer
+one applies from the next claim. Marking a digest attempted is
 a compare-and-set on the row, so two scans that both resolved the same digest
 enqueue one deployment; the queue's own duplicate key (the pinned reference) is
 the second guard.
@@ -124,7 +125,9 @@ of a source that was repointed while it ran.
   token, 4 MiB for a manifest. The page limit is sized for registries that
   serve 100 tags a page whatever is asked for. Requests time out, and a whole
   scan has a deadline.
-- `429` and `Retry-After` push back every source on that registry host. Other
+- `429` and `Retry-After` push back every source on that registry host, and
+  each remembers until when (`registry_wait_until`), so a shorter interval
+  saved meanwhile is not applied before the wait ends. Other
   failures back off exponentially up to six hours and are shown on the source
   (`last_scan_status`, `last_scan_error`).
 

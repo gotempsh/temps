@@ -15674,6 +15674,10 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
     ))
     .await?;
     Migrator::up(&db, None).await?;
+    assert!(
+        column_is_nullable(&db, "environment_image_sources", "registry_wait_until").await?,
+        "a source no registry told to wait has none"
+    );
 
     db.execute_unprepared(
         "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\

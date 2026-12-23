@@ -45,6 +45,7 @@ impl MigrationTrait for Migration {
                 paused boolean NOT NULL DEFAULT false,
                 generation integer NOT NULL DEFAULT 0,
                 next_scan_at timestamptz NOT NULL DEFAULT now(),
+                registry_wait_until timestamptz NULL,
                 consecutive_failures integer NOT NULL DEFAULT 0,
                 last_scan_at timestamptz NULL,
                 last_scan_status text NULL,
