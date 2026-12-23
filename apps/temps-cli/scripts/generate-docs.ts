@@ -16,6 +16,7 @@
  */
 
 import { Command } from 'commander'
+import { escapeForMdx } from '../src/lib/mdx-escape.js'
 import { registerDurableWorkflowCommands } from '../src/commands/workflows/index.js'
 import { registerProjectsCommands } from '../src/commands/projects/index.js'
 import { registerDeployCommands } from '../src/commands/deploy/index.js'
@@ -112,16 +113,7 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
   }
 }
 
-export function escapeForMdx(text: string): string {
-  // Wrap substrings containing curly braces in backticks so MDX
-  // doesn't interpret them as JSX expressions.
-  const wrapped = text.replace(/('[^']*\{[^']*')/g, '`$1`')
-  // Outside code spans, a bare `<name>` placeholder would open a JSX tag.
-  return wrapped
-    .split(/(`[^`]*`)/)
-    .map((part) => (part.startsWith('`') ? part : part.replace(/</g, '&lt;')))
-    .join('')
-}
+export { escapeForMdx }
 
 export function generateMarkdown(
   commands: CommandInfo[],
