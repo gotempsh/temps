@@ -212,7 +212,8 @@ function DetailForms() {
  * The page against a server that saves one field per request and answers with
  * the whole monitor as it was then. `hold` keeps back the answer to the first
  * save of one field until `release` is called. `elsewhere` saves from another tab,
- * and `poll` is the page reading the monitor again.
+ * and `poll` is the page reading the monitor again. `holdReads` keeps back the
+ * answers to reads until the function it returns is called.
  */
 function showDetail(hold?: keyof MonitorResponse) {
   spyOn(toast, 'success').mockImplementation(() => 'id')
@@ -228,9 +229,11 @@ function showDetail(hold?: keyof MonitorResponse) {
   })
   let reads = 0
   let holding = false
+  let readsHeld: Promise<void> | null = null
   mockApi({
-    'GET /monitors/5': () => {
+    'GET /monitors/5': async () => {
       reads += 1
+      if (readsHeld) await readsHeld
       return jsonResponse(stored)
     },
     'PATCH /monitors/5': async (request) => {
@@ -260,6 +263,13 @@ function showDetail(hold?: keyof MonitorResponse) {
     release: () => release(),
     shown: () => client.getQueryData<MonitorResponse>(key),
     reads: () => reads,
+    holdReads: () => {
+      let answer: () => void = () => {}
+      readsHeld = new Promise<void>((resolve) => {
+        answer = resolve
+      })
+      return () => answer()
+    },
     reading: () => client.isFetching({ queryKey: key }) > 0,
     elsewhere: (change: Partial<MonitorResponse>) => {
       stored = { ...stored, ...change }
@@ -362,6 +372,59 @@ test('a threshold save shows the status codes another tab saved at once, so the 
       accepted_statuses: ['200', '201', '204', '401'],
     })
   )
+})
+
+test('status codes cannot be saved while the page asks the server which list is newer', async () => {
+  const page = showDetail('failure_threshold')
+  const answerRead = page.holdReads()
+  save('Failed checks before an outage', '3', 'Save threshold')
+  await waitFor(() => expect(page.saved).toEqual([{ failure_threshold: 3 }]))
+  save('Status codes', '200, 201, 204', 'Save status codes')
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Healthy status codes updated')
+  )
+  page.elsewhere({ accepted_statuses: ['200', '418'] })
+  type('Status codes', '200, 201, 500')
+  expect(button('Save status codes').disabled).toBe(false)
+
+  page.release()
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Failure threshold updated')
+  )
+  // The read is on its way: the list shown is still the one saved here.
+  await waitFor(() => expect(page.reads()).toBe(1))
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  await waitFor(() => expect(button('Accept HTTP 401').disabled).toBe(true))
+  expect(button('Save status codes').disabled).toBe(true)
+  fireEvent.click(button('Accept HTTP 401'))
+  expect(page.saved).toHaveLength(2)
+
+  answerRead()
+  await waitFor(() => expect(button('Accept HTTP 401').disabled).toBe(false))
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '418'])
+  // What was being typed is still there, and can be saved again.
+  expect(valueOf('Status codes')).toBe('200, 201, 500')
+  expect(button('Save status codes').disabled).toBe(false)
+  fireEvent.click(button('Accept HTTP 401'))
+  await waitFor(() =>
+    expect(page.saved[page.saved.length - 1]).toEqual({
+      accepted_statuses: ['200', '418', '401'],
+    })
+  )
+})
+
+test('a poll on its way does not keep status codes from being saved', async () => {
+  const page = showDetail()
+  const answerRead = page.holdReads()
+  type('Status codes', '200, 201, 500')
+  const polled = page.poll()
+  await waitFor(() => expect(page.reading()).toBe(true))
+  // Give a wrongly disabled button the time to show.
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(button('Save status codes').disabled).toBe(false)
+  expect(button('Accept HTTP 401').disabled).toBe(false)
+  answerRead()
+  await polled
 })
 
 test('the status code list cannot be saved while Accept HTTP is on its way', async () => {

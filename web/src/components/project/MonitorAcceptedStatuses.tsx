@@ -4,6 +4,7 @@
 import type { MonitorResponse } from '@/api/client'
 import {
   getCurrentMonitorStatusQueryKey,
+  getMonitorOptions,
   listMonitorsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import { updateMonitorAcceptedStatuses } from '@/api/monitors'
@@ -32,6 +33,7 @@ import { useSavedFormValues } from '@/hooks/useSavedFormValues'
 import { monitorSaveStarted, showSavedMonitor } from '@/lib/saved-monitor'
 import { zodResolver } from '@hookform/resolvers/zod'
 import {
+  useIsFetching,
   useIsMutating,
   useMutation,
   useQueryClient,
@@ -87,11 +89,23 @@ function formValues(patterns: string[]): Values {
  * each replace the whole list, built from the one shown, so only one of them
  * saves at a time: `saving` is true while either does. A save answers with
  * the monitor as it is shown afterwards.
+ *
+ * `checking` is true while the page reads the monitor again because a late
+ * answer kept the list shown over its own (`showSavedMonitor`): until that
+ * read answers, the list shown may be older than one saved in another tab,
+ * and a save built from it would undo that one.
  */
 function useAcceptedStatusesMutation(monitor: MonitorResponse) {
   const queryClient = useQueryClient()
   const mutationKey = ['monitor-accepted-statuses', monitor.id]
   const saving = useIsMutating({ mutationKey }) > 0
+  const checking =
+    useIsFetching({
+      queryKey: getMonitorOptions({ path: { monitor_id: monitor.id } })
+        .queryKey,
+      // Not a poll: only a read asked for because what is shown is in doubt.
+      predicate: (query) => query.state.isInvalidated,
+    }) > 0
   const mutation = useMutation({
     mutationKey,
     mutationFn: async (patterns: string[]) => {
@@ -117,7 +131,7 @@ function useAcceptedStatusesMutation(monitor: MonitorResponse) {
       })
     },
   })
-  return { mutation, saving }
+  return { mutation, saving, checking }
 }
 
 /** Which status codes count as healthy, for an environment's monitor. */
@@ -132,7 +146,7 @@ export function MonitorAcceptedStatusesForm({
   })
   // Follows the saved list, which "Treat as healthy" changes as well.
   useSavedFormValues(form, formValues(monitor.accepted_statuses ?? []))
-  const { mutation, saving } = useAcceptedStatusesMutation(monitor)
+  const { mutation, saving, checking } = useAcceptedStatusesMutation(monitor)
   const [preset, custom] = useWatch({
     control: form.control,
     name: ['preset', 'custom'],
@@ -208,7 +222,7 @@ export function MonitorAcceptedStatusesForm({
         <Button
           type="submit"
           size="sm"
-          disabled={saving || !form.formState.isDirty}
+          disabled={saving || checking || !form.formState.isDirty}
         >
           {mutation.isPending ? 'Saving…' : 'Save status codes'}
         </Button>
@@ -230,7 +244,7 @@ export function TreatAsHealthy({
   status: string
   httpStatus: number | null | undefined
 }) {
-  const { mutation, saving } = useAcceptedStatusesMutation(monitor)
+  const { mutation, saving, checking } = useAcceptedStatusesMutation(monitor)
   const code =
     monitor.check == null
       ? acceptableCode(monitor.accepted_statuses ?? [], status, httpStatus)
@@ -241,7 +255,7 @@ export function TreatAsHealthy({
       variant="outline"
       size="sm"
       className="mt-2"
-      disabled={saving}
+      disabled={saving || checking}
       title={`Adds ${code} to this monitor's healthy status codes`}
       onClick={() =>
         mutation.mutate([...(monitor.accepted_statuses ?? []), String(code)], {
