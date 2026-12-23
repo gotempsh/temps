@@ -62,7 +62,14 @@ async fn second_environment(
 /// resolved, not what the tag names by now, and the new deployment records it.
 #[tokio::test]
 async fn a_rollback_and_a_promotion_run_the_recorded_digest() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping the recorded digest test: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let db = test_db.connection_arc();
     let (project, _, source) = image_deployment(&db).await?;
     let target = second_environment(&db, project.id).await?;
@@ -85,6 +92,13 @@ async fn a_rollback_and_a_promotion_run_the_recorded_digest() -> TestResult {
             .ok_or("the new deployment was not stored")?;
         assert_eq!(row.image_name.as_deref(), Some(TAG));
         assert_eq!(row.resolved_image.as_deref(), Some(PINNED));
+        // Console and CLI show the requested tag from here.
+        let metadata = row.metadata.ok_or("no metadata")?;
+        assert_eq!(metadata.external_image_ref.as_deref(), Some(TAG));
+        assert_eq!(
+            metadata.deployment_source_type,
+            Some(temps_entities::source_type::SourceType::DockerImage)
+        );
     }
     Ok(())
 }

@@ -3183,7 +3183,11 @@ impl temps_deployer::ImageBuilder for RecordingImageBuilder {
                 os: "linux".to_string(),
                 platform: "linux/amd64".to_string(),
                 size_bytes: 0,
-                tags: vec![image_name.to_string()],
+                // Asked by digest, Docker lists the tags that name it.
+                tags: vec![match image_name.split_once('@') {
+                    Some((name, _)) => format!("{name}:v1"),
+                    None => image_name.to_string(),
+                }],
                 created: None,
                 working_dir: None,
                 config: None,
@@ -3604,8 +3608,15 @@ async fn the_archive_of_a_transferred_image_never_outlives_the_transfer() {
         let context = crate::test_utils::create_test_context("wf-transfer".to_string(), 1, 1, 1);
 
         let transfer = tokio::spawn(async move {
-            job.transfer_image_via_import("myapp:latest", None, &remote, "worker-1", &context)
-                .await
+            job.transfer_image_via_import(
+                "myapp:latest",
+                "myapp:latest",
+                None,
+                &remote,
+                "worker-1",
+                &context,
+            )
+            .await
         });
         let archive = saved.recv().await.expect("the image was saved");
 
@@ -4360,6 +4371,55 @@ async fn ensure_image_on_remote_falls_back_to_verified_control_plane_copy() {
         save_image_called.load(Ordering::SeqCst),
         "expected the fallback to export the control plane's copy"
     );
+}
+
+/// A copy of an image known by digest gets a name of its own on the node.
+/// Under its ordinary tag, a newer image another deployment sends there would
+/// take its place, also for the cron runs of this one.
+#[tokio::test]
+async fn a_copy_of_a_pinned_image_is_kept_under_a_name_no_other_image_gets() {
+    let digits = "a".repeat(64);
+    let pinned = format!("ghcr.io/example-org/app@sha256:{digits}");
+    let expected = format!("ghcr.io/example-org/app:temps-{digits}");
+    let imported_as = Arc::new(Mutex::new(None));
+    let seen = imported_as.clone();
+    let agent_url = spawn_sequenced_agent(4, move |request| {
+        match agent_request_kind(request).as_str() {
+            "exists" => ("200 OK", r#"{"success":true,"data":false}"#.to_string()),
+            "import" => {
+                *seen.lock().unwrap() = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-image-tag: "))
+                    .map(str::to_string);
+                (
+                    "200 OK",
+                    r#"{"success":true,"data":"sha256:local"}"#.to_string(),
+                )
+            }
+            _ => (PULL_FAILS.0, PULL_FAILS.1.to_string()),
+        }
+    })
+    .await;
+    let remote = Arc::new(
+        temps_deployer::remote::RemoteNodeDeployer::new(
+            agent_url,
+            "token".to_string(),
+            "worker-1".to_string(),
+        )
+        .unwrap()
+        .with_platform(Some("linux/amd64".to_string())),
+    );
+    let save_image_called = Arc::new(AtomicBool::new(false));
+    let (job, context) = registry_fallback_job(&save_image_called, Some("sha256:local"));
+
+    let held = job
+        .ensure_worker_image_on_remote(&pinned, None, &remote, "worker-1", &context, None, Some(1))
+        .await
+        .expect("this server's copy is sent");
+
+    assert!(save_image_called.load(Ordering::SeqCst));
+    assert_eq!(imported_as.lock().unwrap().as_deref(), Some(&*expected));
+    assert_eq!(held, expected, "the container starts from that name");
 }
 
 /// The registry fallback imports the control plane's copy; a copy without

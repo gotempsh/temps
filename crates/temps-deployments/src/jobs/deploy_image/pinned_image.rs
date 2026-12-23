@@ -67,14 +67,20 @@ impl DeployImageJob {
     /// nothing did so before: this server has no Docker of its own. The worker
     /// asks the registry even if it holds the tag, as a deployment is a
     /// request for what the tag names now. `None` leaves the tag as it is.
+    ///
+    /// Only for the first replica: once one runs from the tag, a digest found
+    /// now can be another image than that replica's, and recording it would
+    /// say something wrong about the deployment.
     pub(super) async fn pin_on_worker(
         &self,
         image_tag: &str,
+        replica_index: usize,
         remote: &Arc<RemoteNodeDeployer>,
         node_name: &str,
         context: &WorkflowContext,
     ) -> Result<Option<String>, WorkflowError> {
-        if self.resolved_image_source(image_tag) != DeployImageSource::Registry
+        if replica_index > 0
+            || self.resolved_image_source(image_tag) != DeployImageSource::Registry
             // Something was resolved already, here or by the deployment this
             // one repeats, and a tag must not replace it.
             || self.expected_image_identity(context).is_some()

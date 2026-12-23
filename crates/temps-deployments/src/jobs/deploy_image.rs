@@ -2785,16 +2785,21 @@ impl DeployImageJob {
                 )
                 .await?;
                 let exported = self.name_to_export(image_tag, node_name, context).await?;
+                // A digest cannot name an imported image, and the exported
+                // tag would become another image with the next one sent.
+                let held_as = temps_docker_util::image_reference::transferred_name(image_tag)
+                    .unwrap_or_else(|| exported.clone());
                 return self
                     .transfer_image_via_import(
                         &exported,
+                        &held_as,
                         Some(&verified_image_id),
                         remote,
                         node_name,
                         context,
                     )
                     .await
-                    .map(|()| exported);
+                    .map(|()| held_as);
             }
             DeployImageSource::ControlPlaneLocal => {
                 if let Some(reason) = self.control_plane_export_blocker(image_tag).await {
@@ -2820,7 +2825,7 @@ impl DeployImageJob {
             }
         }
 
-        self.transfer_image_via_import(image_tag, None, remote, node_name, context)
+        self.transfer_image_via_import(image_tag, image_tag, None, remote, node_name, context)
             .await
             .map(|()| held())
     }
@@ -2948,11 +2953,14 @@ impl DeployImageJob {
     /// image: the tag is re-resolved by `docker save`, so a re-point between
     /// verification and export would otherwise ship a different image.
     ///
+    /// The node keeps the image as `held_as`.
+    ///
     /// Every import ends with [`Self::verify_imported_image_platform`], so no
     /// caller can deliver an image the node cannot run.
     async fn transfer_image_via_import(
         &self,
         image_tag: &str,
+        held_as: &str,
         expected_image_id: Option<&str>,
         remote: &Arc<temps_deployer::remote::RemoteNodeDeployer>,
         node_name: &str,
@@ -3019,7 +3027,7 @@ impl DeployImageJob {
         )
         .await?;
 
-        let import_result = remote.import_image(tar_path.clone(), image_tag).await;
+        let import_result = remote.import_image(tar_path.clone(), held_as).await;
 
         if let Err(error) = scratch.remove().await {
             tracing::warn!(%error, "Failed to remove the archive of a transferred image");
@@ -3043,7 +3051,7 @@ impl DeployImageJob {
         )
         .await?;
 
-        self.verify_imported_image_platform(image_tag, remote, node_name, context)
+        self.verify_imported_image_platform(held_as, remote, node_name, context)
             .await
     }
 
@@ -4057,7 +4065,13 @@ impl DeployImageJob {
                     // The first worker to pull a tag nobody looked up yet
                     // settles which image it names, for every replica.
                     if let Some(pinned) = self
-                        .pin_on_worker(&replica_image_tag, &remote, node_name, context)
+                        .pin_on_worker(
+                            &replica_image_tag,
+                            replica_index,
+                            &remote,
+                            node_name,
+                            context,
+                        )
                         .await?
                     {
                         image_output.to_mut().image_tag = pinned.clone();

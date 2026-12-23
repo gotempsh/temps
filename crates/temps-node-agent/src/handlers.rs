@@ -2815,8 +2815,21 @@ pub async fn pull_image(
         return error_response(status, message).into_response();
     }
 
-    // 7. Inspect to confirm the image landed and obtain its ID and digest.
-    match docker.inspect_image(&request.image).await {
+    // 7. Inspect to confirm the image landed and obtain its ID and digest. By
+    //    the digest that was pulled, when Docker knows it: another pull can
+    //    have moved the tag since.
+    let pulled_reference = pulled_digest
+        .as_deref()
+        .and_then(|digest| pinned_reference(&request.image, digest));
+    let by_digest = match &pulled_reference {
+        Some(reference) => docker.inspect_image(reference).await.ok(),
+        None => None,
+    };
+    let inspected = match by_digest {
+        Some(info) => Ok(info),
+        None => docker.inspect_image(&request.image).await,
+    };
+    match inspected {
         Ok(info) => {
             let image_id = info.id.unwrap_or_default();
             let digest =
@@ -2846,6 +2859,15 @@ pub async fn pull_image(
 fn own_digest(image: &str, repo_digests: Option<&[String]>) -> Option<String> {
     let reference = ImageReference::parse(image).ok()?;
     digest_in_repository(&reference, repo_digests?)
+}
+
+/// `image` at the digest its pull reported.
+fn pinned_reference(image: &str, digest: &str) -> Option<String> {
+    ImageReference::parse(image)
+        .ok()?
+        .at_digest(digest)
+        .ok()?
+        .pinned()
 }
 
 /// Whether a pull asked to replace a cached image failed. Without a pull that
@@ -3279,6 +3301,21 @@ mod pull_image_tests {
             None
         );
         assert_eq!(own_digest("registry.example.com/team/app:v1", None), None);
+    }
+
+    /// The image ID in the answer is read through this, not through the tag,
+    /// which another pull can have moved.
+    #[test]
+    fn what_was_pulled_is_inspected_by_its_digest() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(
+            pinned_reference("registry.example.com/team/app:v1", &digest),
+            Some(format!("registry.example.com/team/app@{digest}"))
+        );
+        assert_eq!(
+            pinned_reference("registry.example.com/team/app:v1", "sha256:short"),
+            None
+        );
     }
 
     #[test]

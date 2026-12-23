@@ -298,16 +298,42 @@ pub fn name_to_export(reference: &str, tags: &[String]) -> Option<String> {
         return Some(reference.to_string());
     }
     let wanted = ImageReference::parse(reference).ok();
+    // The archive names the image on the node too, where such a name stands
+    // for one digest.
+    let mut tags = tags.iter().filter(|tag| !is_transferred_name(tag));
     let same_repository = |tag: &&String| {
         matches!(
             (&wanted, ImageReference::parse(tag)),
             (Some(wanted), Ok(tag)) if tag.same_repository(wanted)
         )
     };
-    tags.iter()
+    tags.clone()
         .find(same_repository)
-        .or_else(|| tags.first())
+        .or_else(|| tags.next())
         .cloned()
+}
+
+/// Starts the tag of [`transferred_name`]; the digest's 64 digits follow.
+const TRANSFERRED_TAG_PREFIX: &str = "temps-";
+
+/// The name a node keeps its copy of `reference` under when this server sent
+/// it. An archive carries no registry digest, and a copy kept under an
+/// ordinary tag becomes another image as soon as a newer one arrives under
+/// that tag. This name is made from the digest, so it always means the same
+/// image. `None` when `reference` is not a digest.
+pub fn transferred_name(reference: &str) -> Option<String> {
+    let reference = ImageReference::parse(reference).ok()?;
+    let digits = reference.digest()?.strip_prefix("sha256:")?;
+    Some(format!(
+        "{}:{TRANSFERRED_TAG_PREFIX}{digits}",
+        reference.name()
+    ))
+}
+
+fn is_transferred_name(name: &str) -> bool {
+    name.rsplit_once(':')
+        .and_then(|(_, tag)| tag.strip_prefix(TRANSFERRED_TAG_PREFIX))
+        .is_some_and(|digits| is_hex(digits, 64))
 }
 
 /// `sha256:` and 64 lower-case hexadecimal digits, the only digest Temps
@@ -594,6 +620,25 @@ mod tests {
             name_to_export("ghcr.io/org/app:v9", &tags).as_deref(),
             Some("ghcr.io/org/app:v9")
         );
+    }
+
+    #[test]
+    fn a_copy_sent_to_a_node_is_named_after_its_digest() {
+        let digits = DIGEST.strip_prefix("sha256:").unwrap();
+        let name = transferred_name(&format!("ghcr.io/org/app@{DIGEST}")).unwrap();
+        assert_eq!(name, format!("ghcr.io/org/app:temps-{digits}"));
+        assert!(ImageReference::parse(&name).is_ok(), "{name}");
+        assert_eq!(transferred_name("ghcr.io/org/app:v2"), None);
+
+        // Such a name is never sent along: on the node it could replace the
+        // copy it stands for.
+        let pinned = format!("ghcr.io/org/app@{}", DIGEST);
+        let tags = [name, "ghcr.io/org/app:v2".to_string()];
+        assert_eq!(
+            name_to_export(&pinned, &tags).as_deref(),
+            Some("ghcr.io/org/app:v2")
+        );
+        assert_eq!(name_to_export(&pinned, &tags[..1]), None);
     }
 
     /// Housekeeping and retention compare spellings with

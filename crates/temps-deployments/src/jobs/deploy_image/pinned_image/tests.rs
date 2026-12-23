@@ -176,7 +176,7 @@ async fn the_first_worker_settles_the_digest_when_this_server_has_no_docker() {
     let (remote, asked) = worker(Ok(Some(digest('c'))), vec![pinned('c')]).await;
 
     let image = registry_job()
-        .pin_on_worker(TAG, &remote, "worker-1", &context())
+        .pin_on_worker(TAG, 0, &remote, "worker-1", &context())
         .await
         .unwrap();
 
@@ -196,7 +196,7 @@ async fn a_digest_the_worker_does_not_know_in_this_repository_is_not_used() {
     .await;
 
     let image = registry_job()
-        .pin_on_worker(TAG, &remote, "worker-1", &context())
+        .pin_on_worker(TAG, 0, &remote, "worker-1", &context())
         .await
         .unwrap();
 
@@ -208,7 +208,7 @@ async fn an_unreachable_registry_falls_back_to_the_digest_the_worker_holds() {
     let (remote, _) = worker(Err(()), vec![pinned('e')]).await;
 
     let image = registry_job()
-        .pin_on_worker(TAG, &remote, "worker-1", &context())
+        .pin_on_worker(TAG, 0, &remote, "worker-1", &context())
         .await
         .unwrap();
 
@@ -222,7 +222,7 @@ async fn a_digest_is_never_looked_up_again() {
     let (remote, asked) = worker(Ok(Some(digest('f'))), vec![pinned('f')]).await;
 
     let image = registry_job()
-        .pin_on_worker(&pinned('a'), &remote, "worker-1", &context())
+        .pin_on_worker(&pinned('a'), 0, &remote, "worker-1", &context())
         .await
         .unwrap();
 
@@ -238,7 +238,22 @@ async fn a_deployment_that_repeats_a_recorded_image_does_not_follow_the_tag() {
 
     let image = registry_job()
         .with_expected_image_identity(ExpectedImageIdentity::RepoDigest(digest('a')))
-        .pin_on_worker(TAG, &remote, "worker-1", &context())
+        .pin_on_worker(TAG, 0, &remote, "worker-1", &context())
+        .await
+        .unwrap();
+
+    assert_eq!(image, None);
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+/// The first replica could not be settled and runs from the tag, which may
+/// have moved since: what a later worker finds is not what the deployment runs.
+#[tokio::test]
+async fn a_later_replica_does_not_settle_the_digest() {
+    let (remote, asked) = worker(Ok(Some(digest('c'))), vec![pinned('c')]).await;
+
+    let image = registry_job()
+        .pin_on_worker(TAG, 1, &remote, "worker-1", &context())
         .await
         .unwrap();
 

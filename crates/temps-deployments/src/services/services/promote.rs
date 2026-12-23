@@ -127,7 +127,17 @@ impl DeploymentService {
             .allocate_deployment_slug(project_id, &project.slug)
             .await?;
 
+        // The image that was asked for and where it came from, as a rollback
+        // keeps them: it is shown beside the digest, and a later redeploy or
+        // move of the promoted deployment starts from it.
+        let source_image = source.metadata.clone().unwrap_or_default();
         let promote_metadata = DeploymentMetadata {
+            external_image_ref: source_image.external_image_ref,
+            external_image_id: source_image.external_image_id,
+            deployment_source_type: source_image.deployment_source_type,
+            image_uploaded_locally: source_image.image_uploaded_locally,
+            uploaded_image_id: source_image.uploaded_image_id,
+            pulled_image_id: source_image.pulled_image_id,
             runtime_overrides: source
                 .metadata
                 .as_ref()

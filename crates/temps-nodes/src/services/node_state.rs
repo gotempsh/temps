@@ -31,7 +31,7 @@ use temps_deployer::{
     ContainerDeployer, ContainerLogConfig, ContainerStatus, DeployRequest, DeployerError,
     ImageBuilder, ResourceLimits,
 };
-use temps_docker_util::image_reference::name_to_export;
+use temps_docker_util::image_reference::{name_to_export, transferred_name};
 use temps_entities::deployment_config::DeploymentConfig;
 use temps_entities::{environments, nodes, projects};
 use temps_workload::stream::{
@@ -540,26 +540,38 @@ impl RuntimeDriver for AgentApiDriver {
             // An image known only by its digest has no name to import it
             // under; the node pulls that one below.
             let exported = match local.inspect_image(&reference).await {
-                Ok(image) => name_to_export(&reference, &image.tags),
+                Ok(image) => name_to_export(&reference, &image.tags).map(|name| (name, image.id)),
                 Err(_) => None,
             };
-            if let Some(name) = exported {
+            if let Some((name, image_id)) = exported {
+                let held_as = transferred_name(&reference).unwrap_or_else(|| name.clone());
                 let stream = local
                     .export_image_stream(&name)
                     .await
                     .map_err(|e| failed(format!("exporting it from the control plane: {e}")))?;
-                ImageBuilder::import_image_stream(self.remote.as_ref(), stream, &name)
+                ImageBuilder::import_image_stream(self.remote.as_ref(), stream, &held_as)
                     .await
                     .map_err(|e| failed(format!("importing it on the node: {e}")))?;
+                // Docker exports by name. A pull that moved that name in the
+                // meantime can have sent another image.
+                let sent = local
+                    .inspect_image(&name)
+                    .await
+                    .map_err(|e| failed(format!("checking what was exported: {e}")))?;
+                if sent.id != image_id {
+                    return Err(failed(format!(
+                        "'{name}' was replaced on the control plane while it was sent"
+                    )));
+                }
                 tracing::info!(
                     node_id = self.node_id,
                     image = %reference,
-                    imported_as = %name,
+                    imported_as = %held_as,
                     "moved the control plane's image to the node for a workload"
                 );
                 return Ok(PreparedArtifact {
                     artifact: artifact.clone(),
-                    local_ref: name,
+                    local_ref: held_as,
                 });
             }
         }
@@ -1043,6 +1055,147 @@ mod tests {
         )
         .expect("client");
         AgentApiDriver::new(2, "worker-a".into(), Arc::new(remote), None)
+    }
+
+    /// This server's image store: one image, whose ID each look at it takes
+    /// from `ids` (the last one repeats).
+    struct OneImage {
+        ids: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait]
+    impl ImageBuilder for OneImage {
+        async fn build_image(
+            &self,
+            _: temps_deployer::BuildRequest,
+        ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+            unimplemented!("not used")
+        }
+        async fn build_image_with_callback(
+            &self,
+            _: temps_deployer::BuildRequestWithCallback,
+        ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+            unimplemented!("not used")
+        }
+        async fn import_image(
+            &self,
+            _: std::path::PathBuf,
+            _: &str,
+        ) -> Result<String, temps_deployer::BuilderError> {
+            unimplemented!("not used")
+        }
+        async fn save_image(
+            &self,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<(), temps_deployer::BuilderError> {
+            unimplemented!("not used")
+        }
+        async fn export_image_stream(
+            &self,
+            name: &str,
+        ) -> Result<temps_deployer::ImageImportStream, temps_deployer::BuilderError> {
+            assert_eq!(name, "registry.example.test/app:1", "Docker exports by tag");
+            Ok(Box::pin(futures::stream::iter([Ok(bytes::Bytes::from(
+                "archive",
+            ))])))
+        }
+        async fn extract_from_image(
+            &self,
+            _: &str,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<(), temps_deployer::BuilderError> {
+            unimplemented!("not used")
+        }
+        async fn list_images(&self) -> Result<Vec<String>, temps_deployer::BuilderError> {
+            unimplemented!("not used")
+        }
+        async fn remove_image(&self, _: &str) -> Result<(), temps_deployer::BuilderError> {
+            unimplemented!("not used")
+        }
+        async fn inspect_image(
+            &self,
+            _: &str,
+        ) -> Result<temps_deployer::ImageInfo, temps_deployer::BuilderError> {
+            let mut ids = self.ids.lock().unwrap();
+            let id = if ids.len() > 1 { ids.remove(0) } else { ids[0] };
+            Ok(temps_deployer::ImageInfo {
+                id: id.to_string(),
+                architecture: "amd64".to_string(),
+                os: "linux".to_string(),
+                platform: "linux/amd64".to_string(),
+                size_bytes: 0,
+                tags: vec!["registry.example.test/app:1".to_string()],
+                created: None,
+                working_dir: None,
+                config: None,
+                repo_digests: Vec::new(),
+            })
+        }
+        fn get_native_platform(&self) -> String {
+            "linux/amd64".to_string()
+        }
+    }
+
+    /// The image a node gets for a digest is kept under a name made from it,
+    /// and refused when its tag moved while it was exported.
+    #[tokio::test]
+    async fn an_image_sent_to_a_node_is_the_one_asked_for_and_stays_it() {
+        use axum::{extract::State, http::HeaderMap, routing, Json, Router};
+        type Names = Arc<std::sync::Mutex<Vec<String>>>;
+
+        let digits = "a".repeat(64);
+        let held_as = format!("registry.example.test/app:temps-{digits}");
+        for (ids, expected) in [
+            (vec!["sha256:one"], Some(held_as.clone())),
+            (vec!["sha256:one", "sha256:two"], None),
+        ] {
+            let names = Names::default();
+            let agent = Router::new()
+                .route(
+                    "/agent/images/import",
+                    routing::post(
+                        |State(names): State<Names>, headers: HeaderMap| async move {
+                            let name = headers["x-image-tag"].to_str().unwrap().to_string();
+                            names.lock().unwrap().push(name);
+                            Json(serde_json::json!({ "success": true, "data": "sha256:one" }))
+                        },
+                    ),
+                )
+                .fallback(|| async { Json(serde_json::json!({ "success": true, "data": false })) })
+                .with_state(names.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, agent).await });
+            let remote = RemoteNodeDeployer::new(url, "token".into(), "worker-a".into()).unwrap();
+            let store = OneImage {
+                ids: std::sync::Mutex::new(ids),
+            };
+            let driver = AgentApiDriver::new(
+                2,
+                "worker-a".into(),
+                Arc::new(remote),
+                Some(Arc::new(store)),
+            );
+
+            let prepared = driver
+                .prepare(&Artifact::OciImage {
+                    reference: "registry.example.test/app:1".into(),
+                    digest: Some(format!("sha256:{digits}")),
+                })
+                .await;
+
+            server.abort();
+            assert_eq!(*names.lock().unwrap(), std::slice::from_ref(&held_as));
+            match (prepared, expected) {
+                (Ok(prepared), Some(expected)) => assert_eq!(prepared.local_ref, expected),
+                (Err(error), None) => {
+                    assert!(error.to_string().contains("was replaced"), "{error}")
+                }
+                (other, expected) => panic!("{other:?}, expected {expected:?}"),
+            }
+        }
     }
 
     #[test]
