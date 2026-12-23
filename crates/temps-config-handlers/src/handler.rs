@@ -8887,7 +8887,7 @@ mod tests {
     /// token back on.
     #[tokio::test]
     async fn two_partial_saves_at_once_both_stay() {
-        use sea_orm::{ConnectionTrait, TransactionTrait};
+        use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
         use tower::ServiceExt;
         if !temps_test_utils::docker_available().await {
             eprintln!("Skipping concurrent partial saves test: Docker unavailable");
@@ -8897,6 +8897,16 @@ mod tests {
             .await
             .expect("test database");
         let db = test_db.connection_arc();
+        // Both saves change a security setting, so each is stored with an
+        // audit record, which names an account that exists.
+        sea_orm::ActiveModelTrait::insert(
+            sea_orm::IntoActiveModel::<temps_entities::users::ActiveModel>::into_active_model(
+                rotation_test_user(false),
+            ),
+            db.as_ref(),
+        )
+        .await
+        .expect("the administrator who saves");
         let audit = Arc::new(IdentityAudit::default());
         let state = settings_test_state(db.clone(), audit.clone());
         let mut stored = state.config_service.get_settings_uncached().await.unwrap();
@@ -8978,6 +8988,30 @@ mod tests {
                 .count(),
             2,
             "one record per save, none for the merge that was redone"
+        );
+        // The record of each security change is stored with it: one per save,
+        // naming only what that save changed.
+        let mut recorded: Vec<serde_json::Value> = temps_entities::audit_logs::Entity::find()
+            .filter(
+                temps_entities::audit_logs::Column::OperationType.eq("SECURITY_SETTINGS_UPDATED"),
+            )
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str::<serde_json::Value>(&row.data).unwrap()["changes"].take()
+            })
+            .collect();
+        recorded.sort_by_key(|changes| changes.to_string());
+        assert_eq!(
+            recorded,
+            [
+                serde_json::json!({
+                    "multi_node.legacy_shared_token_enabled": {"from": true, "to": false},
+                }),
+                serde_json::json!({"multi_node.require_mtls": {"from": false, "to": true}}),
+            ]
         );
     }
 
@@ -9191,35 +9225,72 @@ mod tests {
         audited: Vec<(String, String)>,
         /// What the notifier was offered.
         published: Vec<temps_core::AuditedEvent>,
-        /// The statements of the transaction that wrote the settings.
+        /// The statements of the transaction that wrote the settings; none
+        /// when no attempt got that far.
         transaction: Vec<String>,
+        /// Every statement of the save, the refused attempts included.
+        statements: Vec<String>,
+    }
+
+    impl SettingsSave {
+        /// How many statements of the whole save start with `start`.
+        fn count(&self, start: &str) -> usize {
+            self.statements
+                .iter()
+                .filter(|sql| sql.starts_with(start))
+                .count()
+        }
     }
 
     /// Settings reads a save makes before it writes the record of a changed
     /// security setting, the updated row included.
     const SETTINGS_READS_BEFORE_RECORD: usize = 4;
 
-    /// Save `payload` over the default settings as an administrator, on a
-    /// database that stores the security record or refuses it.
+    /// Reads of an attempt refused because the row had moved: the settings it
+    /// merges onto, one check before its transaction, and the row under the
+    /// write lock.
+    const SETTINGS_READS_OF_A_REFUSED_ATTEMPT: usize = 3;
+
+    /// [`save_settings_while_they_change`] with nobody else saving.
     async fn save_settings(
         payload: &'static str,
         record: Result<(), sea_orm::DbErr>,
     ) -> SettingsSave {
+        save_settings_while_they_change(payload, record, 0).await
+    }
+
+    /// Save `payload` over the default settings as an administrator, on a
+    /// database that stores the security record or refuses it, and whose
+    /// settings somebody else saves during each of the first `moves` attempts.
+    async fn save_settings_while_they_change(
+        payload: &'static str,
+        record: Result<(), sea_orm::DbErr>,
+        moves: usize,
+    ) -> SettingsSave {
         use sea_orm::MockExecResult;
         use tower::ServiceExt;
         let now = chrono::Utc::now();
-        let row = || temps_entities::settings::Model {
+        let row_with = |external_url: Option<String>| temps_entities::settings::Model {
             id: 1,
-            data: AppSettings::default().to_json(),
+            data: AppSettings {
+                external_url,
+                ..AppSettings::default()
+            }
+            .to_json(),
             created_at: now,
             updated_at: now,
         };
+        let row = || row_with(None);
+        // No two reads agree while the settings keep changing.
+        let changing = (0..moves * SETTINGS_READS_OF_A_REFUSED_ATTEMPT)
+            .map(|save| vec![row_with(Some(format!("https://save-{save}.example.test")))]);
         let stored = |last_insert_id| MockExecResult {
             last_insert_id,
             rows_affected: 1,
         };
         let changes_security = payload.contains("require_m");
         let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
+            .append_query_results(changing)
             .append_query_results(vec![vec![row()]; SETTINGS_READS_BEFORE_RECORD])
             .append_exec_results([stored(1)]);
         if changes_security {
@@ -9281,7 +9352,7 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 65536)
             .await
             .unwrap();
-        let transaction = Arc::try_unwrap(db)
+        let transactions = Arc::try_unwrap(db)
             .unwrap_or_else(|_| panic!("the save has finished"))
             .into_transaction_log()
             .into_iter()
@@ -9292,8 +9363,12 @@ mod tests {
                     .map(|statement| statement.sql.clone())
                     .collect::<Vec<_>>()
             })
-            .find(|sql| sql.iter().any(|sql| sql.starts_with("UPDATE \"settings\"")))
-            .expect("the settings were written");
+            .collect::<Vec<_>>();
+        let transaction = transactions
+            .iter()
+            .find(|sql| position(sql, "UPDATE \"settings\"").is_some())
+            .cloned()
+            .unwrap_or_default();
         let audited = audit.0.lock().unwrap().clone();
         let published = published.0.lock().unwrap().clone();
         SettingsSave {
@@ -9302,6 +9377,7 @@ mod tests {
             audited,
             published,
             transaction,
+            statements: transactions.concat(),
         }
     }
 
@@ -9379,8 +9455,73 @@ mod tests {
             .audited
             .iter()
             .any(|(event, _)| event == "SETTINGS_UPDATED"));
-        assert!(position(&save.transaction, "INSERT INTO \"audit_logs\"").is_none());
+        assert!(position(&save.transaction, "COMMIT").is_some());
+        assert_eq!(save.count("INSERT INTO \"audit_logs\""), 0);
         assert!(save.published.is_empty(), "{:?}", save.published);
+    }
+
+    /// Somebody else saved while this one was being prepared, so it is merged
+    /// and tried again. Only the attempt that changes the setting records it:
+    /// the refused ones write no record, not even one that is rolled back.
+    #[tokio::test]
+    async fn a_security_change_saved_on_a_later_attempt_is_recorded_once() {
+        let last = SETTINGS_SAVE_ATTEMPTS - 1;
+        for refused in [1, last] {
+            let save = save_settings_while_they_change(
+                r#"{"require_mfa_for_admins":true}"#,
+                Ok(()),
+                refused,
+            )
+            .await;
+
+            assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+            assert_eq!(save.count("ROLLBACK"), refused, "{:?}", save.statements);
+            assert_eq!(save.count("COMMIT"), 1);
+            assert_eq!(save.count("UPDATE \"settings\""), 1);
+            assert_eq!(
+                save.count("INSERT INTO \"audit_logs\""),
+                1,
+                "one record for one change: {:?}",
+                save.statements
+            );
+            assert!(
+                position(&save.transaction, "INSERT INTO \"audit_logs\"").is_some(),
+                "recorded with the change: {:?}",
+                save.transaction
+            );
+            assert_eq!(save.published.len(), 1, "{:?}", save.published);
+            assert_eq!(save.published[0].audit_log_id, 31);
+            assert_eq!(
+                save.audited
+                    .iter()
+                    .filter(|(event, _)| event == "SETTINGS_UPDATED")
+                    .count(),
+                1,
+                "{:?}",
+                save.audited
+            );
+        }
+    }
+
+    /// The settings changed during every attempt: nothing is saved, so there
+    /// is nothing to record or to announce.
+    #[tokio::test]
+    async fn a_security_change_that_is_finally_refused_is_not_recorded() {
+        let save = save_settings_while_they_change(
+            r#"{"require_mfa_for_admins":true}"#,
+            Ok(()),
+            SETTINGS_SAVE_ATTEMPTS,
+        )
+        .await;
+
+        assert_eq!(save.status, StatusCode::CONFLICT, "{}", save.body);
+        assert_eq!(save.body["title"], "Settings Kept Changing");
+        assert_eq!(save.count("ROLLBACK"), SETTINGS_SAVE_ATTEMPTS);
+        for write in ["COMMIT", "UPDATE", "INSERT"] {
+            assert_eq!(save.count(write), 0, "{write}: {:?}", save.statements);
+        }
+        assert!(save.published.is_empty(), "{:?}", save.published);
+        assert!(save.audited.is_empty(), "{:?}", save.audited);
     }
 
     /// The stored record names each setting with both values, and is an event
