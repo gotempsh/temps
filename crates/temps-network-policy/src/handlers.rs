@@ -15,26 +15,33 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use temps_authz::{permission_guard, AuthContext, RequireAuth};
+use temps_authz::{
+    permission_guard, project_permission_guard, project_scope_guard, AuthContext, RequireAuth,
+};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata, UtcDateTime};
 use temps_entities::network_policy_rules;
 use temps_workload::WorkloadRef;
 use temps_workload_netpol::{NodeMode, PortRange};
-use tracing::error;
+use tracing::{error, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
+use crate::enforcement::{Enforcement, EnforcementNode};
 use crate::error::NetworkPolicyError;
 use crate::model::{
     parse_action, parse_direction, parse_profile, parse_protocol, parse_subject, profile_str,
     PeerSpec, Profiles,
 };
 use crate::service::{EffectivePolicy, NetworkPolicyService, NewRule, NodeModeEntry, RuleFilter};
+use crate::settings::InstanceSettings;
 
 #[derive(Clone)]
 pub struct NetworkPolicyAppState {
     pub service: Arc<NetworkPolicyService>,
     pub audit: Arc<dyn AuditLogger>,
+    /// Team membership, when a team plugin provides it. Optional by design:
+    /// without one every authorised user may access every project.
+    pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 }
 
 pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
@@ -52,6 +59,14 @@ pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
             "/network-policy/subjects/{subject_kind}/{subject_id}/profile",
             put(set_profile),
         )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/network-policy",
+            get(get_environment_network_policy),
+        )
+        .route(
+            "/network-policy/settings",
+            get(get_network_policy_settings).patch(update_network_policy_settings),
+        )
         .route("/network-policy/nodes", get(list_node_modes))
         .route("/network-policy/nodes/{node_id}", patch(set_node_mode))
         .with_state(state)
@@ -65,7 +80,10 @@ pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
         get_rule,
         delete_rule,
         get_effective_policy,
+        get_environment_network_policy,
         set_profile,
+        get_network_policy_settings,
+        update_network_policy_settings,
         list_node_modes,
         set_node_mode
     ),
@@ -75,7 +93,12 @@ pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
         CreateNetworkPolicyRuleRequest,
         EffectivePolicyResponse,
         SetProfileRequest,
+        ProfileChangeResponse,
         ProfileResponse,
+        EnforcementResponse,
+        EnforcementNodeResponse,
+        NetworkPolicySettingsResponse,
+        UpdateNetworkPolicySettingsRequest,
         NodeNetworkPolicyModeResponse,
         NodeNetworkPolicyModeListResponse,
         SetNodeNetworkPolicyModeRequest
@@ -95,6 +118,11 @@ impl From<NetworkPolicyError> for Problem {
             NetworkPolicyError::NodeNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Node Not Found")
                 .with_detail(error.to_string()),
+            NetworkPolicyError::EnvironmentNotFound { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("Environment Not Found")
+                    .with_detail(error.to_string())
+            }
             NetworkPolicyError::Validation { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Network Policy")
                 .with_detail(error.to_string()),
@@ -117,7 +145,8 @@ impl From<NetworkPolicyError> for Problem {
                     .with_detail(error.to_string())
             }
             NetworkPolicyError::InvalidStoredRule { .. }
-            | NetworkPolicyError::InvalidStoredProfile { .. } => {
+            | NetworkPolicyError::InvalidStoredProfile { .. }
+            | NetworkPolicyError::InvalidStoredSettings { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Stored Network Policy Invalid")
                     .with_detail(error.to_string())
@@ -304,6 +333,100 @@ impl From<Profiles> for ProfileResponse {
     }
 }
 
+/// One node in an [`EnforcementResponse`].
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct EnforcementNodeResponse {
+    /// 0 is the control plane.
+    pub node_id: i32,
+    #[schema(example = "worker-1")]
+    pub name: String,
+    /// The node's stored mode: `off`, `shadow` or `enforce`.
+    #[schema(example = "off")]
+    pub mode: String,
+    /// The mode is `enforce`, the node's enforcer is running, and the node
+    /// confirmed putting the latest rules and profiles in force. A node that
+    /// is neither enforcing nor `applying` filters nothing, whatever a
+    /// profile says.
+    pub enforcing: bool,
+    /// The mode is `enforce` and the enforcer is running, but the node has
+    /// not confirmed the latest rules and profiles. It normally does within
+    /// about 30 seconds of a change; one that never does fails to apply the
+    /// policy, or runs an agent older than this confirmation. Until then it
+    /// may still filter by the policy it had before the change.
+    pub applying: bool,
+}
+
+impl From<EnforcementNode> for EnforcementNodeResponse {
+    fn from(n: EnforcementNode) -> Self {
+        Self {
+            node_id: n.node_id,
+            name: n.name,
+            mode: n.mode.as_str().to_string(),
+            enforcing: n.enforcing,
+            applying: n.applying,
+        }
+    }
+}
+
+/// Whether network policy is in force where a workload runs. A profile and
+/// its rules are stored whatever the answer; they filter traffic only on a
+/// node that enforces.
+///
+/// Two things are not filtered even then. On a node that filters with
+/// nftables, a new container is unfiltered until the node's next pass, up to
+/// about 15 seconds after it starts, and connections it opens before that
+/// stay open. And a port a workload publishes can be reached by others on the
+/// same Docker network past its ingress rules.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct EnforcementResponse {
+    /// Every node in `nodes` enforces the latest rules and profiles. False
+    /// means at least one does not, not that none does: `nodes` says which,
+    /// and a `restricted` or `none` profile and every deny rule still apply
+    /// on the ones listed as enforcing. Also false, with every node
+    /// enforcing, when the workload runs a container on the host's network
+    /// (`network_mode: host`), which no node can filter completely, or runs
+    /// in a microVM, which nodes do not filter.
+    pub configured: bool,
+    /// Why the policy is not enforced everywhere, naming the nodes (without
+    /// their names when `nodes_withheld`); absent when `configured`.
+    #[schema(
+        example = "This environment runs on worker-1 (off), where network policy is not enforced: its profile and rules are stored but filter nothing there. Set the node's mode to Enforce."
+    )]
+    pub reason: Option<String>,
+    /// The console path where node modes are set; absent when `configured`
+    /// or `nodes_withheld`.
+    #[schema(example = "/settings/network-policy")]
+    pub setup_path: Option<String>,
+    /// True when `nodes` is where the workload runs; false when it runs
+    /// nowhere yet, a deployment in progress can start it on nodes that do
+    /// not enforce, or the answer is instance-wide, and `nodes` is every
+    /// node it could be on.
+    pub placed: bool,
+    /// Every node that does not enforce yet is only `applying` the latest
+    /// change: nothing is misconfigured, and this normally becomes
+    /// `configured` within about 30 seconds.
+    pub applying: bool,
+    pub nodes: Vec<EnforcementNodeResponse>,
+    /// `nodes` is empty because the caller may not read instance settings
+    /// (`settings:read`), not because there are none. `configured`,
+    /// `applying` and `placed` are still about those nodes.
+    pub nodes_withheld: bool,
+}
+
+impl From<Enforcement> for EnforcementResponse {
+    fn from(e: Enforcement) -> Self {
+        Self {
+            configured: e.configured,
+            reason: e.reason,
+            setup_path: e.setup_path,
+            placed: e.placed,
+            applying: e.applying,
+            nodes: e.nodes.into_iter().map(Into::into).collect(),
+            nodes_withheld: e.nodes_withheld,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct EffectivePolicyResponse {
     pub subject_kind: String,
@@ -314,10 +437,19 @@ pub struct EffectivePolicyResponse {
     /// Link rules of other workloads that name this one; they are accepted
     /// even when this workload's ingress is restricted.
     pub inbound_links: Vec<NetworkPolicyRuleResponse>,
-    /// Nodes whose mode is `enforce`. Empty: the policy is shown but not
-    /// enforced anywhere yet (every node is `off` or `shadow`).
+    /// Every node that enforces this kind of workload's policy, wherever
+    /// this workload runs: its mode is `enforce`, its enforcer is running,
+    /// and it confirmed the latest rules and profiles. The mode alone does
+    /// not list a node here. Empty when `enforcement.nodes_withheld`. Use
+    /// `enforcement` to know whether *this* workload is covered.
     pub enforcing_nodes: Vec<i32>,
+    /// Whether the policy is in force where this workload runs: the same
+    /// value as `enforcement.configured`. It was once true as soon as any
+    /// node enforced, which implied protection for workloads on other nodes.
     pub enforced: bool,
+    /// Whether the nodes this workload runs on enforce, with the reason and
+    /// where to fix it when they do not.
+    pub enforcement: EnforcementResponse,
 }
 
 impl From<EffectivePolicy> for EffectivePolicyResponse {
@@ -328,8 +460,9 @@ impl From<EffectivePolicy> for EffectivePolicyResponse {
             profile: p.profiles.into(),
             rules: p.rules.into_iter().map(Into::into).collect(),
             inbound_links: p.inbound_links.into_iter().map(Into::into).collect(),
-            enforced: !p.enforcing_nodes.is_empty(),
+            enforced: p.enforcement.configured,
             enforcing_nodes: p.enforcing_nodes,
+            enforcement: p.enforcement.into(),
         }
     }
 }
@@ -339,6 +472,83 @@ pub struct SetProfileRequest {
     /// `open`, `restricted`, `none`, or omitted for the kind's default.
     pub egress: Option<String>,
     pub ingress: Option<String>,
+}
+
+/// The profile now in effect, and whether it is enforced where the workload
+/// runs.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProfileChangeResponse {
+    #[serde(flatten)]
+    pub profile: ProfileResponse,
+    /// Whether the nodes this workload runs on enforce. A profile is stored
+    /// either way; when this is not `configured` it is not enforced on every
+    /// listed node, and `nodes` has each one's status. Right after a change
+    /// it is usually `applying`.
+    /// `null` when the profile was saved but reading where it is enforced
+    /// failed: the change stands, and `GET` on the subject reports it.
+    pub enforcement: Option<EnforcementResponse>,
+}
+
+/// Instance-wide network policy settings.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NetworkPolicySettingsResponse {
+    /// The egress profile a newly created environment starts with: `open`
+    /// (reaches anything) or `restricted` (reaches only what its rules and
+    /// service links allow). Existing environments keep their profile.
+    #[schema(example = "open")]
+    pub default_environment_egress: String,
+    #[schema(value_type = String, format = DateTime)]
+    pub updated_at: UtcDateTime,
+    /// The user who last changed the settings, if anyone has.
+    pub updated_by: Option<i32>,
+    /// Whether every node enforces: what a new environment gets wherever it
+    /// is placed. When not `configured`, a restricted default is stored on
+    /// new environments but is not enforced on every listed node; `nodes`
+    /// has each one's status.
+    /// `null` only in the answer to a change that was saved when reading
+    /// the nodes then failed: the change stands, and `GET` reports it.
+    pub enforcement: Option<EnforcementResponse>,
+}
+
+impl NetworkPolicySettingsResponse {
+    fn new(settings: InstanceSettings, enforcement: Option<Enforcement>) -> Self {
+        Self {
+            default_environment_egress: profile_str(settings.default_environment_egress)
+                .to_string(),
+            updated_at: settings.updated_at,
+            updated_by: settings.updated_by,
+            enforcement: enforcement.map(Into::into),
+        }
+    }
+}
+
+/// The enforcement report that goes with a change already committed and
+/// audited. Failing the request now would answer 500 for a change that
+/// stands, and a client retrying it would write it twice; the report is
+/// informational, so it is left out (`null`) and the failure logged.
+fn enforcement_after_write(
+    read: Result<Enforcement, NetworkPolicyError>,
+    change: &str,
+) -> Option<Enforcement> {
+    match read {
+        Ok(enforcement) => Some(enforcement),
+        Err(e) => {
+            warn!(
+                change,
+                error = %e,
+                "Network policy change saved, but reading where it is enforced failed; \
+                 answering without the enforcement report"
+            );
+            None
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateNetworkPolicySettingsRequest {
+    /// `open` or `restricted`. Applies to environments created from now on.
+    #[schema(example = "restricted")]
+    pub default_environment_egress: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -415,6 +625,10 @@ struct NetworkPolicyAudit {
     egress: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ingress: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_default_environment_egress: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_environment_egress: Option<String>,
 }
 
 impl AuditOperation for NetworkPolicyAudit {
@@ -454,6 +668,8 @@ impl NetworkPolicyAudit {
             mode: None,
             egress: None,
             ingress: None,
+            previous_default_environment_egress: None,
+            default_environment_egress: None,
         }
     }
 
@@ -656,6 +872,55 @@ async fn get_effective_policy(
     Ok(Json(EffectivePolicyResponse::from(policy)))
 }
 
+/// An environment's network policy, for the people who work on its project
+///
+/// The same answer as the subject endpoint, readable with access to the
+/// project instead of `settings:read`: the egress profile, the rules and
+/// links that open it, and whether the nodes the environment runs on enforce
+/// it. Which nodes those are is instance configuration: without
+/// `settings:read` the answer leaves them out (`enforcement.nodes_withheld`).
+/// Changing the profile stays with instance administrators.
+#[utoipa::path(
+    tag = "Network Policy",
+    get,
+    path = "/projects/{project_id}/environments/{environment_id}/network-policy",
+    params(
+        ("project_id" = i32, Path, description = "The project the environment belongs to"),
+        ("environment_id" = i32, Path, description = "Environment id")
+    ),
+    responses(
+        (status = 200, description = "What this environment may reach, and whether that is enforced where it runs", body = EffectivePolicyResponse),
+        (status = 401, description = "Unauthorized", body = problemdetails::ProblemDetails),
+        (status = 403, description = "Insufficient permissions on the project", body = problemdetails::ProblemDetails),
+        (status = 404, description = "No such environment in this project", body = problemdetails::ProblemDetails),
+        (status = 500, description = "Internal server error", body = problemdetails::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_environment_network_policy(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<NetworkPolicyAppState>>,
+    Path((project_id, environment_id)): Path<(i32, i32)>,
+) -> Result<impl IntoResponse, Problem> {
+    project_permission_guard!(
+        auth,
+        EnvironmentsRead,
+        project_id,
+        state.project_access_checker
+    );
+    project_scope_guard!(auth, project_id);
+    let policy = state
+        .service
+        .environment_policy(project_id, environment_id)
+        .await?;
+    let policy = if require_reader(&auth).is_ok() {
+        policy
+    } else {
+        policy.without_nodes()
+    };
+    Ok(Json(EffectivePolicyResponse::from(policy)))
+}
+
 #[utoipa::path(
     tag = "Network Policy",
     put,
@@ -666,7 +931,7 @@ async fn get_effective_policy(
     ),
     request_body = SetProfileRequest,
     responses(
-        (status = 200, description = "The profile now in effect", body = ProfileResponse),
+        (status = 200, description = "The profile now in effect, and whether it is enforced where the workload runs", body = ProfileChangeResponse),
         (status = 400, description = "Invalid profile or missing workload", body = problemdetails::ProblemDetails),
         (status = 401, description = "Unauthorized", body = problemdetails::ProblemDetails),
         (status = 403, description = "Instance administrators only", body = problemdetails::ProblemDetails),
@@ -704,7 +969,82 @@ async fn set_profile(
     audit.egress = Some(profile_str(profiles.egress).to_string());
     audit.ingress = Some(profile_str(profiles.ingress).to_string());
     audit.record(&state.audit).await;
-    Ok(Json(ProfileResponse::from(profiles)))
+    // The profile is stored; whether it filters anything depends on the
+    // nodes the workload runs on, so the answer says so.
+    let enforcement = enforcement_after_write(
+        state.service.enforcement(subject).await,
+        &format!("profile of {subject}"),
+    );
+    Ok(Json(ProfileChangeResponse {
+        profile: ProfileResponse::from(profiles),
+        enforcement: enforcement.map(Into::into),
+    }))
+}
+
+#[utoipa::path(
+    tag = "Network Policy",
+    get,
+    path = "/network-policy/settings",
+    responses(
+        (status = 200, description = "Instance-wide network policy settings", body = NetworkPolicySettingsResponse),
+        (status = 401, description = "Unauthorized", body = problemdetails::ProblemDetails),
+        (status = 403, description = "Insufficient permissions", body = problemdetails::ProblemDetails),
+        (status = 500, description = "Internal server error", body = problemdetails::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_network_policy_settings(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<NetworkPolicyAppState>>,
+) -> Result<impl IntoResponse, Problem> {
+    require_reader(&auth)?;
+    let settings = state.service.instance_settings().await?;
+    let enforcement = state.service.instance_enforcement().await?;
+    Ok(Json(NetworkPolicySettingsResponse::new(
+        settings,
+        Some(enforcement),
+    )))
+}
+
+#[utoipa::path(
+    tag = "Network Policy",
+    patch,
+    path = "/network-policy/settings",
+    request_body = UpdateNetworkPolicySettingsRequest,
+    responses(
+        (status = 200, description = "The settings now in effect", body = NetworkPolicySettingsResponse),
+        (status = 400, description = "Not `open` or `restricted`", body = problemdetails::ProblemDetails),
+        (status = 401, description = "Unauthorized", body = problemdetails::ProblemDetails),
+        (status = 403, description = "Instance administrators only", body = problemdetails::ProblemDetails),
+        (status = 500, description = "Internal server error", body = problemdetails::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn update_network_policy_settings(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<NetworkPolicyAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Json(request): Json<UpdateNetworkPolicySettingsRequest>,
+) -> Result<impl IntoResponse, Problem> {
+    require_admin(&auth)?;
+    let egress = parse_profile(&request.default_environment_egress).map_err(bad_request)?;
+    let (previous, settings) = state
+        .service
+        .set_default_environment_egress(egress, Some(auth.user_id()))
+        .await?;
+    let mut audit = NetworkPolicyAudit::new("NETWORK_POLICY_SETTINGS_UPDATED", &auth, &metadata);
+    audit.previous_default_environment_egress = Some(profile_str(previous).to_string());
+    audit.default_environment_egress =
+        Some(profile_str(settings.default_environment_egress).to_string());
+    audit.record(&state.audit).await;
+    let enforcement = enforcement_after_write(
+        state.service.instance_enforcement().await,
+        "default environment egress",
+    );
+    Ok(Json(NetworkPolicySettingsResponse::new(
+        settings,
+        enforcement,
+    )))
 }
 
 #[utoipa::path(
@@ -766,6 +1106,9 @@ async fn set_node_mode(
     audit.record(&state.audit).await;
     Ok(Json(NodeNetworkPolicyModeResponse::from(node)))
 }
+
+#[cfg(test)]
+mod settings_tests;
 
 #[cfg(test)]
 mod tests {
@@ -905,6 +1248,8 @@ mod tests {
             role: "worker".into(),
             status: "active".into(),
             mode: NodeMode::Off,
+            policy_confirmed: false,
+            unenforceable: Default::default(),
             supports_enforcement: supports,
             enforcement_unavailable_reason: (!supports).then(|| "no enforcer".to_string()),
             backend: None,
