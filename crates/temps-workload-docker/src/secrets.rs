@@ -350,8 +350,9 @@ pub enum AccountFilesError {
 /// (`USER node`, `USER 1000:staff`) is resolved from the image's own
 /// `/etc/passwd` or `/etc/group`, reading only the file that part needs
 /// ([`account_files_needed`]): an image without the other one is as valid
-/// here as it is to Docker. When that is not possible the container is refused with the reason
-/// ([`ImageOwnerError`]), never given files its user cannot read.
+/// here as it is to Docker. When that is not possible the container is
+/// refused with the reason ([`ImageOwnerError`]), never given files its user
+/// cannot read.
 pub async fn image_owner(docker: &Docker, image: &str) -> Result<(u32, u32), ImageOwnerError> {
     let inspect = docker
         .inspect_image(image)
@@ -417,8 +418,9 @@ fn helper_remove_options() -> bollard::query_parameters::RemoveContainerOptions 
 }
 
 /// Read the `needed` ones of `/etc/passwd` and `/etc/group` from image
-/// `image` (`None` for one the image does not have), through a container created from it and never started, removed on every path
-/// together with its anonymous volumes.
+/// `image` (`None` for one the image does not have), through a container
+/// created from it and never started, removed on every path together with
+/// its anonymous volumes.
 ///
 /// It runs as its own task, bounded by [`ACCOUNT_FILES_TIMEOUT`]: a caller
 /// that is cancelled (a cancelled deployment drops this future) stops
@@ -716,6 +718,19 @@ mod tests {
             ("nod", &both),
         ] {
             assert!(resolve_user_spec(spec, files).is_err(), "{spec}");
+        }
+    }
+
+    /// A hand-written `/etc/passwd` may stop after the gid; Docker takes the
+    /// missing fields as empty and starts the image.
+    #[test]
+    fn a_passwd_entry_without_its_last_fields_still_names_its_user() {
+        for line in ["app:x:10001:10002", "app:x:10001:10002:app"] {
+            assert_eq!(
+                resolve_user_spec("app", &account_files(Some(line), None)),
+                Ok((10001, 10002)),
+                "{line}"
+            );
         }
     }
 

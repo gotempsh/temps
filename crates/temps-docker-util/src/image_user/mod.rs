@@ -147,8 +147,9 @@ struct GroupEntry<'a> {
     members: Vec<&'a str>,
 }
 
-/// `name:password:uid:gid:gecos:home:shell`. Blank lines, comments and
-/// malformed lines are skipped, as `getpwent` does.
+/// `name:password:uid:gid:gecos:home:shell`. Blank lines, comments and lines
+/// without a uid and gid are skipped. Fields missing after the gid are empty,
+/// as Docker reads them (`app:x:1000:1000` is a usable entry).
 fn parse_passwd(text: &str) -> Vec<PasswdEntry<'_>> {
     text.lines()
         .filter_map(|line| {
@@ -161,8 +162,8 @@ fn parse_passwd(text: &str) -> Vec<PasswdEntry<'_>> {
             let _password = fields.next()?;
             let uid = fields.next()?.parse().ok()?;
             let gid = fields.next()?.parse().ok()?;
-            let _gecos = fields.next()?;
-            let home = fields.next()?;
+            let _gecos = fields.next();
+            let home = fields.next().unwrap_or_default();
             (!name.is_empty()).then_some(PasswdEntry {
                 name,
                 uid,
