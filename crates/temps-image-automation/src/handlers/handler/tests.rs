@@ -443,7 +443,7 @@ async fn the_source_lifecycle_through_the_handlers_is_audited_with_the_caller() 
             State(state.clone()),
             Extension(test_metadata()),
             path(),
-            Some(Json(SyncImageSourceRequest { redeploy: true })),
+            Some(Json(Some(SyncImageSourceRequest { redeploy: true }))),
         )
         .await,
     )
@@ -523,6 +523,68 @@ async fn a_refused_write_is_a_problem_and_is_not_audited() {
             .expect("lookup"),
         None
     );
+}
+
+/// The sync body is optional. Every way of leaving it out asks for a plain
+/// scan, the documented `null` included, and none of them forgets the
+/// attempted digest; only `redeploy: true` does.
+#[tokio::test]
+async fn a_sync_without_a_body_with_an_empty_one_or_with_null_is_a_plain_scan() {
+    let Some(test) = database().await else { return };
+    let (state, _audit) = database_state(&test);
+    let service = state.source_service.clone();
+    let source = crate::test_support::saved_source(&service).await;
+    let uri = format!("/projects/{PROJECT}/environments/{ENVIRONMENT}/image-source/sync");
+    let app = configure_routes()
+        .with_state(state)
+        .layer(Extension(test_metadata()))
+        .layer(Extension(admin()));
+    let post = |body: Option<&'static str>| {
+        let request = Request::builder().method(Method::POST).uri(uri.as_str());
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body)),
+            None => request.body(Body::empty()),
+        }
+        .expect("request");
+        app.clone().oneshot(request)
+    };
+    let attempted = crate::test_support::resolved("latest", &crate::test_support::digest('a'));
+
+    for body in [
+        None,
+        Some("{}"),
+        Some("null"),
+        Some(r#"{"redeploy":false}"#),
+    ] {
+        let current = crate::test_support::reload(&test.connection_arc(), source.id).await;
+        assert!(
+            service.mark_attempted(&current, &attempted).await.unwrap()
+                || current.last_attempted_digest == Some(attempted.digest.clone())
+        );
+        let response = post(body).await.expect("response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "{body:?}");
+        assert_eq!(
+            crate::test_support::reload(&test.connection_arc(), source.id)
+                .await
+                .last_attempted_digest,
+            Some(attempted.digest.clone()),
+            "{body:?} is not a redeploy"
+        );
+    }
+
+    let response = post(Some(r#"{"redeploy":true}"#)).await.expect("response");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        crate::test_support::reload(&test.connection_arc(), source.id)
+            .await
+            .last_attempted_digest,
+        None
+    );
+
+    let response = post(Some("[1]")).await.expect("response");
+    assert!(response.status().is_client_error(), "{}", response.status());
 }
 
 #[tokio::test]

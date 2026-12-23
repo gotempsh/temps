@@ -353,10 +353,13 @@ pub async fn sync_image_source(
     State(state): State<Arc<ImageAutomationAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
-    request: Option<Json<SyncImageSourceRequest>>,
+    request: Option<Json<Option<SyncImageSourceRequest>>>,
 ) -> Result<impl IntoResponse, Problem> {
-    // The body is optional: a bare POST is "scan now".
-    let request = request.map(|Json(request)| request).unwrap_or_default();
+    // The body is optional: a bare POST is "scan now", and so is a JSON
+    // `null`, which the documented schema of an optional body allows.
+    let request = request
+        .and_then(|Json(request)| request)
+        .unwrap_or_default();
     project_scope_guard!(auth, project_id);
     // A deployment token is the credential a running workload holds. It must
     // not be able to choose the image its own environment deploys next.

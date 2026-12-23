@@ -442,7 +442,74 @@ async fn a_rate_limit_holds_back_every_source_on_that_registry_only() {
         "waiting is not failing"
     );
 
-    // A source on another registry is not held back.
+    // A source on another registry is not held back. The limit is met again
+    // by another control plane: this one no longer asks that registry.
+    let hub = h
+        .sources
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("nginx", "stable"),
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+    let elsewhere = harness(
+        h.db.clone(),
+        ScriptedRegistry::new([Err(rate_limited(Some(900)))]),
+        RecordingQueue::new(),
+    );
+    assert!(matches!(
+        elsewhere.reconciler.scan(&limited).await,
+        ScanOutcome::Failed { .. }
+    ));
+    assert!(seconds_until(reload(&h.db, hub.id).await.next_scan_at) <= 5);
+}
+
+/// Sources are claimed in batches. Once one of a batch is told to wait, the
+/// rest of the batch on that registry is not sent there either, and is not
+/// counted as failing; a source on another registry is still scanned.
+#[tokio::test]
+async fn a_source_claimed_before_its_registry_asked_to_wait_is_not_sent_there() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([
+            Err(rate_limited(Some(900))),
+            Ok(Some(resolved("stable", &digest('a')))),
+        ]),
+        RecordingQueue::new(),
+    );
+    let limited = saved_source(&h.sources).await;
+    let same_registry = h
+        .sources
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "latest"),
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+
+    assert!(matches!(
+        h.reconciler.scan(&limited).await,
+        ScanOutcome::Failed { .. }
+    ));
+    assert_eq!(
+        h.reconciler.scan(&same_registry).await,
+        ScanOutcome::RegistryWaiting
+    );
+
+    assert_eq!(h.registry.calls().len(), 1, "the registry was asked once");
+    let waiting = reload(&h.db, same_registry.id).await;
+    assert_eq!(waiting.consecutive_failures, 0);
+    assert_eq!(waiting.last_scan_status, None);
+    let wait = (waiting.next_scan_at - chrono::Utc::now()).num_seconds();
+    assert!((wait - 900).abs() <= 10, "{wait}");
+
     let hub = h
         .sources
         .put(
@@ -455,10 +522,43 @@ async fn a_rate_limit_holds_back_every_source_on_that_registry_only() {
         .unwrap()
         .after;
     assert!(matches!(
-        h.reconciler.scan(&limited).await,
-        ScanOutcome::Failed { .. }
+        h.reconciler.scan(&hub).await,
+        ScanOutcome::Deployed { .. }
     ));
-    assert!(seconds_until(reload(&h.db, hub.id).await.next_scan_at) <= 5);
+}
+
+/// Two control planes scan one source at once, and the one that asked the
+/// registry first answers last, with the digest the tag had before.
+#[tokio::test]
+async fn a_slower_scan_with_an_older_answer_deploys_nothing_over_a_newer_one() {
+    let Some(test) = database().await else { return };
+    let faster = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('b')),
+        RecordingQueue::new(),
+    );
+    let slower = harness(
+        faster.db.clone(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let claimed = saved_source(&faster.sources).await;
+
+    assert!(matches!(
+        faster.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    assert_eq!(
+        slower.reconciler.scan(&claimed).await,
+        ScanOutcome::Superseded
+    );
+
+    assert!(slower.queue.image_jobs().is_empty());
+    assert_eq!(faster.queue.image_jobs().len(), 1);
+    assert_eq!(
+        reload(&faster.db, claimed.id).await.last_attempted_digest,
+        Some(digest('b'))
+    );
 }
 
 #[tokio::test]

@@ -77,8 +77,10 @@ impl TempsPlugin for ImageAutomationPlugin {
             ));
             // Runs for the life of the process. Nothing needs to stop it: a
             // scan that is cut short by shutdown left a claim that expires by
-            // itself, and at most a digest marked attempted whose queued job
-            // the durable queue still holds.
+            // itself. A digest already marked attempted keeps its queued job
+            // only where the queue is durable: with the in-memory queue the
+            // job is lost with the process and is not sent again until
+            // somebody asks for a redeploy (ADR-140, "Not in this change").
             tokio::spawn(reconciler.run());
 
             debug!("Image source reconciler started");

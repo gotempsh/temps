@@ -784,6 +784,195 @@ async fn a_rate_limited_registry_defers_only_its_own_sources_and_never_brings_on
     within(later.registry_wait_until.expect("remembered"), 600, 10);
 }
 
+/// The wait a registry asked for holds whatever schedules the next scan
+/// afterwards: a failure's own backoff, a scan somebody asks for, and
+/// resuming a source that was paused when the registry said so.
+#[tokio::test]
+async fn a_registrys_wait_holds_on_every_path_that_schedules_a_scan() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let failing = saved_source(&service).await;
+    let mut paused_config = follow_tag("ghcr.io/org/api", "latest");
+    paused_config.paused = true;
+    let paused = service
+        .put(PROJECT, OTHER_ENVIRONMENT, paused_config, Some(USER))
+        .await
+        .unwrap()
+        .after;
+
+    service
+        .defer_registry("ghcr.io", Duration::from_secs(900))
+        .await
+        .unwrap();
+    within(
+        reload(&db, paused.id)
+            .await
+            .registry_wait_until
+            .expect("a paused source remembers the wait too"),
+        900,
+        10,
+    );
+
+    // A scan that was already running fails with its ordinary backoff.
+    service
+        .record_failure(&failing, "timed out", Duration::from_secs(300))
+        .await
+        .unwrap();
+    within(reload(&db, failing.id).await.next_scan_at, 900, 10);
+
+    // Somebody asks for a scan now.
+    let synced = service
+        .request_sync(PROJECT, ENVIRONMENT, false)
+        .await
+        .unwrap();
+    within(synced.next_scan_at, 900, 10);
+
+    // The paused source is resumed.
+    let resumed = service
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "latest"),
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+    within(resumed.next_scan_at, 900, 10);
+    assert!(service.claim_due(10).await.unwrap().is_empty());
+
+    // Even a row written as due is not claimed while the wait lasts.
+    db.execute_unprepared(
+        "UPDATE environment_image_sources SET next_scan_at = now() - interval '1 second'",
+    )
+    .await
+    .unwrap();
+    assert!(service.claim_due(10).await.unwrap().is_empty());
+
+    // Once the wait is over for one of them, that one is claimed and its
+    // neighbour is still held.
+    db.execute_unprepared(&format!(
+        "UPDATE environment_image_sources \
+         SET registry_wait_until = now() - interval '1 second' WHERE id = {}",
+        failing.id
+    ))
+    .await
+    .unwrap();
+    let claimed: Vec<i32> = service
+        .claim_due(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|source| source.id)
+        .collect();
+    assert_eq!(claimed, vec![failing.id]);
+}
+
+/// A source that moves to another registry is not held by the wait of the
+/// one it left, on the paths that honour a wait.
+#[tokio::test]
+async fn a_source_that_moved_registry_is_not_held_by_the_old_wait() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    service
+        .defer_registry("ghcr.io", Duration::from_secs(900))
+        .await
+        .unwrap();
+
+    let moved = service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("nginx", "stable"),
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+
+    assert_eq!(moved.registry_wait_until, None);
+    within(moved.next_scan_at, 0, 5);
+    let claimed = service.claim_due(10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, source.id);
+}
+
+/// Two scans of one source can overlap when a registry answers slower than
+/// the interval. The one that finishes last may hold the older answer: it
+/// must not put its digest over the one attempted meanwhile.
+#[tokio::test]
+async fn a_scan_that_finishes_after_a_newer_attempt_marks_nothing() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    assert!(service
+        .mark_attempted(&source, &resolved("latest", &digest('a')))
+        .await
+        .unwrap());
+    // Both scans claimed the source while it held digest `a`.
+    let claimed = reload(&db, source.id).await;
+
+    assert!(service
+        .mark_attempted(&claimed, &resolved("latest", &digest('c')))
+        .await
+        .unwrap());
+    assert!(
+        !service
+            .mark_attempted(&claimed, &resolved("latest", &digest('b')))
+            .await
+            .unwrap(),
+        "the slower scan read the registry before `c` was pushed"
+    );
+
+    let stored = reload(&db, source.id).await;
+    assert_eq!(stored.last_attempted_digest, Some(digest('c')));
+    assert_eq!(stored.generation, claimed.generation);
+}
+
+/// Saving another interval while a deployment is being queued changes the
+/// generation and keeps the attempt. If the queue then refuses the job, the
+/// attempt is still released; an attempt that is no longer this one is not.
+#[tokio::test]
+async fn an_attempt_is_released_across_a_schedule_only_save_and_no_other_attempt_is() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    let first = resolved("latest", &digest('a'));
+    assert!(service.mark_attempted(&source, &first).await.unwrap());
+
+    let mut slower = follow_tag("ghcr.io/org/app", "latest");
+    slower.interval_seconds = Some(1800);
+    let saved = service
+        .put(PROJECT, ENVIRONMENT, slower, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    assert_ne!(saved.generation, source.generation);
+    assert_eq!(saved.last_attempted_digest, Some(digest('a')));
+
+    service.release_attempt(&source, &first).await.unwrap();
+    let released = reload(&db, source.id).await;
+    assert_eq!(
+        released.last_attempted_digest, None,
+        "the digest nobody queued is tried again by the next scan"
+    );
+    assert_eq!(released.interval_seconds, 1800);
+
+    // A later attempt of another digest is not this one's to release.
+    let second = resolved("latest", &digest('b'));
+    assert!(service.mark_attempted(&released, &second).await.unwrap());
+    service.release_attempt(&source, &first).await.unwrap();
+    assert_eq!(
+        reload(&db, source.id).await.last_attempted_digest,
+        Some(digest('b'))
+    );
+}
+
 #[tokio::test]
 async fn a_new_deployment_inherits_the_runtime_of_the_one_it_replaces() {
     let Some(test) = database().await else { return };

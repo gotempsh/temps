@@ -11,7 +11,8 @@
 //! statement, the scan is network only, and each result is one conditional
 //! update.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -61,6 +62,9 @@ pub enum ScanOutcome {
     NoMatchingTag,
     /// Another scan, or a configuration change, got there first.
     Superseded,
+    /// The registry asked callers to wait after this source was claimed; it
+    /// was not contacted, and is scanned when the wait ends.
+    RegistryWaiting,
     /// The scan failed; the message is stored on the source.
     Failed { message: String },
 }
@@ -71,6 +75,11 @@ pub struct ImageReconciler {
     access: Arc<dyn RegistryAccessSource>,
     queue: Arc<dyn JobQueue>,
     audit: Arc<dyn AuditLogger>,
+    /// Registry hosts that asked this process to wait, and until when. The
+    /// database keeps the wait for every later claim; this is for the sources
+    /// that were already claimed when the registry said so. Holds one entry
+    /// per rate-limited host, dropped once its wait is over.
+    waiting_hosts: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 impl ImageReconciler {
@@ -87,6 +96,26 @@ impl ImageReconciler {
             access,
             queue,
             audit,
+            waiting_hosts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `registry_host` asked this process to wait and the wait has
+    /// not ended.
+    fn is_waiting(&self, registry_host: &str) -> bool {
+        let Ok(mut waiting) = self.waiting_hosts.lock() else {
+            return false;
+        };
+        let now = tokio::time::Instant::now();
+        waiting.retain(|_, until| *until > now);
+        waiting.contains_key(registry_host)
+    }
+
+    fn wait_for(&self, registry_host: &str, wait: Duration) {
+        if let Ok(mut waiting) = self.waiting_hosts.lock() {
+            let until = tokio::time::Instant::now() + wait;
+            let entry = waiting.entry(registry_host.to_string()).or_insert(until);
+            *entry = (*entry).max(until);
         }
     }
 
@@ -135,6 +164,11 @@ impl ImageReconciler {
 
     /// Scan one claimed source and store the result.
     pub async fn scan(&self, source: &sources::Model) -> ScanOutcome {
+        // Claimed before another source of the batch was told to wait: the
+        // deferral already moved this one's next scan, so nothing is stored.
+        if self.is_waiting(&source.registry_host) {
+            return ScanOutcome::RegistryWaiting;
+        }
         let repository = ImageRepository::from_parts(&source.registry_host, &source.repository);
         let resolved =
             match tokio::time::timeout(SCAN_DEADLINE, self.resolve(source, &repository)).await {
@@ -289,6 +323,7 @@ impl ImageReconciler {
                 .min(MAX_REGISTRY_DEFERRAL);
             // The limit is per registry, not per repository: every source on
             // the host would hit it too.
+            self.wait_for(&source.registry_host, deferral);
             if let Err(defer_error) = self
                 .sources
                 .defer_registry(&source.registry_host, deferral)

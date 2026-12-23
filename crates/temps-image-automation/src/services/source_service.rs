@@ -321,10 +321,7 @@ impl ImageSourceService {
             });
         }
         let mut update = sources::Entity::update_many()
-            .col_expr(
-                sources::Column::NextScanAt,
-                Expr::current_timestamp().into(),
-            )
+            .col_expr(sources::Column::NextScanAt, due_now())
             .col_expr(sources::Column::UpdatedAt, Expr::value(chrono::Utc::now()))
             // A scan already in flight read the old generation and stores
             // nothing; the scan this request asks for is the one that counts.
@@ -363,7 +360,10 @@ impl ImageSourceService {
     /// process running the same statement does not see it, and a process that
     /// dies mid-scan leaves a row that becomes due again by itself.
     ///
-    /// Sources whose environment or project was removed are never claimed.
+    /// Sources whose environment or project was removed are never claimed,
+    /// and neither is one whose registry asked callers to wait until a time
+    /// that has not come ([`Self::defer_registry`]): whatever wrote
+    /// `next_scan_at`, the wait holds here.
     pub(crate) async fn claim_due(
         &self,
         limit: u32,
@@ -377,6 +377,7 @@ WITH due AS (
     JOIN environments e ON e.id = s.environment_id AND e.deleted_at IS NULL
     JOIN projects p ON p.id = s.project_id AND p.is_deleted = false
     WHERE s.paused = false AND s.next_scan_at <= now()
+      AND (s.registry_wait_until IS NULL OR s.registry_wait_until <= now())
     ORDER BY s.next_scan_at, s.id
     LIMIT $1
     FOR UPDATE OF s SKIP LOCKED
@@ -436,6 +437,12 @@ RETURNING s.*
     /// Record `resolved` as attempted, if it is not already. Returns whether
     /// this call made the change: `false` means another scan got there first,
     /// or the source was reconfigured, and the caller must not deploy.
+    ///
+    /// "Got there first" includes a scan that attempted another digest since
+    /// this one claimed the source: two control planes can scan one source at
+    /// once when a registry answers slower than the interval, and the one
+    /// that finishes last may hold the older answer. Its digest must not be
+    /// deployed over the newer one.
     pub(crate) async fn mark_attempted(
         &self,
         source: &sources::Model,
@@ -473,6 +480,10 @@ RETURNING s.*
                 "last_attempted_digest IS DISTINCT FROM $1",
                 [resolved.digest.clone()],
             ))
+            .filter(Expr::cust_with_values(
+                "last_attempted_digest IS NOT DISTINCT FROM $1",
+                [source.last_attempted_digest.clone()],
+            ))
             .exec(self.db.as_ref())
             .await
             .map_err(ImageAutomationError::database(
@@ -483,7 +494,13 @@ RETURNING s.*
 
     /// Undo [`Self::mark_attempted`] after the deployment could not be
     /// queued, so the next scan tries the digest again. Restores what the
-    /// source held before, and only if nothing else changed it since.
+    /// source held before, and only while the attempt is still this one.
+    ///
+    /// The attempt is recognised by its digest, not by the configuration
+    /// generation: saving another interval meanwhile changes the generation
+    /// and keeps the attempt, which would otherwise stay recorded for a
+    /// deployment nobody queued. Following another image, or asking for a
+    /// redeploy, clears the attempt, and then there is nothing to release.
     pub(crate) async fn release_attempt(
         &self,
         source: &sources::Model,
@@ -503,7 +520,6 @@ RETURNING s.*
                 Expr::value(source.last_attempted_at),
             )
             .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::Generation.eq(source.generation))
             .filter(sources::Column::LastAttemptedDigest.eq(resolved.digest.clone()))
             .exec(self.db.as_ref())
             .await
@@ -537,7 +553,7 @@ RETURNING s.*
                 sources::Column::ConsecutiveFailures,
                 Expr::col(sources::Column::ConsecutiveFailures).add(1),
             )
-            .col_expr(sources::Column::NextScanAt, seconds_from_now(retry_in))
+            .col_expr(sources::Column::NextScanAt, after_wait(retry_in))
             .filter(sources::Column::Id.eq(source.id))
             .filter(sources::Column::Generation.eq(source.generation))
             .exec(self.db.as_ref())
@@ -548,8 +564,10 @@ RETURNING s.*
 
     /// A registry asked callers to wait: no source on that host is scanned
     /// before `wait` has passed, and each of them remembers until when, so
-    /// that a shorter interval saved meanwhile does not cut the wait short
-    /// (see [`Self::bring_forward`]). Never brings a scan forward.
+    /// that nothing written meanwhile cuts the wait short: a shorter interval
+    /// ([`Self::bring_forward`]), a failure's own backoff, a scan somebody
+    /// asked for, or resuming a source that was paused when the registry
+    /// said so. Never brings a scan forward.
     pub(crate) async fn defer_registry(
         &self,
         registry_host: &str,
@@ -565,7 +583,7 @@ RETURNING s.*
 UPDATE environment_image_sources
 SET registry_wait_until = GREATEST(registry_wait_until, now() + $2 * interval '1 second'),
     next_scan_at = GREATEST(next_scan_at, now() + $2 * interval '1 second')
-WHERE registry_host = $1 AND paused = false
+WHERE registry_host = $1
 "#,
                 [registry_host.into(), seconds.into()],
             ))
@@ -666,16 +684,14 @@ RETURNING *
         })
     }
 
-    /// Set `next_scan_at` to the database's `now()` and return the row.
+    /// Make the source due by the database's clock, or when the wait its
+    /// registry asked for ends, and return the row.
     async fn make_due<C: ConnectionTrait>(
         connection: &C,
         source_id: i32,
     ) -> Result<sources::Model, ImageAutomationError> {
         sources::Entity::update_many()
-            .col_expr(
-                sources::Column::NextScanAt,
-                Expr::current_timestamp().into(),
-            )
+            .col_expr(sources::Column::NextScanAt, due_now())
             .filter(sources::Column::Id.eq(source_id))
             .exec_with_returning(connection)
             .await
@@ -730,9 +746,20 @@ RETURNING *
 }
 
 /// `now() + <wait>` on the database's clock, at whole-second precision.
-fn seconds_from_now(wait: Duration) -> sea_orm::sea_query::SimpleExpr {
+/// `wait` from now by the database's clock, and not before the time the
+/// source's registry asked callers to wait until. `GREATEST` ignores a NULL.
+fn after_wait(wait: Duration) -> sea_orm::sea_query::SimpleExpr {
     let seconds = i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2);
-    Expr::cust_with_values("now() + $1 * interval '1 second'", [seconds])
+    Expr::cust_with_values(
+        "GREATEST(now() + $1 * interval '1 second', registry_wait_until)",
+        [seconds],
+    )
+}
+
+/// Now by the database's clock, or when the wait the source's registry asked
+/// for ends.
+fn due_now() -> sea_orm::sea_query::SimpleExpr {
+    Expr::cust("GREATEST(now(), registry_wait_until)")
 }
 
 /// Why this environment of this project cannot follow an image, if it cannot.

@@ -125,11 +125,15 @@ of a source that was repointed while it ran.
   token, 4 MiB for a manifest. The page limit is sized for registries that
   serve 100 tags a page whatever is asked for. Requests time out, and a whole
   scan has a deadline.
-- `429` and `Retry-After` push back every source on that registry host, and
-  each remembers until when (`registry_wait_until`), so a shorter interval
-  saved meanwhile is not applied before the wait ends. Other
-  failures back off exponentially up to six hours and are shown on the source
-  (`last_scan_status`, `last_scan_error`).
+- `429` and `Retry-After` push back every source on that registry host, paused
+  ones included, and each remembers until when (`registry_wait_until`). No
+  source is claimed before its wait ends, whatever scheduled it meanwhile: a
+  shorter interval, a failure's own backoff, a requested scan or a resume. A
+  source already claimed when the registry said so is not sent there either.
+  Other failures back off exponentially up to six hours and are shown on the
+  source (`last_scan_status`, `last_scan_error`).
+- Proxy settings of the process environment are not used: a proxy would
+  resolve the registry's name itself, past the address check.
 
 ### D7. Credentials are the ones the pull path already has
 
@@ -178,6 +182,12 @@ source at an image can deploy that image.
 ## Not in this change
 
 - Registries that need their own token exchange (ECR).
+- Asking again for a deployment that was lost before it was created. The
+  digest is recorded as attempted before the job is queued, and the default
+  queue is in memory: a restart in between, or a consumer that fails before it
+  creates the deployment, leaves the digest attempted with no deployment. The
+  source shows what was asked for, and a sync with `redeploy` asks again.
+  Making the attempt and the deployment one durable step is the next change.
 - Signature and provenance verification.
 - A notification when a source keeps failing; the state is on the source.
 - Disabling the push path instance-wide.

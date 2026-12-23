@@ -376,7 +376,7 @@ impl<'a> Session<'a> {
             .get_all(WWW_AUTHENTICATE)
             .iter()
             .filter_map(|value| value.to_str().ok())
-            .filter_map(challenge::parse)
+            .flat_map(challenge::parse_all)
             .collect();
 
         if let Some((realm, service)) = challenges.iter().find_map(|challenge| match challenge {
@@ -598,6 +598,9 @@ async fn build_client(
         temps_core::http_client::client_builder()
     };
     let mut builder = builder
+        // A proxy would look the host up itself, and could reach an address
+        // the checks below refuse.
+        .no_proxy()
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(USER_AGENT)

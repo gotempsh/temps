@@ -859,3 +859,26 @@ async fn an_invalid_ca_certificate_is_reported_before_any_request() {
         "{error:?}"
     );
 }
+
+/// A proxy looks hosts up itself, so what it connects to was never checked.
+/// The environment belongs to the whole process: another one runs a test
+/// above, which talks to the registry and to its token service, with a proxy
+/// that does not exist.
+#[test]
+fn a_proxy_of_the_environment_is_not_used() {
+    let mut other = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    other.args([
+        "--exact",
+        "registry::http::tests::an_anonymous_bearer_challenge_is_answered_with_a_pull_token",
+    ]);
+    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        other.env(name, "http://127.0.0.1:1");
+    }
+    for name in ["NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+        other.env_remove(name);
+    }
+    let output = other.output().expect("run the test binary");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+}

@@ -5,7 +5,9 @@
 //!
 //! A registry answers an unauthenticated request with either
 //! `Bearer realm="…",service="…",scope="…"` (exchange a token at the realm)
-//! or `Basic realm="…"` (send the credentials with the request).
+//! or `Basic realm="…"` (send the credentials with the request). One header
+//! field may carry several challenges, separated by commas like the
+//! parameters of each.
 
 /// Longest challenge header read. Real ones are a few hundred bytes.
 const MAX_CHALLENGE_LENGTH: usize = 8192;
@@ -19,12 +21,65 @@ pub(crate) enum Challenge {
     Basic,
 }
 
-/// The challenge one header value carries, or `None` when it is not one this
-/// client can answer.
-pub(crate) fn parse(header: &str) -> Option<Challenge> {
+/// Every challenge one header value carries that this client can answer, in
+/// the order the registry wrote them.
+pub(crate) fn parse_all(header: &str) -> Vec<Challenge> {
     if header.len() > MAX_CHALLENGE_LENGTH {
-        return None;
+        return Vec::new();
     }
+    challenges_in(header)
+        .into_iter()
+        .filter_map(parse)
+        .collect()
+}
+
+/// Cut a header value into its challenges. A comma separates parameters as
+/// well as challenges, so a challenge starts where a comma is followed by a
+/// scheme: a word before a parameter name (`Basic realm=…`), or a word alone.
+/// A comma inside a quoted value separates nothing.
+fn challenges_in(header: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut segment_start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    let consider = |from: usize, to: usize, starts: &mut Vec<usize>| {
+        let segment = &header[from..to];
+        let name = segment.split(['=', '"']).next().unwrap_or_default().trim();
+        let opens =
+            !name.is_empty() && (name.contains(char::is_whitespace) || name == segment.trim());
+        if opens || (starts.is_empty() && !segment.trim().is_empty()) {
+            starts.push(from);
+        }
+    };
+    for (index, character) in header.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted {
+            match character {
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+        } else if character == '"' {
+            quoted = true;
+        } else if character == ',' {
+            consider(segment_start, index, &mut starts);
+            segment_start = index + 1;
+        }
+    }
+    consider(segment_start, header.len(), &mut starts);
+
+    let ends = starts.iter().skip(1).copied().chain([header.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(start, end)| header[*start..end].trim_matches([' ', '\t', ',']))
+        .collect()
+}
+
+/// The challenge a single challenge's text carries, or `None` when it is not
+/// one this client can answer.
+fn parse(header: &str) -> Option<Challenge> {
     let header = header.trim();
     let (scheme, parameters) = match header.split_once(char::is_whitespace) {
         Some((scheme, parameters)) => (scheme, parameters),
@@ -156,6 +211,76 @@ mod tests {
             assert_eq!(parse(header), None, "{header:?}");
         }
         let oversized = format!(r#"Bearer realm="https://r.example/{}""#, "a".repeat(9000));
-        assert_eq!(parse(&oversized), None);
+        assert_eq!(parse_all(&oversized), Vec::new());
+    }
+
+    fn bearer(realm: &str, service: Option<&str>) -> Challenge {
+        Challenge::Bearer {
+            realm: realm.to_string(),
+            service: service.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn one_field_may_carry_several_challenges() {
+        assert_eq!(
+            parse_all(r#"Bearer realm="https://auth.example/token", Basic realm="Registry""#),
+            vec![bearer("https://auth.example/token", None), Challenge::Basic]
+        );
+        assert_eq!(
+            parse_all(
+                r#"Basic realm="Registry", Bearer realm="https://auth.example/token",service="registry.example", Negotiate"#
+            ),
+            vec![
+                Challenge::Basic,
+                bearer("https://auth.example/token", Some("registry.example")),
+            ]
+        );
+        assert_eq!(
+            parse_all(
+                r#"Negotiate, NTLM, Bearer service=registry , realm = "https://r.example/t""#
+            ),
+            vec![bearer("https://r.example/t", Some("registry"))]
+        );
+        assert_eq!(
+            parse_all(r#"BASIC, Bearer realm="https://r.example/t","#),
+            vec![Challenge::Basic, bearer("https://r.example/t", None)]
+        );
+    }
+
+    #[test]
+    fn a_scheme_inside_a_quoted_value_starts_nothing() {
+        assert_eq!(
+            parse_all(
+                r#"Bearer realm="https://r.example/t",scope="a, Basic realm=\"x\", b",service=registry"#
+            ),
+            vec![bearer("https://r.example/t", Some("registry"))]
+        );
+        // A quote that never closes takes the rest of the field with it.
+        assert_eq!(
+            parse_all(r#"Bearer realm="https://r.example/t, Basic realm="Registry""#),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_single_challenge_reads_as_before() {
+        for (header, expected) in [
+            (
+                r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/nginx:pull""#,
+                vec![bearer(
+                    "https://auth.docker.io/token",
+                    Some("registry.docker.io"),
+                )],
+            ),
+            (r#"Basic realm="Registry""#, vec![Challenge::Basic]),
+            ("BASIC", vec![Challenge::Basic]),
+            ("", Vec::new()),
+            ("  ,  ", Vec::new()),
+            ("Negotiate", Vec::new()),
+            (r#"Bearer service="x""#, Vec::new()),
+        ] {
+            assert_eq!(parse_all(header), expected, "{header:?}");
+        }
     }
 }

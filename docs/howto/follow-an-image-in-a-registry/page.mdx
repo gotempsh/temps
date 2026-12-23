@@ -94,7 +94,7 @@ The interval is how often the registry is read: 60 seconds to one day, 5 minutes
 
 1. Reads the registry: one request for the `tag` policy, the tag list and one more request for the others.
 2. Resolves the chosen tag to its digest (`sha256:…`).
-3. If that digest is not the one it last deployed, queues a deployment of `image@sha256:…`.
+3. If that digest is not the one it last asked a deployment for, queues a deployment of `image@sha256:…`.
 
 The deployment is pinned to the digest, so what runs is exactly what the scan saw even if the tag moves again while it is being deployed. It is an ordinary deployment: it appears in the deployment list, runs the same health checks, replaces the previous one without downtime, and can be rolled back.
 
@@ -104,10 +104,11 @@ If the environment already runs exactly that image, nothing is deployed.
 
 ## Rollbacks and failed deployments {{ anchor: true, id: 'rollbacks-and-failed-deployments' }}
 
-A scan deploys only when the registry shows a digest it has not deployed yet. Two consequences:
+A scan deploys only when the registry shows a digest other than the one it last asked a deployment for, whether that deployment succeeded or not. Two consequences:
 
 - **A rollback stays.** After you roll back, the next scans find the same digest as before and do nothing. The environment moves forward again when a new image is pushed.
 - **A failed deployment is not retried in a loop.** An image that fails its health check is not deployed again every interval.
+- **A deployment that was asked for and never created is not asked for again.** If Temps restarts between asking for a deployment and creating it, the image still counts as asked for, and no deployment appears in the list. The Image source section shows the image that was asked for; **Deploy again** asks once more.
 
 To deploy what the registry serves now anyway, click **Deploy again** in the Image source section, or:
 
@@ -167,8 +168,8 @@ The Image source section and `temps environments image-source show` report the l
 | No tag matches the policy | The registry was read, and no tag is in the range or matches the pattern | Check the range and the pattern against the tags that exist |
 | `refused access to repository` | The registry answered 401 or 403 | Add a login for the registry that this project may use, under **Settings → Docker registry**, or make the image public |
 | `has no '<tag>' in repository` | The repository or the tag does not exist on that registry | Check the image name and the tag |
-| `is rate limiting requests` | The registry asked Temps to slow down | Nothing: the next scan waits as long as the registry asked, whatever the interval is changed to. A longer interval avoids it |
+| `is rate limiting requests` | The registry asked Temps to slow down | Nothing: the next scan of every source on that registry waits as long as the registry asked, whatever the interval is changed to, and so does a scan asked for with **Scan now**. A longer interval avoids it |
 | `is not an allowed destination` | The registry is not served over HTTPS at a public address | Add its network under **Settings → Security → Trusted private networks** |
 | `has more than 30000 tags`, or `the tag list did not end within 300 pages` | The repository has too many tags to list on every scan | Follow one tag with the `tag` policy |
 
-After repeated failures scans slow down, up to once every six hours, and return to the configured interval after the first success. **Scan now** scans immediately at any time.
+After repeated failures scans slow down, up to once every six hours, and return to the configured interval after the first success. **Scan now** scans immediately at any time, except while a wait the registry asked for lasts: then it scans when the wait ends.
