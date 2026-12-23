@@ -58,6 +58,8 @@ export function SessionsCard() {
       toast.error('Could not sign out the session', {
         description: problemDetail(error, 'Try again in a moment.'),
       })
+      // It may have ended elsewhere: then it leaves the list.
+      void refresh()
     },
   })
   const revokeOthers = useMutation({

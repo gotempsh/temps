@@ -9,6 +9,7 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -121,4 +122,33 @@ test('a failed refresh keeps the sessions on screen and says it failed', async (
   )
   expect(view.getByText('This browser')).toBeTruthy()
   expect(view.getByRole('button', { name: 'Sign out' })).toBeTruthy()
+})
+
+test('a session that already ended leaves the list when signing it out fails', async () => {
+  let ended = false
+  mockApi({
+    'GET /users/me/sessions': () =>
+      jsonResponse(
+        ended
+          ? { ...sessions, items: sessions.items.slice(0, 1), total: 1 }
+          : sessions
+      ),
+    'DELETE /users/me/sessions/2': () =>
+      jsonResponse({ title: 'Session Not Found', status: 404 }, 404),
+  })
+  const view = render(card())
+  const signOut = await view.findByRole('button', { name: 'Sign out' })
+  // It ends elsewhere while the page is open.
+  ended = true
+  await act(async () => {
+    fireEvent.click(signOut)
+  })
+  const dialog = await view.findByRole('alertdialog')
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Sign out' }))
+  })
+  await waitFor(() =>
+    expect(view.queryByRole('button', { name: 'Sign out' })).toBeNull()
+  )
+  expect(view.getByText('This browser')).toBeTruthy()
 })
