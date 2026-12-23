@@ -311,7 +311,7 @@ pub(super) fn insert_deployment_token(
 /// explicit hex transport header so Unicode and delimiter characters cannot
 /// corrupt the header-list grammar. Authentication still relies only on the
 /// token.
-pub(super) fn otel_exporter_headers(
+fn otel_exporter_headers(
     token: Option<&str>,
     existing_headers: Option<&str>,
     project_slug: &str,
@@ -332,6 +332,26 @@ pub(super) fn otel_exporter_headers(
             .map(|headers| format!("{headers},{slug_header}"))
             .unwrap_or(slug_header),
     }
+}
+
+/// Puts the exporter's headers in `env_vars`: [`otel_exporter_headers`] over
+/// what the project set there. Extending the project's own headers changes the
+/// value it marked secret, so the mark moves to the new value. Headers built
+/// from a token are always secret: the token is percent-encoded in them, so
+/// looking for its value would not find it.
+pub(super) fn apply_otel_exporter_headers(
+    env_vars: &mut HashMap<String, String>,
+    secrets: &mut SecretVariables,
+    token: Option<&str>,
+    project_slug: &str,
+) {
+    const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+    let existing = env_vars.get(HEADERS).map(String::as_str);
+    let headers = otel_exporter_headers(token, existing, project_slug);
+    if token.is_some() || existing.is_some_and(|value| secrets.is_marked(HEADERS, value)) {
+        secrets.mark(HEADERS, headers.clone());
+    }
+    env_vars.insert(HEADERS.to_string(), headers);
 }
 
 /// Applies environment-variable layers in increasing precedence order.
@@ -970,12 +990,12 @@ impl DeploymentEnvResolver {
             // Always include the project slug so authentication failures retain
             // project context. Authorization is added when the deployment
             // token was provided and may write telemetry.
-            let existing_headers = env_vars_map
-                .get("OTEL_EXPORTER_OTLP_HEADERS")
-                .map(String::as_str);
-            let otel_headers =
-                otel_exporter_headers(otel_token.as_deref(), existing_headers, &project.slug);
-            env_vars_map.insert("OTEL_EXPORTER_OTLP_HEADERS".to_string(), otel_headers);
+            apply_otel_exporter_headers(
+                &mut env_vars_map,
+                &mut secrets,
+                otel_token.as_deref(),
+                &project.slug,
+            );
 
             env_vars_map.insert("OTEL_SERVICE_NAME".to_string(), project.name.clone());
 
@@ -1025,11 +1045,11 @@ mod tests {
     use super::super::credential_delivery::SecretVariables;
     use super::{
         apply_cron_secret, apply_deployment_owned_variables, apply_managed_service_bindings,
-        apply_secrets_manager_layer, cron_secret, insert_deployment_token,
-        merge_environment_variable_layers, merge_managed_service_environment,
-        otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
-        without_deployment_token, DeploymentEnvResolutionError, InjectedDeploymentToken,
-        CRON_SECRET_ENV,
+        apply_otel_exporter_headers, apply_secrets_manager_layer, cron_secret,
+        insert_deployment_token, merge_environment_variable_layers,
+        merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
+        select_effective_environment_variables, without_deployment_token,
+        DeploymentEnvResolutionError, InjectedDeploymentToken, CRON_SECRET_ENV,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
@@ -1839,6 +1859,78 @@ services:
             ),
             "Authorization=Bearer%20manual-token,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
         );
+    }
+
+    /// The headers a container gets when the project set `headers`, marked
+    /// secret or not, delivered as `file` delivery does.
+    fn delivered_headers(
+        headers: Option<(&str, bool)>,
+        token: Option<&str>,
+    ) -> temps_workload_env::Delivered {
+        let mut values = HashMap::new();
+        let mut secrets = SecretVariables::default();
+        if let Some((headers, is_secret)) = headers {
+            values.insert(
+                "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+                headers.to_string(),
+            );
+            if is_secret {
+                secrets.mark("OTEL_EXPORTER_OTLP_HEADERS", headers);
+            }
+        }
+        if let Some(token) = token {
+            values.insert("TEMPS_API_TOKEN".to_string(), token.to_string());
+        }
+        apply_otel_exporter_headers(&mut values, &mut secrets, token, "example-project");
+        let secret_names = secrets.names_in(&values);
+        super::super::credential_delivery::deliver(
+            temps_workload_env::CredentialDelivery::File,
+            values,
+            HashMap::new(),
+            &secret_names,
+        )
+        .expect("file delivery")
+    }
+
+    #[test]
+    fn marked_otel_headers_stay_secret_once_the_project_header_is_added() {
+        let delivered =
+            delivered_headers(Some(("Authorization=Bearer%20manual-token", true)), None);
+        assert_eq!(
+            delivered.secret_files["OTEL_EXPORTER_OTLP_HEADERS"],
+            "Authorization=Bearer%20manual-token,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        assert!(!delivered.env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+        assert!(!delivered.env.values().any(|v| v.contains("manual-token")));
+    }
+
+    #[test]
+    fn otel_headers_built_from_a_token_are_secret_however_it_is_encoded() {
+        // A token the project set itself may need percent-encoding.
+        for token in ["dt_0123456789abcdef", "own+token/0123456789==", "short"] {
+            let delivered = delivered_headers(None, Some(token));
+            assert!(
+                delivered.secret_files["OTEL_EXPORTER_OTLP_HEADERS"]
+                    .contains(&*urlencoding::encode(token)),
+                "{token}"
+            );
+            assert!(!delivered.env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+        }
+    }
+
+    #[test]
+    fn otel_headers_nobody_marked_and_the_project_header_alone_stay_variables() {
+        let unmarked = delivered_headers(Some(("x-tenant=example", false)), None);
+        assert_eq!(
+            unmarked.env["OTEL_EXPORTER_OTLP_HEADERS"],
+            "x-tenant=example,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        let alone = delivered_headers(None, None);
+        assert_eq!(
+            alone.env["OTEL_EXPORTER_OTLP_HEADERS"],
+            "X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        assert!(unmarked.secret_files.is_empty() && alone.secret_files.is_empty());
     }
 
     // ── Group-layer merge-precedence tests (ADR 050) ───────────────────────

@@ -985,15 +985,12 @@ impl WorkflowPlanner {
             // Always include the project slug so authentication failures retain
             // project context. Authorization is added when the deployment
             // token was provided and may write telemetry.
-            let existing_headers = env_vars_map
-                .get("OTEL_EXPORTER_OTLP_HEADERS")
-                .map(String::as_str);
-            let otel_headers = super::env_resolver::otel_exporter_headers(
+            super::env_resolver::apply_otel_exporter_headers(
+                &mut env_vars_map,
+                &mut secrets,
                 otel_token.as_deref(),
-                existing_headers,
                 &project.slug,
             );
-            env_vars_map.insert("OTEL_EXPORTER_OTLP_HEADERS".to_string(), otel_headers);
 
             env_vars_map.insert("OTEL_SERVICE_NAME".to_string(), project.name.clone());
 

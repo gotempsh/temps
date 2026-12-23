@@ -6880,6 +6880,7 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
     use temps_entities::{env_var_environments, env_vars};
 
     const MARKED: &str = "correct horse battery";
+    const MARKED_HEADERS: &str = "Authorization=Bearer%20manual-token";
     if !database_integration_tests_available().await {
         eprintln!("Docker unavailable; skipping the marked secret delivery test");
         return Ok(());
@@ -6890,6 +6891,8 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
     for (key, value, is_secret) in [
         ("SMTP_PASS", MARKED, true),
         ("SMTP_HOST", "mail.example.test", false),
+        // The platform adds the project's header to it.
+        ("OTEL_EXPORTER_OTLP_HEADERS", MARKED_HEADERS, true),
     ] {
         let variable = env_vars::ActiveModel {
             project_id: Set(project.id),
@@ -6911,6 +6914,22 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
         .insert(db.as_ref())
         .await?;
     }
+    // Deactivated, so the exporter keeps the headers the project set.
+    temps_entities::deployment_tokens::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("injected".to_string()),
+        token_hash: Set("withheld-token-hash".to_string()),
+        token_prefix: Set("dt_withh".to_string()),
+        is_active: Set(false),
+        auto_injected: Set(true),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    let marked_names = std::collections::BTreeSet::from([
+        "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+        "SMTP_PASS".to_string(),
+    ]);
     let mut active: environments::ActiveModel = environment.clone().into();
     active.credential_delivery =
         Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
@@ -6930,9 +6949,10 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
         .ok_or("the deployment has a deploy job")?;
     assert_eq!(
         crate::services::credential_delivery::read_secret_variables(config),
-        std::collections::BTreeSet::from(["SMTP_PASS".to_string()])
+        marked_names
     );
     assert!(!config.to_string().contains(MARKED), "names only");
+    assert!(!config.to_string().contains("manual-token"), "names only");
 
     // A job run beside the container.
     let mut service = create_deployment_service_for_test(db.clone());
@@ -6946,6 +6966,12 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
         .await?;
     let vars: HashMap<String, String> = imported.vars.into_iter().collect();
     assert!(!vars.contains_key("SMTP_PASS"));
+    assert!(!vars.values().any(|value| value.contains("manual-token")));
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "OTEL_EXPORTER_OTLP_HEADERS"
+            && file.value.starts_with(MARKED_HEADERS)));
     assert_eq!(
         vars.get("SMTP_HOST").map(String::as_str),
         Some("mail.example.test")
@@ -6973,10 +6999,7 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
     }
     .resolve(&project, &environment, &deployment)
     .await?;
-    assert_eq!(
-        resolved.secrets.names_in(&resolved.values),
-        std::collections::BTreeSet::from(["SMTP_PASS".to_string()])
-    );
+    assert_eq!(resolved.secrets.names_in(&resolved.values), marked_names);
     Ok(())
 }
 

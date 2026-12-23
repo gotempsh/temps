@@ -70,6 +70,12 @@ impl SecretVariables {
         self.0.insert(name.into(), value.into());
     }
 
+    /// Whether `value` is the one marked secret under `name`. A step that
+    /// builds a new value out of a marked one marks the new value too.
+    pub fn is_marked(&self, name: &str, value: &str) -> bool {
+        self.0.get(name).is_some_and(|marked| marked == value)
+    }
+
     /// Mark the secret ones among the group's variables that will apply:
     /// those the project does not define itself.
     pub fn mark_inherited(
