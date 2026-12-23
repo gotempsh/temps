@@ -1805,7 +1805,7 @@ impl DatabaseCronConfigService {
         {
             let checking = time::Instant::now();
             let Some((read_again, target, image)) =
-                self.checked_run(check.as_ref(), cron, now).await?
+                self.checked_run(check.as_ref(), cron, due_at, now).await?
             else {
                 return Ok(());
             };
@@ -1941,10 +1941,17 @@ impl DatabaseCronConfigService {
     /// The cron and its environment's deployment may change during the check,
     /// so both are read again after it. An answer is about one image in one
     /// deployment: if another one is current by then, that one is checked.
+    ///
+    /// The run is the one claimed, due at `due_at`. What it runs is the cron
+    /// as it is after the check, so it starts only while that cron still has
+    /// this occurrence ([`Self::occurrence_is_still_scheduled`]): rescheduled
+    /// away from it, the occurrence is recorded as skipped and the cron's new
+    /// command waits for its own time.
     async fn checked_run(
         &self,
         check: &dyn ImageCheck,
         cron: &crons::Model,
+        due_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<Option<(crons::Model, JobTarget, String)>, CronServiceError> {
         let deadline = tokio::time::Instant::now() + JOB_IMAGE_CHECK_TIMEOUT;
@@ -1968,16 +1975,7 @@ impl DatabaseCronConfigService {
                     return Ok(None);
                 }
             };
-            let Some(current_cron) = crons::Entity::find_by_id(cron.id)
-                .filter(crons::Column::DeletedAt.is_null())
-                .filter(crons::Column::Mode.eq(crons::MODE_JOB))
-                .one(self.db.as_ref())
-                .await?
-            else {
-                info!(
-                    cron_id = cron.id,
-                    "job cron was removed while its image was checked"
-                );
+            let Some(current_cron) = self.cron_after_its_check(cron, due_at, now).await? else {
                 return Ok(None);
             };
             let Some(current) = self.target_or_failure(cron, now).await? else {
@@ -1994,6 +1992,103 @@ impl DatabaseCronConfigService {
             );
             target = current;
         }
+    }
+
+    /// `claimed` as it is once the image of its run due at `due_at` was
+    /// checked, or `None` if that run is no longer one of its runs: the cron
+    /// was removed, or rescheduled away from the occurrence (recorded as
+    /// skipped).
+    async fn cron_after_its_check(
+        &self,
+        claimed: &crons::Model,
+        due_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<crons::Model>, CronServiceError> {
+        let Some(current) = crons::Entity::find_by_id(claimed.id)
+            .filter(crons::Column::DeletedAt.is_null())
+            .filter(crons::Column::Mode.eq(crons::MODE_JOB))
+            .one(self.db.as_ref())
+            .await?
+        else {
+            info!(
+                cron_id = claimed.id,
+                "job cron was removed while its image was checked"
+            );
+            return Ok(None);
+        };
+        if !Self::occurrence_is_still_scheduled(&claimed.schedule, &current.schedule, due_at) {
+            self.record_rescheduled(claimed, &current, due_at, now)
+                .await?;
+            return Ok(None);
+        }
+        Ok(Some(current))
+    }
+
+    /// Record that the occurrence of `claimed` due at `due_at` did not run:
+    /// while its image was checked the cron became `current`, whose schedule
+    /// has no occurrence then.
+    async fn record_rescheduled(
+        &self,
+        claimed: &crons::Model,
+        current: &crons::Model,
+        due_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CronServiceError> {
+        let next_run = current.next_run.map(|at| at.to_rfc3339());
+        info!(
+            cron_id = current.id,
+            project_id = current.project_id,
+            environment_id = current.environment_id,
+            job = %current.path,
+            due_at = %due_at.to_rfc3339(),
+            claimed_schedule = %claimed.schedule,
+            schedule = %current.schedule,
+            next_run = ?next_run,
+            reason = "Rescheduled",
+            "job cron run skipped: the cron was rescheduled while the run's image was checked, \
+             and its schedule no longer has the claimed occurrence"
+        );
+        let resumes = match next_run {
+            Some(next_run) => format!("its next run is due at {next_run}"),
+            None => "it has no next run yet".to_string(),
+        };
+        self.record_job_outcome(
+            current,
+            now,
+            cron_executions::STATE_SKIPPED,
+            format!(
+                "Rescheduled: the run due at {} was skipped: while its image was checked the \
+                 cron's schedule changed from '{}' to '{}', which has no occurrence at that \
+                 time; {resumes}",
+                due_at.to_rfc3339(),
+                claimed.schedule,
+                current.schedule
+            ),
+        )
+        .await
+    }
+
+    /// Whether the occurrence due at `due_at`, claimed when the cron was on
+    /// `claimed_schedule`, is still one the cron has now that it is on
+    /// `current_schedule`.
+    ///
+    /// A redeploy that keeps a cron's name updates its row in place
+    /// ([`CronConfigService::configure_crons`]): with a new schedule the row
+    /// also moves to that schedule's next occurrence, and an occurrence
+    /// claimed before, which the new schedule does not have, is no longer a
+    /// run of this cron. Schedules are in UTC, as `next_run` is.
+    fn occurrence_is_still_scheduled(
+        claimed_schedule: &str,
+        current_schedule: &str,
+        due_at: DateTime<Utc>,
+    ) -> bool {
+        if current_schedule == claimed_schedule {
+            return true;
+        }
+        // A stored schedule always parses; one that does not has no
+        // occurrence to speak of.
+        Schedule::from_str(&Self::normalize_schedule(current_schedule))
+            .is_ok_and(|schedule| schedule.includes(due_at))
     }
 
     /// The image, a running container (whose variables the run gets) and

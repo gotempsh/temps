@@ -518,3 +518,195 @@ async fn a_check_that_never_answers_gives_its_slot_back() {
 
     assert!(matches!(outcome, Err(ImageCheckError::TooSlow { .. })));
 }
+
+/// A redeploy that lands while the image of a claimed run is being checked:
+/// the job keeps its name and gets a new command, on `schedule`.
+struct RedeploysMeanwhile {
+    service: DatabaseCronConfigService,
+    cron: crons::Model,
+    schedule: &'static str,
+}
+
+const REDEPLOYED_COMMAND: [&str; 2] = ["bin/report", "--today"];
+
+#[async_trait]
+impl ImageCheck for RedeploysMeanwhile {
+    async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+        let mut redeployed = job_config(0, CronConcurrencyPolicy::Forbid);
+        redeployed.path = self.cron.path.clone();
+        redeployed.schedule = self.schedule.to_string();
+        if let Some(job) = redeployed.job.as_mut() {
+            job.command = REDEPLOYED_COMMAND.map(str::to_string).to_vec();
+        }
+        self.service
+            .configure_crons(
+                self.cron.project_id,
+                self.cron.environment_id,
+                vec![redeployed],
+            )
+            .await
+            .expect("redeployed");
+        Ok(Some("sha256:checked".to_string()))
+    }
+}
+
+/// Noon on 18 December 2030: after any clock these tests run at, so the
+/// lateness of a run is the one the test says.
+fn noon_in_2030() -> UtcDateTime {
+    Utc.with_ymd_and_hms(2030, 12, 18, 12, 0, 0)
+        .single()
+        .expect("a valid time")
+}
+
+/// A `forbid` job due every day at noon is claimed at noon, and redeployed on
+/// `schedule` with [`REDEPLOYED_COMMAND`] while its image is checked. Returns
+/// the cron as it is afterwards, its runs and its history.
+async fn redeployed_while_its_noon_run_is_checked(
+    db: &Arc<DatabaseConnection>,
+    schedule: &'static str,
+) -> (
+    crons::Model,
+    Vec<temps_workload_plane::WorkloadView>,
+    Vec<cron_executions::Model>,
+) {
+    let cron = job_cron_fixture(db, CronConcurrencyPolicy::Forbid).await;
+    let noon = noon_in_2030();
+    crons::Entity::update_many()
+        .col_expr(crons::Column::Schedule, Expr::value("0 12 * * *"))
+        .col_expr(crons::Column::NextRun, Expr::value(noon))
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("due at noon");
+    let cron = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("the cron");
+    let plane = nodeless_plane(db);
+    let service = cron_service(db);
+    service.set_workload_plane(plane.clone());
+    service.set_image_check(Arc::new(RedeploysMeanwhile {
+        service: cron_service(db),
+        cron: cron.clone(),
+        schedule,
+    }));
+
+    service
+        .process_cron(&cron, noon + chrono::Duration::seconds(5))
+        .await
+        .expect("processed");
+
+    let after = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("the cron");
+    assert_eq!(after.schedule, schedule, "the redeploy was stored");
+    assert_eq!(
+        after.command,
+        Some(serde_json::json!(REDEPLOYED_COMMAND)),
+        "the redeploy was stored"
+    );
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let runs = plane.list_owned(&owner).await.expect("runs");
+    (after, runs, executions_of(db.as_ref(), cron.id).await)
+}
+
+/// The noon run was claimed for the schedule and command the job had then.
+/// Once a redeploy moves the job to midnight, there is no noon run of it any
+/// more: its new command is not to run at the old time, and again at the new.
+#[tokio::test]
+async fn a_job_rescheduled_while_its_image_is_checked_does_not_run_the_old_occurrence() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let before = Utc::now();
+
+    let (cron, runs, history) = redeployed_while_its_noon_run_is_checked(&db, "0 0 * * *").await;
+
+    assert!(runs.is_empty(), "nothing runs for noon: {runs:?}");
+    let [skipped] = history.as_slice() else {
+        panic!("the noon occurrence is recorded once, as skipped: {history:?}");
+    };
+    assert_eq!(
+        skipped.state.as_deref(),
+        Some(cron_executions::STATE_SKIPPED),
+        "{skipped:?}"
+    );
+    let message = skipped.error_message.as_deref().unwrap_or_default();
+    assert!(message.starts_with("Rescheduled"), "{message}");
+    assert!(
+        message.contains(&noon_in_2030().to_rfc3339()) && message.contains("0 0 * * *"),
+        "names the claimed time and the schedule that replaced it: {message}"
+    );
+    // The job is still due at its new time: the next midnight, as the
+    // redeploy set it.
+    let next_run = cron.next_run.expect("still scheduled");
+    assert!(next_run > before, "{next_run}");
+    assert_eq!((next_run.hour(), next_run.minute()), (0, 0), "{next_run}");
+}
+
+/// The neighbour: a redeploy that changes the command and not the schedule
+/// leaves the noon run in place, and it starts once, as the job is now.
+#[tokio::test]
+async fn a_job_whose_command_changed_while_its_image_is_checked_still_runs_once() {
+    for schedule in [
+        // Unchanged.
+        "0 12 * * *",
+        // Changed, and noon is still one of its occurrences.
+        "0 */6 * * *",
+    ] {
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (cron, runs, history) = redeployed_while_its_noon_run_is_checked(&db, schedule).await;
+
+        let [run] = runs.as_slice() else {
+            panic!("{schedule}: the noon run starts once: {runs:?}");
+        };
+        assert_eq!(run.name, run_name(cron.id, noon_in_2030()), "{schedule}");
+        assert_eq!(
+            run.spec.process.command,
+            Some(REDEPLOYED_COMMAND.map(str::to_string).to_vec()),
+            "{schedule}"
+        );
+        assert_eq!(
+            run.spec.artifact,
+            temps_workload::Artifact::oci("sha256:checked"),
+            "{schedule}"
+        );
+        let [started] = history.as_slice() else {
+            panic!("{schedule}: one run is recorded: {history:?}");
+        };
+        assert_eq!(
+            started.state.as_deref(),
+            Some(cron_executions::STATE_RUNNING),
+            "{schedule}: {started:?}"
+        );
+    }
+}
+
+/// Whether a claimed occurrence is still one of the job's is a question about
+/// its schedule alone.
+#[test]
+fn an_occurrence_is_superseded_only_by_a_schedule_that_no_longer_has_it() {
+    let noon = noon_in_2030();
+    for (claimed, current, still_scheduled) in [
+        ("0 12 * * *", "0 12 * * *", true),
+        ("0 12 * * *", "0 0 12 * * *", true),
+        ("0 12 * * *", "0 */6 * * *", true),
+        ("0 12 * * *", "0 0 * * *", false),
+        ("0 12 * * *", "30 12 * * *", false),
+        ("0 12 * * *", "0 0 12 * * * 2020", false),
+        ("0 12 * * *", "not a schedule", false),
+    ] {
+        assert_eq!(
+            DatabaseCronConfigService::occurrence_is_still_scheduled(claimed, current, noon),
+            still_scheduled,
+            "claimed on '{claimed}', now on '{current}'"
+        );
+    }
+}
