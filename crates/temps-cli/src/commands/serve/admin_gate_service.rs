@@ -743,6 +743,103 @@ async fn persist(
     Ok((previous, true))
 }
 
+/// What [`clear_stored_lists`] found and did.
+#[derive(Debug)]
+pub enum ClearOutcome {
+    /// There is no settings row. None is created: a row written here would
+    /// hold only the gate, and every other setting would then read its
+    /// "predates this field" value instead of its default. A running process
+    /// that still enforces an allowlist keeps it until it restarts, when it
+    /// comes up with an open gate.
+    NoSettingsRow,
+    /// The stored lists were already empty: nothing restricted the console.
+    AlreadyEmpty,
+    /// The `admin_gate` document was missing (or `null`). A running process
+    /// treats a missing document as loss and keeps the allowlist it last
+    /// loaded, so explicit empty rules were written: that is the signal it
+    /// converges on.
+    WroteMissingDocument,
+    /// The stored rules were replaced by empty ones; this is what they were.
+    Cleared(PreviousAdminGate),
+}
+
+/// Empty the stored allowlist, for the host-side `temps admin-gate clear`:
+/// the way back in for an operator whose address the allowlist no longer
+/// includes, when no session that could change it from the console is left.
+///
+/// Both lists are emptied, which lets every source reach the console again
+/// (still behind sign-in). `trust_forwarded_for` is kept: it describes the
+/// reverse proxy in front of the console, not who may reach it, and the next
+/// allowlist saved from the console needs it unchanged. A document this build
+/// cannot parse is replaced by empty rules and returned as
+/// [`PreviousAdminGate::Unreadable`]; see [`ClearOutcome`] for the rest.
+///
+/// Like [`persist_to_db`], the row is locked for the read-modify-write, and
+/// the document is written with explicit empty lists rather than removed:
+/// the running processes treat a missing key as an anomaly, not as a clear.
+/// They pick the change up through the settings row's change notification,
+/// or the periodic reconciliation at the latest. Rules supplied through the
+/// environment are not stored and are not touched.
+pub async fn clear_stored_lists(
+    db: &DatabaseConnection,
+) -> Result<ClearOutcome, AdminGateServiceError> {
+    let is_postgres = matches!(
+        db.get_database_backend(),
+        sea_orm::DatabaseBackend::Postgres
+    );
+    let txn = db.begin().await?;
+    let row_query = temps_entities::settings::Entity::find_by_id(1);
+    let row_query = if is_postgres {
+        row_query.lock_exclusive()
+    } else {
+        row_query
+    };
+    let Some(existing) = row_query.one(&txn).await? else {
+        return Ok(ClearOutcome::NoSettingsRow);
+    };
+    let stored = existing
+        .data
+        .get("admin_gate")
+        .filter(|value| !value.is_null());
+    let (outcome, trust_forwarded_for) = match stored {
+        None => (ClearOutcome::WroteMissingDocument, false),
+        Some(_) => {
+            let previous = previous_admin_gate(stored);
+            let trust_forwarded_for = match &previous {
+                PreviousAdminGate::Rules(rules) => {
+                    if rules.allowed_ips.is_empty() && rules.allowed_hosts.is_empty() {
+                        return Ok(ClearOutcome::AlreadyEmpty);
+                    }
+                    rules.trust_forwarded_for
+                }
+                PreviousAdminGate::Unreadable(_) => false,
+            };
+            (ClearOutcome::Cleared(previous), trust_forwarded_for)
+        }
+    };
+    let cleared = serde_json::to_value(AdminGateSettings {
+        allowed_ips: Vec::new(),
+        allowed_hosts: Vec::new(),
+        trust_forwarded_for,
+    })?;
+    let mut data = existing.data.clone();
+    match data.as_object_mut() {
+        Some(map) => {
+            map.insert("admin_gate".to_string(), cleared);
+        }
+        // A root that is not an object (`null`, an array) holds no setting
+        // to keep; as in `persist_to_db`, it is replaced by one holding the
+        // gate, so the empty rules are really stored and reloaded.
+        None => data = serde_json::json!({ "admin_gate": cleared }),
+    }
+    let mut row: temps_entities::settings::ActiveModel = existing.into();
+    row.data = Set(data);
+    row.updated_at = Set(chrono::Utc::now());
+    row.update(&txn).await?;
+    txn.commit().await?;
+    Ok(outcome)
+}
+
 /// Classify the stored `admin_gate` document a write is about to replace.
 /// Never fails: a document this build cannot parse must not stop valid rules
 /// from being saved over it.
@@ -1306,6 +1403,227 @@ mod tests {
             handle.current().allowed_hosts.as_ref(),
             &vec!["admin.example.com".to_string()]
         );
+    }
+
+    /// The `data` an `UPDATE settings` in `log` wrote.
+    fn written_settings(log: &[sea_orm::Transaction]) -> Vec<serde_json::Value> {
+        log.iter()
+            .flat_map(|transaction| transaction.statements())
+            .filter(|statement| statement.sql.starts_with("UPDATE"))
+            .filter_map(|statement| {
+                statement
+                    .values
+                    .as_ref()?
+                    .0
+                    .iter()
+                    .find_map(|value| match value {
+                        sea_orm::Value::Json(Some(json)) => Some((**json).clone()),
+                        _ => None,
+                    })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn clearing_empties_both_lists_and_leaves_every_other_setting() {
+        let stored = serde_json::json!({
+            "external_url": "https://console.example.test",
+            "admin_gate": {
+                "allowed_ips": ["10.0.0.5", "192.0.2.0/24"],
+                "allowed_hosts": ["Admin.Example.test"],
+                "trust_forwarded_for": true
+            }
+        });
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row(stored.clone())]])
+            .append_query_results(vec![vec![settings_row(stored)]])
+            .into_connection();
+
+        let ClearOutcome::Cleared(previous) = clear_stored_lists(&db).await.expect("clear") else {
+            panic!("expected stored rules to be cleared");
+        };
+        let PreviousAdminGate::Rules(previous) = previous else {
+            panic!("expected parsed rules, got {previous:?}");
+        };
+        assert_eq!(previous.allowed_ips, vec!["10.0.0.5", "192.0.2.0/24"]);
+        assert_eq!(previous.allowed_hosts, vec!["Admin.Example.test"]);
+
+        let written = written_settings(&db.into_transaction_log());
+        assert_eq!(
+            written,
+            vec![serde_json::json!({
+                // The neighbouring setting is written back untouched.
+                "external_url": "https://console.example.test",
+                // Explicit empty lists, not a missing key; the proxy flag stays.
+                "admin_gate": {
+                    "allowed_ips": [],
+                    "allowed_hosts": [],
+                    "trust_forwarded_for": true
+                }
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleared_allowlist_is_what_a_running_process_reloads() {
+        let restricted = serde_json::json!({
+            "admin_gate": {
+                "allowed_ips": ["10.0.0.5"],
+                "allowed_hosts": [],
+                "trust_forwarded_for": false
+            }
+        });
+        let cleared = serde_json::json!({
+            "admin_gate": { "allowed_ips": [], "allowed_hosts": [], "trust_forwarded_for": false }
+        });
+        // Boot, then the reload a running process does after the clear.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row(restricted)]])
+            .append_query_results(vec![vec![settings_row(cleared)]])
+            .into_connection();
+        let (svc, handle) = AdminGateService::new(Arc::new(db), &[], &[], false)
+            .await
+            .unwrap();
+        assert!(!handle.current().is_noop(), "boots restricted");
+        svc.reload_from_db().await.unwrap();
+        assert!(
+            handle.current().is_noop(),
+            "every source reaches the console again"
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_writes_nothing_when_nothing_restricts_the_console() {
+        // Lists already empty; the proxy flag alone restricts nobody.
+        let stored = serde_json::json!({
+            "admin_gate": { "allowed_ips": [], "allowed_hosts": [], "trust_forwarded_for": true }
+        });
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row(stored)]])
+            .into_connection();
+        assert!(matches!(
+            clear_stored_lists(&db).await.expect("clear"),
+            ClearOutcome::AlreadyEmpty
+        ));
+        assert!(written_settings(&db.into_transaction_log()).is_empty());
+
+        // No settings row: reported, and none is created.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<temps_entities::settings::Model>::new()])
+            .into_connection();
+        assert!(matches!(
+            clear_stored_lists(&db).await.expect("clear"),
+            ClearOutcome::NoSettingsRow
+        ));
+        let log = db.into_transaction_log();
+        assert!(
+            log.iter()
+                .flat_map(|transaction| transaction.statements())
+                .all(|statement| !statement.sql.starts_with("INSERT")
+                    && !statement.sql.starts_with("UPDATE")),
+            "{log:?}"
+        );
+    }
+
+    /// A running process keeps its last allowlist when the document is gone
+    /// (`reload_from_db`), so the clear must write the explicit empty rules
+    /// it converges on, not report that nothing was stored.
+    #[tokio::test]
+    async fn clearing_a_missing_document_writes_explicit_empty_rules() {
+        // A root that is not an object is replaced by one holding the gate,
+        // never committed unchanged behind a success.
+        for stored in [serde_json::Value::Null, serde_json::json!([1, 2])] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .into_connection();
+            assert!(
+                matches!(
+                    clear_stored_lists(&db).await.expect("clear"),
+                    ClearOutcome::WroteMissingDocument
+                ),
+                "{stored}"
+            );
+            assert_eq!(
+                written_settings(&db.into_transaction_log()),
+                vec![serde_json::json!({
+                    "admin_gate": {
+                        "allowed_ips": [],
+                        "allowed_hosts": [],
+                        "trust_forwarded_for": false
+                    }
+                })],
+                "{stored}"
+            );
+        }
+        for stored in [
+            serde_json::json!({ "external_url": "https://console.example.test" }),
+            serde_json::json!({ "external_url": "https://console.example.test", "admin_gate": null }),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .append_query_results(vec![vec![settings_row(stored.clone())]])
+                .into_connection();
+            assert!(
+                matches!(
+                    clear_stored_lists(&db).await.expect("clear"),
+                    ClearOutcome::WroteMissingDocument
+                ),
+                "{stored}"
+            );
+            assert_eq!(
+                written_settings(&db.into_transaction_log()),
+                vec![serde_json::json!({
+                    "external_url": "https://console.example.test",
+                    "admin_gate": {
+                        "allowed_ips": [],
+                        "allowed_hosts": [],
+                        "trust_forwarded_for": false
+                    }
+                })],
+                "{stored}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clearing_replaces_a_document_that_cannot_be_read() {
+        let stored = serde_json::json!({
+            "admin_gate": { "allowed_hosts": "not-a-list", "trust_forwarded_for": true }
+        });
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row(stored.clone())]])
+            .append_query_results(vec![vec![settings_row(stored)]])
+            .into_connection();
+        match clear_stored_lists(&db).await.expect("clear") {
+            ClearOutcome::Cleared(PreviousAdminGate::Unreadable(raw)) => {
+                assert!(raw.contains("not-a-list"), "{raw}")
+            }
+            other => panic!("expected an unreadable previous document, got {other:?}"),
+        }
+        assert_eq!(
+            written_settings(&db.into_transaction_log()),
+            vec![serde_json::json!({
+                "admin_gate": {
+                    "allowed_ips": [],
+                    "allowed_hosts": [],
+                    // Nothing readable said the header is trusted.
+                    "trust_forwarded_for": false
+                }
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_clears_nothing_and_is_an_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection reset".into())])
+            .into_connection();
+        assert!(matches!(
+            clear_stored_lists(&db).await,
+            Err(AdminGateServiceError::Database(_))
+        ));
+        assert!(written_settings(&db.into_transaction_log()).is_empty());
     }
 
     #[test]
