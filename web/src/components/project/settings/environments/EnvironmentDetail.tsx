@@ -27,6 +27,7 @@ import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
 import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
+import { EnvironmentImageSourceCard } from './EnvironmentImageSourceCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
@@ -305,6 +306,16 @@ export function EnvironmentDetail({
         environment={environment}
         onUpdate={storeSavedEnvironment}
       />
+
+      {/* Previews and projects hosted elsewhere cannot follow an image, so
+          the card is not even asked for; the server decides the rest. */}
+      {!environment.is_preview && project.hosting !== 'external' && (
+        <EnvironmentImageSourceCard
+          key={`image-source:${environment.id}`}
+          projectId={project.id}
+          environmentId={environment.id}
+        />
+      )}
 
       <ProjectIpAccessCard
         key={`ip-access:${environment.id}`}

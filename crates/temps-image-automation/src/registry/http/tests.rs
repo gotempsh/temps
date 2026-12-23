@@ -1,0 +1,671 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use wiremock::matchers::{basic_auth, bearer_token, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::*;
+use crate::policy::PolicyKind;
+use crate::registry::RegistryCredentials;
+
+const DIGEST_A: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const DIGEST_B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn repository() -> ImageRepository {
+    ImageRepository::parse("registry.example.com/org/app").expect("valid image")
+}
+
+fn follow(tag: &str) -> Policy {
+    Policy::compile(PolicyKind::Tag, Some(tag), None, None).expect("valid policy")
+}
+
+fn semver(range: &str) -> Policy {
+    Policy::compile(PolicyKind::Semver, None, Some(range), None).expect("valid policy")
+}
+
+fn with_credentials() -> RegistryAccess {
+    RegistryAccess {
+        credentials: Some(RegistryCredentials {
+            username: "robot".to_string(),
+            password: "s3cret-pass".to_string(),
+        }),
+        ..Default::default()
+    }
+}
+
+async fn resolve(
+    server: &MockServer,
+    access: &RegistryAccess,
+    policy: &Policy,
+) -> Result<Option<ResolvedImage>, RegistryError> {
+    HttpImageRegistry::for_test_server(&server.uri())
+        .resolve(&repository(), access, policy)
+        .await
+}
+
+fn bearer_challenge(server: &MockServer) -> ResponseTemplate {
+    ResponseTemplate::new(401).insert_header(
+        "www-authenticate",
+        format!(
+            r#"Bearer realm="{}/token",service="registry.example.com""#,
+            server.uri()
+        )
+        .as_str(),
+    )
+}
+
+#[tokio::test]
+async fn an_open_registry_answers_head_with_the_digest() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect("resolves");
+
+    assert_eq!(
+        resolved,
+        Some(ResolvedImage {
+            tag: "latest".to_string(),
+            digest: DIGEST_A.to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_manifest_request_prefers_an_index() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .and(|request: &wiremock::Request| {
+            request
+                .headers
+                .get("accept")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|accept| {
+                    accept.starts_with("application/vnd.oci.image.index.v1+json")
+                        && accept.contains("application/vnd.docker.distribution.manifest.v2+json")
+                })
+        })
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .mount(&server)
+        .await;
+
+    assert!(
+        resolve(&server, &RegistryAccess::default(), &follow("latest"))
+            .await
+            .expect("the Accept header lists the index and manifest types")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_missing_digest_header_falls_back_to_hashing_the_manifest() {
+    let server = MockServer::start().await;
+    let manifest = br#"{"schemaVersion":2}"#;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", "garbage"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect("resolves")
+        .expect("a tag");
+
+    assert_eq!(
+        resolved.digest,
+        format!("sha256:{}", hex::encode(Sha256::digest(manifest)))
+    );
+}
+
+#[tokio::test]
+async fn an_anonymous_bearer_challenge_is_answered_with_a_pull_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .and(bearer_token("anon-token"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(bearer_challenge(&server))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .and(query_param("service", "registry.example.com"))
+        .and(query_param("scope", "repository:org/app:pull"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "anon-token"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect("resolves");
+
+    assert_eq!(
+        resolved.map(|image| image.digest),
+        Some(DIGEST_A.to_string())
+    );
+}
+
+#[tokio::test]
+async fn credentials_go_to_the_token_endpoint_and_the_token_to_the_registry() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .and(bearer_token("robot-token"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(bearer_challenge(&server))
+        .mount(&server)
+        .await;
+    // `access_token` is the OAuth2 spelling some registries use.
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .and(basic_auth("robot", "s3cret-pass"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"access_token": "robot-token"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &with_credentials(), &follow("latest"))
+        .await
+        .expect("resolves");
+
+    assert_eq!(
+        resolved.map(|image| image.digest),
+        Some(DIGEST_A.to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_token_service_on_another_host_is_asked_with_the_credentials() {
+    // A self-managed GitLab serves its registry and its token service on two
+    // hosts, and so does Docker Hub.
+    let registry = MockServer::start().await;
+    let token_service = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .and(bearer_token("robot-token"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .expect(1)
+        .mount(&registry)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(
+            ResponseTemplate::new(401).insert_header(
+                "www-authenticate",
+                format!(
+                    r#"Bearer realm="{}/jwt/auth",service="container_registry""#,
+                    token_service.uri()
+                )
+                .as_str(),
+            ),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/jwt/auth"))
+        .and(query_param("service", "container_registry"))
+        .and(query_param("scope", "repository:org/app:pull"))
+        .and(basic_auth("robot", "s3cret-pass"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "robot-token"})),
+        )
+        .expect(1)
+        .mount(&token_service)
+        .await;
+
+    let resolved = resolve(&registry, &with_credentials(), &follow("latest"))
+        .await
+        .expect("resolves");
+
+    assert_eq!(
+        resolved.map(|image| image.digest),
+        Some(DIGEST_A.to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_token_service_that_refuses_the_credentials_does_not_leak_them() {
+    let registry = MockServer::start().await;
+    let token_service = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(
+            ResponseTemplate::new(401).insert_header(
+                "www-authenticate",
+                format!(
+                    r#"Bearer realm="{}/token",service="x""#,
+                    token_service.uri()
+                )
+                .as_str(),
+            ),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&token_service)
+        .await;
+
+    let error = resolve(&registry, &with_credentials(), &follow("latest"))
+        .await
+        .expect_err("the token service refused");
+
+    assert!(
+        matches!(error, RegistryError::Unauthorized { .. }),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("s3cret-pass"));
+}
+
+#[tokio::test]
+async fn a_basic_challenge_gets_the_credentials_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .and(basic_auth("robot", "s3cret-pass"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("www-authenticate", r#"Basic realm="Registry""#),
+        )
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &with_credentials(), &follow("latest"))
+        .await
+        .expect("resolves");
+
+    assert_eq!(
+        resolved.map(|image| image.digest),
+        Some(DIGEST_B.to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_basic_challenge_without_credentials_is_unauthorized() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("www-authenticate", r#"Basic realm="Registry""#),
+        )
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("no credentials to send");
+
+    assert_eq!(
+        error,
+        RegistryError::Unauthorized {
+            host: "registry.example.com".to_string(),
+            repository: "org/app".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_token_the_registry_still_refuses_is_unauthorized_not_a_loop() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(bearer_challenge(&server))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "t"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("the token does not help");
+
+    assert!(
+        matches!(error, RegistryError::Unauthorized { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_tag_names_the_tag() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &follow("v9"))
+        .await
+        .expect_err("no such tag");
+
+    assert_eq!(
+        error,
+        RegistryError::NotFound {
+            host: "registry.example.com".to_string(),
+            repository: "org/app".to_string(),
+            reference: "v9".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limit_carries_the_wait_the_registry_asked_for() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("rate limited");
+
+    assert_eq!(error.rate_limited_for(), Some(Some(120)));
+}
+
+#[tokio::test]
+async fn a_redirect_is_reported_not_followed() {
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(ResponseTemplate::new(307).insert_header(
+            "location",
+            format!("{}/v2/org/app/manifests/latest", elsewhere.uri()).as_str(),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("redirects leave the checked host");
+
+    assert!(
+        matches!(error, RegistryError::UnexpectedStatus { status: 307, .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_list_policy_pages_through_tags_and_resolves_the_selected_one() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .and(query_param("last", "1.2.0"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": "org/app", "tags": ["1.10.0", "2.0.0"]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .and(query_param("n", "1000"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    r#"</v2/org/app/tags/list?last=1.2.0&n=2>; rel="next""#,
+                )
+                .set_body_json(
+                    serde_json::json!({"name": "org/app", "tags": ["latest", "1.2.0", "../etc"]}),
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/1.10.0"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &semver("^1"))
+        .await
+        .expect("resolves");
+
+    assert_eq!(
+        resolved,
+        Some(ResolvedImage {
+            tag: "1.10.0".to_string(),
+            digest: DIGEST_B.to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn no_qualifying_tag_is_not_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": "org/app", "tags": null})),
+        )
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &semver("*"))
+        .await
+        .expect("an empty repository reads fine");
+
+    assert_eq!(resolved, None);
+}
+
+#[tokio::test]
+async fn a_next_link_to_another_host_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    r#"<https://elsewhere.example/v2/org/app/tags/list?last=a>; rel="next""#,
+                )
+                .set_body_json(serde_json::json!({"tags": ["1.0.0"]})),
+        )
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &semver("*"))
+        .await
+        .expect_err("pagination must stay on the registry");
+
+    assert!(
+        matches!(error, RegistryError::InvalidResponse { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn endless_pagination_stops_at_the_page_limit() {
+    let server = MockServer::start().await;
+    // Every page names a different "next", so only the page cap ends it.
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(move |request: &wiremock::Request| {
+            let page = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "page")
+                .and_then(|(_, value)| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!(r#"</v2/org/app/tags/list?page={}>; rel="next""#, page + 1).as_str(),
+                )
+                .set_body_json(serde_json::json!({"tags": [format!("1.0.{page}")]}))
+        })
+        .expect(MAX_TAG_PAGES as u64)
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &semver("*"))
+        .await
+        .expect_err("bounded");
+
+    assert!(
+        matches!(error, RegistryError::TooManyTags { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_tag_page_is_refused_from_its_declared_length() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b' '; MAX_TAG_PAGE_BYTES + 1]))
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &semver("*"))
+        .await
+        .expect_err("capped");
+
+    assert!(
+        matches!(error, RegistryError::ResponseTooLarge { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_token_that_could_shape_a_header_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(bearer_challenge(&server))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "abc\r\nX-Injected: 1"})),
+        )
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("not a bearer token");
+
+    assert!(
+        matches!(error, RegistryError::InvalidResponse { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_registry_is_a_transport_error_without_the_url() {
+    // A port that was just released: nothing accepts on it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let uri = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("local address").port()
+    );
+    drop(listener);
+
+    let error = HttpImageRegistry::for_test_server(&uri)
+        .resolve(&repository(), &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("nothing is listening");
+
+    assert!(
+        matches!(error, RegistryError::Transport { .. }),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+}
+
+/// Production mode: the host is resolved and checked before anything is
+/// sent. A registry on a loopback or link-local address is the SSRF this
+/// guard exists to stop.
+#[tokio::test]
+async fn production_refuses_internal_registry_hosts() {
+    for image in [
+        "localhost/app",
+        "127.0.0.1:5000/app",
+        "169.254.169.254/app",
+        "10.0.0.5/app",
+    ] {
+        let repository = ImageRepository::parse(image).expect("parses");
+        let error = HttpImageRegistry::new()
+            .resolve(&repository, &RegistryAccess::default(), &follow("latest"))
+            .await
+            .expect_err("internal address");
+        assert!(
+            matches!(error, RegistryError::HostNotAllowed { .. }),
+            "{image}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_ca_certificate_is_reported_before_any_request() {
+    let server = MockServer::start().await;
+    let access = RegistryAccess {
+        ca_certificate_pem: Some("not a certificate".to_string()),
+        ..Default::default()
+    };
+
+    let error = resolve(&server, &access, &follow("latest"))
+        .await
+        .expect_err("bad PEM");
+
+    assert!(
+        matches!(error, RegistryError::HostNotAllowed { .. }),
+        "{error:?}"
+    );
+}

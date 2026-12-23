@@ -1326,19 +1326,10 @@ WHERE d.id = a.deployment_id
             let deployment_config_snapshot = merged_config
                 .map(|config| DeploymentConfigSnapshot::from_config(&config, HashMap::new()));
 
-            let trigger_context = match job.recovery_of_deployment_id {
-                Some(source_deployment_id) => serde_json::json!({
-                    "trigger": "failover_recovery",
-                    "source": "docker_image",
-                    "recovery_of_deployment_id": source_deployment_id,
-                    "durable_job_id": durable_job_id,
-                }),
-                None => serde_json::json!({
-                    "trigger": "template_image",
-                    "source": "docker_image",
-                    "durable_job_id": durable_job_id,
-                }),
-            };
+            let trigger_context = super::image_trigger_context::image_deployment_trigger_context(
+                &job,
+                durable_job_id,
+            );
             let new_deployment = deployments::ActiveModel {
                 project_id: Set(project.id),
                 environment_id: Set(environment.id),

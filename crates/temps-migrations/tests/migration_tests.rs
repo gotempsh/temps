@@ -15258,3 +15258,144 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .expect("a count")
         .try_get::<i64>("", "n")?)
 }
+
+/// `environment_image_sources` is a new table (ADR-134): an environment can
+/// follow one image, the checks refuse a policy or an interval the scanner
+/// could not honour, the source goes with its environment, `down` drops the
+/// table and nothing else, and `up` creates it again.
+#[tokio::test]
+async fn test_environment_image_sources_is_created_checked_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261223_000004_create_environment_image_sources";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping environment image sources migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES \
+         (9801,'Follows','repo','owner','/','main','nodejs','image-source-test',now(),now()); \
+         INSERT INTO environments (id,name,slug,subdomain,host,upstreams,created_at,updated_at,\
+         project_id) VALUES \
+         (9811,'production','production','image-source-production','','[]',now(),now(),9801), \
+         (9812,'staging','staging','image-source-staging','','[]',now(),now(),9801); \
+         INSERT INTO environment_image_sources (project_id, environment_id, registry_host, \
+         repository, policy, tag) VALUES (9801, 9811, 'ghcr.io', 'org/app', 'tag', 'latest');",
+    )
+    .await?;
+
+    // What a row gets when the caller names only what it follows.
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT interval_seconds, paused, generation, consecutive_failures, \
+             next_scan_at <= now() AS due FROM environment_image_sources \
+             WHERE environment_id = 9811"
+                .to_string(),
+        ))
+        .await?
+        .expect("the source");
+    assert_eq!(row.try_get::<i32>("", "interval_seconds")?, 300);
+    assert!(!row.try_get::<bool>("", "paused")?);
+    assert_eq!(row.try_get::<i32>("", "generation")?, 0);
+    assert_eq!(row.try_get::<i32>("", "consecutive_failures")?, 0);
+    assert!(
+        row.try_get::<bool>("", "due")?,
+        "a new source is scanned at the next tick, not an interval later"
+    );
+
+    for (what, statement) in [
+        (
+            "a second source for the same environment",
+            "INSERT INTO environment_image_sources (project_id, environment_id, registry_host, \
+             repository, policy, tag) VALUES (9801, 9811, 'ghcr.io', 'org/other', 'tag', 'v1')",
+        ),
+        (
+            "a policy the scanner does not know",
+            "INSERT INTO environment_image_sources (project_id, environment_id, registry_host, \
+             repository, policy) VALUES (9801, 9812, 'ghcr.io', 'org/app', 'newest')",
+        ),
+        (
+            "an interval under a minute",
+            "INSERT INTO environment_image_sources (project_id, environment_id, registry_host, \
+             repository, policy, tag, interval_seconds) \
+             VALUES (9801, 9812, 'ghcr.io', 'org/app', 'tag', 'latest', 5)",
+        ),
+        (
+            "an interval over a day",
+            "INSERT INTO environment_image_sources (project_id, environment_id, registry_host, \
+             repository, policy, tag, interval_seconds) \
+             VALUES (9801, 9812, 'ghcr.io', 'org/app', 'tag', 'latest', 86401)",
+        ),
+    ] {
+        assert!(
+            db.execute_unprepared(statement).await.is_err(),
+            "{what} must be refused"
+        );
+    }
+
+    // The source belongs to its environment and goes with it.
+    db.execute_unprepared("DELETE FROM environments WHERE id = 9811")
+        .await?;
+    let remaining = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM environment_image_sources".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(remaining.try_get::<i64>("", "n")?, 0);
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(
+        tables_named(&db, "environment_image_sources").await?,
+        0,
+        "the table is dropped"
+    );
+    let environments = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM environments WHERE project_id = 9801".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(
+        environments.try_get::<i64>("", "n")?,
+        1,
+        "environments are untouched"
+    );
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(tables_named(&db, "environment_image_sources").await?, 1);
+    Ok(())
+}
