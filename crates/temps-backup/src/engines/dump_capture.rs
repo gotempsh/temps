@@ -559,6 +559,8 @@ mod tests {
     /// Docker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dump_streams_to_s3_without_touching_a_disk() {
+        use temps_providers::externalsvc::container_dump::DUMP_PART_SIZE;
+
         use crate::test_rustfs::{
             rustfs_container_request, wait_for_rustfs_ready, RUSTFS_ACCESS_KEY, RUSTFS_S3_PORT,
             RUSTFS_SECRET_KEY,
@@ -605,7 +607,7 @@ mod tests {
 
         // More than two upload parts of data that does not compress, in a
         // container that can store 1 MiB.
-        const DUMP_BYTES: usize = 40_000_000;
+        const DUMP_BYTES: usize = 2 * DUMP_PART_SIZE + 5_000_000;
         let spec = streamed_spec(&format!("head -c {DUMP_BYTES} /dev/urandom"));
         let mut body = container_body(&spec);
         let host_config = body.host_config.as_mut().expect("host config");

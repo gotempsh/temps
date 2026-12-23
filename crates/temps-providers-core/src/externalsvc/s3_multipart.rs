@@ -12,8 +12,8 @@ use bytes::Bytes;
 use tokio::sync::mpsc::Receiver;
 use tracing::warn;
 
-/// Size of one uploaded part, and so the memory one upload buffers. S3 allows
-/// 10,000 parts, so an object may reach 160 GiB.
+/// Size of one uploaded part unless an upload sets its own, and so the memory
+/// it buffers. S3 allows 10,000 parts, so an object may reach 156 GiB.
 pub const PART_SIZE: usize = 16 * 1024 * 1024;
 const MAX_PARTS: i32 = 10_000;
 
@@ -52,9 +52,14 @@ pub struct UploadTarget<'a> {
 ///
 /// The object is only completed once `produce` succeeded and closed the
 /// channel, so a source that fails half-way never leaves a truncated object.
+///
+/// `part_size` is the memory the upload buffers, and a 10,000th of the largest
+/// object it can store. Every part but the last has it: some stores
+/// (Cloudflare R2) reject an upload whose parts differ.
 pub async fn upload_produced<T, E>(
     client: &aws_sdk_s3::Client,
     target: UploadTarget<'_>,
+    part_size: usize,
     mut chunks: Receiver<Bytes>,
     produce: impl Future<Output = Result<T, E>>,
 ) -> Result<T, ProducedUploadError<E>> {
@@ -67,7 +72,7 @@ pub async fn upload_produced<T, E>(
             let open = match upload.as_mut() {
                 Some(open) => open,
                 // Multipart only once the object is known not to fit one part.
-                None if first_part.len() + chunk.len() <= PART_SIZE => {
+                None if first_part.len() + chunk.len() <= part_size => {
                     first_part.extend_from_slice(&chunk);
                     continue;
                 }
@@ -80,6 +85,7 @@ pub async fn upload_produced<T, E>(
                         target.content_type,
                     )
                     .await?;
+                    open.part_size = part_size;
                     open.total = first_part.len() as u64;
                     open.buffer = std::mem::take(&mut first_part);
                     upload.insert(open)
@@ -141,6 +147,7 @@ pub struct MultipartUpload {
     upload_id: Option<String>,
     parts: Vec<CompletedPart>,
     buffer: Vec<u8>,
+    part_size: usize,
     total: u64,
 }
 
@@ -183,6 +190,7 @@ impl MultipartUpload {
             upload_id: Some(upload_id),
             parts: Vec::new(),
             buffer: Vec::new(),
+            part_size: PART_SIZE,
             total: 0,
         })
     }
@@ -202,7 +210,7 @@ impl MultipartUpload {
     }
 
     /// Append `bytes`, uploading every part they fill. No part is larger than
-    /// [`PART_SIZE`], whatever the size of `bytes`.
+    /// the upload's part size, whatever the size of `bytes`.
     pub async fn write(&mut self, bytes: &[u8]) -> Result<(), MultipartUploadError> {
         self.total += bytes.len() as u64;
         let mut rest = bytes;
@@ -210,13 +218,13 @@ impl MultipartUpload {
             // One allocation per part, made after the previous part was sent
             // so two parts are never held at once.
             if self.buffer.capacity() == 0 {
-                self.buffer.reserve_exact(PART_SIZE);
+                self.buffer.reserve_exact(self.part_size);
             }
-            let room = PART_SIZE.saturating_sub(self.buffer.len());
+            let room = self.part_size.saturating_sub(self.buffer.len());
             let (fits, left) = rest.split_at(room.min(rest.len()));
             self.buffer.extend_from_slice(fits);
             rest = left;
-            if self.buffer.len() >= PART_SIZE {
+            if self.buffer.len() >= self.part_size {
                 self.send_part().await?;
             }
         }
@@ -233,7 +241,8 @@ impl MultipartUpload {
         let part_number = i32::try_from(self.parts.len() + 1).unwrap_or(i32::MAX);
         if part_number > MAX_PARTS {
             return Err(self.error(format!(
-                "the object is larger than {MAX_PARTS} parts of {PART_SIZE} bytes"
+                "the object is larger than {MAX_PARTS} parts of {} bytes",
+                self.part_size
             )));
         }
         let body = std::mem::take(&mut self.buffer);
@@ -461,7 +470,7 @@ mod tests {
         result: Result<(), &'static str>,
     ) -> Result<(), ProducedUploadError<&'static str>> {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
-        upload_produced(client, TARGET, rx, async move {
+        upload_produced(client, TARGET, PART_SIZE, rx, async move {
             let mut sent = 0;
             while sent < total {
                 let size = (total - sent).min(1024 * 1024);
@@ -565,7 +574,7 @@ mod tests {
         let (client, stub) = stub(false).await;
         let (tx, rx) = tokio::sync::mpsc::channel(2);
 
-        upload_produced(&client, TARGET, rx, async move {
+        upload_produced(&client, TARGET, PART_SIZE, rx, async move {
             for size in [PART_SIZE - 1, 64 * 1024, 2 * PART_SIZE + 3] {
                 tx.send(Bytes::from(vec![1; size])).await.expect("sent");
             }
@@ -579,6 +588,34 @@ mod tests {
         assert_eq!(sizes, vec![PART_SIZE, PART_SIZE, PART_SIZE, 64 * 1024 + 2]);
     }
 
+    #[tokio::test]
+    async fn an_upload_may_set_its_own_part_size() {
+        const SIZE: usize = 2 * PART_SIZE;
+        for (total, puts, parts) in [
+            (SIZE, vec![SIZE], vec![]),
+            (2 * SIZE + 7, vec![], vec![SIZE, SIZE, 7]),
+        ] {
+            let (client, stub) = stub(false).await;
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+
+            upload_produced(&client, TARGET, SIZE, rx, async move {
+                let whole = Bytes::from(vec![1; total]);
+                for start in (0..total).step_by(1024 * 1024) {
+                    let end = total.min(start + 1024 * 1024);
+                    tx.send(whole.slice(start..end)).await.expect("sent");
+                }
+                Ok::<(), ()>(())
+            })
+            .await
+            .expect("stored");
+
+            let stub = stub.lock().expect("stub");
+            let put_sizes: Vec<usize> = stub.puts.iter().map(Vec::len).collect();
+            let part_sizes: Vec<usize> = stub.parts.values().map(Vec::len).collect();
+            assert_eq!((put_sizes, part_sizes), (puts, parts));
+        }
+    }
+
     /// The source ends as soon as the upload failed, not once the abort did,
     /// and an abort that was cancelled is tried again.
     #[tokio::test]
@@ -589,7 +626,7 @@ mod tests {
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
 
         let task = tokio::spawn(async move {
-            let _ = upload_produced(&client, TARGET, rx, async move {
+            let _ = upload_produced(&client, TARGET, PART_SIZE, rx, async move {
                 while tx.send(Bytes::from(vec![1; 1024 * 1024])).await.is_ok() {}
                 let _ = ended_tx.send(());
                 Err::<(), ()>(())

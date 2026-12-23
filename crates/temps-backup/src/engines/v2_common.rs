@@ -2000,7 +2000,9 @@ mod tests {
     /// Object Lock retention period, and each object is stored under it.
     #[tokio::test]
     async fn backup_uploads_succeed_on_a_bucket_with_default_object_lock_retention() {
-        use temps_providers::externalsvc::s3_multipart::{upload_produced, UploadTarget};
+        use temps_providers::externalsvc::s3_multipart::{
+            upload_produced, UploadTarget, PART_SIZE,
+        };
 
         let Some(fixture) = object_lock_fixture().await else {
             return;
@@ -2042,6 +2044,7 @@ mod tests {
                 service: "postgres",
                 content_type: "application/gzip",
             },
+            PART_SIZE,
             received,
             async move {
                 chunks.send(bytes.clone()).await?;

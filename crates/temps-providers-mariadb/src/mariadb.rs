@@ -8,7 +8,7 @@ use crate::utils::ensure_network_exists;
 use super::container_download::{gzip_file_out_of_container, CopyOutFailure};
 use super::error::{EngineError, Result};
 use super::port_util::{find_available_port, find_available_port_async};
-use super::s3_multipart::{upload_produced, ProducedUploadError, UploadTarget};
+use super::s3_multipart::{upload_produced, ProducedUploadError, UploadTarget, PART_SIZE};
 use super::{
     ExternalService, HealthProbeResult, LogicalResource, NewServiceRestoreResult, RecoveryTarget,
     RuntimeEnvVar, ServiceConfig, ServiceResourceLimits, ServiceType,
@@ -2234,6 +2234,7 @@ impl MariaDbService {
                 service: &self.name,
                 content_type: "application/x-gzip",
             },
+            PART_SIZE,
             chunks_rx,
             gzip_file_out_of_container(&self.docker, container_name, &path, size, chunks_tx),
         )

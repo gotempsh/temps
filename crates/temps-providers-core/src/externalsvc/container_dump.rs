@@ -37,6 +37,12 @@ const EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// up on costs the whole dump: worth waiting out a storage outage of minutes.
 const S3_ATTEMPTS: u32 = 8;
 const S3_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+/// Part size for a dump, and so the memory a large one buffers. A dump's size
+/// is unknown until it ends.
+///
+/// shortcut: a compressed dump may reach 625 GiB (10,000 parts), size the parts
+/// from the database's size when one needs more.
+pub const DUMP_PART_SIZE: usize = 64 * 1024 * 1024;
 
 /// Why a dump was not stored. No variant leaves an object behind.
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +115,7 @@ pub async fn upload_container_dump(
     upload_produced(
         &client,
         target,
+        DUMP_PART_SIZE,
         received,
         stream_container_dump(docker, name, body, chunks),
     )
