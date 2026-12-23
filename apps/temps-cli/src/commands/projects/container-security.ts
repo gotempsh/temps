@@ -4,7 +4,7 @@
 import { requireAuth } from '../../config/store.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
-import { getContainerSecurity, getProject, getProjectBySlug, updateContainerSecurity } from '../../api/sdk.gen.js'
+import { getContainerSecurity, getProject, getProjectBySlug, updateContainerSecurity, updateReadOnlyRoot } from '../../api/sdk.gen.js'
 import type { ContainerCapability, ContainerSecurityResponse } from '../../api/types.gen.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -16,6 +16,8 @@ interface ContainerSecurityOptions {
   project?: string
   allow?: string[]
   remove?: string[]
+  readOnlyRoot?: boolean
+  writablePath?: string[]
   json?: boolean
   yes?: boolean
 }
@@ -47,6 +49,21 @@ export function nextCapabilities(
   return [...new Set([...current, ...allow])].filter((capability) => !remove.includes(capability)).sort()
 }
 
+/**
+ * The read-only root filesystem the flags ask for: `undefined` leaves it as
+ * it is, `null` is a writable one, and a list names its writable folders.
+ */
+export function requestedReadOnlyRoot(
+  options: Pick<ContainerSecurityOptions, 'readOnlyRoot' | 'writablePath'>
+): string[] | null | undefined {
+  if (options.readOnlyRoot === false) {
+    if (options.writablePath) throw new Error('--writable-path needs a read-only root filesystem; leave out --no-read-only-root')
+    return null
+  }
+  if (options.writablePath) return options.writablePath
+  return options.readOnlyRoot ? [] : undefined
+}
+
 function describe(data: ContainerSecurityResponse, slug: string): void {
   newline()
   keyValue('Project', slug)
@@ -55,6 +72,13 @@ function describe(data: ContainerSecurityResponse, slug: string): void {
     data.allowed_capabilities.length > 0
       ? data.allowed_capabilities.join(', ')
       : 'none (fully hardened, the default)'
+  )
+  const writable = data.read_only_root_paths
+  keyValue(
+    'Root filesystem',
+    writable == null
+      ? 'writable (the default)'
+      : `read-only, except ${[...data.always_writable, ...writable].join(', ')} and volumes`
   )
   newline()
   for (const rule of data.always_enforced) info(`Always: ${rule}`)
@@ -65,8 +89,9 @@ function describe(data: ContainerSecurityResponse, slug: string): void {
 }
 
 /**
- * Show or change which Linux capabilities a project's containers get back
- * after Temps drops all of them. Allowing one asks for confirmation unless
+ * Show or change what a project's containers may do: which Linux
+ * capabilities they get back after Temps drops all of them, and whether their
+ * root filesystem is read-only. Allowing one asks for confirmation unless
  * `--yes`; the server still requires an administrator and may ask for MFA.
  */
 export async function projectContainerSecurityAction(options: ContainerSecurityOptions): Promise<void> {
@@ -74,6 +99,7 @@ export async function projectContainerSecurityAction(options: ContainerSecurityO
   await setupClient()
   const allow = (options.allow ?? []).map(normalizeCapability)
   const remove = (options.remove ?? []).map(normalizeCapability)
+  const readOnlyRoot = requestedReadOnlyRoot(options)
   const resolved = await requireProjectSlug(options.project)
   const project = await withSpinner('Fetching project...', async () => {
     // `--project` takes a slug or an ID: an all-digit value given there is
@@ -91,6 +117,10 @@ export async function projectContainerSecurityAction(options: ContainerSecurityO
   })
 
   if (allow.length === 0 && remove.length === 0) {
+    if (readOnlyRoot !== undefined) {
+      await saveReadOnlyRoot(project, current, readOnlyRoot, options)
+      return
+    }
     if (options.json) {
       json({ project: project.slug, ...current })
       return
@@ -98,9 +128,13 @@ export async function projectContainerSecurityAction(options: ContainerSecurityO
     describe(current, project.slug)
     newline()
     info(`Allow one: ${CLI} projects container-security --allow NET_BIND_SERVICE --project ${project.slug}`)
+    info(`Read-only root filesystem: ${CLI} projects container-security --read-only-root --writable-path /run --project ${project.slug}`)
     return
   }
 
+  if (readOnlyRoot !== undefined) {
+    throw new Error('Change the capabilities and the root filesystem in separate commands')
+  }
   const next = nextCapabilities(current.allowed_capabilities, allow, remove)
   const added = next.filter((capability) => !current.allowed_capabilities.includes(capability))
   if (added.length > 0 && !options.yes) {
@@ -145,6 +179,34 @@ export async function projectContainerSecurityAction(options: ContainerSecurityO
     updated.allowed_capabilities.length > 0
       ? `${colors.bold(project.slug)} containers may use ${updated.allowed_capabilities.join(', ')}`
       : `${colors.bold(project.slug)} containers are fully hardened`
+  )
+  info(`Applies from the next deployment: ${CLI} deploy --project ${project.slug}`)
+}
+
+async function saveReadOnlyRoot(
+  project: { id: number; slug: string },
+  current: ContainerSecurityResponse,
+  paths: string[] | null,
+  options: ContainerSecurityOptions
+): Promise<void> {
+  const updated = await withSpinner('Saving container security...', async () => {
+    const { data, error } = await updateReadOnlyRoot({
+      client,
+      path: { id: project.id },
+      body: { writable_paths: paths, expected_writable_paths: current.read_only_root_paths ?? null },
+    })
+    if (error || !data) throw new Error(getErrorMessage(error) ?? 'Failed to save container security')
+    return data
+  })
+  if (options.json) {
+    json({ project: project.slug, ...updated })
+    return
+  }
+  const writable = updated.read_only_root_paths
+  success(
+    writable == null
+      ? `${colors.bold(project.slug)} containers can write to their root filesystem`
+      : `${colors.bold(project.slug)} containers get a read-only root filesystem; writable: ${[...updated.always_writable, ...writable].join(', ')} and volumes`
   )
   info(`Applies from the next deployment: ${CLI} deploy --project ${project.slug}`)
 }

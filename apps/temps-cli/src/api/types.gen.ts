@@ -9074,11 +9074,19 @@ export type ContainerSecurityResponse = {
      */
     always_enforced: Array<string>;
     /**
-     * Whether the caller may change the setting.
+     * Folders a read-only root filesystem always leaves writable.
+     */
+    always_writable: Array<string>;
+    /**
+     * Whether the caller may change the allowed capabilities.
      */
     can_edit: boolean;
     /**
-     * Who may change it, for a caller who cannot.
+     * Whether the caller may change the read-only root filesystem.
+     */
+    can_edit_read_only_root: boolean;
+    /**
+     * Who may change them, for a caller who cannot.
      */
     edit_requirement: string;
     /**
@@ -9086,6 +9094,13 @@ export type ContainerSecurityResponse = {
      * be granted.
      */
     options: Array<ContainerCapabilityOption>;
+    /**
+     * `null` (the default): this project's containers can write to their
+     * root filesystem. A list: it is read-only, except for these folders,
+     * `always_writable` and the volumes of the project. Applies from the
+     * next deployment, and to `job` crons from their next run.
+     */
+    read_only_root_paths?: Array<string> | null;
 };
 
 /**
@@ -36547,6 +36562,41 @@ export type ReleaseHealthTracking = {
     setup_path?: string | null;
 };
 
+/**
+ * One image this release downloads on its own account.
+ */
+export type ReleaseImage = {
+    /**
+     * The digest of the multi-architecture index.
+     */
+    digest: string;
+    /**
+     * What Temps runs it for.
+     */
+    purpose: string;
+    /**
+     * The full reference, ending in the digest Temps runs.
+     */
+    reference: string;
+    used_as: ReleaseImageUse;
+};
+
+/**
+ * The images pinned by the release this server runs.
+ */
+export type ReleaseImageList = {
+    images: Array<ReleaseImage>;
+    /**
+     * The release tag, as `GET /platform/version` reports it.
+     */
+    version: string;
+};
+
+/**
+ * What Temps runs an image for.
+ */
+export type ReleaseImageUse = 'service' | 'helper' | 'connector' | 'sandbox';
+
 export type ReleaseListResponse = {
     releases: Array<string>;
 };
@@ -48222,6 +48272,20 @@ export type UpdatePublicIngressSettingsRequest = {
      * What DNS points at, or `None` for the listen address.
      */
     public_address?: string | null;
+};
+
+export type UpdateReadOnlyRootRequest = {
+    /**
+     * The value the editor loaded; the save fails with 409 if it changed.
+     */
+    expected_writable_paths: Array<string> | null;
+    /**
+     * `null`: containers can write to their root filesystem. A list
+     * (possibly empty): it is read-only except for these folders, named
+     * with their full path, and `/tmp`. Each is an in-memory folder that
+     * starts empty and is gone when the container stops.
+     */
+    writable_paths: Array<string> | null;
 };
 
 /**
@@ -85667,6 +85731,33 @@ export type GetHostFactsResponses = {
 
 export type GetHostFactsResponse = GetHostFactsResponses[keyof GetHostFactsResponses];
 
+export type ListReleaseImagesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/images';
+};
+
+export type ListReleaseImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+};
+
+export type ListReleaseImagesResponses = {
+    /**
+     * The images pinned by this release
+     */
+    200: ReleaseImageList;
+};
+
+export type ListReleaseImagesResponse = ListReleaseImagesResponses[keyof ListReleaseImagesResponses];
+
 export type GetPrivateIpData = {
     body?: never;
     path?: never;
@@ -87371,6 +87462,51 @@ export type UpdateContainerSecurityResponses = {
 };
 
 export type UpdateContainerSecurityResponse = UpdateContainerSecurityResponses[keyof UpdateContainerSecurityResponses];
+
+export type UpdateReadOnlyRootData = {
+    body: UpdateReadOnlyRootRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/read-only-root';
+};
+
+export type UpdateReadOnlyRootErrors = {
+    /**
+     * A folder that cannot be made writable
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to loosen the setting without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The setting changed since it was loaded; refresh before retrying
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateReadOnlyRootResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateReadOnlyRootResponse = UpdateReadOnlyRootResponses[keyof UpdateReadOnlyRootResponses];
 
 export type GetProjectDeploymentsData = {
     body?: never;

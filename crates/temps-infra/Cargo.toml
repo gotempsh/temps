@@ -12,6 +12,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+temps-connector-pins = { path = "../temps-connector-pins" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-config = { path = "../temps-config" }
 # Use workspace dependencies
 tokio = { workspace = true }

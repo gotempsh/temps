@@ -234,6 +234,20 @@ jobs:
       - name: Test published image digest resolution
         run: python3 .github/scripts/test_published_image_digest.py
 
+      # The database and helper images Temps runs are pinned by digest. The
+      # registries are asked only when a pull request changes the table, so
+      # an outage of one of them cannot fail an unrelated change.
+      - name: Pinned platform images are consistent and cover amd64 and arm64
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/test_image_pins.py
+          python3 scripts/image_pins.py --check
+          if [[ -n "$PR_BASE" ]]; then
+            git fetch --no-tags --depth=1 origin "$PR_BASE"
+            python3 scripts/image_pins.py --verify --changed-since "$PR_BASE"
+          fi
+
       - name: Test skill scan isolation and gating
         run: python3 .github/scripts/test_skill_security_workflow.py
 
@@ -1748,6 +1762,7 @@ jobs:
         package(temps-import-kamal) or package(temps-import-kubernetes) or
         package(temps-import-portainer) or package(temps-import-types) or
         package(temps-ingress) or package(temps-connector-pins) or
+        package(temps-image-pins) or
         package(temps-netpol-ebpf-common) or
         package(temps-netpol-probe) or package(temps-network-policy) or
         package(temps-node-dns) or package(temps-plugin-sdk) or
