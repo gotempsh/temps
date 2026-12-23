@@ -82910,6 +82910,22 @@
             "format": "int32",
             "type": "integer"
           },
+          "database_refresh_error": {
+            "description": "Why the vulnerability database could not be refreshed, when the scan\nran with the one it already had. Such a scan completes, but it misses\nthe advisories published after `database_updated_at`, so a scan with\nno findings is not a clean result. Absent when the database was\nrefreshed, or when that is not known.",
+            "example": "failed to download vulnerability DB: i/o timeout",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "database_updated_at": {
+            "description": "When the vulnerability database the scan used was published. Absent\nwhen the scanner could not tell.",
+            "example": "2025-12-08T06:12:31Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "deployment_id": {
             "format": "int32",
             "type": [
@@ -109916,6 +109932,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Record performance metrics from client",
@@ -109993,6 +110019,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Update late performance metrics",

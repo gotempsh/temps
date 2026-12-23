@@ -39657,6 +39657,19 @@ export type ScanResponse = {
     completed_at?: string | null;
     created_at: string;
     critical_count: number;
+    /**
+     * Why the vulnerability database could not be refreshed, when the scan
+     * ran with the one it already had. Such a scan completes, but it misses
+     * the advisories published after `database_updated_at`, so a scan with
+     * no findings is not a clean result. Absent when the database was
+     * refreshed, or when that is not known.
+     */
+    database_refresh_error?: string | null;
+    /**
+     * When the vulnerability database the scan used was published. Absent
+     * when the scanner could not tell.
+     */
+    database_updated_at?: string | null;
     deployment_id?: number | null;
     environment_id?: number | null;
     error_message?: string | null;
@@ -52840,6 +52853,10 @@ export type RecordSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type RecordSpeedMetricsError = RecordSpeedMetricsErrors[keyof RecordSpeedMetricsErrors];
@@ -52884,6 +52901,10 @@ export type UpdateSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type UpdateSpeedMetricsError = UpdateSpeedMetricsErrors[keyof UpdateSpeedMetricsErrors];
