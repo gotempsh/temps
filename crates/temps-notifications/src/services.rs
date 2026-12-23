@@ -3796,8 +3796,11 @@ impl NotificationService {
         route_id: i32,
         authorized: Option<&AuthorizedRouteProjects>,
     ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
-        let (route, providers) = self.routing_service.route_with_providers(route_id).await?;
-        if authorized.is_some_and(|authorized| AuthorizedRouteProjects::of(&route) != *authorized) {
+        let (route, forwarded, providers) = self
+            .routing_service
+            .authorized_route_with_providers(route_id)
+            .await?;
+        if authorized.is_some_and(|authorized| forwarded != *authorized) {
             return Err(NotificationRouteError::ProjectsChanged { route_id });
         }
         let severity = NotificationRoutingService::parse_severity(&route.min_severity)?;

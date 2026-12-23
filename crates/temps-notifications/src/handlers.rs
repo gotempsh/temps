@@ -36,7 +36,7 @@ use utoipa::OpenApi;
 mod route_access;
 use route_access::{
     authorize_provider_change, authorize_requested_projects, authorize_route,
-    authorize_route_projects,
+    authorize_route_projects, catch_all_notice,
 };
 
 #[derive(Clone)]
@@ -79,29 +79,6 @@ impl NotificationState {
         self.project_access_checker = checker;
         self
     }
-}
-
-/// What the response to a new provider says about its starting route: nothing
-/// when it forwards every notification, which projects it forwards when the
-/// creator is confined to some, and why there is none when they can access no
-/// project or more than one route may name.
-fn catch_all_notice(scope: &crate::routing::CatchAllScope, route_created: bool) -> Option<String> {
-    let crate::routing::CatchAllScope::Projects(projects) = scope else {
-        return None;
-    };
-    let max = NotificationRoutingService::MAX_PROJECTS;
-    Some(match (route_created, projects.len()) {
-        (true, 1) => {
-            "Its route forwards only the notifications of the 1 project you can access".to_string()
-        }
-        (true, count) => format!(
-            "Its route forwards only the notifications of the {count} projects you can access"
-        ),
-        (false, 0) => "No route was created for this provider: you can access no project, so it receives no notifications until a route sends it some".to_string(),
-        (false, count) => format!(
-            "No route was created for this provider: you can access {count} projects and a route names at most {max}, so it receives no notifications until a route sends it some"
-        ),
-    })
 }
 
 // ── Audit types ──────────────────────────────────────────────────────────────
@@ -2577,6 +2554,11 @@ pub struct UpdateNotificationRouteRequest {
     pub projects: Option<Vec<NotificationRouteProject>>,
     /// Replacement source filter; an empty list forwards every kind.
     pub sources: Option<Vec<String>>,
+    /// The route's `updated_at` as you read it. When given, the update is
+    /// refused with 409 if the route was saved since, so a list built from an
+    /// older read does not put back a project or a notification type someone
+    /// else removed meanwhile. Reload the route and apply the change again.
+    pub expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn notification_route_problem(error: NotificationRouteError) -> Problem {
@@ -2609,7 +2591,8 @@ fn notification_route_problem(error: NotificationRouteError) -> Problem {
         NotificationRouteError::DuplicateName { .. } => {
             (StatusCode::CONFLICT, "Notification route already exists")
         }
-        NotificationRouteError::ProjectsChanged { .. } => {
+        NotificationRouteError::ProjectsChanged { .. }
+        | NotificationRouteError::RouteChanged { .. } => {
             (StatusCode::CONFLICT, "Notification route changed")
         }
         NotificationRouteError::Database { .. }
@@ -2756,7 +2739,7 @@ async fn create_notification_route(
         (status = 400, description = "Invalid route"),
         (status = 403, description = "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"),
         (status = 404, description = "Route not found"),
-        (status = 409, description = "Route name already exists, or the route forwards other projects than when the request was authorized"),
+        (status = 409, description = "Route name already exists, the route was saved after `expected_updated_at`, or it forwards other projects than when the request was authorized"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Notification Routes",
@@ -2798,6 +2781,7 @@ async fn update_notification_route(
                 provider_ids: request.provider_ids,
                 projects: request.projects,
                 sources: request.sources,
+                expected_updated_at: request.expected_updated_at,
             },
             &authorized,
         )

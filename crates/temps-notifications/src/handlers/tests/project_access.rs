@@ -727,9 +727,11 @@ async fn a_route_that_lost_its_project_filter_after_the_check_is_refused() {
         .await
         .expect("project should delete");
     let routing = &state.notification_routing_service;
-    let checked = crate::routing::AuthorizedRouteProjects::of(
-        &routing.get(route).await.expect("the emptied route loads"),
-    );
+    let checked = routing
+        .read_route(route)
+        .await
+        .expect("the emptied route loads")
+        .authorized();
     assert_eq!(
         checked,
         crate::routing::AuthorizedRouteProjects::new(true, Vec::new())
@@ -781,8 +783,13 @@ async fn a_route_that_lost_its_project_filter_after_the_check_is_refused() {
     assert!(!kept.project_filter);
 
     // Checked for what it forwards now, it goes.
+    let forwarded = routing
+        .read_route(route)
+        .await
+        .expect("the route loads")
+        .authorized();
     routing
-        .delete_authorized(route, &crate::routing::AuthorizedRouteProjects::of(&kept))
+        .delete_authorized(route, &forwarded)
         .await
         .expect("a delete checked for every project goes through");
 
@@ -908,6 +915,434 @@ async fn a_project_list_over_the_limit_is_refused_before_access_is_asked() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
     // Only the route's own project, checked to authorize the route itself.
     assert_eq!(take_asked(&asked), vec![instance.own[0]]);
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+async fn update_route_as_member(
+    state: &Arc<NotificationState>,
+    route_id: i32,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    outcome(
+        update_notification_route(
+            State(state.clone()),
+            Path(route_id),
+            RequireAuth(member_auth_context()),
+            Extension(test_request_metadata()),
+            Json(serde_json::from_value(body).expect("update request should parse")),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn set_environment_deleted(test_db: &TestDatabase, environment_id: i32, deleted: bool) {
+    use sea_orm::ConnectionTrait;
+    let deleted_at = if deleted { "NOW()" } else { "NULL" };
+    test_db
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE environments SET deleted_at = {deleted_at} WHERE id = {environment_id}"
+        ))
+        .await
+        .expect("environment should update");
+}
+
+/// A route keeps the row of an environment that is deleted for now: no read
+/// shows it, and the environment comes back under the same id when it is
+/// created again. A member without access to that row's project must not
+/// change the route, its destinations or the provider it delivers to while
+/// the row is out of sight, or the restored environment's notifications would
+/// go where they chose.
+#[tokio::test]
+async fn a_row_of_a_deleted_environment_still_decides_who_may_change_the_route() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let (own_project, _) = crate::routing::tests::insert_project(db, "dormant-own").await;
+    let (other_project, other_environment) =
+        crate::routing::tests::insert_project(db, "dormant-other").await;
+    let member = Arc::new(
+        state
+            .as_ref()
+            .clone()
+            .with_project_access_checker(Some(Arc::new(RecordingAccess {
+                allowed: vec![own_project],
+                hidden: Some(vec![other_project]),
+                asked: Arc::new(Mutex::new(Vec::new())),
+            }))),
+    );
+    let provider = routeless_provider(&state, "dormant-shared").await;
+    let members_provider = routeless_provider(&state, "dormant-member").await;
+    let route = admin_route(
+        &state,
+        "Own and one environment of the other",
+        provider,
+        vec![
+            whole(own_project),
+            NotificationRouteProject {
+                project_id: other_project,
+                environment_id: Some(other_environment),
+            },
+        ],
+    )
+    .await;
+    set_environment_deleted(&test_db, other_environment, true).await;
+
+    // The row is shown to nobody, and the member is told they cannot save.
+    let (status, shown) = detail(&member, route).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(
+        shown["projects"],
+        serde_json::json!([{"project_id": own_project, "environment_id": null}])
+    );
+    assert_eq!(shown["has_hidden_projects"], true, "{shown}");
+
+    // Destinations changed, `projects` left out: what the console sends.
+    let (status, problem) = update_route_as_member(
+        &member,
+        route,
+        serde_json::json!({"provider_ids": [members_provider]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    let (status, problem) = update_route_as_member(
+        &member,
+        route,
+        serde_json::json!({"provider_ids": [members_provider], "projects": [{"project_id": own_project}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    for action in [
+        ProviderAction::Repoint,
+        ProviderAction::RepointTyped,
+        ProviderAction::Disable,
+        ProviderAction::Delete,
+    ] {
+        let (status, problem) = act_on_provider(&member, provider, action).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{action:?}: {problem}");
+    }
+    let (status, problem) = outcome(
+        delete_notification_route(
+            State(member.clone()),
+            Path(route),
+            RequireAuth(member_auth_context()),
+            Extension(test_request_metadata()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+
+    // Restored, the environment's notifications still go where they went.
+    set_environment_deleted(&test_db, other_environment, false).await;
+    let restored = state
+        .notification_routing_service
+        .get(route)
+        .await
+        .expect("the route loads");
+    assert_eq!(restored.provider_ids, vec![provider]);
+    assert_eq!(restored.projects.len(), 2, "{restored:?}");
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// A route seen only through a row whose environment is deleted is the other
+/// project's: not found for the member, and not counted in their list.
+#[tokio::test]
+async fn a_route_of_a_hidden_projects_deleted_environment_stays_hidden() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let (own_project, _) = crate::routing::tests::insert_project(db, "dormant-seen").await;
+    let (other_project, other_environment) =
+        crate::routing::tests::insert_project(db, "dormant-unseen").await;
+    let member = Arc::new(
+        state
+            .as_ref()
+            .clone()
+            .with_project_access_checker(Some(Arc::new(RecordingAccess {
+                allowed: vec![own_project],
+                hidden: Some(vec![other_project]),
+                asked: Arc::new(Mutex::new(Vec::new())),
+            }))),
+    );
+    let provider = routeless_provider(&state, "dormant-unseen").await;
+    let route = admin_route(
+        &state,
+        "One environment of the other",
+        provider,
+        vec![NotificationRouteProject {
+            project_id: other_project,
+            environment_id: Some(other_environment),
+        }],
+    )
+    .await;
+    set_environment_deleted(&test_db, other_environment, true).await;
+
+    let (status, problem) = detail(&member, route).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+    let page = list_page(&member, member_auth_context(), 1, 100).await;
+    assert_eq!(page["total"], 0, "{page}");
+    assert!(listed_ids(&page).is_empty(), "{page}");
+    let (status, problem) =
+        update_route_as_member(&member, route, serde_json::json!({"name": "Taken"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// A checker may answer about one project from a cache that outlives a
+/// removal from a team made on another node, while the projects it names as
+/// hidden are read for the request. What a route stores outlives that cache,
+/// so the hidden answer wins: the project is left out of a new provider's
+/// starting route and refused in a route's projects.
+#[tokio::test]
+async fn a_project_named_hidden_is_never_stored_on_a_cached_grant() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let (own_project, _) = crate::routing::tests::insert_project(db, "stale-own").await;
+    let (removed_project, _) = crate::routing::tests::insert_project(db, "stale-removed").await;
+    // Still granted by the per-project answer, already named hidden.
+    let member = Arc::new(
+        state
+            .as_ref()
+            .clone()
+            .with_project_access_checker(Some(Arc::new(RecordingAccess {
+                allowed: vec![own_project, removed_project],
+                hidden: Some(vec![removed_project]),
+                asked: Arc::new(Mutex::new(Vec::new())),
+            }))),
+    );
+
+    let (status, created) = create_webhook_as_member(&member, "stale-hook").await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let provider = created["id"].as_i64().expect("an id") as i32;
+    let routes = state
+        .notification_routing_service
+        .routes_using_provider(provider)
+        .await
+        .expect("routes load");
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    assert_eq!(routes[0].project_ids, vec![own_project], "{routes:?}");
+
+    let (status, problem) = create_route(
+        &member,
+        member_auth_context(),
+        serde_json::json!({
+            "name": "Removed project",
+            "min_severity": "debug",
+            "max_severity": "emergency",
+            "provider_ids": [provider],
+            "projects": [{"project_id": removed_project}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(
+        problem["type"],
+        "https://temps.sh/probs/project-access-denied"
+    );
+    let (status, problem) = update_route_as_member(
+        &member,
+        routes[0].route_id,
+        serde_json::json!({"projects": [{"project_id": own_project}, {"project_id": removed_project}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    let kept = state
+        .notification_routing_service
+        .routes_using_provider(provider)
+        .await
+        .expect("routes load");
+    assert_eq!(kept[0].project_ids, vec![own_project], "{kept:?}");
+
+    // A route that already forwards the removed project is no longer theirs
+    // to change either.
+    let shared = admin_route(
+        &state,
+        "Own and removed",
+        provider,
+        vec![whole(own_project), whole(removed_project)],
+    )
+    .await;
+    let (status, problem) =
+        update_route_as_member(&member, shared, serde_json::json!({"name": "Taken"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// Counts how a checker is asked: about one project at a time, or about
+/// several at once.
+struct CountingAccess {
+    single: Arc<Mutex<usize>>,
+    batches: Arc<Mutex<usize>>,
+}
+
+#[async_trait::async_trait]
+impl temps_core::ProjectAccessChecker for CountingAccess {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<bool, CheckError> {
+        *self.single.lock().expect("counter") += 1;
+        Ok(true)
+    }
+
+    async fn user_can_access_projects(
+        &self,
+        _user_id: i32,
+        project_ids: &[i32],
+    ) -> Result<std::collections::BTreeMap<i32, bool>, CheckError> {
+        *self.batches.lock().expect("counter") += 1;
+        Ok(project_ids.iter().map(|id| (*id, true)).collect())
+    }
+}
+
+/// Saving a route for several projects asks about team membership once for
+/// all of them, not once per project.
+#[tokio::test]
+async fn the_projects_of_a_saved_route_are_checked_in_one_batch() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let mut projects = Vec::new();
+    for slug in ["batch-a", "batch-b", "batch-c", "batch-d"] {
+        projects.push(crate::routing::tests::insert_project(db, slug).await.0);
+    }
+    let single = Arc::new(Mutex::new(0));
+    let batches = Arc::new(Mutex::new(0));
+    let member = Arc::new(
+        state
+            .as_ref()
+            .clone()
+            .with_project_access_checker(Some(Arc::new(CountingAccess {
+                single: single.clone(),
+                batches: batches.clone(),
+            }))),
+    );
+    let provider = routeless_provider(&state, "batch-hook").await;
+    let rows: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|project_id| serde_json::json!({"project_id": project_id}))
+        .collect();
+
+    let (status, created) = create_route(
+        &member,
+        member_auth_context(),
+        serde_json::json!({
+            "name": "Four projects",
+            "min_severity": "debug",
+            "max_severity": "emergency",
+            "provider_ids": [provider],
+            "projects": rows,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(*single.lock().expect("counter"), 0);
+    assert_eq!(*batches.lock().expect("counter"), 1);
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// A save names the `updated_at` it was made from. Made from an older read,
+/// it is refused with a conflict and writes nothing, so a list built before
+/// someone else's save never puts back what they removed.
+#[tokio::test]
+async fn a_route_save_made_from_an_older_read_is_refused() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let (kept_project, _) = crate::routing::tests::insert_project(db, "stale-kept").await;
+    let (removed_project, _) = crate::routing::tests::insert_project(db, "stale-dropped").await;
+    let (added_project, _) = crate::routing::tests::insert_project(db, "stale-added").await;
+    let provider = routeless_provider(&state, "stale-save").await;
+    let (status, created) = create_route(
+        &state,
+        test_auth_context(),
+        serde_json::json!({
+            "name": "Two operators",
+            "min_severity": "debug",
+            "max_severity": "emergency",
+            "provider_ids": [provider],
+            "projects": [{"project_id": kept_project}, {"project_id": removed_project}],
+            "sources": ["uptime", "platform"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let route = created["id"].as_i64().expect("an id") as i32;
+    let opened = created["updated_at"].clone();
+    let update = |body: serde_json::Value| {
+        let state = state.clone();
+        async move {
+            outcome(
+                update_notification_route(
+                    State(state),
+                    Path(route),
+                    RequireAuth(test_auth_context()),
+                    Extension(test_request_metadata()),
+                    Json(serde_json::from_value(body).expect("update request should parse")),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+
+    // The first operator removes a project and a type.
+    let (status, first) = update(serde_json::json!({
+        "projects": [{"project_id": kept_project}],
+        "sources": ["uptime"],
+        "expected_updated_at": opened,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_ne!(first["updated_at"], opened, "a save moves `updated_at`");
+
+    // The second, from the same page as it was opened, adds one of each.
+    let (status, problem) = update(serde_json::json!({
+        "projects": [
+            {"project_id": kept_project},
+            {"project_id": removed_project},
+            {"project_id": added_project},
+        ],
+        "sources": ["uptime", "platform", "cron_monitor"],
+        "expected_updated_at": opened,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["title"], "Notification route changed");
+    let stored = state
+        .notification_routing_service
+        .get(route)
+        .await
+        .expect("the route loads");
+    assert_eq!(stored.projects, vec![whole(kept_project)]);
+    assert_eq!(
+        stored.sources,
+        vec![crate::types::NotificationSource::Uptime]
+    );
+
+    // Made again from what the first one saved, it goes through.
+    let (status, second) = update(serde_json::json!({
+        "projects": [{"project_id": kept_project}, {"project_id": added_project}],
+        "sources": ["uptime", "cron_monitor"],
+        "expected_updated_at": first["updated_at"],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["projects"].as_array().map(Vec::len), Some(2));
 
     test_db.cleanup_all_tables().await.ok();
 }

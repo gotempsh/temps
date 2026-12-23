@@ -32,9 +32,11 @@ type Checker = Option<Arc<dyn ProjectAccessChecker>>;
 
 const PROJECT_ACCESS_DENIED: &str = "https://temps.sh/probs/project-access-denied";
 
-/// How many projects are asked about at once when a project access checker
-/// cannot name the ones it hides.
-const ACCESS_CHECK_BATCH: u64 = 500;
+/// How many projects are asked about at once: when a project access checker
+/// cannot name the ones it hides, and when a new provider's starting route is
+/// given the projects its creator may access. Small under test, so a test
+/// instance with a few dozen projects is read in several batches.
+const ACCESS_CHECK_BATCH: u64 = if cfg!(test) { 40 } else { 500 };
 
 /// What confines a caller to some projects; `None` from [`restriction`] when
 /// nothing does.
@@ -45,11 +47,25 @@ pub(super) struct Restriction {
 }
 
 /// A member whose projects an access checker decides, with the projects it
-/// names as hidden from them: `None` when it cannot name them.
+/// names as hidden from them, in id order: `None` when it cannot name them.
+///
+/// The hidden projects are read for this request, while the checker may
+/// answer about one project from a cache that outlives a removal from a team
+/// made on another node. What is decided here is stored (a route's projects,
+/// where a provider's routes deliver), so a project named hidden stays denied
+/// whatever the cached answer says.
 struct Membership {
     checker: Arc<dyn ProjectAccessChecker>,
     user_id: i32,
     hidden: Option<Vec<i32>>,
+}
+
+impl Membership {
+    fn hides(&self, project_id: i32) -> bool {
+        self.hidden
+            .as_ref()
+            .is_some_and(|hidden| hidden.binary_search(&project_id).is_ok())
+    }
 }
 
 /// The limits the project guards apply to `auth`, or `None` when none does:
@@ -72,7 +88,12 @@ pub(super) async fn restriction(
             let hidden = checker
                 .hidden_project_ids(user_id)
                 .await
-                .map_err(|error| access_check_failed(user_id, error.as_ref()))?;
+                .map_err(|error| access_check_failed(user_id, error.as_ref()))?
+                .map(|mut hidden| {
+                    hidden.sort_unstable();
+                    hidden.dedup();
+                    hidden
+                });
             if hidden.as_ref().is_some_and(Vec::is_empty) {
                 None
             } else {
@@ -97,8 +118,10 @@ pub(super) async fn restriction(
 }
 
 impl Restriction {
-    /// The ones of `project_ids` the caller may access. Fails closed (500)
-    /// when team membership cannot be checked.
+    /// The ones of `project_ids` the caller may access, in id order. A
+    /// project the checker named hidden for this request is never one of
+    /// them, even when its answer about that project alone (possibly cached)
+    /// allows it. Fails closed (500) when team membership cannot be checked.
     pub(super) async fn accessible(&self, mut project_ids: Vec<i32>) -> Result<Vec<i32>, Problem> {
         project_ids.sort_unstable();
         project_ids.dedup();
@@ -115,9 +138,29 @@ impl Restriction {
                 .user_can_access_projects(membership.user_id, &project_ids)
                 .await
                 .map_err(|error| access_check_failed(membership.user_id, error.as_ref()))?;
-            project_ids.retain(|project_id| access.get(project_id).copied().unwrap_or(false));
+            project_ids.retain(|project_id| {
+                access.get(project_id).copied().unwrap_or(false) && !membership.hides(*project_id)
+            });
         }
         Ok(project_ids)
+    }
+
+    /// Refuses unless the caller may access every one of `project_ids`
+    /// (sorted, each once), asking about team membership once for all of them.
+    async fn require_access(
+        &self,
+        auth: &AuthContext,
+        checker: &Checker,
+        project_ids: &[i32],
+    ) -> Result<(), Problem> {
+        let accessible = self.accessible(project_ids.to_vec()).await?;
+        match project_ids
+            .iter()
+            .find(|project_id| accessible.binary_search(project_id).is_err())
+        {
+            None => Ok(()),
+            Some(denied) => Err(project_refusal(auth, checker, *denied).await),
+        }
     }
 
     /// The projects a credential or a plugin's grant names, when one does;
@@ -190,11 +233,9 @@ fn access_check_failed(user_id: i32, error: &(dyn std::error::Error + Send + Syn
         .build()
 }
 
-/// Refuses a route project filter, or a coverage question, about a project
-/// the caller cannot access: a route filtered to a project sends that
-/// project's notifications to the route's destinations, so a caller confined
-/// to some projects must not name another, nor edit a route that already
-/// forwards one.
+/// Refuses a coverage question about a project the caller cannot access. It
+/// is a read of one project, so the project guards answer it as they do for
+/// any other read; what is stored goes through [`authorize_stored_projects`].
 pub(super) async fn authorize_route_projects(
     auth: &AuthContext,
     checker: &Checker,
@@ -208,6 +249,57 @@ pub(super) async fn authorize_route_projects(
         project_access_guard!(auth, project_id, *checker);
     }
     Ok(())
+}
+
+/// Refuses projects a route would store, or already stores, unless the caller
+/// may access each: a route filtered to a project sends that project's
+/// notifications to the route's destinations, so a caller confined to some
+/// projects must not name another, nor change a route that forwards one.
+///
+/// The credential's and a plugin's own limits are checked per project, as the
+/// project guards do, without a query. Team membership is asked once for all
+/// of them, and a project the checker names hidden for this request is
+/// refused whatever a cached answer about it says ([`Membership`]).
+async fn authorize_stored_projects(
+    auth: &AuthContext,
+    checker: &Checker,
+    restriction: Option<&Restriction>,
+    project_ids: &[i32],
+) -> Result<(), Problem> {
+    for project_id in project_ids {
+        project_scope_guard!(auth, *project_id);
+        if let Some(refused) = auth.refuse_delegated_project(*project_id) {
+            return Err(refused);
+        }
+    }
+    match restriction {
+        Some(restriction) => restriction.require_access(auth, checker, project_ids).await,
+        None => Ok(()),
+    }
+}
+
+/// The refusal for `project_id`, which the caller may not access: the one the
+/// project guards give, so a refused save reads like any other refused
+/// project. They can let it through when the answer they are given is an
+/// older cached one; the refusal then says the same as theirs.
+async fn project_refusal(auth: &AuthContext, checker: &Checker, project_id: i32) -> Problem {
+    async fn guards(auth: &AuthContext, checker: &Checker, project_id: i32) -> Result<(), Problem> {
+        project_scope_guard!(auth, project_id);
+        project_access_guard!(auth, project_id, *checker);
+        Ok(())
+    }
+    match guards(auth, checker, project_id).await {
+        Err(refused) => refused,
+        Ok(()) => ErrorBuilder::new(StatusCode::FORBIDDEN)
+            .type_(PROJECT_ACCESS_DENIED)
+            .title("Project Access Denied")
+            .detail("Your team membership does not include access to this project")
+            .permission_denial(
+                temps_core::problemdetails::PermissionDenialKind::ProjectAccess,
+                None,
+            )
+            .build(),
+    }
 }
 
 /// The refusal for a confined caller acting on something that forwards
@@ -230,7 +322,8 @@ pub(super) async fn authorize_requested_projects(
     checker: &Checker,
     requested: &[NotificationRouteProject],
 ) -> Result<(), Problem> {
-    if requested.is_empty() && restriction(auth, checker).await?.is_some() {
+    let restriction = restriction(auth, checker).await?;
+    if requested.is_empty() && restriction.is_some() {
         return Err(every_project_refused(
             "A route without projects".to_string(),
         ));
@@ -250,7 +343,7 @@ pub(super) async fn authorize_requested_projects(
             },
         ));
     }
-    authorize_route_projects(auth, checker, project_ids).await
+    authorize_stored_projects(auth, checker, restriction.as_ref(), &project_ids).await
 }
 
 /// One page of the routes this caller may see. Access is checked for the
@@ -303,6 +396,11 @@ pub(super) async fn read_route(
 /// which the service compares again under its lock. A route forwarding only
 /// projects the caller cannot see is not found (as its detail is); one also
 /// forwarding such a project, or every project, is refused.
+///
+/// Its projects are those of every stored row. A row whose environment is
+/// deleted is shown to nobody, yet forwards again once the environment is
+/// restored: a caller without access to its project must not choose where
+/// that project's notifications then go.
 pub(super) async fn authorize_route(
     auth: &AuthContext,
     checker: &Checker,
@@ -310,15 +408,15 @@ pub(super) async fn authorize_route(
     route_id: i32,
 ) -> Result<AuthorizedRouteProjects, Problem> {
     let route = routing
-        .get(route_id)
+        .read_route(route_id)
         .await
         .map_err(notification_route_problem)?;
-    let authorized = AuthorizedRouteProjects::of(&route);
+    let authorized = route.authorized();
     let project_ids = authorized.project_ids().to_vec();
     let Some(restriction) = restriction(auth, checker).await? else {
         return Ok(authorized);
     };
-    if !route.project_filter {
+    if !route.project_filter() {
         return Err(every_project_refused(format!(
             "Notification route {route_id}"
         )));
@@ -329,7 +427,7 @@ pub(super) async fn authorize_route(
             NotificationRouteError::RouteNotFound { route_id },
         ));
     }
-    authorize_route_projects(auth, checker, project_ids.iter().copied()).await?;
+    authorize_stored_projects(auth, checker, Some(&restriction), &project_ids).await?;
     Ok(authorized)
 }
 
@@ -383,6 +481,10 @@ pub(super) async fn authorize_provider_change(
 /// What the route created with a caller's new provider forwards: every
 /// notification for a caller confined to nothing, otherwise exactly the
 /// projects they may access.
+///
+/// The projects are read and asked about in batches, and only as many are
+/// kept as a route may name: an instance with many projects costs this
+/// request a count, not a list of them all.
 pub(super) async fn catch_all_scope(
     auth: &AuthContext,
     checker: &Checker,
@@ -391,11 +493,53 @@ pub(super) async fn catch_all_scope(
     let Some(restriction) = restriction(auth, checker).await? else {
         return Ok(CatchAllScope::Global);
     };
-    let projects = routing
-        .all_project_ids()
-        .await
-        .map_err(notification_route_problem)?;
-    Ok(CatchAllScope::Projects(
-        restriction.accessible(projects).await?,
-    ))
+    let named = restriction.named_projects();
+    let max = NotificationRoutingService::MAX_PROJECTS;
+    let mut kept = Vec::new();
+    let mut count = 0usize;
+    let mut after = None;
+    loop {
+        let batch = routing
+            .live_project_ids_after(after, named.as_deref(), ACCESS_CHECK_BATCH)
+            .await
+            .map_err(notification_route_problem)?;
+        let Some(last) = batch.last().copied() else {
+            break;
+        };
+        after = Some(last);
+        let accessible = restriction.accessible(batch).await?;
+        count += accessible.len();
+        let room = max.saturating_sub(kept.len());
+        kept.extend(accessible.into_iter().take(room));
+    }
+    Ok(if count > max {
+        CatchAllScope::TooManyProjects { count }
+    } else {
+        CatchAllScope::Projects(kept)
+    })
+}
+
+/// What the response to a new provider says about its starting route: nothing
+/// when it forwards every notification, which projects it forwards when the
+/// creator is confined to some, and why there is none when they can access no
+/// project or more than one route may name.
+pub(super) fn catch_all_notice(scope: &CatchAllScope, route_created: bool) -> Option<String> {
+    let accessible = match scope {
+        CatchAllScope::Global => return None,
+        CatchAllScope::Projects(projects) => projects.len(),
+        CatchAllScope::TooManyProjects { count } => *count,
+    };
+    let max = NotificationRoutingService::MAX_PROJECTS;
+    Some(match (route_created, accessible) {
+        (true, 1) => {
+            "Its route forwards only the notifications of the 1 project you can access".to_string()
+        }
+        (true, count) => format!(
+            "Its route forwards only the notifications of the {count} projects you can access"
+        ),
+        (false, 0) => "No route was created for this provider: you can access no project, so it receives no notifications until a route sends it some".to_string(),
+        (false, count) => format!(
+            "No route was created for this provider: you can access {count} projects and a route names at most {max}, so it receives no notifications until a route sends it some"
+        ),
+    })
 }

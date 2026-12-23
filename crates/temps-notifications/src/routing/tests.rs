@@ -1356,8 +1356,17 @@ async fn route_reads_hide_projects_the_caller_cannot_see() {
     let shown_mixed = &page.items[1];
     assert_eq!(shown_mixed.projects, vec![row(own, None)]);
     assert!(shown_mixed.has_hidden_projects);
-    assert!(!page.items[0].has_hidden_projects);
+    // Every project, the hidden one included: this caller cannot save it.
+    assert!(page.items[0].has_hidden_projects);
     assert!(!page.items[2].has_hidden_projects);
+    let unconfined = service.list(1, 20).await.expect("routes list");
+    assert!(
+        unconfined
+            .items
+            .iter()
+            .all(|route| !route.has_hidden_projects),
+        "nothing is hidden from a caller who may see every project"
+    );
 
     let detail = service
         .get_visible(mixed.id, &visibility)
@@ -1420,11 +1429,13 @@ async fn route_reads_hide_projects_the_caller_cannot_see() {
     test_db.cleanup().await;
 }
 
-/// A route whose only visible row is an environment deleted since matches
-/// nothing the caller sees: it is left out of both the count and the page,
-/// and its detail is not found, so the two never disagree.
+/// A route whose only row a caller can see is an environment deleted since
+/// still names that caller's project, and forwards it again once the
+/// environment is restored: it is counted and listed alike, with no row to
+/// show and the mark that it holds projects the caller cannot change. A
+/// caller with access to none of its stored projects finds neither.
 #[tokio::test]
-async fn a_route_whose_visible_environment_was_deleted_is_hidden_from_count_and_page() {
+async fn a_route_whose_visible_environment_was_deleted_is_counted_and_listed_alike() {
     let mut test_db = routing_test_database_or_skip!();
     let db = test_db.db.as_ref();
     let now = Utc::now();
@@ -1462,6 +1473,23 @@ async fn a_route_whose_visible_environment_was_deleted_is_hidden_from_count_and_
     .expect("delete the environment");
 
     let visibility = RouteVisibility::Only([own].into_iter().collect());
+    let page = service
+        .list_visible(1, 20, &visibility)
+        .await
+        .expect("routes list");
+    assert_eq!(page.total, 1, "{page:?}");
+    assert_eq!(page.items.len(), 1, "{page:?}");
+    assert!(page.items[0].projects.is_empty(), "{page:?}");
+    assert!(page.items[0].has_hidden_projects, "{page:?}");
+    let detail = service
+        .get_visible(route.id, &visibility)
+        .await
+        .expect("the route names a project the caller can access");
+    assert!(detail.projects.is_empty(), "{detail:?}");
+    assert!(detail.has_hidden_projects, "{detail:?}");
+
+    let (unrelated, _) = insert_project(db, "deleted-env-unrelated").await;
+    let visibility = RouteVisibility::Only([unrelated].into_iter().collect());
     let page = service
         .list_visible(1, 20, &visibility)
         .await
@@ -1997,23 +2025,26 @@ async fn an_older_binary_never_delivers_through_a_filtered_route() {
         (false, false)
     );
 
-    // An older binary re-enabled a filtered route: it stays filtered here.
-    db.execute_unprepared(&format!(
-        "UPDATE notification_routes SET enabled = TRUE WHERE id = {}",
-        by_project.id
-    ))
-    .await
-    .expect("older binary write");
-    let reenabled = service.get(by_project.id).await.expect("route loads");
-    assert!(reenabled.enabled && reenabled.project_filter);
-    let elsewhere = service
-        .coverage(
-            NotificationSeverity::Error,
-            &RouteQuery::partial(Some(project_id + 1_000), None, None),
-        )
+    // An older binary reads only `enabled` and ignores the filters. Asked to
+    // enable a filtered route, it is refused by the schema: enabled there,
+    // the route would forward every project's notifications.
+    let refused = db
+        .execute_unprepared(&format!(
+            "UPDATE notification_routes SET enabled = TRUE WHERE id = {}",
+            by_project.id
+        ))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        stored_enabled_columns(db, by_project.id).await,
+        (false, false)
+    );
+    let older: Vec<i32> = routes_an_older_binary_delivers_through(db)
         .await
-        .expect("coverage should resolve");
-    assert!(!elsewhere.route_ids.contains(&by_project.id));
+        .into_iter()
+        .filter(|id| *id == by_project.id)
+        .collect();
+    assert!(older.is_empty(), "{older:?}");
 
     test_db.cleanup().await;
 }
@@ -2333,7 +2364,7 @@ async fn route_filters_migration_applies_and_reverts() {
     let migrations = Migrator::migrations();
     let migration_index = migrations
         .iter()
-        .position(|migration| migration.name() == "m20261223_000004_notification_route_filters")
+        .position(|migration| migration.name() == "m20261224_000002_notification_route_filters")
         .expect("notification route filters migration must be registered");
     let migrations_to_remove = (migrations.len() - migration_index) as u32;
     let now = Utc::now();
@@ -2471,4 +2502,261 @@ async fn route_filters_migration_applies_and_reverts() {
     );
 
     test_db.cleanup().await;
+}
+
+/// The rows of a deleted environment are stored but shown to nobody, and
+/// forward again once the environment is restored. Replacing a route's
+/// destinations retires them, so the restored environment is not forwarded
+/// to a destination chosen for the projects the route showed; a save that
+/// leaves the destinations alone keeps them, and a save checked against the
+/// shown projects alone is refused.
+#[tokio::test]
+async fn replacing_destinations_retires_the_rows_of_deleted_environments() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let insert_provider = |name: &'static str| notification_providers::ActiveModel {
+        name: Set(name.to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let first = insert_provider("first").insert(db).await.expect("provider");
+    let second = insert_provider("second")
+        .insert(db)
+        .await
+        .expect("provider");
+    let (shop, _) = insert_project(db, "retire-shop").await;
+    let (blog, blog_production) = insert_project(db, "retire-blog").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Shop and one environment of the blog".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![first.id],
+            projects: vec![row(shop, None), row(blog, Some(blog_production))],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+    let set_deleted = |deleted: bool| async move {
+        let deleted_at = if deleted { "NOW()" } else { "NULL" };
+        db.execute_unprepared(&format!(
+            "UPDATE environments SET deleted_at = {deleted_at} WHERE id = {blog_production}"
+        ))
+        .await
+        .expect("environment should update");
+    };
+    let blog_destinations = || {
+        provider_ids_for(
+            &service,
+            NotificationSeverity::Critical,
+            notification_in(Some(blog), Some(blog_production), None),
+        )
+    };
+    set_deleted(true).await;
+
+    let shown = service.get(route.id).await.expect("route should load");
+    assert_eq!(shown.projects, vec![row(shop, None)]);
+    assert_eq!(
+        service
+            .read_route(route.id)
+            .await
+            .expect("route should load")
+            .authorized(),
+        AuthorizedRouteProjects::new(true, vec![shop, blog]),
+        "access is decided on the stored rows"
+    );
+    assert!(matches!(
+        service
+            .update_authorized(
+                route.id,
+                UpdateNotificationRoute {
+                    provider_ids: Some(vec![second.id]),
+                    ..Default::default()
+                },
+                &AuthorizedRouteProjects::new(true, vec![shop]),
+            )
+            .await,
+        Err(NotificationRouteError::ProjectsChanged { .. })
+    ));
+    let scopes = service
+        .routes_using_provider(first.id)
+        .await
+        .expect("routes load");
+    assert_eq!(scopes[0].project_ids, vec![shop, blog], "{scopes:?}");
+
+    // A rename leaves the destinations, and the row, alone.
+    service
+        .update(
+            route.id,
+            UpdateNotificationRoute {
+                name: Some("Renamed".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the rename saves");
+    set_deleted(false).await;
+    assert_eq!(blog_destinations().await, HashSet::from([first.id]));
+
+    // New destinations, chosen while only the shop was shown.
+    set_deleted(true).await;
+    let redirected = service
+        .update(
+            route.id,
+            UpdateNotificationRoute {
+                provider_ids: Some(vec![second.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the destinations save");
+    assert_eq!(redirected.projects, vec![row(shop, None)]);
+    set_deleted(false).await;
+    assert!(
+        blog_destinations().await.is_empty(),
+        "the restored environment is not forwarded to the new destination"
+    );
+    assert_eq!(
+        service.get(route.id).await.expect("route").projects,
+        vec![row(shop, None)]
+    );
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// A route's `updated_at` moves with every save, even two within the clock's
+/// resolution, and a save naming an older one is refused without writing.
+#[tokio::test]
+async fn an_update_naming_an_older_updated_at_is_refused() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("hook".to_string()),
+        provider_type: Set("webhook".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("provider");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = service
+        .create(CreateNotificationRoute {
+            name: "Versioned".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+            sources: vec!["uptime".to_string(), "platform".to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+    // A clock that has not moved since the last save.
+    let ahead = Utc::now() + chrono::Duration::hours(1);
+    db.execute_unprepared(&format!(
+        "UPDATE notification_routes SET updated_at = '{}' WHERE id = {}",
+        ahead.to_rfc3339(),
+        route.id
+    ))
+    .await
+    .expect("route should update");
+    let opened = service.get(route.id).await.expect("route").updated_at;
+
+    let narrowed = service
+        .update(
+            route.id,
+            UpdateNotificationRoute {
+                sources: Some(vec!["uptime".to_string()]),
+                expected_updated_at: Some(opened),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a save from the current state goes through");
+    assert!(narrowed.updated_at > opened, "{narrowed:?}");
+
+    let stale = service
+        .update(
+            route.id,
+            UpdateNotificationRoute {
+                sources: Some(vec![
+                    "uptime".to_string(),
+                    "platform".to_string(),
+                    "cron_monitor".to_string(),
+                ]),
+                expected_updated_at: Some(opened),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(NotificationRouteError::RouteChanged { route_id }) if route_id == route.id),
+        "{stale:?}"
+    );
+    let stored = service.get(route.id).await.expect("route");
+    assert_eq!(stored.sources, vec![NotificationSource::Uptime]);
+    assert_eq!(stored.updated_at, narrowed.updated_at);
+
+    // Without one the save replaces, as an explicit replacement asks.
+    service
+        .update(
+            route.id,
+            UpdateNotificationRoute {
+                name: Some("Versioned, renamed".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a save that names no version goes through");
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// Projects are read in batches by id for a caller confined to some: deleted
+/// ones are left out, and a named list keeps the read to those.
+#[tokio::test]
+async fn live_projects_are_read_in_id_order_batches() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let mut ids = Vec::new();
+    for slug in ["batch-one", "batch-two", "batch-three", "batch-four"] {
+        ids.push(insert_project(db, slug).await.0);
+    }
+    db.execute_unprepared(&format!(
+        "UPDATE projects SET is_deleted = TRUE WHERE id = {}",
+        ids[1]
+    ))
+    .await
+    .expect("project should soft-delete");
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+
+    let first = service
+        .live_project_ids_after(None, None, 2)
+        .await
+        .expect("projects load");
+    assert_eq!(first, vec![ids[0], ids[2]]);
+    let rest = service
+        .live_project_ids_after(first.last().copied(), None, 2)
+        .await
+        .expect("projects load");
+    assert_eq!(rest, vec![ids[3]]);
+    let named = service
+        .live_project_ids_after(None, Some(&[ids[3], ids[1], i32::MAX]), 10)
+        .await
+        .expect("projects load");
+    assert_eq!(named, vec![ids[3]]);
+
+    test_db.cleanup_all_tables().await.ok();
 }

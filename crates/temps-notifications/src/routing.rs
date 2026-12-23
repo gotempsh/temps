@@ -44,9 +44,10 @@ pub struct NotificationRoute {
     pub project_filter: bool,
     /// Kinds of notification the route forwards; empty means every kind.
     pub sources: Vec<NotificationSource>,
-    /// The route also forwards projects the caller cannot access. They are
-    /// left out of `projects`, and the caller cannot save or delete the
-    /// route: only someone who can access every project it forwards can.
+    /// The route also forwards projects the caller cannot access: some left
+    /// out of `projects`, or every project (no project filter) while the
+    /// caller's access is limited to some. The caller cannot save or delete
+    /// the route: only someone who can access every project it forwards can.
     pub has_hidden_projects: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -60,6 +61,9 @@ pub enum CatchAllScope {
     /// Only these projects' notifications, each whole; none, or more than a
     /// route may name, creates no route.
     Projects(Vec<i32>),
+    /// The creator may access `count` projects, more than a route may name:
+    /// no route is created, and the projects are not listed.
+    TooManyProjects { count: usize },
 }
 
 /// What a route forwarded when a caller's access to it was checked: whether it
@@ -67,6 +71,12 @@ pub enum CatchAllScope {
 /// were all deleted forwards nothing and an unfiltered one forwards every
 /// project, yet both list none, so the filter is part of what is compared
 /// again under the route's lock.
+///
+/// The projects are those of every row stored for the route, including a row
+/// no read shows because its environment is deleted: that environment comes
+/// back under the same id when it is created again, and the row forwards
+/// again. A caller who could change the route without access to that project
+/// would choose where its notifications go once it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedRouteProjects {
     project_filter: bool,
@@ -83,14 +93,6 @@ impl AuthorizedRouteProjects {
         }
     }
 
-    /// What `route` forwards as it was read.
-    pub fn of(route: &NotificationRoute) -> Self {
-        Self::new(
-            route.project_filter,
-            route.projects.iter().map(|row| row.project_id).collect(),
-        )
-    }
-
     /// The projects the route forwarded, sorted, each once.
     pub fn project_ids(&self) -> &[i32] {
         &self.project_ids
@@ -98,7 +100,8 @@ impl AuthorizedRouteProjects {
 }
 
 /// A route a change to a provider acts on (one delivering to it, or the route
-/// it was created with), with the projects it forwards.
+/// it was created with), with the projects it forwards: those of every stored
+/// row, as [`AuthorizedRouteProjects`] holds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRouteScope {
     pub route_id: i32,
@@ -109,8 +112,12 @@ pub struct ProviderRouteScope {
 
 /// SQL conditions on `notification_route_projects` keeping only rows that
 /// still match something: a project not deleted, and no environment or one
-/// not deleted. Every read of route projects applies them, so a count and the
-/// rows it counts agree.
+/// not deleted. Every read of the rows a route shows and matches applies
+/// both, so a count and the rows it counts agree. A deleted project is never
+/// restored, but a deleted environment is (under the same id, when one of the
+/// same name is created again), so what decides who may change a route reads
+/// the rows of live projects whatever their environment
+/// ([`NotificationRoutingService::load_stored_project_ids`]).
 const LIVE_ROUTE_PROJECT: &str = "notification_route_projects.project_id IN \
      (SELECT id FROM projects WHERE is_deleted = false)";
 const LIVE_ROUTE_ENVIRONMENT: &str = "(notification_route_projects.environment_id IS NULL \
@@ -178,15 +185,18 @@ struct ReadRoutes {
     routes: Vec<notification_routes::Model>,
     provider_ids: HashMap<i32, Vec<i32>>,
     projects: HashMap<i32, Vec<NotificationRouteProject>>,
+    /// The projects of every stored row, per route: those of `projects` and
+    /// those of rows whose environment is deleted for now.
+    stored_project_ids: HashMap<i32, Vec<i32>>,
 }
 
 impl ReadRoutes {
     fn project_ids(&self) -> Vec<i32> {
         let mut project_ids: Vec<i32> = self
-            .projects
+            .stored_project_ids
             .values()
             .flatten()
-            .map(|row| row.project_id)
+            .copied()
             .collect();
         project_ids.sort_unstable();
         project_ids.dedup();
@@ -201,6 +211,7 @@ impl ReadRoutes {
                     route,
                     &mut self.provider_ids,
                     &mut self.projects,
+                    &mut self.stored_project_ids,
                     visibility,
                 )
             })
@@ -239,13 +250,26 @@ impl ReadRoutePage {
 #[derive(Debug)]
 pub struct ReadRoute {
     route_id: i32,
+    project_filter: bool,
     routes: ReadRoutes,
 }
 
 impl ReadRoute {
-    /// The projects the route forwards.
+    /// The projects the route forwards, and would forward again once a
+    /// deleted environment of one is restored.
     pub fn project_ids(&self) -> Vec<i32> {
         self.routes.project_ids()
+    }
+
+    /// Whether the route forwards only its projects; false: every project.
+    pub fn project_filter(&self) -> bool {
+        self.project_filter
+    }
+
+    /// What the route forwards, for checking a caller's access to all of it
+    /// and comparing again under the route's lock.
+    pub fn authorized(&self) -> AuthorizedRouteProjects {
+        AuthorizedRouteProjects::new(self.project_filter, self.project_ids())
     }
 
     /// The route as `visibility` shows it; not found when it forwards only
@@ -296,6 +320,11 @@ pub struct UpdateNotificationRoute {
     pub projects: Option<Vec<NotificationRouteProject>>,
     /// Replacement source filter; an empty list removes it.
     pub sources: Option<Vec<String>>,
+    /// The route's `updated_at` as the caller read it. The update is refused
+    /// ([`NotificationRouteError::RouteChanged`]) when the route was saved
+    /// since, so a list built from an older read never puts back a project
+    /// or a source someone else removed meanwhile.
+    pub expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A requested project filter: the rows to store, and the environment rows
@@ -577,6 +606,10 @@ pub enum NotificationRouteError {
         "Notification route {route_id} forwards other projects than when this request was authorized; reload the route and try again"
     )]
     ProjectsChanged { route_id: i32 },
+    #[error(
+        "Notification route {route_id} was changed after it was loaded; reload the route and apply your changes again"
+    )]
+    RouteChanged { route_id: i32 },
     #[error("A notification route named '{name}' already exists")]
     DuplicateName { name: String },
     #[error("Failed to {operation} notification route {route_id:?}: {source}")]
@@ -645,6 +678,7 @@ impl NotificationRoutingService {
     {
         let projects: Vec<NotificationRouteProject> = match scope {
             CatchAllScope::Global => Vec::new(),
+            CatchAllScope::TooManyProjects { .. } => return Ok(false),
             CatchAllScope::Projects(project_ids) if project_ids.is_empty() => return Ok(false),
             CatchAllScope::Projects(project_ids) => {
                 let mut project_ids = project_ids.clone();
@@ -823,8 +857,8 @@ impl NotificationRoutingService {
     }
 
     /// Whether a stored route is enabled: `enabled` for a route without
-    /// filters, `filtered_enabled` for one with them (or `enabled`, when a
-    /// binary that predates the filters re-enabled it).
+    /// filters, `filtered_enabled` for one with them (the schema keeps
+    /// `enabled` false on those, whichever binary writes it).
     fn route_enabled(route: &notification_routes::Model) -> bool {
         route.enabled || route.filtered_enabled
     }
@@ -974,6 +1008,70 @@ impl NotificationRoutingService {
         Ok(by_route)
     }
 
+    /// The projects of every row stored for the routes, each once and in id
+    /// order: the ones [`Self::load_projects`] reads, and the ones it leaves
+    /// out because their environment is deleted. Such a row forwards again
+    /// once the environment is restored, so every check of who may change a
+    /// route or its destinations is made on these.
+    async fn load_stored_project_ids<C>(
+        db: &C,
+        route_ids: &[i32],
+        route_id: Option<i32>,
+    ) -> Result<HashMap<i32, Vec<i32>>, NotificationRouteError>
+    where
+        C: sea_orm::ConnectionTrait,
+    {
+        if route_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(i32, i32)> = notification_route_projects::Entity::find()
+            .select_only()
+            .column(notification_route_projects::Column::RouteId)
+            .column(notification_route_projects::Column::ProjectId)
+            .distinct()
+            .filter(notification_route_projects::Column::RouteId.is_in(route_ids.iter().copied()))
+            .filter(Expr::cust(LIVE_ROUTE_PROJECT))
+            .order_by_asc(notification_route_projects::Column::RouteId)
+            .order_by_asc(notification_route_projects::Column::ProjectId)
+            .into_tuple()
+            .all(db)
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id,
+                operation: "load the stored projects of",
+                source,
+            })?;
+        let mut by_route = HashMap::<i32, Vec<i32>>::new();
+        for (route, project_id) in rows {
+            by_route.entry(route).or_default().push(project_id);
+        }
+        Ok(by_route)
+    }
+
+    /// Deletes the rows of `route_id` no read shows: those of a deleted
+    /// project or environment. Done when a save replaces the route's
+    /// destinations, which the caller chose for the projects the route
+    /// showed them: an environment restored later is then not forwarded to a
+    /// destination nobody chose for it.
+    async fn retire_unshown_projects<C>(db: &C, route_id: i32) -> Result<(), NotificationRouteError>
+    where
+        C: sea_orm::ConnectionTrait,
+    {
+        notification_route_projects::Entity::delete_many()
+            .filter(notification_route_projects::Column::RouteId.eq(route_id))
+            .filter(Expr::cust(format!(
+                "NOT ({LIVE_ROUTE_PROJECT} AND {LIVE_ROUTE_ENVIRONMENT})"
+            )))
+            .exec(db)
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: Some(route_id),
+                operation: "retire the deleted environments of",
+                source,
+            })?;
+        Ok(())
+    }
+
     async fn replace_projects<C>(
         db: &C,
         route_id: i32,
@@ -1092,25 +1190,35 @@ impl NotificationRoutingService {
     }
 
     /// The route as `visibility` shows it, or `None` when it forwards only
-    /// projects the caller cannot see.
+    /// projects the caller cannot see. `stored_project_ids` decides that, and
+    /// `has_hidden_projects`: a row whose environment is deleted for now is
+    /// in no list of `projects`, but a caller without access to its project
+    /// cannot save the route, and is told so.
     fn map_route(
         route: notification_routes::Model,
         provider_ids: &mut HashMap<i32, Vec<i32>>,
         projects: &mut HashMap<i32, Vec<NotificationRouteProject>>,
+        stored_project_ids: &mut HashMap<i32, Vec<i32>>,
         visibility: &RouteVisibility,
     ) -> Option<NotificationRoute> {
-        let stored = projects.remove(&route.id).unwrap_or_default();
-        let (visible, hidden): (Vec<_>, Vec<_>) = stored
-            .into_iter()
-            .partition(|row| visibility.sees(row.project_id));
-        if visible.is_empty() && !hidden.is_empty() {
+        let stored = stored_project_ids.remove(&route.id).unwrap_or_default();
+        let mut visible = projects.remove(&route.id).unwrap_or_default();
+        visible.retain(|row| visibility.sees(row.project_id));
+        let hidden = stored
+            .iter()
+            .any(|project_id| !visibility.sees(*project_id));
+        if hidden && !stored.iter().any(|project_id| visibility.sees(*project_id)) {
             return None;
         }
+        // Without a project filter the route forwards every project, some of
+        // which a caller shown only some projects cannot access.
+        let every_project_hidden =
+            !route.project_filter && matches!(visibility, RouteVisibility::Only(_));
         Some(NotificationRoute {
             id: route.id,
             sources: Self::stored_sources(route.sources.as_ref()),
             projects: visible,
-            has_hidden_projects: !hidden.is_empty(),
+            has_hidden_projects: hidden || every_project_hidden,
             project_filter: route.project_filter,
             enabled: Self::route_enabled(&route),
             name: route.name,
@@ -1160,14 +1268,32 @@ impl NotificationRoutingService {
             })
     }
 
-    /// Every project not deleted, for deciding whether a caller may act on
-    /// all of them (a route that forwards every project).
-    pub async fn all_project_ids(&self) -> Result<Vec<i32>, NotificationRouteError> {
-        projects::Entity::find()
+    /// Up to `limit` projects not deleted, in id order, starting after
+    /// `after`; only the ones of `only` when given. For deciding in batches
+    /// which projects a caller confined to some may access, without loading
+    /// every project of the instance.
+    pub async fn live_project_ids_after(
+        &self,
+        after: Option<i32>,
+        only: Option<&[i32]>,
+        limit: u64,
+    ) -> Result<Vec<i32>, NotificationRouteError> {
+        let mut query = projects::Entity::find()
             .select_only()
             .column(projects::Column::Id)
             .filter(projects::Column::IsDeleted.eq(false))
             .order_by_asc(projects::Column::Id)
+            .limit(limit);
+        if let Some(after) = after {
+            query = query.filter(projects::Column::Id.gt(after));
+        }
+        if let Some(only) = only {
+            query = query.filter(Expr::cust_with_values(
+                "projects.id = ANY($1)",
+                [only.to_vec()],
+            ));
+        }
+        query
             .into_tuple::<i32>()
             .all(self.db.as_ref())
             .await
@@ -1255,22 +1381,13 @@ impl NotificationRoutingService {
             })?;
         // Read after the locks: a route save waited for has committed by now.
         let route_ids: Vec<i32> = routes.iter().map(|route| route.id).collect();
-        let mut projects = Self::load_projects(db, &route_ids, None).await?;
+        let mut projects = Self::load_stored_project_ids(db, &route_ids, None).await?;
         Ok(routes
             .into_iter()
-            .map(|route| {
-                let mut project_ids: Vec<i32> = projects
-                    .remove(&route.id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|row| row.project_id)
-                    .collect();
-                project_ids.dedup();
-                ProviderRouteScope {
-                    route_id: route.id,
-                    project_filter: route.project_filter,
-                    project_ids,
-                }
+            .map(|route| ProviderRouteScope {
+                route_id: route.id,
+                project_filter: route.project_filter,
+                project_ids: projects.remove(&route.id).unwrap_or_default(),
             })
             .collect())
     }
@@ -1327,19 +1444,18 @@ impl NotificationRoutingService {
         if let Some(shown_project) = filter.shown_project() {
             // Shown: no project filter, a filter whose projects were all
             // deleted (it forwards nothing), or at least one visible project.
-            // Only rows that still match something count, as when the
-            // projects are loaded, so the count and the page agree.
+            // The rows counted are the stored ones `map_route` decides on,
+            // a deleted environment's included, so the count and the page
+            // agree.
             let with_projects = sea_orm::sea_query::Query::select()
                 .column(notification_route_projects::Column::RouteId)
                 .from(notification_route_projects::Entity)
                 .and_where(Expr::cust(LIVE_ROUTE_PROJECT))
-                .and_where(Expr::cust(LIVE_ROUTE_ENVIRONMENT))
                 .to_owned();
             let with_visible_projects = sea_orm::sea_query::Query::select()
                 .column(notification_route_projects::Column::RouteId)
                 .from(notification_route_projects::Entity)
                 .and_where(Expr::cust(LIVE_ROUTE_PROJECT))
-                .and_where(Expr::cust(LIVE_ROUTE_ENVIRONMENT))
                 .and_where(shown_project)
                 .to_owned();
             query = query.filter(
@@ -1370,6 +1486,7 @@ impl NotificationRoutingService {
         let route_ids: Vec<i32> = routes.iter().map(|route| route.id).collect();
         let provider_ids = Self::load_provider_ids(&snapshot, &route_ids, None).await?;
         let projects = Self::load_projects(&snapshot, &route_ids, None).await?;
+        let stored_project_ids = Self::load_stored_project_ids(&snapshot, &route_ids, None).await?;
         snapshot
             .commit()
             .await
@@ -1383,6 +1500,7 @@ impl NotificationRoutingService {
                 routes,
                 provider_ids,
                 projects,
+                stored_project_ids,
             },
             total,
             page,
@@ -1420,6 +1538,8 @@ impl NotificationRoutingService {
             .ok_or(NotificationRouteError::RouteNotFound { route_id })?;
         let provider_ids = Self::load_provider_ids(&snapshot, &[route_id], Some(route_id)).await?;
         let projects = Self::load_projects(&snapshot, &[route_id], Some(route_id)).await?;
+        let stored_project_ids =
+            Self::load_stored_project_ids(&snapshot, &[route_id], Some(route_id)).await?;
         snapshot
             .commit()
             .await
@@ -1430,10 +1550,12 @@ impl NotificationRoutingService {
             })?;
         Ok(ReadRoute {
             route_id,
+            project_filter: route.project_filter,
             routes: ReadRoutes {
                 routes: vec![route],
                 provider_ids,
                 projects,
+                stored_project_ids,
             },
         })
     }
@@ -1568,13 +1690,10 @@ impl NotificationRoutingService {
         let Some(authorized) = authorized else {
             return Ok(());
         };
-        let stored = Self::load_projects(db, &[route.id], Some(route.id))
+        let stored = Self::load_stored_project_ids(db, &[route.id], Some(route.id))
             .await?
             .remove(&route.id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| row.project_id)
-            .collect();
+            .unwrap_or_default();
         if AuthorizedRouteProjects::new(route.project_filter, stored) == *authorized {
             Ok(())
         } else {
@@ -1635,6 +1754,13 @@ impl NotificationRoutingService {
             })?
             .ok_or(NotificationRouteError::RouteNotFound { route_id })?;
         Self::ensure_projects_unchanged(&transaction, &route, authorized_projects).await?;
+        // Under the lock, so two saves made from the same read cannot both
+        // pass: the second finds the first one's `updated_at`.
+        if input.expected_updated_at.is_some_and(|expected| {
+            expected.timestamp_micros() != route.updated_at.timestamp_micros()
+        }) {
+            return Err(NotificationRouteError::RouteChanged { route_id });
+        }
         Self::validate_severity_range(
             min_severity.as_deref().unwrap_or(&route.min_severity),
             max_severity.as_deref().unwrap_or(&route.max_severity),
@@ -1656,6 +1782,7 @@ impl NotificationRoutingService {
             input.enabled.unwrap_or_else(|| Self::route_enabled(&route)),
             filtered,
         );
+        let previous_updated_at = route.updated_at;
         let mut active: notification_routes::ActiveModel = route.into();
         if let Some(name) = name.clone() {
             active.name = Set(name);
@@ -1674,8 +1801,7 @@ impl NotificationRoutingService {
         if let Some(sources) = sources {
             active.sources = Set(sources);
         }
-        active.updated_at = Set(Utc::now());
-        let route = active.update(&transaction).await.map_err(|source| {
+        let mut route = active.update(&transaction).await.map_err(|source| {
             if source
                 .sql_err()
                 .is_some_and(|error| matches!(error, sea_orm::SqlErr::UniqueConstraintViolation(_)))
@@ -1691,6 +1817,27 @@ impl NotificationRoutingService {
                 }
             }
         })?;
+        // The entity stamps `updated_at` with the clock on every save. A
+        // clock that has not moved past the stored value (stepped back, or
+        // the same microsecond) would leave a save that looks like the state
+        // before it, so that save is stamped one microsecond later instead.
+        if route.updated_at <= previous_updated_at {
+            let updated_at = previous_updated_at + chrono::Duration::microseconds(1);
+            notification_routes::Entity::update_many()
+                .col_expr(
+                    notification_routes::Column::UpdatedAt,
+                    Expr::value(updated_at),
+                )
+                .filter(notification_routes::Column::Id.eq(route_id))
+                .exec(&transaction)
+                .await
+                .map_err(|source| NotificationRouteError::Database {
+                    route_id: Some(route_id),
+                    operation: "stamp the update of",
+                    source,
+                })?;
+            route.updated_at = updated_at;
+        }
         let provider_ids = if let Some(provider_ids) = provider_ids {
             notification_route_providers::Entity::delete_many()
                 .filter(notification_route_providers::Column::RouteId.eq(route_id))
@@ -1715,6 +1862,9 @@ impl NotificationRoutingService {
                 operation: "assign providers to",
                 source,
             })?;
+            if projects.is_none() {
+                Self::retire_unshown_projects(&transaction, route_id).await?;
+            }
             provider_ids
         } else {
             Self::load_provider_ids(&transaction, &[route_id], Some(route_id))
@@ -2007,9 +2157,29 @@ impl NotificationRoutingService {
         route_id: i32,
     ) -> Result<(NotificationRoute, Vec<notification_providers::Model>), NotificationRouteError>
     {
-        let route = self.get(route_id).await?;
+        self.authorized_route_with_providers(route_id)
+            .await
+            .map(|(route, _, providers)| (route, providers))
+    }
+
+    /// [`Self::route_with_providers`] with what the route forwards, read in
+    /// the same snapshot, for comparing with what a caller was authorized on.
+    pub(crate) async fn authorized_route_with_providers(
+        &self,
+        route_id: i32,
+    ) -> Result<
+        (
+            NotificationRoute,
+            AuthorizedRouteProjects,
+            Vec<notification_providers::Model>,
+        ),
+        NotificationRouteError,
+    > {
+        let read = self.read_route(route_id).await?;
+        let authorized = read.authorized();
+        let route = read.show(&RouteVisibility::All)?;
         if route.provider_ids.is_empty() {
-            return Ok((route, Vec::new()));
+            return Ok((route, authorized, Vec::new()));
         }
         let providers = notification_providers::Entity::find()
             .filter(notification_providers::Column::Id.is_in(route.provider_ids.iter().copied()))
@@ -2021,7 +2191,7 @@ impl NotificationRoutingService {
                 operation: "load providers for test of",
                 source,
             })?;
-        Ok((route, providers))
+        Ok((route, authorized, providers))
     }
 
     pub async fn has_routable_provider(&self) -> Result<bool, NotificationRouteError> {
