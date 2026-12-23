@@ -64,6 +64,7 @@ fn request_row(
         environment_id: None,
         target_user_id: None,
         required_permission: "projects:create".to_string(),
+        requester_grant: "user".to_string(),
         summary: "Creating project 'shop'".to_string(),
         details: serde_json::json!([{ "label": "Name", "value": "shop" }]),
         sealed_details_encrypted: None,
@@ -384,6 +385,7 @@ fn new_request(body: &'static [u8]) -> NewChangeRequest {
         environment_id: None,
         target_user_id: None,
         required_permission: "projects:create".to_string(),
+        requester_grant: "user".to_string(),
         summary: "Creating project 'shop'".to_string(),
         details: vec![ApprovalDetail::new("Name", "shop")],
         request: ReplayableRequest {
@@ -1762,6 +1764,94 @@ async fn a_requester_who_lost_the_permission_cannot_have_the_change_approved() {
 }
 
 #[tokio::test]
+async fn a_demoted_requester_is_refused_even_with_the_permission_the_request_names() {
+    // The Compose security policy: its handler asks for an administrator, and
+    // the request names only `projects:write`, which every user holds.
+    let recorder = Recorder::default();
+    let mut asked_as_admin = pending(41);
+    asked_as_admin.required_permission = "projects:write".to_string();
+    asked_as_admin.requester_grant = "admin".to_string();
+    let db = mock()
+        .append_query_results([vec![asked_as_admin]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<user_password_recipients::Model>()])
+        .append_query_results([count_row(0)]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterAllowedLess {
+                request_id: 41,
+                user_id: REQUESTER,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn a_demotion_between_the_check_and_the_run_stops_what_only_the_role_allowed() {
+    let recorder = Recorder::default();
+    let mut asked_as_admin = pending(41);
+    asked_as_admin.required_permission = "projects:write".to_string();
+    asked_as_admin.requester_grant = "admin".to_string();
+    let db = eligible_approver(mock(), asked_as_admin)
+        // The claim, then the withdrawal.
+        .append_exec_results([updated(1), updated(1)])
+        .append_query_results([count_row(0)]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service
+        .approve(41, &approver())
+        .await
+        .expect_err("the demotion stops it");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterAllowedLess { request_id: 41, .. }
+        ),
+        "{error:?}"
+    );
+    assert!(recorder.seen().is_empty(), "the stored request ran");
+    let log = statements(service, db);
+    assert!(log.contains("Withdrawn before it ran"), "{log}");
+}
+
+#[tokio::test]
+async fn a_key_narrowed_since_it_asked_is_refused() {
+    let recorder = Recorder::default();
+    let mut narrowed = api_key(5, REQUESTER, None);
+    narrowed.role_type = "custom".to_string();
+    narrowed.permissions = Some(r#"["projects:create"]"#.to_string());
+    let mut asked = asked_with(ChangeRequesterKind::ApiKey, Some(REQUESTER), 5);
+    asked.requester_grant = "custom:external_services:write,projects:create".to_string();
+    let db = mock()
+        .append_query_results([vec![asked]])
+        .append_query_results([vec![narrowed.clone()]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<user_password_recipients::Model>()])
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![narrowed]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterAllowedLess { request_id: 41, .. }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
 async fn a_requester_demoted_between_the_check_and_the_run_stops_the_change() {
     // The role is there when the rules are checked and gone once the request
     // is claimed: the demotion landed in between.
@@ -2692,6 +2782,32 @@ async fn pending_rows(db: &DatabaseConnection, requester: i32) -> u64 {
         .count(db)
         .await
         .expect("count requests")
+}
+
+#[tokio::test]
+async fn asking_again_with_other_rights_is_a_request_of_its_own() {
+    // Answered with the one asked as an administrator, they would wait for a
+    // request that can no longer run.
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let requester = real_requester(db.as_ref(), "demoted@example.test").await;
+    let service = ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    );
+    let ask = |grant: &str| {
+        let mut request = from_requester(requester, STORED_BODY.to_vec());
+        request.requester_grant = grant.to_string();
+        service.request_approval(request)
+    };
+
+    let as_admin = ask("admin").await.expect("recorded");
+    assert_eq!(ask("admin").await.expect("the same one").id, as_admin.id);
+    assert_ne!(ask("user").await.expect("recorded").id, as_admin.id);
+    assert_eq!(pending_rows(db.as_ref(), requester).await, 2);
 }
 
 #[tokio::test]

@@ -15374,17 +15374,17 @@ COMMIT;
     // A request held against a record keeps that record's fingerprint.
     db.execute_unprepared(
         "INSERT INTO approval_requests (action, requester_kind, required_permission, \
-         summary, request_method, request_uri, request_digest, request_body_encrypted, \
-         precondition, expires_at) VALUES ('change_project_source', 'api_key', \
-         'projects:write', 's', 'PUT', '/api/projects/1', 'd', 'b', 'fingerprint', now())",
+         requester_grant, summary, request_method, request_uri, request_digest, \
+         request_body_encrypted, precondition, expires_at) VALUES ('change_project_source', \
+         'api_key', 'projects:write', 'user', 's', 'PUT', '/api/projects/1', 'd', 'b', 'fingerprint', now())",
     )
     .await?;
     assert!(
         db.execute_unprepared(
             "INSERT INTO approval_requests (action, status, requester_kind, required_permission, \
-             summary, request_method, request_uri, request_digest, request_body_encrypted, \
-             expires_at) VALUES ('create_project', 'approved', 'api_key', 'projects:create', \
-             's', 'POST', '/api/projects', 'd', 'b', now())"
+             requester_grant, summary, request_method, request_uri, request_digest, \
+             request_body_encrypted, expires_at) VALUES ('create_project', 'approved', \
+             'api_key', 'projects:create', 'user', 's', 'POST', '/api/projects', 'd', 'b', now())"
         )
         .await
         .is_err(),

@@ -33,6 +33,7 @@ use temps_entities::{
 use super::audit::{ApprovalGrantedAudit, ApprovalRejectedAudit};
 use super::disclosure::{visible, RequestField};
 use super::error::ApprovalError;
+use super::grant::RequesterGrant;
 use super::replay::{run_approved_request, ApprovalReplayHandle, ReplayOutcome};
 use super::settings::load_approval_settings;
 use crate::context::{AuthContext, AuthSource};
@@ -333,6 +334,9 @@ impl ApprovalService {
                 }
                 None => approval_requests::Column::RequesterCredentialId.is_null(),
             })
+            // And with the same rights: one asked with more can no longer
+            // run, so whoever has less now asks anew.
+            .filter(approval_requests::Column::RequesterGrant.eq(request.requester_grant.as_str()))
             .one(&txn)
             .await
             .map_err(|error| storage(&error))?;
@@ -385,6 +389,7 @@ impl ApprovalService {
             environment_id: Set(request.environment_id),
             target_user_id: Set(request.target_user_id),
             required_permission: Set(request.required_permission),
+            requester_grant: Set(request.requester_grant),
             summary: Set(truncate(&request.summary, MAX_SUMMARY_CHARS)),
             details: Set(serde_json::Value::Array(details)),
             sealed_details_encrypted: Set(sealed_details_encrypted),
@@ -1120,7 +1125,8 @@ impl ApprovalService {
 
     /// The requester still holds the permission the request needs, by the
     /// role their account has now and, for an API key, what the key grants
-    /// under it; and still reaches the project it is about.
+    /// under it; may still do everything they could when they asked; and
+    /// still reaches the project it is about.
     async fn ensure_requester_still_permitted(
         &self,
         row: &approval_requests::Model,
@@ -1139,12 +1145,20 @@ impl ApprovalService {
             return Err(lost());
         };
         let role = crate::user_service::current_session_role(self.db.as_ref(), user_id).await?;
-        let holds = match self.asking_key(row).await? {
-            Some(key) => key_grants(&key, &role, &permission),
-            None => role.has_permission(&permission),
+        let now = match self.asking_key(row).await? {
+            Some(key) => RequesterGrant::of_key(&key, &role).ok_or_else(lost)?,
+            None => RequesterGrant::of_role(role.clone()),
         };
-        if !holds {
+        if !now.allows(&permission) {
             return Err(lost());
+        }
+        if !RequesterGrant::from_stored(&row.requester_grant)
+            .is_some_and(|asked| now.covers(&asked))
+        {
+            return Err(ApprovalError::RequesterAllowedLess {
+                request_id: row.id,
+                user_id,
+            });
         }
         // An administrator is not restricted by team membership.
         let (Some(project_id), Some(checker)) = (row.project_id, self.project_access.get()) else {
@@ -1630,34 +1644,6 @@ fn credential_still_valid(row: &approval_requests::Model, now: chrono::DateTime<
 fn asked_with_api_key(row: &approval_requests::Model) -> bool {
     row.requester_kind == ChangeRequesterKind::ApiKey.as_str()
         || row.requester_kind == ChangeRequesterKind::Unattended.as_str()
-}
-
-/// Whether `key` grants `permission` while its owner has `owner_role`: what
-/// authenticating with it now would allow.
-fn key_grants(key: &api_keys::Model, owner_role: &Role, permission: &Permission) -> bool {
-    let granted = key
-        .permissions
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
-        .map(|names| {
-            names
-                .iter()
-                .filter_map(|name| Permission::from_str(name))
-                .collect()
-        });
-    let role = if key.role_type == "custom" {
-        None
-    } else {
-        match Role::from_str(&key.role_type) {
-            Some(role) => Some(role),
-            None => return false,
-        }
-    };
-    let (role, permissions) = crate::apikey_service::cap_api_key_grant(role, granted, owner_role);
-    match role {
-        Some(role) => role.has_permission(permission),
-        None => permissions.is_some_and(|permissions| permissions.contains(permission)),
-    }
 }
 
 fn keys_created_by(user_id: i32) -> sea_orm::sea_query::SelectStatement {

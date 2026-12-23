@@ -15,6 +15,8 @@
 //! - [`settings`]: the instance setting and its guard against turning
 //!   approvals on with nobody able to approve.
 //! - [`disclosure`]: every field of a held request, for its approver.
+//! - [`grant`]: what a requester was allowed when they asked, compared again
+//!   when their request is approved.
 //! - [`handlers`]: the `/approvals` API the console uses.
 //! - [`withdraw`]: dropping what an account asked for when its access ends.
 
@@ -22,6 +24,7 @@ pub mod audit;
 pub(crate) mod disclosure;
 pub mod error;
 pub mod gate;
+mod grant;
 pub mod handlers;
 mod replay;
 pub mod service;

@@ -49,6 +49,9 @@ pub struct Model {
     pub target_user_id: Option<i32>,
     /// Permission the approver must hold as well, in `domain:verb` form.
     pub required_permission: String,
+    /// The role the requester had when they asked, or `role:permission,...`
+    /// when it was narrowed. The change does not run once they have less.
+    pub requester_grant: String,
     /// One sentence naming the change.
     pub summary: String,
     /// What the change will do, as `[{"label": .., "value": ..}]`. Names and

@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     environment_id integer,
     target_user_id integer REFERENCES users(id) ON DELETE CASCADE,
     required_permission text NOT NULL,
+    requester_grant text NOT NULL,
     summary text NOT NULL,
     details jsonb NOT NULL DEFAULT '[]'::jsonb,
     sealed_details_encrypted text,

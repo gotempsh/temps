@@ -31,6 +31,7 @@ use temps_core::{
 };
 
 use super::audit::ApprovalRequestedAudit;
+use super::grant::RequesterGrant;
 
 use crate::context::AuthContext;
 use crate::permissions::Permission;
@@ -187,6 +188,7 @@ impl ApprovalGate {
                         environment_id,
                         target_user_id,
                         required_permission: submission.required_permission.to_string(),
+                        requester_grant: RequesterGrant::of(auth).to_stored(),
                         summary: submission.summary,
                         details: submission.details,
                         request: submission.request,

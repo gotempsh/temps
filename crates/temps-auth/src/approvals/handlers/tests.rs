@@ -140,6 +140,7 @@ fn request_row(id: i32, requested_by: i32, status: &str) -> approval_requests::M
         environment_id: None,
         target_user_id: None,
         required_permission: "projects:create".to_string(),
+        requester_grant: "user".to_string(),
         summary: "Creating project 'shop'".to_string(),
         details: serde_json::json!([{ "label": "Name", "value": "shop" }]),
         sealed_details_encrypted: None,
@@ -1239,6 +1240,14 @@ fn every_approval_error_maps_to_its_status_and_code() {
             },
             StatusCode::BAD_REQUEST,
             None,
+        ),
+        (
+            ApprovalError::RequesterAllowedLess {
+                request_id: 1,
+                user_id: 3,
+            },
+            StatusCode::CONFLICT,
+            Some("APPROVAL_REQUESTER_LOST_PERMISSION"),
         ),
         (
             ApprovalError::NoEligibleApprover {

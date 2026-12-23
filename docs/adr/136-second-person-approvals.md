@@ -284,8 +284,11 @@ and not against the session's cached copy:
 5. The approver's session passed step-up recently; otherwise the answer is
    the usual `428 STEP_UP_REQUIRED`.
 6. The requester's account still exists and still has the permission the
-   action needs, on its project, and the browser session or API key that asked
-   is still active and unexpired. This is checked at approval and again once
+   action needs, on its project; they may still do everything they could when
+   they asked (`requester_grant` keeps their role, or the permissions it was
+   narrowed to, because a handler can ask for more than the permission a
+   request names, and the replay runs as the approver, who has all of it); and
+   the browser session or API key that asked is still active and unexpired. This is checked at approval and again once
    the request is claimed, just before it runs. Ending the credential
    withdraws what it asked for, as signing out does. Ending every session of
    an account withdraws everything the account asked for, with any credential:

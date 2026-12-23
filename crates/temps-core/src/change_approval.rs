@@ -186,6 +186,10 @@ pub struct NewChangeRequest {
     /// Permission the approver must hold as well, in its `domain:verb` form:
     /// the one the handler itself required of the requester.
     pub required_permission: String,
+    /// Everything the requester was allowed when they asked, as the approvals
+    /// service writes it. A handler checks more than one permission, and the
+    /// change does not run once the requester is allowed less.
+    pub requester_grant: String,
     /// One sentence naming the change, shown in lists.
     pub summary: String,
     pub details: Vec<ApprovalDetail>,

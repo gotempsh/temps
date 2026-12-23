@@ -128,6 +128,13 @@ pub enum ApprovalError {
     },
 
     #[error(
+        "User {user_id} is allowed less now than when they asked for approval request \
+         {request_id}, so it cannot run; if it is still wanted, someone who may make the change \
+         must ask again"
+    )]
+    RequesterAllowedLess { request_id: i32, user_id: i32 },
+
+    #[error(
         "Could not check whether the requester of approval request {request_id} still reaches \
          project {project_id}: {reason}"
     )]

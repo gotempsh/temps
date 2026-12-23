@@ -198,6 +198,12 @@ async fn machine_credentials_can_ask_and_are_recorded_as_what_they_are() {
         let recorded = harness.approvals.recorded();
         assert_eq!(recorded[0].requester.kind, kind);
         assert_eq!(recorded[0].requester.user_id, user_id, "{kind:?}");
+        // Compared again when it is approved.
+        assert_eq!(
+            recorded[0].requester_grant,
+            RequesterGrant::of(&auth).to_stored(),
+            "{kind:?}"
+        );
         assert_eq!(
             recorded[0].requester.credential_id, credential_id,
             "{kind:?}"

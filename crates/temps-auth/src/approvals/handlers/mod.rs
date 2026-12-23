@@ -138,7 +138,8 @@ impl From<ApprovalError> for Problem {
                     eligible_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 )
                 .build(),
-            ApprovalError::RequesterLostPermission { .. } => conflict()
+            ApprovalError::RequesterLostPermission { .. }
+            | ApprovalError::RequesterAllowedLess { .. } => conflict()
                 .title("Requester No Longer Has Permission")
                 .detail(detail)
                 .value("error_code", "APPROVAL_REQUESTER_LOST_PERMISSION")
