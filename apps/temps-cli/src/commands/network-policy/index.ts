@@ -10,11 +10,17 @@ import {
   createRule,
   deleteRule,
   getEffectivePolicy,
+  getEnvironmentNetworkPolicy,
+  getNetworkPolicySettings,
   setProfile,
+  updateNetworkPolicySettings,
 } from '../../api/sdk.gen.js'
 import type {
   CreateNetworkPolicyRuleRequest,
+  EffectivePolicyResponse,
+  EnforcementResponse,
   NetworkPolicyRuleResponse,
+  NetworkPolicySettingsResponse,
   ProfileResponse,
   SetProfileRequest,
 } from '../../api/types.gen.js'
@@ -128,6 +134,70 @@ export function buildProfileBody(options: { egress?: string; ingress?: string })
   }
 }
 
+/** The profiles an environment can start with: `none` is set per environment only. */
+export const DEFAULT_ENVIRONMENT_EGRESS = ['open', 'restricted'] as const
+
+/**
+ * Whether a policy is applied where the workload runs, as one line, and the
+ * warning to print when it is not. A profile is stored either way; on a node
+ * that does not enforce it filters nothing, and the output must not imply
+ * otherwise. The answer to a change has no report (`null`) when the change
+ * was saved but reading the nodes then failed, and a server older than this
+ * CLI never sends one (`undefined`); that is said, not guessed.
+ */
+export function describeEnforcement(enforcement: EnforcementResponse | null | undefined): {
+  summary: string
+  warning: string | null
+} {
+  if (enforcement === undefined) {
+    return {
+      summary: 'unknown',
+      warning: 'This server does not report whether the policy is enforced. Update the server to see it.',
+    }
+  }
+  if (enforcement === null) {
+    return {
+      summary: 'unknown',
+      warning:
+        'The change was saved, but whether it is enforced could not be checked. Run the matching show command to see it.',
+    }
+  }
+  const enforcing = enforcement.nodes.filter((node) => node.enforcing).length
+  const where = enforcement.placed ? 'where it runs' : 'on every node it could be placed on'
+  if (enforcement.configured) {
+    return { summary: `yes, ${where}`, warning: null }
+  }
+  const counted =
+    enforcement.nodes.length > 0 ? ` (${enforcing} of ${enforcement.nodes.length} nodes enforce)` : ''
+  if (enforcement.applying) {
+    // The modes are right; only the nodes' confirmation is missing.
+    return {
+      summary: `not yet, being applied ${where}${counted}`,
+      warning: enforcement.reason ?? 'The nodes have not confirmed applying the latest policy yet.',
+    }
+  }
+  const fix = enforcement.setup_path ? ` Fix it in the console at ${enforcement.setup_path}.` : ''
+  return {
+    summary: `no, not ${where}${counted}`,
+    warning: `${enforcement.reason ?? 'Network policy is not enforced here.'}${fix}`,
+  }
+}
+
+/** What a node in enforce mode does not filter yet, said next to every "yes". */
+export const ENFORCEMENT_LIMITS =
+  "Not covered yet: on a node that filters with nftables, a new container is unfiltered until the node's next pass, up to about 15 seconds after it starts, and connections it opens before that stay open. A port a workload publishes can also be reached by others on the same Docker network past its ingress rules."
+
+/** Prints whether a policy is enforced: the reason when not, the limits when so. */
+function printEnforcement(enforcement: EnforcementResponse | null | undefined): void {
+  const { summary, warning: problem } = describeEnforcement(enforcement)
+  keyValue('Enforced', summary)
+  if (problem) {
+    warning(problem)
+  } else {
+    info(ENFORCEMENT_LIMITS)
+  }
+}
+
 /** Human form of a rule's port range: "all", "443" or "8000-8100". */
 export function formatPorts(rule: Pick<NetworkPolicyRuleResponse, 'port_start' | 'port_end'>): string {
   if (rule.port_start == null) return 'all'
@@ -208,6 +278,32 @@ export function registerNetworkPolicyCommands(program: Command): void {
     .option('--ingress <profile>', `Inbound profile (${PROFILES.join(', ')}). Omit for the kind's default`)
     .option('--json', 'Output in JSON format')
     .action(setProfileAction)
+
+  netpol
+    .command('environment <projectId> <environmentId>')
+    .description(
+      "Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)",
+    )
+    .option('--json', 'Output in JSON format')
+    .action(environmentAction)
+
+  const settings = netpol.command('settings').description('Instance-wide network policy settings')
+
+  settings
+    .command('show')
+    .description('Show the egress profile new environments start with, and whether every node enforces it')
+    .option('--json', 'Output in JSON format')
+    .action(settingsShowAction)
+
+  settings
+    .command('set')
+    .description('Set the egress profile new environments start with; existing environments keep theirs')
+    .requiredOption(
+      '--default-environment-egress <profile>',
+      `Egress profile of a newly created environment (${DEFAULT_ENVIRONMENT_EGRESS.join(', ')})`,
+    )
+    .option('--json', 'Output in JSON format')
+    .action(settingsSetAction)
 }
 
 function ruleColumns(): TableColumn<NetworkPolicyRuleResponse>[] {
@@ -416,15 +512,12 @@ async function effectiveAction(kindArg: string, idArg: string, options: { json?:
 
   newline()
   header(`${icons.info} Effective network policy: ${policy.subject_kind}/${policy.subject_id}`)
+  printEffectiveBody(policy)
+}
+
+function printEffectiveBody(policy: EffectivePolicyResponse): void {
   printProfile(policy.profile)
-  keyValue('Enforced', policy.enforced ? 'yes' : 'no')
-  keyValue(
-    'Enforcing nodes',
-    policy.enforcing_nodes.length > 0 ? policy.enforcing_nodes.join(', ') : 'none',
-  )
-  if (!policy.enforced) {
-    warning('This policy is shown but not enforced on any node yet.')
-  }
+  printEnforcement(policy.enforcement)
 
   newline()
   header(`Rules (${policy.rules.length})`)
@@ -472,4 +565,100 @@ async function setProfileAction(
   }
   success(`Profile updated for ${colors.primary(`${kind}/${id}`)}`)
   printProfile(profile)
+  printEnforcement(profile.enforcement)
+}
+
+async function environmentAction(
+  projectArg: string,
+  environmentArg: string,
+  options: { json?: boolean },
+): Promise<void> {
+  const projectId = parseId('project-id', projectArg)
+  const environmentId = parseId('environment-id', environmentArg)
+  await requireAuth()
+  await setupClient()
+
+  const policy = await withSpinner('Loading network policy...', async () => {
+    const { data, error } = await getEnvironmentNetworkPolicy({
+      client,
+      path: { project_id: projectId, environment_id: environmentId },
+    })
+    if (error)
+      throw new Error(
+        `Failed to get the network policy of environment ${environmentId} in project ${projectId}: ${getErrorMessage(error)}`,
+      )
+    if (!data)
+      throw new Error(
+        `Failed to get the network policy of environment ${environmentId} in project ${projectId}: empty response`,
+      )
+    return data
+  })
+
+  if (options.json) {
+    json(policy)
+    return
+  }
+
+  newline()
+  header(`${icons.info} Network policy: environment ${environmentId} (project ${projectId})`)
+  printEffectiveBody(policy)
+}
+
+function printSettings(settings: NetworkPolicySettingsResponse): void {
+  keyValue('Default egress for new environments', settings.default_environment_egress)
+  keyValue('Updated', formatRelativeTime(settings.updated_at))
+  if (settings.default_environment_egress !== 'open' || !settings.enforcement) {
+    printEnforcement(settings.enforcement)
+  } else {
+    // An open default restricts nothing, so a gap is not a warning.
+    keyValue('Enforced', describeEnforcement(settings.enforcement).summary)
+  }
+}
+
+async function settingsShowAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const settings = await withSpinner('Loading network policy settings...', async () => {
+    const { data, error } = await getNetworkPolicySettings({ client })
+    if (error) throw new Error(`Failed to get the network policy settings: ${getErrorMessage(error)}`)
+    if (!data) throw new Error('Failed to get the network policy settings: empty response')
+    return data
+  })
+
+  if (options.json) {
+    json(settings)
+    return
+  }
+  newline()
+  header(`${icons.info} Network policy settings`)
+  printSettings(settings)
+  newline()
+}
+
+async function settingsSetAction(options: { defaultEnvironmentEgress: string; json?: boolean }): Promise<void> {
+  const egress = requireOneOf(
+    '--default-environment-egress',
+    options.defaultEnvironmentEgress,
+    DEFAULT_ENVIRONMENT_EGRESS,
+  )
+  await requireAuth()
+  await setupClient()
+
+  const settings = await withSpinner('Updating network policy settings...', async () => {
+    const { data, error } = await updateNetworkPolicySettings({
+      client,
+      body: { default_environment_egress: egress },
+    })
+    if (error) throw new Error(`Failed to update the network policy settings: ${getErrorMessage(error)}`)
+    if (!data) throw new Error('Failed to update the network policy settings: empty response')
+    return data
+  })
+
+  if (options.json) {
+    json(settings)
+    return
+  }
+  success(`New environments now start with ${colors.primary(egress)} egress; existing ones keep theirs`)
+  printSettings(settings)
 }

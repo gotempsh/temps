@@ -1546,7 +1546,7 @@ async fn ports_and_container_names_are_narrowed_instead_of_rejected() {
     let checks: Vec<PolicyCheck> = checked
         .rewrites
         .iter()
-        .map(|rewrite| rewrite.check)
+        .filter_map(|rewrite| rewrite.check)
         .collect();
     assert_eq!(
         checks,
@@ -1688,7 +1688,7 @@ async fn a_merged_model_is_narrowed_before_its_policy_check() {
     let checks: Vec<PolicyCheck> = checked
         .rewrites
         .iter()
-        .map(|rewrite| rewrite.check)
+        .filter_map(|rewrite| rewrite.check)
         .collect();
     assert_eq!(
         checks,
