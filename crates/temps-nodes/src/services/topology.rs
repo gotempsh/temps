@@ -199,6 +199,11 @@ pub struct WorkerRoles {
     #[serde(skip)]
     #[schema(ignore)]
     applications_that_build: u32,
+    /// How many of `accepting_dedicated` reported an architecture images can
+    /// be built for. Only words the summary; not part of the response.
+    #[serde(skip)]
+    #[schema(ignore)]
+    dedicated_that_build: u32,
     /// Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by
     /// the same rules, but only from environments that select them.
     pub accepting_dedicated: u32,
@@ -403,6 +408,7 @@ fn add_to_counts(workers: &mut WorkerRoles, rows: &[NodeRoleRow], heartbeat_cuto
             let accepts = u32::from(live && row.can_host_deployments());
             if label == Some(DEDICATED_NODE_ROLE) {
                 workers.accepting_dedicated += accepts;
+                workers.dedicated_that_build += accepts * u32::from(row.can_build());
             } else {
                 workers.accepting_applications += accepts;
                 workers.applications_that_build += accepts * u32::from(row.can_build());
@@ -549,12 +555,15 @@ fn summary(layout: TopologyLayout, workers: &WorkerRoles) -> String {
             let mut takers = Vec::new();
             // A build is for the architecture of the worker that will run it,
             // so it is refused while none has reported one, build node or not.
+            // That holds for the workers any deployment can go to. An
+            // environment that selects a dedicated node builds for that
+            // node's architecture, so the wait is theirs alone.
             let builds_wait =
                 workers.accepting_applications > 0 && workers.applications_that_build == 0;
             if builds_wait {
                 takers.push(format!(
                     "{apps} can take applications, but none has reported an architecture to \
-                     build for, so builds have to wait"
+                     build for, so builds for applications placed there have to wait"
                 ));
             } else if workers.applications_that_build < workers.accepting_applications {
                 takers.push(format!(
@@ -569,7 +578,10 @@ fn summary(layout: TopologyLayout, workers: &WorkerRoles) -> String {
                     "{dedicated} can take only environments that select {selected}"
                 ));
             }
-            if workers.accepting_builds > 0 && !builds_wait {
+            // Build nodes are named while some worker has an architecture
+            // to build for: an ordinary one, or a dedicated one for the
+            // environments that select it.
+            if workers.accepting_builds > 0 && (!builds_wait || workers.dedicated_that_build > 0) {
                 takers.push(format!("{builds} can take builds"));
             }
             if accepting.0 + accepting.1 == 0 && accepting.2 > 0 {
@@ -963,7 +975,8 @@ mod tests {
             assert!(
                 summary.contains(
                     ": 1 worker node can take applications, but none has reported an \
-                     architecture to build for, so builds have to wait. Containers"
+                     architecture to build for, so builds for applications placed there \
+                     have to wait. Containers"
                 ),
                 "{summary}"
             );
@@ -975,6 +988,58 @@ mod tests {
             ),
             "{summary}"
         );
+    }
+
+    /// An environment that selects a dedicated node builds for that node's
+    /// architecture, so a worker that has not reported one holds up only the
+    /// builds of applications placed on it, and a build node is still named.
+    #[test]
+    fn a_worker_without_an_architecture_does_not_make_a_dedicated_node_s_builds_wait() {
+        let unreported = || NodeRoleRow {
+            architecture: None,
+            ..worker()
+        };
+        let dedicated = |architecture: Option<&str>| NodeRoleRow {
+            architecture: architecture.map(str::to_string),
+            ..row(
+                "worker",
+                "active",
+                serde_json::json!({ "temps.sh/role": "dedicated" }),
+                false,
+            )
+        };
+        let summary_of = |rows: &[NodeRoleRow]| {
+            describe(
+                &LocalWorkloadPolicy::control_plane(false),
+                Some(&process(true)),
+                count_workers(rows),
+                Vec::new(),
+            )
+            .summary
+        };
+
+        let rows = [unreported(), dedicated(Some("linux/amd64")), builder()];
+        let counts = count_workers(&rows);
+        assert_eq!(counts.accepting_dedicated, 1);
+        assert_eq!(counts.dedicated_that_build, 1);
+        let summary = summary_of(&rows);
+        assert!(
+            summary.contains(
+                ": 1 worker node can take applications, but none has reported an architecture \
+                 to build for, so builds for applications placed there have to wait, 1 \
+                 dedicated node can take only environments that select it, 1 build node can \
+                 take builds. Containers"
+            ),
+            "{summary}"
+        );
+        assert!(!summary.contains("so builds have to wait"), "{summary}");
+
+        // With no architecture reported anywhere, nothing can be built for,
+        // so the build node is still not named.
+        let rows = [unreported(), dedicated(None), builder()];
+        assert_eq!(count_workers(&rows).dedicated_that_build, 0);
+        let summary = summary_of(&rows);
+        assert!(!summary.contains("can take builds"), "{summary}");
     }
 
     /// The count that only words the summary is not in the API.
@@ -1144,6 +1209,7 @@ mod tests {
                 accepting_applications: 1,
                 applications_that_build: 1,
                 accepting_dedicated: 0,
+                dedicated_that_build: 0,
                 accepting_builds: 1,
                 edges: 2,
                 public_ingress: 2,
