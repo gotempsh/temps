@@ -61,10 +61,13 @@ struct DeSecRrsetWrite<'a> {
     ttl: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum RrsetWriteOutcome {
     Written,
-    AlreadyExists,
+    /// deSEC refused to create the RRset. It answers `400 Bad Request` both
+    /// for an RRset it finds invalid and for one that another writer created
+    /// since it was last read; only a second read tells the two apart.
+    CreateRefused(DnsError),
 }
 
 /// Provider for deSEC's DNS API.
@@ -468,13 +471,11 @@ impl DeSecProvider {
             .await
             .map(|body| String::from_utf8_lossy(&body).into_owned())
             .unwrap_or_else(|_| "response body exceeded the safety limit".to_string());
-        if !exists
-            && matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
-            && body.to_ascii_lowercase().contains("already exists")
-        {
-            return Ok(RrsetWriteOutcome::AlreadyExists);
+        let error = Self::status_error(&context, status, &body);
+        if !exists && matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
+            return Ok(RrsetWriteOutcome::CreateRefused(error));
         }
-        Err(Self::status_error(&context, status, &body))
+        Err(error)
     }
 
     async fn resolve_zone(&self, domain: &str) -> Result<DeSecDomain, DnsError> {
@@ -852,16 +853,11 @@ impl DeSecProvider {
                 existing.is_some(),
             )
             .await?;
-        if outcome == RrsetWriteOutcome::AlreadyExists {
-            let rrset = self
-                .get_rrset(&zone.name, &subname, &type_name)
-                .await?
-                .ok_or_else(|| {
-                    DnsError::ApiError(format!(
-                        "deSEC reported that {type_name} RRset '{subname}' already exists in zone {}, but it could not be read",
-                        zone.name
-                    ))
-                })?;
+        if let RrsetWriteOutcome::CreateRefused(refusal) = outcome {
+            // Still no RRset: deSEC refused the request itself.
+            let Some(rrset) = self.get_rrset(&zone.name, &subname, &type_name).await? else {
+                return Err(refusal);
+            };
             ttl = Self::kept_ttl(zone, &rrset);
             let mut merged_records = rrset.records;
             if holds_value(&merged_records) {
@@ -1130,6 +1126,11 @@ mod tests {
     fn rrset_json(subname: &str, records: &[&str]) -> serde_json::Value {
         json!({"domain":"example.com", "subname":subname, "name":format!("{subname}.example.com."), "type":"TXT", "records":records, "ttl":300})
     }
+
+    /// What deSEC answers, with `400 Bad Request`, to a POST of an RRset
+    /// whose subname and type are taken.
+    const DESEC_RRSET_EXISTS: &str =
+        "Another RRset with the same subdomain and type exists for this domain. (Try modifying it.)";
 
     fn provider(server: &MockServer) -> DeSecProvider {
         DeSecProvider::with_base_url(credentials(), &server.uri()).unwrap()
@@ -1612,9 +1613,9 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/domains/example.com/rrsets/"))
-            .respond_with(
-                ResponseTemplate::new(400).set_body_json(json!({"detail":"RRset already exists"})),
-            )
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "non_field_errors": [DESEC_RRSET_EXISTS]
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -1645,6 +1646,59 @@ mod tests {
             )
             .await
             .expect("a duplicate POST should merge into the concurrently created RRset");
+    }
+
+    #[tokio::test]
+    async fn create_refused_for_another_reason_keeps_the_error_and_writes_nothing_else() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/domains/"))
+            .and(query_param("owns_qname", "example.com"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/domains/example.com/rrsets/app/TXT/"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/domains/example.com/rrsets/"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "records": ["Total length of RRset exceeds limit by 12 bytes."]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let error = provider(&server)
+            .create_record(
+                "example.com",
+                DnsRecordRequest {
+                    name: "app".into(),
+                    content: DnsRecordContent::TXT {
+                        content: "new-value".into(),
+                    },
+                    ttl: None,
+                    proxied: false,
+                },
+            )
+            .await
+            .expect_err("a refused create with no RRset behind it is the caller's error");
+
+        assert!(
+            matches!(&error, DnsError::ApiError(message)
+                if message.contains("HTTP 400") && message.contains("exceeds limit")),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
