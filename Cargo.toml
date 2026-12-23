@@ -110,6 +110,7 @@ members = [
     "crates/temps-service-access-runtime",
     "crates/temps-ingress",
     "crates/temps-connector-pins",
+    "crates/temps-image-pins",
     "crates/temps-edge-rules",
     "crates/temps-blob",
     "crates/temps-log-aggregator",

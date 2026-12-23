@@ -993,7 +993,7 @@ async fn run_docker_pg_dump(
         path: dump_path.to_path_buf(),
         reason,
     };
-    tokio::time::timeout(
+    let image = &tokio::time::timeout(
         DUMP_TIMEOUT,
         crate::engines::image_pull::ensure_image_pulled_v2(image, ENGINE_LABEL),
     )
@@ -1003,7 +1003,8 @@ async fn run_docker_pg_dump(
         path: dump_path.to_path_buf(),
         timeout_secs: DUMP_TIMEOUT.as_secs(),
     })?
-    .map_err(|error| launch_error(format!("could not pull {image}: {error}")))?;
+    .map_err(|error| launch_error(format!("could not pull {image}: {error}")))?
+    .into_reference();
     let docker = bollard::Docker::connect_with_local_defaults()
         .map_err(|error| launch_error(format!("cannot connect to the Docker daemon: {error}")))?;
     let network_mode = temps_docker_util::helper_network_mode(&docker)

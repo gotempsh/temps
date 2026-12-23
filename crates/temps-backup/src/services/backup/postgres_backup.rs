@@ -391,7 +391,8 @@ impl BackupService {
         format!("timescale/timescaledb-ha:pg{}", major_version)
     }
 
-    /// Pulls the specified PostgreSQL Docker image
+    /// Pulls the specified PostgreSQL Docker image, at its pinned digest when
+    /// this release has one
     pub(super) async fn pull_postgres_image(&self, image_tag: &str) -> Result<()> {
         use bollard::Docker;
 
@@ -400,30 +401,15 @@ impl BackupService {
         let docker = Docker::connect_with_local_defaults()
             .map_err(|e| anyhow::anyhow!("Failed to connect to Docker: {}", e))?;
 
-        let parts: Vec<&str> = image_tag.split(':').collect();
-        let (image, tag) = if parts.len() == 2 {
-            (parts[0], parts[1])
-        } else {
-            (image_tag, "latest")
-        };
-
-        temps_docker_util::pull_image_with_progress(
-            &docker,
-            temps_docker_util::PullSpec::new(image).tag(Some(tag)),
-            |info| {
-                if let Some(status) = &info.status {
-                    debug!("Docker pull: {}", status);
-                }
-            },
-        )
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to pull Docker image {}: {}",
-                image_tag,
-                e.cause_text()
-            )
-        })?;
+        temps_image_pins::pull(&docker, image_tag, None)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to pull Docker image {}: {}",
+                    image_tag,
+                    e.cause_text()
+                )
+            })?;
 
         info!("Successfully pulled Docker image: {}", image_tag);
         Ok(())
