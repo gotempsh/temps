@@ -664,6 +664,21 @@ impl ComposeExecutor {
         self.host_policy.pinned_exceptions(&self.requested_policy)
     }
 
+    /// The exceptions not to send to the worker that will merge `resolution`,
+    /// sorted: those through which the unread files could bring in something
+    /// this host's pins refuse. Empty when this host merged the files itself,
+    /// because it then checked all of them.
+    pub fn exceptions_to_withhold(
+        &self,
+        resolution: &ResolvedComposeConfiguration,
+    ) -> Vec<PolicyCheck> {
+        if !resolution.merge_deferred() {
+            return Vec::new();
+        }
+        self.host_policy
+            .exceptions_to_withhold_unread(&self.requested_policy)
+    }
+
     /// Say why a check was enforced when the project has an exception for it.
     ///
     /// Without this, a project whose stored exception stopped applying fails

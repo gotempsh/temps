@@ -168,6 +168,14 @@ pub struct ResolvedComposeConfiguration {
     pub notes: Vec<String>,
 }
 
+impl ResolvedComposeConfiguration {
+    /// Whether merging was left to the host that deploys, so this process has
+    /// not seen what `include` and `extends` bring in.
+    pub fn merge_deferred(&self) -> bool {
+        !self.resolution_reasons.is_empty() && self.command.is_none()
+    }
+}
+
 /// Output of [`ComposeExecutor::check_configuration`]: everything the deploy
 /// job needs after the deploy-time checks passed.
 #[derive(Debug, Clone)]

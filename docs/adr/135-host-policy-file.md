@@ -93,6 +93,7 @@ is wired.
 |---|---|
 | Default path, file absent | No restrictions. Identical to today. |
 | `--host-policy` given, file absent | Refuse to start, naming the path. |
+| The file, or a directory above it, is a symbolic link to something that does not exist | Refuse to start, naming the link. The policy may be on a disk that is not mounted yet, so this is not an absent file. |
 | File unreadable or not valid TOML | Refuse to start, naming the path and the parse error. |
 | Unknown key, unknown capability name, unknown Compose check | Refuse to start, naming the entry. A typo must never silently deny nothing. |
 | `version` missing, or not a whole number | Refuse to start. An empty file must not read as "deny nothing". |
@@ -227,6 +228,17 @@ lock, not taken from the caller.
 The control plane also removes the exceptions its own file pins from the
 policy it sends a worker. The worker then removes what its file pins on top,
 so the effective policy on a worker is the project's exceptions minus both.
+
+Two things a pin refuses are values, not whole checks: a lifecycle hook with
+`privileged: true` (`privileged`), and the machine's own network called `host`
+(`host_network`). Each machine refuses them as it reads the files, but the list
+it sends a worker cannot say so. A control plane without Docker does not read
+what `include` and `extends` bring in, because the worker merges those. For
+such a stack it also keeps back the exceptions that could carry the value
+(`lifecycle_hooks`; `external_networks` and `network_names`), so any worker
+refuses it. The cost is that the worker then refuses an ordinary hook or
+external network in that stack too; the deployment log says why and how to
+avoid it.
 
 An exec session or terminal in a workload on a worker is opened by the control
 plane, which relays it to the worker's agent. Both processes check

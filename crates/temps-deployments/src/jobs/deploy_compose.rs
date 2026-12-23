@@ -1215,6 +1215,38 @@ impl DeployComposeJob {
         }
     }
 
+    /// The host to prepare the stack on. A worker that merges files this
+    /// server could not is not sent the exceptions through which those files
+    /// could bring in what this server's host policy refuses.
+    async fn prepare_host(&self, resolution: &ResolvedComposeConfiguration) -> ComposeStackHost {
+        if self.host.is_control_plane() {
+            return self.host.clone();
+        }
+        let withheld = self.compose_executor.exceptions_to_withhold(resolution);
+        if withheld.is_empty() {
+            return self.host.clone();
+        }
+        if let Some(ref log_id) = self.log_id {
+            let names = withheld
+                .iter()
+                .map(|check| format!("`{}`", check.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = self
+                .log_service
+                .log_warning(
+                    log_id,
+                    &format!(
+                        "This server has no Docker Compose to merge the files ({}), so it cannot check the merged result against its host policy. The project's exception(s) for {names} are not applied to this deployment on {}. Give the server Docker, or put the referenced services in the main Compose file, to have them applied.",
+                        resolution.resolution_reasons.join(", "),
+                        self.host.describe()
+                    ),
+                )
+                .await;
+        }
+        self.host.withholding(&withheld)
+    }
+
     /// Report every setting Temps narrowed so the file could deploy. A
     /// warning, not an info line: the stack runs, but it does not run exactly
     /// as the file asks — a fixed host port is gone, a container name is now
@@ -1630,6 +1662,7 @@ impl DeployComposeJob {
         };
         self.log_compose_resolution(&checked.resolution).await;
         self.log_compose_rewrites(&checked.rewrites).await;
+        let prepare_host = self.prepare_host(&checked.resolution).await;
 
         // Full service list, *before* exclusion stripping — so excluded
         // services still show up as re-includable options in the
@@ -1905,8 +1938,7 @@ impl DeployComposeJob {
                 .await;
         }
         let secret_generation = self.secret_generation.clone();
-        let prepared = match self
-            .host
+        let prepared = match prepare_host
             .prepare(&self.compose_executor, &request, &secret_generation)
             .await
         {
@@ -4042,6 +4074,79 @@ services:
 
         assert!(error.to_string().contains("prepare/pull failed"), "{error}");
         assert_eq!(agent.routes(), [PREPARE, DISCARD]);
+    }
+
+    /// The worker that merges files this server could not is sent the project's
+    /// policy without the exceptions this server's pins need checked.
+    #[tokio::test]
+    async fn a_worker_that_merges_unread_files_is_not_sent_exceptions_that_could_break_a_pin() {
+        use temps_entities::compose_security::{
+            ComposeSecurityCheck as Check, ComposeSecurityPolicy,
+        };
+        use temps_host_policy::{ComposePins, HostPolicy};
+
+        let agent = fake_compose_agent(ComposeHostEvent::Prepared, None).await;
+        let mut job = job_on_worker(test_db(), &agent, sealed_to_a_key());
+        let project = ComposeSecurityPolicy {
+            disabled_checks: [Check::Include, Check::LifecycleHooks].into(),
+        };
+        let pins = ComposePins::Checks([Check::Privileged].into());
+        job.compose_executor = Arc::new(
+            ComposeExecutor::new_with_handle(
+                Arc::new(temps_core::DockerHandle::disabled(
+                    temps_core::PROFILE_CONTROL_PLANE,
+                    temps_core::CONTROL_PLANE_DOCKER_REASON,
+                )),
+                std::env::temp_dir(),
+            )
+            .with_host_policy(
+                Arc::new(HostPolicy::from_denials([], pins)),
+                "control-plane",
+            )
+            .with_security_policy(project.clone()),
+        );
+        let ComposeStackHost::Worker { policy, .. } = &mut job.host else {
+            panic!("the job runs on a worker");
+        };
+        *policy = project.clone();
+
+        let web = "services:\n  web:\n    image: example/web:1\n";
+        let sent = |content: String| {
+            let job = &job;
+            async move {
+                let environment = HashMap::new();
+                let checked = job
+                    .compose_executor
+                    .check_configuration(&ComposeCheckInput {
+                        project_name: "temps-2-3",
+                        project_dir: None,
+                        compose_file: "compose.yaml",
+                        content: &content,
+                        override_content: None,
+                        excluded_services: &[],
+                        environment: &environment,
+                        repository_env: None,
+                        filesystem_checks: false,
+                        allow_cli: false,
+                        defer_unknown_required: false,
+                    })
+                    .await
+                    .expect("the main file is allowed");
+                match job.prepare_host(&checked.resolution).await {
+                    ComposeStackHost::Worker { policy, .. } => policy,
+                    ComposeStackHost::ControlPlane => panic!("the host changed"),
+                }
+            }
+        };
+
+        assert_eq!(
+            sent(format!("include:\n  - other.yaml\n{web}"))
+                .await
+                .disabled_checks,
+            [Check::Include].into()
+        );
+        // Read in full here, so nothing is kept back.
+        assert_eq!(sent(web.to_string()).await, project);
     }
 
     /// Prepared, but the placement could not be confirmed: nothing was stopped.

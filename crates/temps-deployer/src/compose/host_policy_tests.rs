@@ -14,7 +14,7 @@ use temps_entities::compose_security::{
 use temps_host_policy::{ComposePins, HostPolicy};
 
 use super::test_support::disabled_executor;
-use super::{ComposeError, ComposeExecutor};
+use super::{ComposeCheckInput, ComposeError, ComposeExecutor};
 use temps_presets::compose_check::ComposeCheckRequest;
 
 const PRIVILEGED_STACK: &str = "services:\n  web:\n    image: nginx\n    privileged: true\n";
@@ -379,4 +379,85 @@ async fn a_check_report_applies_the_hosts_pins_to_the_policy_it_is_given() {
         error.contains("the host policy on control-plane pins that check"),
         "{error}"
     );
+}
+
+/// Check `content` as a control plane with no Docker does before it hands the
+/// stack to a worker, and return the exceptions it keeps back.
+async fn withheld_by(control_plane: &ComposeExecutor, content: &str) -> Vec<PolicyCheck> {
+    let checked = control_plane
+        .check_configuration(&ComposeCheckInput {
+            project_name: "temps-1-2",
+            project_dir: None,
+            compose_file: "compose.yaml",
+            content,
+            override_content: None,
+            excluded_services: &[],
+            environment: &std::collections::HashMap::new(),
+            repository_env: None,
+            filesystem_checks: false,
+            allow_cli: false,
+            defer_unknown_required: false,
+        })
+        .await
+        .expect("nothing in the main file is refused");
+    control_plane.exceptions_to_withhold(&checked.resolution)
+}
+
+/// A control plane without Docker cannot read what `include` brings in, and
+/// the worker that merges it may pin nothing itself. The worker is sent a list
+/// of checks, which cannot say "no privileged hooks", so the exceptions that
+/// could carry one are not in it.
+#[tokio::test]
+async fn a_worker_refuses_what_the_control_plane_pins_in_files_only_the_worker_merged() {
+    use PolicyCheck as Check;
+    const INCLUDES: &str =
+        "include:\n  - other.yaml\nservices:\n  web:\n    image: example/web:1\n";
+    let hook = "services:\n  web:\n    image: example/web:1\n    post_start:\n      - command: [id]\n        privileged: true\n";
+    let host_network = "services:\n  web:\n    image: example/web:1\n    networks: [edge]\nnetworks:\n  edge:\n    name: host\n    external: true\n";
+
+    for (pin, granted, merged) in [
+        (Check::Privileged, vec![Check::LifecycleHooks], hook),
+        (
+            Check::HostNetwork,
+            vec![Check::ExternalNetworks, Check::NetworkNames],
+            host_network,
+        ),
+    ] {
+        let project = exceptions(&[granted.clone(), vec![Check::Include]].concat());
+        let control_plane = executor()
+            .with_host_policy(pinning(&[pin]), "control-plane")
+            .with_security_policy(project.clone());
+
+        let withheld = withheld_by(&control_plane, INCLUDES).await;
+        assert_eq!(withheld.len(), granted.len(), "{withheld:?}");
+
+        // A worker with no policy file, sent the project's list as it was: the
+        // pinned value gets through. Sent the shorter list, it is refused.
+        let worker = |policy| executor().with_security_policy(policy);
+        worker(project.clone())
+            .preflight_validate(merged, None)
+            .expect("the worker cannot know about the control plane's pin");
+        let mut sent = project;
+        sent.disabled_checks
+            .retain(|check| !withheld.contains(check));
+        let error = worker(sent).preflight_validate(merged, None).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ComposeError::SecurityPolicyViolation { check: Some(check), .. }
+                    if granted.contains(check)
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stack_the_control_plane_read_in_full_keeps_every_exception() {
+    let control_plane = executor()
+        .with_host_policy(pinning(&[PolicyCheck::Privileged]), "control-plane")
+        .with_security_policy(exceptions(&[PolicyCheck::LifecycleHooks]));
+    let single_file =
+        "services:\n  web:\n    image: example/web:1\n    post_start:\n      - command: [id]\n";
+    assert!(withheld_by(&control_plane, single_file).await.is_empty());
 }

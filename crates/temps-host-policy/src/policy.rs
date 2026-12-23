@@ -300,6 +300,26 @@ const fn also_pinned(check: ComposeSecurityCheck) -> &'static [ComposeSecurityCh
     }
 }
 
+/// What a pin refuses by looking at a value, where holding the whole check
+/// would refuse far more: the pin, and the exceptions through which such a
+/// value reaches the machine. Only a process that reads the value can apply
+/// these ([`HostPolicy::exceptions_to_withhold_unread`]).
+const REFUSED_BY_VALUE: [(ComposeSecurityCheck, &[ComposeSecurityCheck]); 2] = [
+    // A lifecycle hook with `privileged: true`.
+    (
+        ComposeSecurityCheck::Privileged,
+        &[ComposeSecurityCheck::LifecycleHooks],
+    ),
+    // The daemon's own network called `host`, by key or by `name`.
+    (
+        ComposeSecurityCheck::HostNetwork,
+        &[
+            ComposeSecurityCheck::ExternalNetworks,
+            ComposeSecurityCheck::NetworkNames,
+        ],
+    ),
+];
+
 impl Default for ComposePins {
     fn default() -> Self {
         Self::Checks(BTreeSet::new())
@@ -499,6 +519,26 @@ impl HostPolicy {
             .copied()
             .filter(|check| self.compose_pins.pins(*check))
             .collect()
+    }
+
+    /// The exceptions in `project` that this host must not pass on for a stack
+    /// whose files it has not read in full, sorted.
+    ///
+    /// A few things a pin refuses are values, not whole checks. This host
+    /// refuses them where it reads them, but the policy it hands to another
+    /// machine lists checks only, so that machine cannot tell the pin was
+    /// there. Without these exceptions it refuses the value on its own.
+    pub fn exceptions_to_withhold_unread(
+        &self,
+        project: &ComposeSecurityPolicy,
+    ) -> Vec<ComposeSecurityCheck> {
+        let withheld: BTreeSet<_> = REFUSED_BY_VALUE
+            .iter()
+            .filter(|(pin, _)| self.compose_pins.pins(*pin))
+            .flat_map(|(_, exceptions)| exceptions.iter().copied())
+            .filter(|check| project.disabled_checks.contains(check))
+            .collect();
+        withheld.into_iter().collect()
     }
 
     /// Refuse to store a policy that adds an exception this host pins.
@@ -808,6 +848,46 @@ mod tests {
             let names = host.compose_pins().names();
             assert!(names.contains(&held.as_str().to_string()), "{names:?}");
         }
+    }
+
+    #[test]
+    fn exceptions_that_could_hide_a_pinned_value_are_withheld_from_unread_files() {
+        use ComposeSecurityCheck as Check;
+        let project = policy(&[
+            Check::LifecycleHooks,
+            Check::ExternalNetworks,
+            Check::NetworkNames,
+            Check::Extends,
+        ]);
+        let withheld = |pins| {
+            let mut checks =
+                HostPolicy::from_denials([], pins).exceptions_to_withhold_unread(&project);
+            checks.sort();
+            checks
+        };
+        let sorted = |mut checks: Vec<Check>| {
+            checks.sort();
+            checks
+        };
+        let pin = |check| ComposePins::Checks(BTreeSet::from([check]));
+
+        assert_eq!(
+            withheld(pin(Check::Privileged)),
+            vec![Check::LifecycleHooks]
+        );
+        assert_eq!(
+            withheld(pin(Check::HostNetwork)),
+            sorted(vec![Check::ExternalNetworks, Check::NetworkNames])
+        );
+        // `devices` holds `privileged` with it, so it withholds the same.
+        assert_eq!(withheld(pin(Check::Devices)), vec![Check::LifecycleHooks]);
+        // Neither an unrelated pin nor no pin at all takes anything away, and
+        // an exception the project does not have is not named.
+        assert!(withheld(pin(Check::HostPid)).is_empty());
+        assert!(withheld(ComposePins::default()).is_empty());
+        assert!(HostPolicy::from_denials([], ComposePins::All)
+            .exceptions_to_withhold_unread(&policy(&[Check::Extends]))
+            .is_empty());
     }
 
     /// Something that grants as much power is a different entry.
