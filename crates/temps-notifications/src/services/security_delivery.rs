@@ -466,8 +466,10 @@ where
     S: Clone,
     F: std::future::Future<Output = Result<()>>,
 {
+    // One message per mailbox: an administrator who is also listed, with a
+    // display name or in another case, is the same mailbox.
     let mut listed = HashSet::new();
-    mailboxes.retain(|mailbox| listed.insert(mailbox.clone()));
+    mailboxes.retain(|mailbox| listed.insert(departures::mailbox_address(mailbox)));
     let total = mailboxes.len();
     let deadline = tokio::time::Instant::now() + within * 2;
     let (open, send) = (&open, &send);
@@ -846,6 +848,8 @@ mod tests {
         told.sort();
         assert_eq!(told, ["ada@example.test", "zoe@example.test"]);
     }
+
+    mod same_mailbox;
 
     /// Send through one email provider to `recipients`, and return what the
     /// provider counts as with the recipients the server accepted.
