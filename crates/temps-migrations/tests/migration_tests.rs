@@ -15638,7 +15638,7 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
 /// as unused from its creation. `down` drops the column and nothing else.
 #[tokio::test]
 async fn test_credential_rotated_at_is_added_without_backfill_and_reverses() -> anyhow::Result<()> {
-    const MIGRATION: &str = "m20261224_000002_credential_rotated_at";
+    const MIGRATION: &str = "m20261224_000006_credential_rotated_at";
     const TABLES: [&str; 2] = ["api_keys", "deployment_tokens"];
     if external_db_configured() {
         return Ok(());
