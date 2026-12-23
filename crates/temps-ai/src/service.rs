@@ -475,13 +475,13 @@ pub trait AiService: Send + Sync {
 
     /// Update the provider's harness CLI inside the caller's persistent
     /// workspace to the latest release and return its new status. An
-    /// [`Automatic`](HarnessUpdateTrigger::Automatic) one is refused, right
+    /// [`Automatic`](crate::HarnessUpdateTrigger::Automatic) one is refused, right
     /// before the installer would start, while the server is private.
     async fn update_workspace_harness(
         &self,
         provider: &str,
         _principal_id: i32,
-        _trigger: HarnessUpdateTrigger,
+        _trigger: crate::HarnessUpdateTrigger,
     ) -> Result<crate::HarnessUpdateStatus, AiError> {
         Err(AiError::Provider {
             purpose: "provider.harness.update".into(),
