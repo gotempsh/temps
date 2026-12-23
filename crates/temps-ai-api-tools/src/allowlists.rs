@@ -767,6 +767,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // The running release tag and build string, so the assistant can say
     // which version answers. No secrets.
     "get_platform_version",
+    // The database and helper images this release runs, by digest. Public
+    // image names, no secrets.
+    "list_release_images",
     // Which subsystems this process actually provides (serve profile plus a
     // boolean per capability). No secrets, and it is what lets the assistant
     // answer "why can't I create a database here?" with the real reason

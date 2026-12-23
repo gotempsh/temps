@@ -53,5 +53,7 @@ test('a refused update capability read is not shown as an unknown version', () =
   expect(html).toContain('Requires settings:read permission')
   expect(html).not.toContain('unknown')
   expect(html).not.toContain('updates restart temps automatically')
+  // Another endpoint with another permission: it may well be readable.
+  expect(html).toContain('Images Temps downloads')
   client.clear()
 })
