@@ -194,7 +194,30 @@ curl "https://your-temps-instance/api/projects/{project_id}/env-vars/{key}/value
 - A marked secret is write-only: its reveal answers `403` and its value can't be read back.
 - Pass `var_id` (the `id` from the list) when the same key exists as separate variables in different environments; otherwise the request can answer `409`.
 
-The CLI reveals the same way: `temps environments vars get KEY`, `temps environments vars export` and `temps environments vars list --show-values` each make one audited request per value.
+### Get every value at once {{ anchor: true, id: 'get-every-value' }}
+
+The list masks each value as `***`. To read all the regular values of a project, or of one environment, in one request:
+
+```bash
+curl "https://your-temps-instance/api/projects/{project_id}/env-vars/values?environment_id={environment_id}" \
+  -H "Authorization: Bearer YOUR_TOKEN"
+```
+
+```json
+{
+  "variables": [
+    { "id": 12, "key": "API_URL", "value": "https://api.example.com", "environments": [ ... ], "include_in_preview": false, ... }
+  ],
+  "omitted_secret_keys": ["STRIPE_KEY"]
+}
+```
+
+- It needs the same permission as a single reveal (`secrets:read` or `environments:write`), so it doesn't widen who can read a value.
+- The whole call is one audit record, `ENVIRONMENT_VARIABLE_VALUES_REVEALED`, listing every key returned, never a value. If that record can't be written, no values are returned.
+- Marked secrets are never included. Their keys are listed in `omitted_secret_keys`, so a copy or comparison knows they exist.
+- `environment_id` is optional and filters the same way as the list.
+
+The CLI uses this for `temps environments vars list --show-values`, `temps environments vars export` and `temps env:pull`. `temps environments vars get KEY` reveals only that key, through the single-value route. Against a server without the bulk route, the CLI falls back to one audited request per value.
 
 ---
 

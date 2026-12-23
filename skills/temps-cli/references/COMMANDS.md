@@ -94,6 +94,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`scans`](#scans-alias-scan) - Manage vulnerability scans
 - [`custom-domains`](#custom-domains-alias-cdom) - Manage project custom domains
 - [`dns-provider`](#dns-provider-alias-dnsp) - Manage DNS providers and managed domains
+- [`registry-logins`](#registry-logins) - Accounts used to pull private images from container registries
 - [`delivery-profiles`](#delivery-profiles-alias-delivery-profile) - Manage traffic delivery profiles (Cloudflare proxy, Bunny CDN) used by project domains
 - [`delivery`](#delivery) - Route project domains through a delivery provider (Cloudflare proxy, Bunny CDN)
 - [`ip-access`](#ip-access-alias-ipa) - Manage instance-wide IP access control rules, and per-project lists (ip-access project)
@@ -8592,6 +8593,8 @@ Update cron monitor
 | `--config <json>` | Body field config (JSON) | - | No |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
+| `--expect-unconfigured` | Body field expect_unconfigured | - | No |
+| `--no-expect-unconfigured` | Set expect_unconfigured to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -9421,6 +9424,7 @@ Worker nodes and workload placement
 **Subcommands:**
 
 - `capability` - Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+- `transport` - Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 - `mesh` - WireGuard mesh: lets nodes that only share the internet with the control plane join it, encrypted. Shows whether it is on and how each node is connected
 - `pair` - Pair nodes this control plane dials: for a control plane nodes cannot reach (a laptop, a server behind NAT). Lists recent pairings and their progress
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
@@ -9440,6 +9444,16 @@ Worker nodes and workload placement
 ### `nodes capability`
 
 Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes transport`
+
+Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 
 **Options:**
 
@@ -15268,6 +15282,115 @@ Preview the impact of switching a managed domain's hostname mode
 | `--no-sync` | Set sync to false | - | No |
 | `--json` | Output in JSON format | - | No |
 
+## `registry-logins`
+
+Accounts used to pull private images from container registries
+
+**Subcommands:**
+
+- `list` (`ls`) - List registry logins
+- `show` - Show a registry login, without its password
+- `add` - Add a login for a registry, such as ghcr.io or docker.io, and try it
+- `update` - Change a registry login; what is not given stays as it is
+- `check` - Ask the registry whether it accepts a login
+- `remove` (`rm`) - Delete a registry login; running containers are not touched
+
+### `registry-logins list` (alias: `ls`)
+
+List registry logins
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number | - | No |
+| `--per-page <n>` | Logins per page (at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins show`
+
+Show a registry login, without its password
+
+**Usage:** `registry-logins show <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins add`
+
+Add a login for a registry, such as ghcr.io or docker.io, and try it
+
+**Usage:** `registry-logins add <registry> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-u, --username <username>` | Username at the registry | - | Yes |
+| `--password <password>` | Password or access token (prefer --password-stdin) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
+| `-n, --name <name>` | Name to recognise it by (default: the registry) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs (default: every project) | - | No |
+| `--expires <date>` | When the password stops working, to be warned a week before | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins update`
+
+Change a registry login; what is not given stays as it is
+
+**Usage:** `registry-logins update <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-n, --name <name>` | New name | - | No |
+| `--registry <registry>` | Move it to another registry (needs the password again) | - | No |
+| `-u, --username <username>` | New username | - | No |
+| `--password <password>` | New password or access token (prefer --password-stdin) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs | - | No |
+| `--all-projects` | Every project may use it | - | No |
+| `--expires <date>` | When the password stops working, or "never" | - | No |
+| `--enable` | Use it again | - | No |
+| `--disable` | Keep it without using it | - | No |
+| `--expected-revision <revision>` | Refuse the change if the login is no longer at this revision (from show --json) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins check`
+
+Ask the registry whether it accepts a login
+
+**Usage:** `registry-logins check <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins remove` (alias: `rm`)
+
+Delete a registry login; running containers are not touched
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `registry-logins remove <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Skip the confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ## `delivery-profiles` (alias: `delivery-profile`)
 
 Manage traffic delivery profiles (Cloudflare proxy, Bunny CDN) used by project domains
@@ -16011,6 +16134,8 @@ Manage network policy for workloads: rules, egress/ingress profiles and the effe
 - `rules` - Manage network policy rules
 - `effective` - Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. <kind> is one of deployment, sandbox, service, function, job; <id> is the environment id for a deployment
 - `profile` - Manage a workload's egress and ingress profile
+- `environment` - Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+- `settings` - Instance-wide network policy settings
 - `list-node-modes` - List node modes
 - `set-node-mode` - Set node mode
 
@@ -16119,6 +16244,48 @@ Set a workload's profile. Each direction is open, restricted, none; a direction 
 |------|-------------|---------|----------|
 | `--egress <profile>` | Outbound profile (open, restricted, none). Omit for the kind's default | - | No |
 | `--ingress <profile>` | Inbound profile (open, restricted, none). Omit for the kind's default | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy environment`
+
+Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+
+**Usage:** `network-policy environment <projectId> <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy settings`
+
+Instance-wide network policy settings
+
+**Subcommands:**
+
+- `show` - Show the egress profile new environments start with, and whether every node enforces it
+- `set` - Set the egress profile new environments start with; existing environments keep theirs
+
+#### `network-policy settings show`
+
+Show the egress profile new environments start with, and whether every node enforces it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `network-policy settings set`
+
+Set the egress profile new environments start with; existing environments keep theirs
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--default-environment-egress <profile>` | Egress profile of a newly created environment (open, restricted) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `network-policy list-node-modes`

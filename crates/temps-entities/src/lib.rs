@@ -193,6 +193,8 @@ pub mod proxy_route_state;
 pub mod reachability_plans;
 pub mod reachability_runs;
 pub mod reachability_transitions;
+pub mod registry_login_projects;
+pub mod registry_logins;
 pub mod renewal_attempts;
 pub mod repositories;
 pub mod request_sessions;
@@ -374,6 +376,7 @@ pub mod ingress_login_grants;
 pub mod ingress_mode;
 pub mod network_policy_profiles;
 pub mod network_policy_rules;
+pub mod network_policy_settings;
 pub mod network_policy_state;
 pub mod node_network_policy_modes;
 // ADR-055 Phase 5: deployment workload mode and node resource settings
