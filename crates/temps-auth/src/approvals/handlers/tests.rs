@@ -799,6 +799,49 @@ async fn the_list_returns_a_page_without_the_stored_body() {
 }
 
 #[tokio::test]
+async fn the_assistant_reads_a_request_without_what_it_sets() {
+    // The assistant carries the administrator's own identity.
+    let mut row = request_row(41, 9001, "pending");
+    row.details = serde_json::json!([{ "label": "Command", "value": "shown on opening" }]);
+    row.sealed_details_encrypted = Some(
+        encryption()
+            .encrypt(br#"[{"index":0,"value":"run --token s3aled"}]"#)
+            .expect("test details encrypt"),
+    );
+    for (assistant, opened) in [(false, true), (true, false)] {
+        let db = mock()
+            .append_exec_results([wrote(0), wrote(0)])
+            .append_query_results([vec![row.clone()]])
+            .append_query_results([vec![user(9001, true)]]);
+        let mut request = Request::builder()
+            .uri("/approvals/requests/41")
+            .body(Body::empty())
+            .expect("a valid request");
+        request.extensions_mut().insert(admin());
+        if assistant {
+            request.extensions_mut().insert(AiToolCall);
+        }
+
+        let response = app(db)
+            .router
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the body reads");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("a JSON body");
+        let what = format!("assistant: {assistant}, {body}");
+        assert_eq!(body["request_fields"].is_array(), opened, "{what}");
+        assert_eq!(body.to_string().contains("s3aled"), opened, "{what}");
+        // It still reads what waits, and for whom.
+        assert_eq!(body["summary"], "Creating project 'shop'", "{what}");
+    }
+}
+
+#[tokio::test]
 async fn the_requester_sees_their_request_as_theirs_to_withdraw_not_to_decide() {
     let db = mock()
         .append_exec_results([wrote(0), wrote(0)])

@@ -12,6 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use temps_core::ai_tool_call::AiToolCall;
 use temps_core::problemdetails::Problem;
 use temps_core::{ApprovalDetail, ApprovedChange, RequestMetadata, SensitiveAction};
 use tracing::error;
@@ -524,11 +525,18 @@ pub async fn list_approval_requests(
 pub async fn get_approval_request(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ApprovalsState>>,
+    ai_call: Option<Extension<AiToolCall>>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ApprovalsRead);
     let viewer = ApprovalViewer::from_auth(&auth);
-    let view = state.approvals.get(id, viewer).await?;
+    // The assistant reads as the person it works for; what the encrypted
+    // request sets is for that person's eyes, not for a model provider.
+    let view = if ai_call.is_some() {
+        state.approvals.get_undisclosed(id, viewer).await?
+    } else {
+        state.approvals.get(id, viewer).await?
+    };
     // For someone who can decide it, the answer shows what the encrypted
     // request sets.
     Ok((

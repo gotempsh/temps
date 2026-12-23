@@ -149,6 +149,9 @@ an audit event:
   hiding part of it would hide what runs. Characters that are invisible or
   reorder the text around them are written out.
 
+The AI assistant reads as the administrator it works for, but it decides
+nothing and what it reads goes to a model provider: it gets neither of the two.
+
 Lifecycle: `pending` to `executing` to `executed`, `failed` or
 `interrupted`; `pending` to `rejected`, `cancelled` or `expired`. The move
 from `pending` to `executing` is a conditional update, so two approvals of
@@ -263,8 +266,10 @@ and not against the session's cached copy:
    key that made it; made for a third account, it would have two people behind
    it and could record one, so that is refused. Rotating a key keeps the
    person it records, unless it is rotated with a key somebody else issued:
-   then that person has seen the new key, and is recorded. A plugin's call
-   carries the key it was made with, and is covered the same way.
+   then that person has seen the new key, and is recorded; if the key already
+   records a third person, that rotation is refused. Rotating a key also
+   withdraws what its old secret asked for. A plugin's call carries the key it
+   was made with, and is covered the same way.
 3. The approver holds `approvals:write` and the permission the action itself
    needs.
 4. The approver has a Temps-local second factor and the administrator role,

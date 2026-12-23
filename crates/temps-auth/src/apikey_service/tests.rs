@@ -2475,26 +2475,7 @@ async fn a_key_for_somebody_else_is_not_made_with_a_key_a_third_person_issued() 
     const CALLER: i32 = 2;
     const OWNER: i32 = 3;
     let made_with_key_issued_by = |created_by_user_id: Option<i32>| async move {
-        let now = Utc::now();
-        let key = api_keys::Model {
-            id: 41,
-            name: "calling".to_string(),
-            key_hash: "hash".to_string(),
-            key_prefix: "tk_abcde".to_string(),
-            user_id: CALLER,
-            created_by_user_id,
-            role_type: "admin".to_string(),
-            permissions: None,
-            is_active: true,
-            expires_at: None,
-            last_used_at: None,
-            created_at: now,
-            updated_at: now,
-            service_id: None,
-            project_id: None,
-            environment_id: None,
-            bundle_id: None,
-        };
+        let key = stored_key(41, CALLER, created_by_user_id);
         let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![key]])
             // The owner's row, which a key that may be made looks up next.
@@ -2546,4 +2527,103 @@ async fn a_key_for_somebody_else_is_not_made_with_a_key_a_third_person_issued() 
             "{created_by:?}: {error:?}"
         );
     }
+}
+
+fn stored_key(id: i32, user_id: i32, created_by_user_id: Option<i32>) -> api_keys::Model {
+    let now = Utc::now();
+    api_keys::Model {
+        id,
+        name: format!("key-{id}"),
+        key_hash: "hash".to_string(),
+        key_prefix: "tk_abcde".to_string(),
+        user_id,
+        created_by_user_id,
+        role_type: "admin".to_string(),
+        permissions: None,
+        is_active: true,
+        expires_at: None,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+        service_id: None,
+        project_id: None,
+        environment_id: None,
+        bundle_id: None,
+    }
+}
+
+/// Rotating a key replaces the secret, not the row: a request the old secret
+/// made would from then on be read as asked by whoever the key records now.
+#[tokio::test]
+async fn rotating_a_key_withdraws_what_its_old_secret_asked_for() {
+    let key = stored_key(41, 2, Some(1));
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![key.clone()], vec![key]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let service = ApiKeyService::new(db.clone());
+
+    service
+        .rotate_api_key_with(2, 41, None)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    drop(service);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("the service was dropped"))
+        .into_transaction_log();
+    // One transaction: neither happens without the other.
+    assert_eq!(log.len(), 1, "{log:?}");
+    let withdrawn = log[0]
+        .statements()
+        .iter()
+        .find(|statement| statement.sql.contains(r#"UPDATE "approval_requests""#))
+        .unwrap_or_else(|| panic!("nothing was withdrawn: {log:?}"));
+    let values = format!("{:?}", withdrawn.values);
+    assert!(
+        withdrawn.sql.contains(r#""requester_credential_id" ="#),
+        "{}",
+        withdrawn.sql
+    );
+    for value in ["Int(Some(41))", "pending", "api_key", "unattended"] {
+        assert!(values.contains(value), "{value} in {values}");
+    }
+}
+
+#[tokio::test]
+async fn a_rotation_does_not_replace_the_person_a_key_records_with_another() {
+    const ISSUER: i32 = 1;
+    const OWNER: i32 = 2;
+    const SOMEBODY_ELSE: i32 = 3;
+    // The calling key, then the key to rotate.
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([
+            vec![stored_key(77, OWNER, Some(SOMEBODY_ELSE))],
+            vec![stored_key(41, OWNER, Some(ISSUER))],
+        ])
+        .into_connection();
+
+    let error = ApiKeyService::new(Arc::new(db))
+        .rotate_api_key_with(OWNER, 41, Some(77))
+        .await
+        .expect_err("the issuer could then approve what they asked for");
+
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::RotationDropsKeyCreator {
+                api_key_id: 41,
+                key_creator_id: ISSUER,
+                calling_key_id: 77,
+                caller_creator_id: SOMEBODY_ELSE,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.to_problem().status_code, StatusCode::FORBIDDEN);
 }

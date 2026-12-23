@@ -1122,6 +1122,7 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![vec![row]; reads])
+                // A deletion, or the approval requests a rotation withdraws.
                 .append_exec_results([sea_orm::MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,

@@ -5,17 +5,22 @@
 //!
 //! Ending every session of an account says its credentials may be in other
 //! hands. What it asked for while they were must not run on an approval
-//! given later, whichever of its credentials asked.
+//! given later, whichever of its credentials asked. Rotating an API key says
+//! that of the secret it replaces.
 
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use temps_core::ChangeRequesterKind;
 use temps_entities::approval_requests;
 
 use super::service::ApprovalStatus;
 
 const WITHDRAWN: &str =
     "Withdrawn: every session of the account that asked was ended. Ask again if it is still wanted.";
+
+const KEY_ROTATED: &str =
+    "Withdrawn: the API key that asked was given a new secret. Ask again if it is still wanted.";
 
 /// Withdraw every pending request `user_id` asked for. Run it in the
 /// transaction that ends the account's sessions, so neither happens without
@@ -24,7 +29,33 @@ pub(crate) async fn withdraw_requests_of<C: ConnectionTrait>(
     conn: &C,
     user_id: i32,
 ) -> Result<u64, DbErr> {
-    withdraw(conn, approval_requests::Column::RequestedBy.eq(user_id)).await
+    withdraw(
+        conn,
+        approval_requests::Column::RequestedBy.eq(user_id),
+        WITHDRAWN,
+    )
+    .await
+}
+
+/// Withdraw every pending request made with the API key `api_key_id`, by a
+/// plugin called with it too. Run it in the transaction that replaces the
+/// key's secret: the row says only which key asked, and from then on that is
+/// another secret, which other people may hold.
+pub(crate) async fn withdraw_requests_of_key<C: ConnectionTrait>(
+    conn: &C,
+    api_key_id: i32,
+) -> Result<u64, DbErr> {
+    withdraw(
+        conn,
+        approval_requests::Column::RequesterCredentialId
+            .eq(api_key_id)
+            .and(approval_requests::Column::RequesterKind.is_in([
+                ChangeRequesterKind::ApiKey.as_str(),
+                ChangeRequesterKind::Unattended.as_str(),
+            ])),
+        KEY_ROTATED,
+    )
+    .await
 }
 
 /// The same for every account linked to an identity provider whose sessions
@@ -44,6 +75,7 @@ pub(crate) async fn withdraw_requests_of_provider<C: ConnectionTrait>(
     withdraw(
         conn,
         approval_requests::Column::RequestedBy.in_subquery(linked),
+        WITHDRAWN,
     )
     .await
 }
@@ -51,6 +83,7 @@ pub(crate) async fn withdraw_requests_of_provider<C: ConnectionTrait>(
 async fn withdraw<C: ConnectionTrait>(
     conn: &C,
     asked_by: sea_orm::sea_query::SimpleExpr,
+    reason: &str,
 ) -> Result<u64, DbErr> {
     let withdrawn = approval_requests::Entity::update_many()
         .col_expr(
@@ -61,7 +94,7 @@ async fn withdraw<C: ConnectionTrait>(
             approval_requests::Column::FinishedAt,
             Expr::value(Utc::now()),
         )
-        .col_expr(approval_requests::Column::Error, Expr::value(WITHDRAWN))
+        .col_expr(approval_requests::Column::Error, Expr::value(reason))
         .filter(approval_requests::Column::Status.eq(ApprovalStatus::Pending.as_str()))
         .filter(asked_by)
         .exec(conn)
@@ -70,7 +103,8 @@ async fn withdraw<C: ConnectionTrait>(
     if withdrawn > 0 {
         tracing::info!(
             withdrawn,
-            "Withdrew approval requests of accounts whose sessions were ended"
+            reason,
+            "Withdrew approval requests whose requester's access was ended"
         );
     }
     Ok(withdrawn)

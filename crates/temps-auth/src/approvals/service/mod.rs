@@ -464,7 +464,24 @@ impl ApprovalService {
         })
     }
 
+    /// One request. A viewer who can decide it also reads what it sets.
     pub async fn get(
+        &self,
+        request_id: i32,
+        viewer: ApprovalViewer,
+    ) -> Result<ApprovalRequestView, ApprovalError> {
+        let mut view = self.get_undisclosed(request_id, viewer).await?;
+        if view.can_be_decided_by(viewer, Utc::now()) {
+            self.disclose(&mut view)?;
+        }
+        Ok(view)
+    }
+
+    /// [`Self::get`] with the sealed details closed and no fields of the held
+    /// request, whoever the viewer is. For the AI assistant: it reads as the
+    /// administrator it works for, but it decides nothing, and what it reads
+    /// goes to a model provider.
+    pub async fn get_undisclosed(
         &self,
         request_id: i32,
         viewer: ApprovalViewer,
@@ -478,11 +495,7 @@ impl ApprovalService {
             .one(self.db.as_ref())
             .await?
             .ok_or(ApprovalError::NotFound { request_id })?;
-        let mut view = self.view(row).await?;
-        if view.can_be_decided_by(viewer, Utc::now()) {
-            self.disclose(&mut view)?;
-        }
-        Ok(view)
+        self.view(row).await
     }
 
     /// Open the held request for the person deciding it: every field it sets

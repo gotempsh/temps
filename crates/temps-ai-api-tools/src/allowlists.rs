@@ -329,8 +329,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_audit_logs",
     "get_audit_log",
     // ── Second-person approvals (ADR-136) ──
-    // What waits for approval, a summary and non-secret details; the held
-    // request body is never returned. Deciding stays a person's (excluded).
+    // What waits for approval, a summary and non-secret details; the handler
+    // opens neither the held request nor its sealed details for the
+    // assistant (`AiToolCall`). Deciding stays a person's (excluded).
     "get_approvals_status",
     "get_approval_settings",
     "list_approval_requests",
