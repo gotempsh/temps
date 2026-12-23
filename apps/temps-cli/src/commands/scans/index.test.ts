@@ -7,6 +7,7 @@ import { formatDate, formatRelativeTime } from '../../ui/output.js'
 import type { ScanResponse } from '../../api/types.gen.js'
 import {
   DATABASE_NOT_REFRESHED,
+  DATABASES_NOT_REFRESHED,
   JAVA_INDEX_NOT_REFRESHED,
   registerScansCommands,
   scanDatabaseCell,
@@ -95,6 +96,28 @@ describe('the database a scan used', () => {
     ])
     // The vulnerability database was refreshed: nothing says its advisories are missing.
     expect(facts.flat().join(' ')).not.toContain('advisories')
+  })
+
+  test('two old databases are reported together, each with its own date', () => {
+    const indexPublished = '2026-10-02T00:21:07Z'
+    const both = `${reason}; failed to download Java DB: timeout`
+    const scan = {
+      status: 'completed',
+      database_updated_at: published,
+      java_database_updated_at: indexPublished,
+      database_refresh_error: both,
+      stale_database: 'both' as const,
+    }
+    expect(scanDatabaseCell(scan)).toBe(DATABASES_NOT_REFRESHED)
+    expect(scanDatabaseFacts(scan)).toEqual([
+      ['Database Published', formatDate(published), false],
+      ['Java Index Published', formatDate(indexPublished), false],
+      [
+        'Database Refresh',
+        `failed for the vulnerability database and the Java index, so newer advisories are missing and newer Java libraries may not be recognised: ${both}`,
+        true,
+      ],
+    ])
   })
 
   test('a scan that does not say which database is old claims nothing about advisories', () => {
@@ -214,11 +237,16 @@ describe('scans list', () => {
     return printed.join('\n')
   }
 
-  /** The row of scan `id`, as its cells. */
+  /**
+   * The row of scan `id`, as its cells. A terminal with colours gets the
+   * column separators and the warnings wrapped in colour codes, which are not
+   * part of what a cell says.
+   */
   function row(output: string, id: number): string[] {
-    const line = output.split('\n').find((candidate) => candidate.trim().startsWith(`${id} `))
+    const plain = output.replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g'), '')
+    const line = plain.split('\n').find((candidate) => candidate.trim().startsWith(`${id} `))
     expect(line).toBeDefined()
-    return line!.trim().split(/\s{2,}/)
+    return line!.split('│').map((cell) => cell.trim())
   }
 
   test('prints the scans of the page, each with the state of its database', async () => {
@@ -226,6 +254,7 @@ describe('scans list', () => {
       data: [
         scan({ id: 12, database_refresh_error: 'timeout', stale_database: 'vulnerability' }),
         scan({ id: 13, database_refresh_error: 'timeout', stale_database: 'java' }),
+        scan({ id: 15, database_refresh_error: 'timeout', stale_database: 'both' }),
         scan({ id: 14 }),
       ],
       total: 41,
@@ -238,6 +267,7 @@ describe('scans list', () => {
     expect(output).toContain('Database')
     expect(row(output, 12)).toContain(DATABASE_NOT_REFRESHED)
     expect(row(output, 13)).toContain(JAVA_INDEX_NOT_REFRESHED)
+    expect(row(output, 15)).toContain(DATABASES_NOT_REFRESHED)
     expect(row(output, 14)).not.toContain(DATABASE_NOT_REFRESHED)
   })
 

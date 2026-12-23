@@ -83629,7 +83629,7 @@
             "type": "integer"
           },
           "java_database_updated_at": {
-            "description": "When the index of Java libraries the scan used was published. Present\nwhen that index is the database that could not be refreshed and its\ndate is known.",
+            "description": "When the index of Java libraries the scan used was published. Present\nwhen that index could not be refreshed and its date is known.",
             "example": "2025-10-02T00:21:07Z",
             "type": [
               "string",
@@ -83661,7 +83661,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/StaleDatabase",
-                "description": "Which database `database_refresh_error` is about: `vulnerability`, the\nadvisories dated by `database_updated_at`, or `java`, the index of\nJava libraries dated by `java_database_updated_at`. With `java`,\n`database_updated_at` is the date of a vulnerability database that is\nup to date. Absent when no refresh failed, or when the scanner did not\nsay which one did: no date is then the date of the old database."
+                "description": "Which database `database_refresh_error` is about: `vulnerability`, the\nadvisories dated by `database_updated_at`; `java`, the index of Java\nlibraries dated by `java_database_updated_at`; or `both`. With `java`,\n`database_updated_at` is the date of a vulnerability database that is\nup to date. Absent when no refresh failed, or when the scanner did not\nsay which one did: no date is then the date of the old database."
               },
               {
                 "type": "null"
@@ -91433,10 +91433,11 @@
         "type": "object"
       },
       "StaleDatabase": {
-        "description": "A database a scanner keeps and refreshes on its own schedule.",
+        "description": "What a scanner could not refresh of the databases it keeps, each on its own\nschedule.",
         "enum": [
           "vulnerability",
-          "java"
+          "java",
+          "both"
         ],
         "type": "string"
       },

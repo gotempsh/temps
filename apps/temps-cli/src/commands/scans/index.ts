@@ -532,7 +532,10 @@ export const DATABASE_NOT_REFRESHED = 'not refreshed'
 /** The same when the database that is old is the index of Java libraries. */
 export const JAVA_INDEX_NOT_REFRESHED = 'Java index not refreshed'
 
-const NOT_REFRESHED_CELLS = [DATABASE_NOT_REFRESHED, JAVA_INDEX_NOT_REFRESHED]
+/** The same when neither that index nor the vulnerability database could be refreshed. */
+export const DATABASES_NOT_REFRESHED = 'databases not refreshed'
+
+const NOT_REFRESHED_CELLS = [DATABASE_NOT_REFRESHED, JAVA_INDEX_NOT_REFRESHED, DATABASES_NOT_REFRESHED]
 
 /**
  * Why a database of a completed scan's scanner could not be refreshed. Such a
@@ -547,6 +550,7 @@ function staleDatabaseReason(scan: ScanDatabaseState): string | undefined {
 /** One table cell: which database was not refreshed, else how old the vulnerability database is. */
 export function scanDatabaseCell(scan: ScanDatabaseState): string {
   if (staleDatabaseReason(scan)) {
+    if (scan.stale_database === 'both') return DATABASES_NOT_REFRESHED
     return scan.stale_database === 'java' ? JAVA_INDEX_NOT_REFRESHED : DATABASE_NOT_REFRESHED
   }
   return scan.database_updated_at ? formatRelativeTime(scan.database_updated_at) : '-'
@@ -567,7 +571,13 @@ export function scanDatabaseFacts(scan: ScanDatabaseState): Array<[string, strin
   }
   const reason = staleDatabaseReason(scan)
   if (!reason) return facts
-  if (scan.stale_database === 'java') {
+  if (scan.stale_database === 'both') {
+    facts.push([
+      'Database Refresh',
+      `failed for the vulnerability database and the Java index, so newer advisories are missing and newer Java libraries may not be recognised: ${reason}`,
+      true,
+    ])
+  } else if (scan.stale_database === 'java') {
     facts.push(['Java Index Refresh', `failed, so newer Java libraries may not be recognised: ${reason}`, true])
   } else if (scan.stale_database === 'vulnerability') {
     facts.push(['Database Refresh', `failed, so newer advisories are missing: ${reason}`, true])
