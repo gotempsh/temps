@@ -1937,6 +1937,19 @@ impl RemoteNodeDeployer {
     }
 }
 
+/// `error` followed by its causes. A request that fails because its own body
+/// broke off says so only in a cause.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
+}
+
 #[async_trait]
 impl ImageBuilder for RemoteNodeDeployer {
     async fn fetch_registry_image(
@@ -2282,8 +2295,9 @@ impl ImageBuilder for RemoteNodeDeployer {
             .await
             .map_err(|error| {
                 BuilderError::Other(format!(
-                    "Failed to stream image '{tag}' to node {} at {url}: {error}",
-                    self.node_name
+                    "Failed to stream image '{tag}' to node {} at {url}: {}",
+                    self.node_name,
+                    with_causes(&error)
                 ))
             })?;
         let status = response.status();

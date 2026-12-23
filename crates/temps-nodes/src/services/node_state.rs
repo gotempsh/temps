@@ -349,7 +349,10 @@ fn oci_reference(artifact: &Artifact) -> Result<String, DriverError> {
 /// when `name` no longer means `image_id`. Docker exports by name, and a pull
 /// that moved it in the meantime can have put another image into the archive.
 /// The node names what it received only after a complete archive, so a copy it
-/// already has under that name stays what it is.
+/// already has under that name stays what it is. The archive's own name is how
+/// a node finds what it loaded, so it cannot be exported by ID instead; what
+/// this does not see is a name moved after the inspect, and back to the very
+/// same image before the archive ends.
 fn ends_only_if_unmoved(
     archive: ImageImportStream,
     images: Arc<dyn ImageBuilder>,
@@ -364,7 +367,6 @@ fn ends_only_if_unmoved(
             Ok(_) => "it was replaced on the control plane while it was sent".to_string(),
             Err(error) => format!("it could not be checked after its export: {error}"),
         };
-        // The node only sees a broken upload.
         tracing::warn!(image = %name, "Stopped sending an image to a node: {problem}");
         Some(Err(std::io::Error::other(format!("'{name}': {problem}"))))
     });
@@ -1158,7 +1160,12 @@ mod tests {
     /// and refused when its tag moved while it was exported.
     #[tokio::test]
     async fn an_image_sent_to_a_node_is_the_one_asked_for_and_stays_it() {
-        use axum::{extract::State, http::HeaderMap, routing, Json, Router};
+        use axum::{
+            body::Body,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            routing, Json, Router,
+        };
         type Names = Arc<std::sync::Mutex<Vec<String>>>;
 
         let digits = "a".repeat(64);
@@ -1172,10 +1179,16 @@ mod tests {
                 .route(
                     "/agent/images/import",
                     routing::post(
-                        |State(names): State<Names>, headers: HeaderMap| async move {
+                        |State(names): State<Names>, headers: HeaderMap, body: Body| async move {
+                            // Like an agent: the name comes after the archive.
+                            axum::body::to_bytes(body, usize::MAX)
+                                .await
+                                .map_err(|_| StatusCode::BAD_REQUEST)?;
                             let name = headers["x-image-tag"].to_str().unwrap().to_string();
                             names.lock().unwrap().push(name);
-                            Json(serde_json::json!({ "success": true, "data": "sha256:one" }))
+                            Ok::<_, StatusCode>(Json(
+                                serde_json::json!({ "success": true, "data": "sha256:one" }),
+                            ))
                         },
                     ),
                 )
@@ -1210,7 +1223,9 @@ mod tests {
             );
             match (prepared, expected) {
                 (Ok(prepared), Some(expected)) => assert_eq!(prepared.local_ref, expected),
-                (Err(_), None) => {}
+                (Err(error), None) => {
+                    assert!(error.to_string().contains("it was replaced"), "{error}")
+                }
                 (other, expected) => panic!("{other:?}, expected {expected:?}"),
             }
         }

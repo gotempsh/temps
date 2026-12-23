@@ -189,3 +189,35 @@ async fn a_recorded_digest_keeps_naming_the_first_image_after_the_tag_moves() {
     assert_ne!(moved, first);
     assert_eq!(moved_runs.as_deref(), Some("two"));
 }
+
+/// Other nodes fetch by digest and keep the image under that same reference,
+/// which Docker refuses to use as a tag.
+#[tokio::test]
+async fn a_node_fetches_a_recorded_digest_after_the_tag_moved() {
+    use temps_deployer::ImageBuilder;
+
+    let Some(registry) = Registry::start().await else {
+        println!("Docker or a local registry is not available, skipping");
+        return;
+    };
+    registry.publish("one").await;
+    let first = registry.pull(None).await;
+    registry.forget(&registry.tag()).await;
+    registry.forget(&first).await;
+    registry.publish("two").await;
+
+    let node = temps_deployer::docker::DockerRuntime::new(
+        registry.docker.clone(),
+        false,
+        "temps-test".to_string(),
+    );
+    let fetched = node.fetch_registry_image(&first, &first, None).await;
+    let runs = match &fetched {
+        Ok(()) => registry.version_of(&first).await,
+        Err(_) => None,
+    };
+    registry.forget(&first).await;
+
+    fetched.expect("a digest is fetched without tagging it as itself");
+    assert_eq!(runs.as_deref(), Some("one"));
+}
