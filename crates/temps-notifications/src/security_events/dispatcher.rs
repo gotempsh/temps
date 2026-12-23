@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sea_orm::{DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement};
@@ -71,27 +71,18 @@ impl DispatchOutcome {
     }
 }
 
-/// Why a send is worth trying again.
-#[derive(Debug)]
-enum SendAttemptError {
-    /// These destinations did not accept the notification.
-    Refused(Vec<SecurityDestinationId>),
-    /// The attempt itself failed.
-    Failed(CoreNotificationError),
-}
+/// The destinations of a list, for a log line.
+struct Destinations<'a>(&'a [SecurityDestinationId]);
 
-impl fmt::Display for SendAttemptError {
+impl fmt::Display for Destinations<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Refused(destinations) => {
-                f.write_str("not accepted by")?;
-                for destination in destinations {
-                    write!(f, " {destination}")?;
-                }
-                Ok(())
+        for (index, destination) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(" ")?;
             }
-            Self::Failed(source) => write!(f, "sending the security notification failed: {source}"),
+            write!(f, "{destination}")?;
         }
+        Ok(())
     }
 }
 
@@ -100,33 +91,66 @@ impl fmt::Display for SendAttemptError {
 struct SendProgress {
     accepted: HashSet<SecurityDestinationId>,
     timed_out: HashSet<SecurityDestinationId>,
+    /// Not delivered and not tried again: rejected for good, out of the
+    /// attempts its own sender makes, or asking for a longer wait than one
+    /// notification is given.
+    gave_up: HashSet<SecurityDestinationId>,
     /// Whether a destination that accepted it missed some of its recipients.
     missed_recipients: bool,
+}
+
+/// What the next attempt is for.
+struct NextAttempt {
+    /// The destinations it tries again.
+    destinations: Vec<SecurityDestinationId>,
+    /// The longest wait any of them asked for first.
+    wait: Duration,
 }
 
 impl SendProgress {
     /// The destinations the next attempt leaves out.
     fn skip(&self) -> HashSet<SecurityDestinationId> {
         let mut skip = self.accepted.clone();
+        skip.extend(&self.gave_up);
         if !self.accepted.is_empty() {
             skip.extend(&self.timed_out);
         }
         skip
     }
 
-    /// Add an attempt; returns the destinations worth trying again.
-    fn record(&mut self, attempt: SecurityDeliveryAttempt) -> Vec<SecurityDestinationId> {
+    /// Add an attempt; returns what another one would be for, if anything.
+    /// A destination that asks to wait longer than `longest_wait` is given
+    /// up: asking it sooner is what it said not to do, and waiting that long
+    /// would hold up every event behind this one.
+    fn record(
+        &mut self,
+        attempt: SecurityDeliveryAttempt,
+        longest_wait: Duration,
+    ) -> Option<NextAttempt> {
         for id in &attempt.accepted {
             self.timed_out.remove(id);
         }
         self.accepted.extend(attempt.accepted);
         self.missed_recipients |= !attempt.partly.is_empty();
         self.timed_out.extend(&attempt.timed_out);
-        let mut failed = attempt.refused;
-        if self.accepted.is_empty() {
-            failed.extend(attempt.timed_out);
+        self.gave_up.extend(attempt.gave_up);
+        let mut wait = Duration::ZERO;
+        for (id, asked) in attempt.retry_after {
+            if asked > longest_wait {
+                self.gave_up.insert(id);
+            } else {
+                wait = wait.max(asked);
+            }
         }
-        failed
+        let mut destinations: Vec<SecurityDestinationId> = attempt
+            .refused
+            .into_iter()
+            .filter(|id| !self.gave_up.contains(id))
+            .collect();
+        if self.accepted.is_empty() {
+            destinations.extend(attempt.timed_out);
+        }
+        (!destinations.is_empty()).then_some(NextAttempt { destinations, wait })
     }
 }
 
@@ -380,9 +404,13 @@ impl SecurityEventDispatcher {
     }
 
     /// Send `notification` to every approved destination, trying again the
-    /// ones that did not accept it. A destination that accepted it is never
-    /// sent it twice. One that did not answer in time is tried again only
-    /// while nobody has accepted it: it may have the notification, and
+    /// ones worth it ([`super::destinations::DeliveryOutcome::TryAgain`]):
+    /// this loop is the only one that does, so a destination whose sender
+    /// makes attempts of its own is not started again here. A destination
+    /// that said how long to wait is not asked sooner, and is given up when
+    /// that is longer than `send_retry.max_delay`. One that accepted it is
+    /// never sent it twice. One that did not answer in time is tried again
+    /// only while nobody has accepted it: it may have the notification, and
     /// waiting for it again would hold up the events behind this one.
     async fn send(
         &self,
@@ -390,39 +418,56 @@ impl SecurityEventDispatcher {
         audit_log_id: i32,
         notification: &NotificationData,
     ) -> Result<DispatchOutcome, SecurityEventDispatchError> {
-        let progress = Mutex::new(SendProgress::default());
-        let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let attempt = self
-            .send_retry
-            .retry(|| async {
-                let skip = progress().skip();
-                let attempt = self
-                    .delivery
-                    .deliver(notification, &skip)
-                    .await
-                    .map_err(SendAttemptError::Failed)?;
-                let failed = progress().record(attempt);
-                if failed.is_empty() {
-                    Ok(())
-                } else {
-                    Err(SendAttemptError::Refused(failed))
-                }
-            })
-            .await;
-        let progress = progress();
-        let reached_someone = !progress.accepted.is_empty();
-        match attempt {
-            Ok(())
-                if reached_someone
-                    && progress.timed_out.is_empty()
-                    && !progress.missed_recipients =>
-            {
-                Ok(DispatchOutcome::Delivered)
+        let attempts = self.send_retry.max_attempts.max(1);
+        let mut progress = SendProgress::default();
+        // What the last attempt left to do, or why it failed as a whole.
+        let mut left: Result<Option<NextAttempt>, CoreNotificationError> = Ok(None);
+        for attempt in 0..attempts {
+            left = self
+                .delivery
+                .deliver(notification, &progress.skip())
+                .await
+                .map(|delivered| progress.record(delivered, self.send_retry.max_delay));
+            let wait = match &left {
+                Ok(None) => break,
+                Ok(Some(next)) => next.wait,
+                Err(_) => Duration::ZERO,
+            };
+            if attempt + 1 == attempts {
+                break;
             }
+            let wait = wait.max(self.send_retry.compute_delay(attempt));
+            match &left {
+                Ok(Some(next)) => warn!(
+                    audit_log_id,
+                    attempt = attempt + 1,
+                    attempts,
+                    retry_in_ms = wait.as_millis() as u64,
+                    destinations = %Destinations(&next.destinations),
+                    "security notification not accepted by every destination; trying those again"
+                ),
+                Ok(None) => {}
+                Err(error) => warn!(
+                    audit_log_id,
+                    attempt = attempt + 1,
+                    attempts,
+                    retry_in_ms = wait.as_millis() as u64,
+                    %error,
+                    "sending the security notification failed; trying again"
+                ),
+            }
+            tokio::time::sleep(wait).await;
+        }
+        let reached_someone = !progress.accepted.is_empty();
+        let everyone = progress.timed_out.is_empty()
+            && progress.gave_up.is_empty()
+            && !progress.missed_recipients;
+        match left {
+            Ok(None) if reached_someone && everyone => Ok(DispatchOutcome::Delivered),
             _ if reached_someone => Ok(DispatchOutcome::PartlyDelivered),
-            Ok(()) => Ok(DispatchOutcome::NoDestination),
-            Err(SendAttemptError::Refused(_)) => Ok(DispatchOutcome::Undelivered),
-            Err(SendAttemptError::Failed(source)) => Err(SecurityEventDispatchError::Send {
+            Ok(None) if everyone => Ok(DispatchOutcome::NoDestination),
+            Ok(_) => Ok(DispatchOutcome::Undelivered),
+            Err(source) => Err(SecurityEventDispatchError::Send {
                 event_key: matched.rule.key,
                 audit_log_id,
                 source,

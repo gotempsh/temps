@@ -18,6 +18,53 @@ use thiserror::Error;
 
 pub type Result<T, E = NotificationError> = std::result::Result<T, E>;
 
+/// How far an HTTP request to a destination got before it failed. Kept as a
+/// value on the error, so that what to do next never depends on the wording
+/// of a message: only a request that was not sent is safe to send again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFailure {
+    /// No connection was made, so nothing was sent.
+    NotSent,
+    /// The request's own time limit passed. The destination may have received
+    /// it and be working on it.
+    TimedOut,
+    /// The connection broke after the request may have left.
+    Interrupted,
+    /// The destination answered with this status, and perhaps how long to
+    /// wait before asking again (`Retry-After`).
+    Answered {
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+    },
+}
+
+impl RequestFailure {
+    /// Read from the transport error itself. A connection that could not be
+    /// made in time is still one that was never made.
+    pub(crate) fn of(error: &reqwest::Error) -> Self {
+        if error.is_connect() {
+            Self::NotSent
+        } else if error.is_timeout() {
+            Self::TimedOut
+        } else {
+            Self::Interrupted
+        }
+    }
+}
+
+/// The wait a `Retry-After` header asks for, when it gives seconds. A date is
+/// not read: the destination's clock is not this server's.
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(std::time::Duration::from_secs)
+}
+
 #[derive(Debug, Error)]
 pub enum NotificationError {
     #[error("Notification provider with ID {provider_id} not found")]
@@ -157,7 +204,11 @@ pub enum NotificationError {
     CloudflareNoRecipients,
 
     #[error("Cloudflare email send to {to} failed (request error): {reason}")]
-    CloudflareRequest { to: String, reason: String },
+    CloudflareRequest {
+        to: String,
+        reason: String,
+        failure: RequestFailure,
+    },
 
     #[error("Cloudflare email send to {to} failed with status {status}: {body}")]
     CloudflareRejected {
@@ -179,7 +230,12 @@ pub enum NotificationError {
     InvalidWebhookMethod { method: String },
 
     #[error("Webhook request failed with status {status}: {body}")]
-    WebhookRejected { status: u16, body: String },
+    WebhookRejected {
+        status: u16,
+        body: String,
+        /// The wait its `Retry-After` header asked for.
+        retry_after: Option<std::time::Duration>,
+    },
 
     #[error(transparent)]
     Webhook(#[from] WebhookDeliveryError),

@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
@@ -128,6 +129,31 @@ pub async fn is_approved<C: ConnectionTrait>(db: &C, provider_id: i32) -> Result
         .is_some())
 }
 
+/// What one attempt to deliver to one destination came to. It is the one
+/// place that says who tries again: the dispatcher does for
+/// [`Self::TryAgain`] alone, so a sender that makes attempts of its own
+/// reports [`Self::GaveUp`] when they are used up, and the two never multiply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// Accepted, for every recipient.
+    Accepted,
+    /// Accepted for some of the recipients and not for the others. Not tried
+    /// again, which would repeat it to the ones that have it.
+    Partly,
+    /// Not delivered, and nothing was sent or the destination said to ask
+    /// again: worth another attempt, not before `after` when it named a wait.
+    TryAgain { after: Option<Duration> },
+    /// Not delivered, and another attempt now would not change that: the
+    /// destination rejected it for good (a revoked token, an unknown chat or
+    /// path), or its sender already made the attempts it allows itself.
+    GaveUp,
+    /// No answer in time, the sender's own time limit included. It may have
+    /// received the notification, so sending again could repeat it.
+    TimedOut,
+    /// It has nobody to send to.
+    NoRecipient,
+}
+
 /// What one attempt to deliver a security notification did at each approved
 /// destination it tried.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,16 +162,40 @@ pub struct SecurityDeliveryAttempt {
     /// The ones in `accepted` that did not reach all their recipients. Not
     /// tried again, which would repeat it to the others.
     pub partly: Vec<SecurityDestinationId>,
+    /// Not delivered, and worth another attempt.
     pub refused: Vec<SecurityDestinationId>,
+    /// The ones in `refused` that said how long to wait before it.
+    pub retry_after: Vec<(SecurityDestinationId, Duration)>,
+    /// Not delivered, and not to be tried again for this notification.
+    pub gave_up: Vec<SecurityDestinationId>,
     /// Did not answer in time. It may have received the notification.
     pub timed_out: Vec<SecurityDestinationId>,
+}
+
+impl SecurityDeliveryAttempt {
+    /// Add what the attempt came to at destination `id`.
+    pub fn record(&mut self, id: SecurityDestinationId, outcome: DeliveryOutcome) {
+        match outcome {
+            DeliveryOutcome::Accepted => self.accepted.push(id),
+            DeliveryOutcome::Partly => {
+                self.accepted.push(id);
+                self.partly.push(id);
+            }
+            DeliveryOutcome::TryAgain { after } => {
+                self.refused.push(id);
+                self.retry_after.extend(after.map(|after| (id, after)));
+            }
+            DeliveryOutcome::GaveUp | DeliveryOutcome::NoRecipient => self.gave_up.push(id),
+            DeliveryOutcome::TimedOut => self.timed_out.push(id),
+        }
+    }
 }
 
 /// Sends a security notification to the approved destinations.
 #[async_trait]
 pub trait SecurityEventDelivery: Send + Sync {
-    /// Send `notification` to every approved destination not in `skip`, so a
-    /// retry reaches only the ones that failed.
+    /// Send `notification` once to every approved destination not in `skip`,
+    /// so a retry reaches only the ones worth trying again.
     async fn deliver(
         &self,
         notification: &NotificationData,

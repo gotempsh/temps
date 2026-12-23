@@ -10,10 +10,11 @@
 //! email provider reaching them.
 
 use super::security_delivery::{
-    Administrators, Sent, LAST_CLOUD_NOTICE_TIMEOUT, SECURITY_DESTINATION_TIMEOUT,
+    Administrators, LAST_CLOUD_NOTICE_TIMEOUT, SECURITY_DESTINATION_TIMEOUT,
     SECURITY_SEND_CONCURRENCY,
 };
 use super::*;
+use crate::security_events::destinations::DeliveryOutcome;
 
 /// The configuration fields that decide where a provider's messages go, by
 /// provider type. Credentials, sender names and transport options are left
@@ -451,7 +452,7 @@ impl NotificationService {
             return false;
         };
         match Self::send_to_temps_cloud(&cloud, notification, within).await {
-            Ok(Sent::Accepted) => true,
+            Ok(DeliveryOutcome::Accepted) => true,
             Ok(_) => {
                 warn!(
                     timeout_secs = within.as_secs(),
@@ -488,8 +489,8 @@ impl NotificationService {
             )
             .await;
         match sent {
-            Ok(Sent::Nobody) => false,
-            Ok(Sent::Accepted | Sent::Partly) => {
+            Ok(DeliveryOutcome::NoRecipient) => false,
+            Ok(DeliveryOutcome::Accepted | DeliveryOutcome::Partly) => {
                 info!(
                     provider_id = provider.id,
                     provider_type = %provider.provider_type,
@@ -497,7 +498,11 @@ impl NotificationService {
                 );
                 true
             }
-            Ok(Sent::TimedOut | Sent::Refused) => {
+            Ok(
+                DeliveryOutcome::TimedOut
+                | DeliveryOutcome::TryAgain { .. }
+                | DeliveryOutcome::GaveUp,
+            ) => {
                 warn!(
                     provider_id = provider.id,
                     provider_type = %provider.provider_type,

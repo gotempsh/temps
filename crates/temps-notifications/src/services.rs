@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::error::{config_parse_reason, webhook_url_display, NotificationError, Result};
+use crate::error::{
+    config_parse_reason, retry_after, webhook_url_display, NotificationError, RequestFailure,
+    Result,
+};
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
 use crate::types::{Notification, NotificationPriority, NotificationSeverity, NotificationType};
 use crate::{
@@ -37,6 +40,7 @@ use temps_entities::{
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
+mod delivery_failure;
 mod departures;
 pub use departures::{Departures, DestinationSnapshot};
 mod security_delivery;
@@ -771,6 +775,8 @@ pub enum WebhookDeliveryError {
         stage: &'static str,
         url: String,
         reason: String,
+        /// How far the request got; see [`RequestFailure`].
+        failure: RequestFailure,
     },
 }
 
@@ -929,6 +935,7 @@ impl CloudflareProvider {
             .await
             .map_err(|e| NotificationError::CloudflareRequest {
                 to: to.to_string(),
+                failure: RequestFailure::of(&e),
                 reason: e.without_url().to_string(),
             })?;
 
@@ -1136,6 +1143,7 @@ fn webhook_request_error(
     WebhookDeliveryError::Request {
         stage,
         url: webhook_url_display(url),
+        failure: RequestFailure::of(&error),
         reason: error.without_url().to_string(),
     }
 }
@@ -2176,11 +2184,16 @@ const SLACK_WEBHOOK_DISPLAY: &str = "https://hooks.slack.com/services/***";
 
 /// Typed counterpart of [`webhook_request_error`] for Slack: the URL is
 /// stripped from the reqwest error and replaced by the redacted display form.
-fn slack_request_error(stage: &'static str, error: reqwest::Error) -> WebhookDeliveryError {
+fn slack_request_error(
+    stage: &'static str,
+    error: reqwest::Error,
+    failure: RequestFailure,
+) -> WebhookDeliveryError {
     WebhookDeliveryError::Request {
         stage,
         url: SLACK_WEBHOOK_DISPLAY.to_string(),
         reason: error.without_url().to_string(),
+        failure,
     }
 }
 
@@ -2243,14 +2256,22 @@ impl SlackProvider {
                 "footer": format!("Priority: {:?} | Type: {:?}", notification.priority, notification.notification_type)
             }]
         });
-        client
+        let response = client
             .post(&self.webhook_url)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| slack_request_error("Slack webhook request failed", e))?
+            .map_err(|e| {
+                let failure = RequestFailure::of(&e);
+                slack_request_error("Slack webhook request failed", e, failure)
+            })?;
+        let answered = RequestFailure::Answered {
+            status: response.status().as_u16(),
+            retry_after: retry_after(response.headers()),
+        };
+        response
             .error_for_status()
-            .map_err(|e| slack_request_error("Slack webhook rejected the request", e))?;
+            .map_err(|e| slack_request_error("Slack webhook rejected the request", e, answered))?;
 
         Ok(())
     }
@@ -2348,11 +2369,13 @@ impl WebhookProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = retry_after(response.headers());
             let body = response.text().await.unwrap_or_default();
             error!("Webhook request failed with status {}: {}", status, body);
             return Err(NotificationError::WebhookRejected {
                 status: status.as_u16(),
                 body,
+                retry_after,
             });
         }
 

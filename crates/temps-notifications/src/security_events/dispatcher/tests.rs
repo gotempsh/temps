@@ -18,7 +18,7 @@ use temps_core::{AuditEventTap, AuditLogger, AuditOperation, AuditedEvent, Audit
 use temps_entities::security_notification_settings;
 
 use super::*;
-use crate::security_events::destinations::SecurityDeliveryAttempt;
+use crate::security_events::destinations::{DeliveryOutcome, SecurityDeliveryAttempt};
 use crate::security_events::queue::{security_event_queue, Repeats};
 
 /// Values planted in audit payloads that no notification may ever carry.
@@ -48,6 +48,13 @@ enum Behaviour {
     /// The one approved destination does not answer in time until the given
     /// attempt.
     AnswersAtAttempt(usize),
+    /// The one approved destination is not to be tried again: it rejected
+    /// the notification for good, or its sender made its own attempts.
+    GivesUp,
+    /// Destination 1 accepts it and destination 2 is not to be tried again.
+    SecondGivesUp,
+    /// The one approved destination asks to wait this long, then accepts.
+    AsksToWait(Duration),
     /// The send fails.
     Fail,
     /// The send never returns.
@@ -126,6 +133,15 @@ impl SecurityEventDelivery for RecordingNotifier {
                 outcome.timed_out.push(FIRST);
             }
             Behaviour::AnswersAtAttempt(_) => answer(FIRST, true),
+            Behaviour::GivesUp => outcome.record(FIRST, DeliveryOutcome::GaveUp),
+            Behaviour::SecondGivesUp => {
+                answer(FIRST, true);
+                outcome.record(SECOND, DeliveryOutcome::GaveUp);
+            }
+            Behaviour::AsksToWait(wait) if attempt == 1 => {
+                outcome.record(FIRST, DeliveryOutcome::TryAgain { after: Some(wait) });
+            }
+            Behaviour::AsksToWait(_) => answer(FIRST, true),
             Behaviour::Fail => {
                 return Err(CoreNotificationError::SendError(
                     "provider unavailable".to_string(),
@@ -1209,6 +1225,60 @@ async fn a_destination_that_does_not_answer_is_tried_again_only_while_nobody_was
         );
         assert_eq!(notifier.attempts.load(Ordering::SeqCst), attempts);
     }
+}
+
+/// A destination that rejected the notification for good, or whose sender
+/// made the attempts it allows itself, is not started again: the dispatcher's
+/// attempts would multiply with the sender's own.
+#[tokio::test]
+async fn a_destination_that_gave_up_is_not_tried_again() {
+    for (behaviour, outcome) in [
+        (Behaviour::GivesUp, DispatchOutcome::Undelivered),
+        (Behaviour::SecondGivesUp, DispatchOutcome::PartlyDelivered),
+    ] {
+        let notifier = RecordingNotifier::new(behaviour);
+        let (dispatcher, _stats) = dispatcher_over(
+            actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+            notifier.clone(),
+        );
+        assert_eq!(
+            dispatcher.dispatch(&role_assigned()).await.unwrap(),
+            outcome
+        );
+        assert_eq!(notifier.attempts.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A destination that says how long to wait is not asked sooner. When that
+/// is longer than one notification may wait, it is not asked again at all.
+#[tokio::test]
+async fn the_wait_a_destination_asks_for_is_kept_or_the_destination_given_up() {
+    let asked = Duration::from_millis(300);
+    let notifier = RecordingNotifier::new(Behaviour::AsksToWait(asked));
+    let (dispatcher, _stats) = dispatcher_over(
+        actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+        notifier.clone(),
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        dispatcher.dispatch(&role_assigned()).await.unwrap(),
+        DispatchOutcome::Delivered
+    );
+    assert!(started.elapsed() >= asked, "{:?}", started.elapsed());
+    assert_eq!(notifier.attempts.load(Ordering::SeqCst), 2);
+
+    let notifier = RecordingNotifier::new(Behaviour::AsksToWait(Duration::from_secs(60)));
+    let (dispatcher, _stats) = dispatcher_over(
+        actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+        notifier.clone(),
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        dispatcher.dispatch(&role_assigned()).await.unwrap(),
+        DispatchOutcome::Undelivered
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(notifier.attempts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

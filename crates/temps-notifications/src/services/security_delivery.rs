@@ -19,10 +19,11 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use sea_orm::sea_query::{Expr, Query};
 use temps_core::security_events::{CloudSecurityDestination, ADMINISTRATOR_ROLES};
 
+use super::delivery_failure::outcome_of;
 use super::*;
 use crate::security_events::departed::leaving_cloud_notice;
 use crate::security_events::destinations::{
-    self, ApprovedDestinations, SecurityDeliveryAttempt, SecurityDestinationId,
+    self, ApprovedDestinations, DeliveryOutcome, SecurityDeliveryAttempt, SecurityDestinationId,
     SecurityEventDelivery,
 };
 
@@ -53,17 +54,6 @@ pub(super) const SECURITY_EMAIL_CONCURRENCY: usize = 3;
 /// has just sent one goes back to its pool in the meantime, so the second try
 /// uses it instead of asking the server for another.
 const SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// What became of one send.
-pub(super) enum Sent {
-    Accepted,
-    /// Accepted for some of the recipients and not for the others.
-    Partly,
-    Refused,
-    TimedOut,
-    /// There was no recipient to send it to.
-    Nobody,
-}
 
 /// Whether an email provider writes to the administrators besides the
 /// recipients it lists.
@@ -160,7 +150,7 @@ impl NotificationService {
         cloud: Option<&TempsCloudProvider>,
         notification: &Notification,
         within: std::time::Duration,
-    ) -> Sent {
+    ) -> DeliveryOutcome {
         let send = async {
             match (provider, cloud) {
                 (Some(provider), _) => {
@@ -176,35 +166,10 @@ impl NotificationService {
                 }
                 (None, Some(cloud)) => Self::send_to_temps_cloud(cloud, notification, within).await,
                 // Never listed without its sender.
-                (None, None) => Ok(Sent::Refused),
+                (None, None) => Ok(DeliveryOutcome::GaveUp),
             }
         };
-        match send.await {
-            Ok(Sent::TimedOut) => {
-                warn!(
-                    destination = %id,
-                    timeout_secs = within.as_secs(),
-                    "a destination did not accept a security notification in time"
-                );
-                Sent::TimedOut
-            }
-            Ok(Sent::Nobody) => {
-                warn!(
-                    destination = %id,
-                    "a destination has no recipient to send a security notification to"
-                );
-                Sent::Refused
-            }
-            Ok(sent) => sent,
-            Err(error) => {
-                warn!(
-                    destination = %id,
-                    error = %error,
-                    "a destination did not accept a security notification"
-                );
-                Sent::Refused
-            }
-        }
+        outcome_at(id, within, send.await)
     }
 
     /// Send through `provider`. An email or Cloudflare provider writes one
@@ -220,7 +185,7 @@ impl NotificationService {
         administrators: Administrators<'_>,
         notification: &Notification,
         within: std::time::Duration,
-    ) -> Result<Sent> {
+    ) -> Result<DeliveryOutcome> {
         match provider.provider_type.as_str() {
             "email" => {
                 let email = self.email_from_config(provider.id, config).await?;
@@ -239,7 +204,7 @@ impl NotificationService {
                 };
                 mail_each(&email, mailboxes, within, notification)
                     .await
-                    .into_sent(provider.id)
+                    .into_outcome(provider.id)
             }
             "cloudflare" => {
                 let cloudflare: CloudflareProvider = serde_json::from_value(config.clone())
@@ -262,7 +227,7 @@ impl NotificationService {
         cloud: &TempsCloudProvider,
         notification: &Notification,
         within: std::time::Duration,
-    ) -> Result<Sent> {
+    ) -> Result<DeliveryOutcome> {
         sent_within(within, cloud.send(notification)).await
     }
 
@@ -297,7 +262,7 @@ impl NotificationService {
         let sent =
             futures::future::join_all(remaining.into_iter().map(|(id, provider)| async move {
                 let Ok(_permit) = sending.acquire().await else {
-                    return (id, Sent::Refused);
+                    return (id, DeliveryOutcome::TryAgain { after: None });
                 };
                 let sent = self
                     .send_to_destination(id, provider, cloud, notification, within)
@@ -306,19 +271,51 @@ impl NotificationService {
             }))
             .await;
         let mut attempt = SecurityDeliveryAttempt::default();
-        for (id, sent) in sent {
-            match sent {
-                Sent::Accepted => attempt.accepted.push(id),
-                Sent::Partly => {
-                    attempt.accepted.push(id);
-                    attempt.partly.push(id);
-                }
-                Sent::Refused | Sent::Nobody => attempt.refused.push(id),
-                Sent::TimedOut => attempt.timed_out.push(id),
-            }
+        for (id, outcome) in sent {
+            attempt.record(id, outcome);
         }
         Ok(attempt)
     }
+}
+
+/// What a send to destination `id` came to, logged: an error is read by its
+/// type ([`outcome_of`]), so a sender's own time limit is a destination that
+/// did not answer and a permanent rejection is not asked again.
+pub(super) fn outcome_at(
+    id: SecurityDestinationId,
+    within: std::time::Duration,
+    sent: Result<DeliveryOutcome>,
+) -> DeliveryOutcome {
+    let (outcome, error) = match sent {
+        Ok(outcome) => (outcome, None),
+        Err(error) => (outcome_of(&error), Some(error)),
+    };
+    let error = error.map(|error| error.to_string()).unwrap_or_default();
+    match outcome {
+        DeliveryOutcome::Accepted | DeliveryOutcome::Partly => {}
+        DeliveryOutcome::TimedOut => warn!(
+            destination = %id,
+            timeout_secs = within.as_secs(),
+            error = %error,
+            "a destination did not accept a security notification in time; it may have received it"
+        ),
+        DeliveryOutcome::NoRecipient => warn!(
+            destination = %id,
+            "a destination has no recipient to send a security notification to"
+        ),
+        DeliveryOutcome::TryAgain { after } => warn!(
+            destination = %id,
+            error = %error,
+            retry_after_secs = after.map(|after| after.as_secs()),
+            "a destination did not accept a security notification"
+        ),
+        DeliveryOutcome::GaveUp => warn!(
+            destination = %id,
+            error = %error,
+            "a destination did not accept a security notification and is not tried again for it"
+        ),
+    }
+    outcome
 }
 
 /// The email addresses of everyone who holds one of [`ADMINISTRATOR_ROLES`],
@@ -358,7 +355,7 @@ async fn send_through_cloudflare(
     cloudflare: &CloudflareProvider,
     notification: &Notification,
     within: std::time::Duration,
-) -> Result<Sent> {
+) -> Result<DeliveryOutcome> {
     let mailboxes = cloudflare.to_addresses.clone();
     send_to_each(
         mailboxes,
@@ -370,7 +367,7 @@ async fn send_through_cloudflare(
         },
     )
     .await
-    .into_sent(provider_id)
+    .into_outcome(provider_id)
 }
 
 /// Send through `email` to exactly `mailboxes`; see [`send_to_each`].
@@ -405,10 +402,10 @@ pub(super) struct SentToEach {
 impl SentToEach {
     /// As one send: accepted, or partly, when anyone was reached, since
     /// sending again would repeat it to them.
-    pub(super) fn into_sent(self, provider_id: i32) -> Result<Sent> {
+    pub(super) fn into_outcome(self, provider_id: i32) -> Result<DeliveryOutcome> {
         if !self.accepted.is_empty() {
             if self.refused + self.timed_out == 0 {
-                return Ok(Sent::Accepted);
+                return Ok(DeliveryOutcome::Accepted);
             }
             warn!(
                 provider_id,
@@ -417,13 +414,13 @@ impl SentToEach {
                 timed_out = self.timed_out,
                 "an email provider sent a security notification to only some of its recipients"
             );
-            return Ok(Sent::Partly);
+            return Ok(DeliveryOutcome::Partly);
         }
         if self.timed_out > 0 {
-            return Ok(Sent::TimedOut);
+            return Ok(DeliveryOutcome::TimedOut);
         }
         if self.refused == 0 {
-            return Ok(Sent::Nobody);
+            return Ok(DeliveryOutcome::NoRecipient);
         }
         Err(self
             .last_error
@@ -451,7 +448,10 @@ fn message_limit(
 /// Send one message to each of `mailboxes` with `send`, in their order, each
 /// in `within` or its share of the time ([`message_limit`]), all of them in
 /// twice that: one the server never answers for does not keep the others from
-/// theirs. A refused message is tried once more.
+/// theirs. A refused message is tried once more, at once and after the
+/// others: a mail server that has one connection too many takes it then. The
+/// waits between attempts are the dispatcher's. A message whose own request
+/// timed out counts as one that was not answered, and is not sent again.
 ///
 /// `open` makes a sender, which is used for one message at a time and again
 /// for the next. One that did not answer in time is not used again: its
@@ -520,6 +520,8 @@ where
                 accepted.insert(mailbox);
                 idle.extend(sender);
             }
+            // The sender's own time limit: the message may have arrived.
+            Ok(Err(error)) if outcome_of(&error) == DeliveryOutcome::TimedOut => {}
             Ok(Err(error)) => {
                 last_error = Some(error);
                 idle.extend(sender);
@@ -547,10 +549,10 @@ where
 async fn sent_within(
     within: std::time::Duration,
     send: impl std::future::Future<Output = Result<()>>,
-) -> Result<Sent> {
+) -> Result<DeliveryOutcome> {
     match tokio::time::timeout(within, send).await {
-        Ok(sent) => sent.map(|()| Sent::Accepted),
-        Err(_) => Ok(Sent::TimedOut),
+        Ok(sent) => sent.map(|()| DeliveryOutcome::Accepted),
+        Err(_) => Ok(DeliveryOutcome::TimedOut),
     }
 }
 
@@ -681,7 +683,7 @@ mod tests {
         });
         drop(release);
 
-        assert!(matches!(sent, Ok(Ok(Sent::TimedOut))));
+        assert!(matches!(sent, Ok(Ok(DeliveryOutcome::TimedOut))));
     }
 
     /// The approvals of `providers`, each read with its provider.
@@ -1068,7 +1070,7 @@ mod tests {
         let sent = send_through_cloudflare(1, &provider, &notice(), within)
             .await
             .unwrap();
-        assert!(matches!(sent, Sent::Partly));
+        assert!(matches!(sent, DeliveryOutcome::Partly));
     }
 
     /// Temps Cloud approved, its notifications switched on, and the instance
