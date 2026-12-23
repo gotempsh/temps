@@ -208,6 +208,12 @@ function ImageSourceForm({
     },
     onSuccess: async () => {
       await store({ ...status, configured: false, source: null })
+      // Whether an image can be followed here is not in the answer to a
+      // removal, and nothing polls once the source is gone: ask again, so a
+      // project that stopped deploying images meanwhile is not offered the form.
+      void queryClient.invalidateQueries({
+        queryKey: getImageSourceQueryKey({ path }),
+      })
       setConfirmRemove(false)
       toast.success('The environment no longer follows an image')
     },

@@ -332,9 +332,14 @@ test('a paused source cannot be scanned until it is resumed', async () => {
 })
 
 test('stop following names the image, and removes the source only when confirmed', async () => {
+  let removed = false
   const api = mockApi({
-    [`GET ${SOURCE}`]: () => jsonResponse(configured()),
-    [`DELETE ${SOURCE}`]: () => new Response(null, { status: 204 }),
+    [`GET ${SOURCE}`]: () =>
+      jsonResponse(removed ? notConfigured : configured()),
+    [`DELETE ${SOURCE}`]: () => {
+      removed = true
+      return new Response(null, { status: 204 })
+    },
   })
   const view = renderCard()
   await view.findByRole('button', { name: 'Stop following' })
@@ -363,6 +368,7 @@ test('stop following names the image, and removes the source only when confirmed
 
 test('a read that started before the source was removed does not bring it back', async () => {
   let reads = 0
+  let removed = false
   let answerStaleRead: () => void = () => {}
   const api = mockApi({
     [`GET ${SOURCE}`]: async () => {
@@ -372,10 +378,14 @@ test('a read that started before the source was removed does not bring it back',
         await new Promise<void>((resolve) => {
           answerStaleRead = resolve
         })
+        return jsonResponse(configured())
       }
-      return jsonResponse(configured())
+      return jsonResponse(removed ? notConfigured : configured())
     },
-    [`DELETE ${SOURCE}`]: () => new Response(null, { status: 204 }),
+    [`DELETE ${SOURCE}`]: () => {
+      removed = true
+      return new Response(null, { status: 204 })
+    },
   })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -401,6 +411,44 @@ test('a read that started before the source was removed does not bring it back',
 
   expect(view.getByRole('button', { name: 'Follow image' })).toBeTruthy()
   expect(view.queryByRole('button', { name: 'Scan now' })).toBeNull()
+  api.restore()
+})
+
+test('a removal asks again whether an image can be followed here', async () => {
+  // The project stopped deploying images while the page was open: the read
+  // the card holds still says an image can be followed.
+  let removed = false
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () =>
+      jsonResponse(
+        removed
+          ? {
+              configured: false,
+              available: false,
+              unavailable_reason:
+                'Project 3 cannot follow an image: it runs outside Temps',
+              source: null,
+            }
+          : configured()
+      ),
+    [`DELETE ${SOURCE}`]: () => {
+      removed = true
+      return new Response(null, { status: 204 })
+    },
+  })
+  const view = renderCard()
+  await view.findByRole('button', { name: 'Stop following' })
+
+  await click(view, 'Stop following')
+  await view.findByText('Stop following image ghcr.io/org/app?')
+  const buttons = view.getAllByRole('button', { name: 'Stop following' })
+  await act(async () => {
+    fireEvent.click(buttons[buttons.length - 1])
+  })
+
+  await waitFor(() => expect(api.called('DELETE', SOURCE)).toBe(true))
+  await waitFor(() => expect(view.queryByText('Image source')).toBeNull())
+  expect(view.queryByRole('button', { name: 'Follow image' })).toBeNull()
   api.restore()
 })
 
