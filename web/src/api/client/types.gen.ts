@@ -2499,9 +2499,9 @@ export type AnalyticsIdentitySettings = {
      */
     limitations: Array<string>;
     /**
-     * `persistent` (the default): ids stored in a cookie or `localStorage`,
-     * visitors recognised across days. `cookieless`: nothing stored on the
-     * device; a visitor is a new visitor every day.
+     * `persistent`: ids stored in a cookie or `localStorage`, visitors
+     * recognised across days. `cookieless` (the default for new projects):
+     * nothing stored on the device; a visitor is a new visitor every day.
      */
     mode: AnalyticsIdentityMode;
     project_id: number;
@@ -32608,6 +32608,34 @@ export type PortMapping = {
     protocol: Protocol;
 };
 
+/**
+ * What the next deployment would do to one linked database.
+ */
+export type PostgresLoginDatabasePreview = {
+    /**
+     * Installed extensions that only the service administrator can update.
+     */
+    administrator_extensions: Array<string>;
+    database: string;
+    /**
+     * Absent when every environment of the project shares the database.
+     */
+    environment?: string | null;
+    /**
+     * Tables, functions and other objects whose owner would change.
+     */
+    objects: number;
+    outcome: PostgresLoginPreviewOutcome;
+    /**
+     * Why the database is blocked, unsupported or could not be read.
+     */
+    reasons: Array<string>;
+    service_id: number;
+    service_name: string;
+};
+
+export type PostgresLoginPreviewOutcome = 'new' | 'ready' | 'already_scoped' | 'unsupported' | 'blocked' | 'unknown';
+
 export type PostgresWalHealth = {
     /**
      * Number of `archive_status*.ready` files — un-shipped WAL segments.
@@ -33943,6 +33971,17 @@ export type ProjectPersonTeam = {
     role?: TeamRole | null;
     team_id: number;
     team_name: string;
+};
+
+/**
+ * What using the project's PostgreSQL login would do, before switching.
+ */
+export type ProjectPostgresLoginPreview = {
+    databases: Array<PostgresLoginDatabasePreview>;
+    /**
+     * The project has more databases than one preview inspects.
+     */
+    truncated: boolean;
 };
 
 /**
@@ -52852,6 +52891,10 @@ export type RecordSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type RecordSpeedMetricsError = RecordSpeedMetricsErrors[keyof RecordSpeedMetricsErrors];
@@ -52896,6 +52939,10 @@ export type UpdateSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type UpdateSpeedMetricsError = UpdateSpeedMetricsErrors[keyof UpdateSpeedMetricsErrors];
@@ -109708,6 +109755,46 @@ export type SetProjectPostgresLoginResponses = {
 };
 
 export type SetProjectPostgresLoginResponse = SetProjectPostgresLoginResponses[keyof SetProjectPostgresLoginResponses];
+
+export type PreviewProjectPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/postgres-login/preview';
+};
+
+export type PreviewProjectPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PreviewProjectPostgresLoginResponses = {
+    /**
+     * What the next deployment would do to each linked database
+     */
+    200: ProjectPostgresLoginPreview;
+};
+
+export type PreviewProjectPostgresLoginResponse = PreviewProjectPostgresLoginResponses[keyof PreviewProjectPostgresLoginResponses];
 
 export type ListProguardMappingsData = {
     body?: never;

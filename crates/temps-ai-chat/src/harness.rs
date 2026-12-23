@@ -696,6 +696,73 @@ mod tests {
         assert!(build.body.contains("`track-app-usage` playbook"));
     }
 
+    /// A new project is cookieless, and the console tells its owner nothing
+    /// is stored on the device. The tracker stores a visitor and a session
+    /// id unless it is told not to, and only the release the console pins
+    /// honours that, so the app the assistant builds must say both.
+    #[test]
+    fn usage_tracking_sets_up_a_tracker_that_stores_nothing_on_the_device() {
+        let playbook = all()
+            .iter()
+            .find(|playbook| playbook.name == "track-app-usage")
+            .expect("track-app-usage is embedded");
+        let body: &str = &playbook.body;
+
+        // The release the console's cookieless snippets install: one pin for
+        // both, so they cannot drift apart.
+        let console_pin = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../web/src/lib/cookieless-sdk.ts"),
+        )
+        .expect("the console's cookieless SDK pin");
+        let version = console_pin
+            .split("COOKIELESS_SDK_VERSION = '")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .expect("COOKIELESS_SDK_VERSION in the console's pin");
+
+        for package in [
+            "react-analytics",
+            "vue-analytics",
+            "svelte-analytics",
+            "analytics-browser",
+        ] {
+            let name = format!("@temps-sdk/{package}");
+            let pinned = format!("{name}@{version}");
+            assert!(body.contains(&pinned), "the playbook does not pin {pinned}");
+            // Everywhere the package is installed or loaded, it is that
+            // release: an import (`from '@temps-sdk/…'`) names no version.
+            for (at, _) in body.match_indices(&name) {
+                let before = &body[..at];
+                let installs = before.ends_with("npm install ") || before.ends_with("/npm/");
+                assert!(
+                    !installs || body[at..].starts_with(&pinned),
+                    "{name} is installed without the pinned release: {}",
+                    &body[at..(at + name.len() + 16).min(body.len())]
+                );
+            }
+        }
+
+        assert!(body.contains("<TempsAnalyticsProvider cookieless>"));
+        assert!(
+            !body.contains("<TempsAnalyticsProvider>"),
+            "a provider without `cookieless` stores ids on the device"
+        );
+        assert!(body.contains("app.use(TempsAnalyticsPlugin, { cookieless: true })"));
+        assert!(body.contains("initTempsAnalytics({ cookieless: true })"));
+        let script = body
+            .lines()
+            .find(|line| line.contains("<script") && line.contains("analytics-browser"))
+            .expect("the script tag");
+        assert!(
+            script.contains(r#"data-cookieless="true""#),
+            "the script tag stores ids on the device: {script}"
+        );
+        // The one case that keeps ids is named, so nothing else leaves it out.
+        let prose = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(prose.contains("only when you know the project's visitor identity is persistent"));
+    }
+
     #[test]
     fn the_index_lists_only_what_applies() {
         let with_sandbox = applicable("assistant", &[SANDBOX_EXEC_TOOL, SANDBOX_PREVIEW_TOOL]);

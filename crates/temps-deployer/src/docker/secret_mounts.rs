@@ -426,6 +426,7 @@ fn spawn_solve(
     image_name: String,
     options: bollard::grpc::build::ImageBuildFrontendOptions,
     context: bytes::Bytes,
+    registry_credentials: Option<HashMap<String, bollard::auth::DockerCredentials>>,
     build_ref: bollard::grpc::BuildRef,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
@@ -438,12 +439,18 @@ fn spawn_solve(
             .build()
             .map_err(|error| format!("could not start the build's runtime: {error}"))?;
         let outcome = runtime.block_on(async move {
+            let credentials = registry_credentials.as_ref().map(|credentials| {
+                credentials
+                    .iter()
+                    .map(|(registry, credential)| (registry.as_str(), credential.clone()))
+                    .collect::<HashMap<_, _>>()
+            });
             let build = bollard::grpc::driver::Build::docker_build(
                 bollard::grpc::driver::moby::Moby::new(&docker),
                 &image_name,
                 options,
                 bollard::grpc::build::ImageBuildLoadInput::Upload(context),
-                None,
+                credentials,
                 Some(build_ref),
             );
             tokio::select! {
@@ -569,6 +576,7 @@ impl DockerRuntime {
             request.image_name.clone(),
             options,
             context,
+            request.registry_credentials.docker_credentials(),
             build_ref,
         );
         tokio::pin!(solve);
