@@ -3206,6 +3206,24 @@ impl DockerPoolsStep {
 mod tests {
     use super::*;
 
+    /// On a private server the address is the one entered, or unknown: no
+    /// lookup service is asked.
+    #[tokio::test]
+    async fn a_private_server_does_not_look_its_public_address_up() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let error = detect_public_ip().await.unwrap_err();
+        let blocked = error.downcast_ref::<temps_core::outbound::OutboundBlocked>();
+        assert_eq!(
+            blocked.map(|blocked| blocked.call),
+            Some(OutboundCall::PublicIpLookup),
+            "{error}"
+        );
+
+        let _entered =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(detect_public_ip().await.unwrap(), "203.0.113.7");
+    }
+
     #[test]
     fn a_rejected_cloudflare_token_says_to_limit_it_to_the_domain_zone() {
         let message = cloudflare_token_rejected_message();

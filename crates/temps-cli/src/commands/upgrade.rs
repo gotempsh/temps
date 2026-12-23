@@ -1459,12 +1459,8 @@ pub async fn update_notifier_loop(
             .await
             .ok()
             .and_then(|s| s.self_update().channel);
-        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::UpdateCheck) {
-            debug!("{blocked}");
-            tokio::time::sleep(interval).await;
-            continue;
-        }
-        if let Some(notice) = check_for_newer_release(configured_channel.as_deref()).await {
+        let check = check_for_newer_release(configured_channel.as_deref());
+        if let Some(notice) = unless_private(check).await {
             tracing::warn!(
                 current_version = %notice.current_version,
                 latest_version = %notice.latest_version,
@@ -1487,6 +1483,15 @@ pub async fn update_notifier_loop(
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+/// What an automatic update `check` finds; on a private server it is not run.
+async fn unless_private<T>(check: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+    if let Err(blocked) = temps_core::outbound::permit(OutboundCall::UpdateCheck) {
+        debug!("{blocked}");
+        return None;
+    }
+    check.await
 }
 
 /// Determine the platform target string matching release asset names.
@@ -3315,6 +3320,23 @@ fn update_systemd_license_env(license_path: &std::path::Path) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_private_server_does_not_run_the_automatic_update_check() {
+        let asked = std::cell::Cell::new(false);
+        let check = || async {
+            asked.set(true);
+            Some("a newer release")
+        };
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            assert_eq!(unless_private(check()).await, None);
+            assert!(!asked.get(), "nobody was asked");
+        }
+        let _open = temps_core::outbound::testing::private_server(false);
+        assert_eq!(unless_private(check()).await, Some("a newer release"));
+        assert!(asked.get());
+    }
 
     #[test]
     fn a_running_server_elsewhere_gets_a_note_and_not_the_license() {

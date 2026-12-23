@@ -647,4 +647,39 @@ mod tests {
             Err(CatalogError::TooLarge { .. })
         ));
     }
+
+    /// Neither the keys nor the list are asked for, also when the server
+    /// becomes private between the two.
+    #[tokio::test]
+    async fn a_private_server_does_not_ask_the_registry() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind registry test server");
+        let url = format!(
+            "http://{}/api/plugins",
+            listener.local_addr().expect("address")
+        );
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+
+        // Its keys are given, so this gets as far as the list.
+        let config = RegistryConfig::local(url.clone(), "test-key", key);
+        let client = RegistryClient::new(config).expect("registry client");
+        assert!(matches!(
+            client.fetch().await,
+            Err(CatalogError::PrivateServer(_))
+        ));
+
+        let mut config = RegistryConfig::local(url.clone(), "test-key", key);
+        config.keys_url = url;
+        config.test_keyset = None;
+        let client = RegistryClient::new(config).expect("registry client");
+        assert!(matches!(
+            client.fetch_keyset().await,
+            Err(CatalogError::PrivateServer(_))
+        ));
+
+        let asked = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept());
+        assert!(asked.await.is_err(), "nothing was sent");
+    }
 }
