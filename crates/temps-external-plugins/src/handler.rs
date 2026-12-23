@@ -731,7 +731,26 @@ async fn list_repository_plugin_catalog(
         }),
         Err(error) => {
             tracing::warn!(error = %error, "GitHub source plugin catalog unavailable");
-            Json(RepositoryCatalogResponse { available: false, source, reason: Some("GitHub plugin catalog is unavailable. Check outbound access to raw.githubusercontent.com and try again.".into()), plugins: Vec::new() })
+            Json(RepositoryCatalogResponse {
+                available: false,
+                source,
+                reason: Some(catalog_unavailable_reason(&error)),
+                plugins: Vec::new(),
+            })
+        }
+    }
+}
+
+/// What the plugin page says when the repository catalog cannot be read.
+fn catalog_unavailable_reason(error: &crate::source_catalog::SourceCatalogError) -> String {
+    use crate::source_catalog::SourceCatalogError;
+    match error {
+        // Not a network problem: it says which setting stopped it.
+        SourceCatalogError::PrivateServer(blocked) => blocked.to_string(),
+        SourceCatalogError::Fetch { .. } | SourceCatalogError::Invalid { .. } => {
+            "GitHub plugin catalog is unavailable. Check outbound access to \
+             raw.githubusercontent.com and try again."
+                .to_string()
         }
     }
 }
@@ -1159,6 +1178,21 @@ pub struct ExternalPluginsApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_server_is_not_reported_as_a_network_problem() {
+        use crate::source_catalog::SourceCatalogError;
+        let blocked = temps_core::outbound::OutboundBlocked {
+            call: temps_core::outbound::OutboundCall::PluginCatalog,
+        };
+        let reason = catalog_unavailable_reason(&SourceCatalogError::PrivateServer(blocked));
+        assert!(reason.contains("Outgoing connections"), "{reason}");
+        assert!(!reason.contains("raw.githubusercontent.com"), "{reason}");
+        let reason = catalog_unavailable_reason(&SourceCatalogError::Fetch {
+            reason: "timed out".to_string(),
+        });
+        assert!(reason.contains("raw.githubusercontent.com"), "{reason}");
+    }
 
     #[tokio::test]
     async fn uninstall_rejects_non_admin_before_audit() {
