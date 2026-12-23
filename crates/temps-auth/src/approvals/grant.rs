@@ -32,10 +32,20 @@ impl RequesterGrant {
         Self {
             role: auth.effective_role.clone(),
             permissions: (!plain).then(|| {
-                Permission::all()
-                    .into_iter()
-                    .filter(|permission| auth.has_permission(permission))
-                    .collect()
+                // `Permission::all` is what an API key is offered, and leaves
+                // out some of what one can hold: also ask about everything an
+                // administrator has and whatever this caller names.
+                let mut held: Vec<Permission> = Vec::new();
+                for permission in Permission::all()
+                    .iter()
+                    .chain(Role::Admin.permissions())
+                    .chain(auth.custom_permissions.iter().flatten())
+                {
+                    if auth.has_permission(permission) && !held.contains(permission) {
+                        held.push(*permission);
+                    }
+                }
+                held
             }),
         }
     }
@@ -233,5 +243,37 @@ mod tests {
             RequesterGrant::of(&key).to_stored(),
             "custom:projects:write"
         );
+    }
+
+    /// A key may hold a permission the list keys are offered leaves out, such
+    /// as `containers:exec`. Unrecorded, losing it would go unnoticed and the
+    /// approver's own would let it through.
+    #[test]
+    fn a_key_records_every_permission_it_holds() {
+        let through_key = |permission: &Permission| {
+            AuthContext::new_api_key(
+                user(7, true),
+                None,
+                Some(vec![Permission::EnvironmentsWrite, *permission]),
+                "automation".to_string(),
+                5,
+            )
+        };
+        for permission in Role::all().iter().flat_map(|role| role.permissions()) {
+            let asked = RequesterGrant::of(&through_key(permission));
+            assert!(asked.allows(permission), "{permission} was not recorded");
+            let read_back = RequesterGrant::from_stored(&asked.to_stored())
+                .unwrap_or_else(|| panic!("{permission} does not read back"));
+            assert!(
+                read_back.covers(&asked) && asked.covers(&read_back),
+                "{permission}"
+            );
+        }
+        let asked = RequesterGrant::of(&through_key(&Permission::ContainersExec));
+        assert_eq!(
+            asked.to_stored(),
+            "custom:containers:exec,environments:write"
+        );
+        assert!(!custom(&[Permission::EnvironmentsWrite]).covers(&asked));
     }
 }

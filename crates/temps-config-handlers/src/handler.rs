@@ -4083,7 +4083,7 @@ async fn save_settings(
     if settings.external_url != stored_external_url {
         temps_auth::second_person::require_unheld(
             app_state.sensitive_action_authorizer.as_ref(),
-            &auth,
+            auth,
             temps_core::SensitiveAction::ChangeExternalUrl,
             "Password reset links point at the external URL. Ask to turn second-person approvals \
              off with PUT /approvals/settings, which another administrator approves, change the \
