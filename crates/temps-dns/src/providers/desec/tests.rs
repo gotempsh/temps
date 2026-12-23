@@ -1329,3 +1329,116 @@ async fn throttle_waits_of_one_operation_share_a_single_allowance() {
         "{error:?}"
     );
 }
+
+/// A GET of one TXT RRset that answers `first` once and `later` from then
+/// on: another writer changed it in between.
+async fn mount_changing_txt_rrset(
+    server: &MockServer,
+    subname: &'static str,
+    first: &'static [&'static str],
+    later: &'static [&'static str],
+) {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path(format!("/domains/example.com/rrsets/{subname}/TXT/")))
+        .respond_with(move |_request: &wiremock::Request| {
+            let records = if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                first
+            } else {
+                later
+            };
+            ResponseTemplate::new(200).set_body_json(rrset_json(subname, records))
+        })
+        .mount(server)
+        .await;
+}
+
+async fn mount_zone_lookup(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
+        .mount(server)
+        .await;
+}
+
+/// A throttled write was built from a read that is stale once the wait is
+/// over. Sent again as it was, it would drop the value added meanwhile.
+#[tokio::test]
+async fn a_throttled_update_rereads_the_rrset_and_keeps_a_value_added_meanwhile() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    mount_changing_txt_rrset(&server, "_acme-challenge", &["\"a\""], &["\"a\"", "\"b\""]).await;
+    let rrset_path = "/domains/example.com/rrsets/_acme-challenge/TXT/";
+    Mock::given(method("PATCH"))
+        .and(path(rrset_path))
+        .and(body_json(json!({
+            "subname": "_acme-challenge", "type": "TXT",
+            "records": ["\"a\"", "\"new\""], "ttl": 300
+        })))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(rrset_path))
+        .and(body_json(json!({
+            "subname": "_acme-challenge", "type": "TXT",
+            "records": ["\"a\"", "\"b\"", "\"new\""], "ttl": 300
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    provider(&server)
+        .create_record("example.com", txt_request("_acme-challenge", "new"))
+        .await
+        .expect("the value is added to the RRset as it is after the wait");
+}
+
+/// The same for the delete of an RRset's last value: after the wait the
+/// RRset holds someone else's value too, so only this one is taken out.
+#[tokio::test]
+async fn a_throttled_delete_rereads_the_rrset_and_keeps_a_value_added_meanwhile() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    mount_changing_txt_rrset(
+        &server,
+        "_acme-challenge",
+        &["\"mine\""],
+        &["\"mine\"", "\"other\""],
+    )
+    .await;
+    let rrset_path = "/domains/example.com/rrsets/_acme-challenge/TXT/";
+    let deletes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("DELETE"))
+        .and(path(rrset_path))
+        .respond_with(move |_request: &wiremock::Request| {
+            if deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("retry-after", "0")
+            } else {
+                ResponseTemplate::new(204)
+            }
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(rrset_path))
+        .and(body_json(json!({
+            "subname": "_acme-challenge", "type": "TXT",
+            "records": ["\"other\""], "ttl": 300
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    provider(&server)
+        .delete_record(
+            "example.com",
+            &DeSecProvider::record_id("_acme-challenge", "TXT", "\"mine\""),
+        )
+        .await
+        .expect("only this value is removed");
+}

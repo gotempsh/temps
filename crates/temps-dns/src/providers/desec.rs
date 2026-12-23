@@ -5,9 +5,12 @@
 //!
 //! deSEC's API manages record sets (RRsets), rather than individual DNS
 //! records. Writes below preserve the other values in an RRset, and an
-//! in-process keyed lock serializes local read-modify-write sequences. deSEC
-//! exposes no conditional-write primitive, so writers in separate processes
-//! can still race on the same RRset.
+//! in-process keyed lock serializes local read-modify-write sequences. The
+//! RRset is read again right before every write and every delete, also
+//! after a throttled attempt. deSEC exposes no conditional write or delete,
+//! so a writer in another process can still change the RRset between that
+//! read and the write: a small window stays, in which the value it added is
+//! overwritten or deleted with the rest.
 
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
@@ -81,6 +84,21 @@ enum RrsetWriteOutcome {
     /// invalid and for one that another writer created since it was last
     /// read; only a second read tells the two apart.
     CreateRefused(String),
+    /// deSEC throttled the write, applied nothing, and the wait it asked for
+    /// is over. The write was built from a read that is stale by now.
+    Throttled,
+}
+
+/// What a read-modify-write does with the RRset it was shown.
+enum RrsetChange<T> {
+    /// Nothing to write.
+    Keep(T),
+    /// Replace the RRset's values and TTL; no values deletes the RRset.
+    Write {
+        records: Vec<String>,
+        ttl: u32,
+        done: T,
+    },
 }
 
 /// Provider for deSEC's DNS API.
@@ -241,27 +259,33 @@ impl DeSecProvider {
         Ok(())
     }
 
-    /// Send a request and retry deSEC throttling responses. A 429 response is
-    /// safe to retry: deSEC rejects the write before applying it. Other errors
-    /// are returned immediately, and the number of attempts is always bounded.
-    async fn send_request(
+    /// Sends one request, once.
+    async fn send_once(
         &self,
         method: reqwest::Method,
         url: Url,
-        body: Option<Vec<u8>>,
-        context: &str,
+        body: Option<&[u8]>,
     ) -> Result<reqwest::Response, DnsError> {
+        let mut request = self.client.request(method, url);
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec());
+        }
+        // The transport error keeps its type: callers tell a connection that
+        // was never made (nothing sent, safe to repeat) from a lost response
+        // by it. It names the URL, never a header.
+        self.auth(request).send().await.map_err(DnsError::Request)
+    }
+
+    /// Sends a read and repeats it while deSEC throttles it, within the
+    /// operation's allowance and a bounded number of attempts. Other errors
+    /// are returned immediately.
+    async fn send_read(&self, url: Url, context: &str) -> Result<reqwest::Response, DnsError> {
         for attempt in 0..REQUEST_RETRY_ATTEMPTS {
-            let mut request = self.client.request(method.clone(), url.clone());
-            if let Some(body) = &body {
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body.clone());
-            }
-            // The transport error keeps its type: callers tell a connection
-            // that was never made (nothing sent, safe to repeat) from a lost
-            // response by it. It names the URL, never a header.
-            let response = self.auth(request).send().await.map_err(DnsError::Request)?;
+            let response = self
+                .send_once(reqwest::Method::GET, url.clone(), None)
+                .await?;
             if response.status() != StatusCode::TOO_MANY_REQUESTS
                 || attempt + 1 >= REQUEST_RETRY_ATTEMPTS
             {
@@ -272,6 +296,25 @@ impl DeSecProvider {
         Err(DnsError::RateLimited(format!(
             "deSEC {context} remained rate limited after {REQUEST_RETRY_ATTEMPTS} attempts"
         )))
+    }
+
+    /// Sends a write once. deSEC applies nothing of a write it throttles, but
+    /// by the time the wait is over the RRset may have changed, so the write
+    /// is never sent again as it was: `None` tells the caller to read the
+    /// RRset again and build the write anew.
+    async fn send_write(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        body: Option<&[u8]>,
+        context: &str,
+    ) -> Result<Option<reqwest::Response>, DnsError> {
+        let response = self.send_once(method, url, body).await?;
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return Ok(Some(response));
+        }
+        self.wait_out_throttle(&response, context, 0).await?;
+        Ok(None)
     }
 
     fn parse_retry_after(value: &str) -> Option<Duration> {
@@ -319,18 +362,8 @@ impl DeSecProvider {
         Ok(body)
     }
 
-    async fn request_json<T: DeserializeOwned>(
-        &self,
-        method: reqwest::Method,
-        url: Url,
-        body: Option<&impl Serialize>,
-        context: &str,
-    ) -> Result<T, DnsError> {
-        let body = body
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(DnsError::Serialization)?;
-        let response = self.send_request(method, url, body, context).await?;
+    async fn read_json<T: DeserializeOwned>(&self, url: Url, context: &str) -> Result<T, DnsError> {
+        let response = self.send_read(url, context).await?;
         let status = response.status();
         let body = self.read_body_bounded(response, context).await?;
         let text = String::from_utf8_lossy(&body);
@@ -343,30 +376,6 @@ impl DeSecProvider {
                 truncate_error_body(&text)
             ))
         })
-    }
-
-    async fn request_empty(
-        &self,
-        method: reqwest::Method,
-        url: Url,
-        body: Option<&impl Serialize>,
-        context: &str,
-    ) -> Result<(), DnsError> {
-        let body = body
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(DnsError::Serialization)?;
-        let response = self.send_request(method, url, body, context).await?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let text = self
-            .read_body_bounded(response, context)
-            .await
-            .map(|body| String::from_utf8_lossy(&body).into_owned())
-            .unwrap_or_else(|_| "response body exceeded the safety limit".to_string());
-        Err(Self::status_error(context, status, &text))
     }
 
     async fn list_all<T: DeserializeOwned>(
@@ -388,12 +397,7 @@ impl DeSecProvider {
                 )));
             }
             let response = self
-                .send_request(
-                    reqwest::Method::GET,
-                    url.clone(),
-                    None,
-                    &format!("{context} page {page}"),
-                )
+                .send_read(url.clone(), &format!("{context} page {page}"))
                 .await?;
             let status = response.status();
             let next = response
@@ -458,9 +462,7 @@ impl DeSecProvider {
     ) -> Result<Option<DeSecRrset>, DnsError> {
         let url = self.rrset_endpoint(domain, subname, record_type)?;
         let context = format!("lookup of {record_type} RRset '{subname}' in zone {domain}");
-        let response = self
-            .send_request(reqwest::Method::GET, url, None, &context)
-            .await?;
+        let response = self.send_read(url, &context).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -482,6 +484,21 @@ impl DeSecProvider {
                 "Failed to parse deSEC {record_type} RRset '{subname}' in zone {domain}: {error}"
             ))
             })
+    }
+
+    /// Why a write failed, read off its response.
+    async fn write_error(
+        &self,
+        response: reqwest::Response,
+        context: &str,
+    ) -> (StatusCode, String) {
+        let status = response.status();
+        let body = self
+            .read_body_bounded(response, context)
+            .await
+            .map(|body| String::from_utf8_lossy(&body).into_owned())
+            .unwrap_or_else(|_| "response body exceeded the safety limit".to_string());
+        (status, body)
     }
 
     async fn write_rrset(
@@ -512,16 +529,13 @@ impl DeSecProvider {
         let operation = if exists { "update" } else { "create" };
         let context = format!("{operation} {record_type} RRset '{subname}' in zone {domain}");
         let body = serde_json::to_vec(&request).map_err(DnsError::Serialization)?;
-        let response = self.send_request(method, url, Some(body), &context).await?;
-        let status = response.status();
-        if status.is_success() {
+        let Some(response) = self.send_write(method, url, Some(&body), &context).await? else {
+            return Ok(RrsetWriteOutcome::Throttled);
+        };
+        if response.status().is_success() {
             return Ok(RrsetWriteOutcome::Written);
         }
-        let body = self
-            .read_body_bounded(response, &context)
-            .await
-            .map(|body| String::from_utf8_lossy(&body).into_owned())
-            .unwrap_or_else(|_| "response body exceeded the safety limit".to_string());
+        let (status, body) = self.write_error(response, &context).await;
         if !exists && matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
             return Ok(RrsetWriteOutcome::CreateRefused(format!(
                 "deSEC refused to {context} with HTTP {status}: {}",
@@ -531,17 +545,85 @@ impl DeSecProvider {
         Err(Self::status_error(&context, status, &body))
     }
 
+    async fn delete_rrset(
+        &self,
+        domain: &str,
+        subname: &str,
+        record_type: &str,
+    ) -> Result<RrsetWriteOutcome, DnsError> {
+        let context = format!("delete {record_type} RRset '{subname}' in zone {domain}");
+        let url = self.rrset_endpoint(domain, subname, record_type)?;
+        let Some(response) = self
+            .send_write(reqwest::Method::DELETE, url, None, &context)
+            .await?
+        else {
+            return Ok(RrsetWriteOutcome::Throttled);
+        };
+        if response.status().is_success() {
+            return Ok(RrsetWriteOutcome::Written);
+        }
+        let (status, body) = self.write_error(response, &context).await;
+        Err(Self::status_error(&context, status, &body))
+    }
+
+    /// One read-modify-write of an RRset, under its in-process lock. `plan`
+    /// is shown the RRset as deSEC holds it and says what to write. The read
+    /// is repeated right before every write attempt, so a write that deSEC
+    /// throttled, or a create it refused because the RRset appeared, is
+    /// never sent again from a stale read. deSEC has no conditional write:
+    /// a writer outside this process can still change the RRset between
+    /// that read and the write.
+    async fn change_rrset<T>(
+        &self,
+        zone: &str,
+        subname: &str,
+        record_type: &str,
+        mut plan: impl FnMut(Option<&DeSecRrset>) -> Result<RrsetChange<T>, DnsError>,
+    ) -> Result<T, DnsError> {
+        let _lock = self.lock_rrset(zone, subname, record_type).await;
+        let mut refused_create = None;
+        for _ in 0..REQUEST_RETRY_ATTEMPTS {
+            let existing = self.get_rrset(zone, subname, record_type).await?;
+            if let (None, Some(reason)) = (&existing, refused_create.take()) {
+                // Refused, and still no RRset: deSEC refused the request
+                // itself, so nothing was written and nothing about the
+                // outcome is uncertain.
+                return Err(DnsError::Validation(reason));
+            }
+            let (records, ttl, done) = match plan(existing.as_ref())? {
+                RrsetChange::Keep(done) => return Ok(done),
+                RrsetChange::Write { records, ttl, done } => (records, ttl, done),
+            };
+            let outcome = if records.is_empty() {
+                self.delete_rrset(zone, subname, record_type).await?
+            } else {
+                self.write_rrset(
+                    zone,
+                    subname,
+                    record_type,
+                    &records,
+                    ttl,
+                    existing.is_some(),
+                )
+                .await?
+            };
+            match outcome {
+                RrsetWriteOutcome::Written => return Ok(done),
+                RrsetWriteOutcome::Throttled => {}
+                RrsetWriteOutcome::CreateRefused(reason) => refused_create = Some(reason),
+            }
+        }
+        Err(DnsError::RateLimited(format!(
+            "deSEC kept throttling writes to the {record_type} RRset '{subname}' in zone {zone}, or the RRset kept changing; nothing was written in {REQUEST_RETRY_ATTEMPTS} attempts"
+        )))
+    }
+
     async fn resolve_zone(&self, domain: &str) -> Result<DeSecDomain, DnsError> {
         let mut url = self.endpoint(&["domains"])?;
         url.query_pairs_mut()
             .append_pair("owns_qname", domain.trim_end_matches('.'));
         let zones: Vec<DeSecDomain> = self
-            .request_json(
-                reqwest::Method::GET,
-                url,
-                None::<&()>,
-                &format!("zone lookup for {domain}"),
-            )
+            .read_json(url, &format!("zone lookup for {domain}"))
             .await?;
         match zones.len() {
             0 => Err(DnsError::ZoneNotFound(domain.to_string())),
@@ -815,41 +897,30 @@ impl DeSecProvider {
         record_type: &str,
         value: &str,
     ) -> Result<(), DnsError> {
-        let _lock = self.lock_rrset(domain, subname, record_type).await;
-        let Some(mut rrset) = self.get_rrset(domain, subname, record_type).await? else {
-            return Ok(());
-        };
-        let original_len = rrset.records.len();
         let canonical_value = Self::canonical_value(record_type, value);
-        rrset
-            .records
-            .retain(|record| Self::canonical_value(record_type, record) != canonical_value);
-        if rrset.records.len() == original_len {
-            return Err(DnsError::RecordNotFound(format!(
-                "{record_type} value at {}.{}",
-                subname, domain
-            )));
-        }
-        if rrset.records.is_empty() {
-            self.request_empty(
-                reqwest::Method::DELETE,
-                self.rrset_endpoint(domain, subname, record_type)?,
-                None::<&()>,
-                &format!("delete {record_type} RRset '{subname}' in zone {domain}"),
-            )
-            .await
-        } else {
-            self.write_rrset(
-                domain,
-                subname,
-                record_type,
-                &rrset.records,
-                rrset.ttl,
-                true,
-            )
-            .await?;
-            Ok(())
-        }
+        self.change_rrset(domain, subname, record_type, |existing| {
+            let Some(rrset) = existing else {
+                return Ok(RrsetChange::Keep(()));
+            };
+            let kept: Vec<String> = rrset
+                .records
+                .iter()
+                .filter(|record| Self::canonical_value(record_type, record) != canonical_value)
+                .cloned()
+                .collect();
+            if kept.len() == rrset.records.len() {
+                return Err(DnsError::RecordNotFound(format!(
+                    "{record_type} value at {}.{}",
+                    subname, domain
+                )));
+            }
+            Ok(RrsetChange::Write {
+                records: kept,
+                ttl: rrset.ttl,
+                done: (),
+            })
+        })
+        .await
     }
 
     /// The values of an RRset as an error message shows them: the first few,
@@ -916,45 +987,25 @@ impl DeSecProvider {
                 ),
             })
         };
-        let _lock = self.lock_rrset(&zone.name, &subname, &type_name).await;
-        let existing = self.get_rrset(&zone.name, &subname, &type_name).await?;
-        let mut records = existing
-            .as_ref()
-            .map(|rrset| rrset.records.clone())
-            .unwrap_or_default();
-        if let Some(conflict) = conflict_with(&records) {
-            return Err(conflict);
-        }
-        records.push(value.clone());
-        let mut ttl = match existing.as_ref() {
-            Some(rrset) => Self::kept_ttl(zone, rrset),
-            None => Self::requested_ttl(zone, request.ttl, None),
-        };
-        let outcome = self
-            .write_rrset(
-                &zone.name,
-                &subname,
-                &type_name,
-                &records,
-                ttl,
-                existing.is_some(),
-            )
+        let ttl = self
+            .change_rrset(&zone.name, &subname, &type_name, |existing| {
+                let held = existing.map_or(&[][..], |rrset| rrset.records.as_slice());
+                if let Some(conflict) = conflict_with(held) {
+                    return Err(conflict);
+                }
+                let mut records = held.to_vec();
+                records.push(value.clone());
+                let ttl = match existing {
+                    Some(rrset) => Self::kept_ttl(zone, rrset),
+                    None => Self::requested_ttl(zone, request.ttl, None),
+                };
+                Ok(RrsetChange::Write {
+                    records,
+                    ttl,
+                    done: ttl,
+                })
+            })
             .await?;
-        if let RrsetWriteOutcome::CreateRefused(refusal) = outcome {
-            // Still no RRset: deSEC refused the request itself, so nothing
-            // was written and nothing about the outcome is uncertain.
-            let Some(rrset) = self.get_rrset(&zone.name, &subname, &type_name).await? else {
-                return Err(DnsError::Validation(refusal));
-            };
-            ttl = Self::kept_ttl(zone, &rrset);
-            let mut merged_records = rrset.records;
-            if let Some(conflict) = conflict_with(&merged_records) {
-                return Err(conflict);
-            }
-            merged_records.push(value);
-            self.write_rrset(&zone.name, &subname, &type_name, &merged_records, ttl, true)
-                .await?;
-        }
         Ok(DnsRecord {
             id: Some(Self::record_id(&subname, &type_name, &canonical_value)),
             zone: zone.name.clone(),
@@ -1146,51 +1197,53 @@ impl DnsProvider for DeSecProvider {
                 }
                 return Ok(new_record);
             }
-            let _lock = self.lock_rrset(&zone.name, &old_subname, &old_type).await;
-            let rrset = self
-                .get_rrset(&zone.name, &old_subname, &old_type)
-                .await?
-                .ok_or_else(|| {
-                    DnsError::RecordNotFound(format!(
-                        "{old_type} RRset '{old_subname}' in zone {}",
-                        zone.name
-                    ))
-                })?;
-            let mut records = rrset.records.clone();
             let old_canonical = Self::canonical_value(&old_type, &old_value);
             let new_canonical = Self::canonical_value(&old_type, &new_value);
-            let old_index = records
-                .iter()
-                .position(|value| Self::canonical_value(&old_type, value) == old_canonical)
-                .ok_or_else(|| {
-                    DnsError::RecordNotFound(format!(
-                        "{old_type} record '{old_value}' at {old_subname}.{}",
-                        zone.name
-                    ))
-                })?;
-            // Taking over a value another record of the set already holds would
-            // hand back that record's ID, and with it the right to delete it.
-            if new_canonical != old_canonical
-                && records
-                    .iter()
-                    .any(|value| Self::canonical_value(&old_type, value) == new_canonical)
-            {
-                return Err(DnsError::RecordConflict {
-                    domain: zone.name.clone(),
-                    name: Self::display_name(&old_subname),
-                    record_type: old_type.clone(),
-                    reason:
-                        "another value in this deSEC record set already holds the requested content"
-                            .to_string(),
-                });
-            }
-            records[old_index] = new_value.clone();
-            let ttl = if records.len() == 1 {
-                Self::requested_ttl(&zone, request.ttl, Some(rrset.ttl))
-            } else {
-                Self::kept_ttl(&zone, &rrset)
-            };
-            self.write_rrset(&zone.name, &old_subname, &old_type, &records, ttl, true)
+            let ttl = self
+                .change_rrset(&zone.name, &old_subname, &old_type, |existing| {
+                    let rrset = existing.ok_or_else(|| {
+                        DnsError::RecordNotFound(format!(
+                            "{old_type} RRset '{old_subname}' in zone {}",
+                            zone.name
+                        ))
+                    })?;
+                    let mut records = rrset.records.clone();
+                    let old_index = records
+                        .iter()
+                        .position(|value| Self::canonical_value(&old_type, value) == old_canonical)
+                        .ok_or_else(|| {
+                            DnsError::RecordNotFound(format!(
+                                "{old_type} record '{old_value}' at {old_subname}.{}",
+                                zone.name
+                            ))
+                        })?;
+                    // Taking over a value another record of the set already
+                    // holds would hand back that record's ID, and with it the
+                    // right to delete it.
+                    if new_canonical != old_canonical
+                        && records
+                            .iter()
+                            .any(|value| Self::canonical_value(&old_type, value) == new_canonical)
+                    {
+                        return Err(DnsError::RecordConflict {
+                            domain: zone.name.clone(),
+                            name: Self::display_name(&old_subname),
+                            record_type: old_type.clone(),
+                            reason: "another value in this deSEC record set already holds the requested content".to_string(),
+                        });
+                    }
+                    records[old_index] = new_value.clone();
+                    let ttl = if records.len() == 1 {
+                        Self::requested_ttl(&zone, request.ttl, Some(rrset.ttl))
+                    } else {
+                        Self::kept_ttl(&zone, rrset)
+                    };
+                    Ok(RrsetChange::Write {
+                        records,
+                        ttl,
+                        done: ttl,
+                    })
+                })
                 .await?;
             Ok(DnsRecord {
                 id: Some(Self::record_id(&old_subname, &old_type, &new_canonical)),
