@@ -279,7 +279,8 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
     assert!(service
         .mark_attempted(&source, &resolved("latest", &digest('a')))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
 
     let mut slower = follow_tag("ghcr.io/org/app", "latest");
     slower.interval_seconds = Some(900);
@@ -479,7 +480,8 @@ async fn a_sync_makes_the_source_due_and_redeploy_forgets_the_attempt() {
     assert!(service
         .mark_attempted(&source, &resolved("latest", &digest('a')))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     assert!(service.claim_due(8).await.unwrap().is_empty());
 
     let synced = service
@@ -622,9 +624,17 @@ async fn a_digest_is_marked_attempted_exactly_once() {
     let source = saved_source(&service).await;
     let image = resolved("latest", &digest('a'));
 
-    assert!(service.mark_attempted(&source, &image).await.unwrap());
+    assert!(service
+        .mark_attempted(&source, &image)
+        .await
+        .unwrap()
+        .is_some());
     assert!(
-        !service.mark_attempted(&source, &image).await.unwrap(),
+        !service
+            .mark_attempted(&source, &image)
+            .await
+            .unwrap()
+            .is_some(),
         "the second scan that resolved the same digest must not deploy"
     );
 
@@ -639,7 +649,8 @@ async fn a_digest_is_marked_attempted_exactly_once() {
     assert!(service
         .mark_attempted(&stored, &resolved("latest", &digest('b')))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -661,7 +672,11 @@ async fn a_scan_that_read_an_older_configuration_stores_nothing() {
         .after;
     let image = resolved("latest", &digest('a'));
 
-    assert!(!service.mark_attempted(&stale, &image).await.unwrap());
+    assert!(!service
+        .mark_attempted(&stale, &image)
+        .await
+        .unwrap()
+        .is_some());
     service.record_seen(&stale, Some(&image)).await.unwrap();
     service
         .record_failure(&stale, "boom", Duration::from_secs(600))
@@ -680,17 +695,29 @@ async fn a_released_attempt_restores_what_was_attempted_before() {
     assert!(service
         .mark_attempted(&source, &resolved("latest", &digest('a')))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     let before = reload(&db, source.id).await;
     let next = resolved("latest", &digest('b'));
-    assert!(service.mark_attempted(&before, &next).await.unwrap());
+    let attempted_at = service
+        .mark_attempted(&before, &next)
+        .await
+        .unwrap()
+        .expect("a digest not attempted yet");
 
-    service.release_attempt(&before, &next).await.unwrap();
+    service
+        .release_attempt(&before, &next, attempted_at)
+        .await
+        .unwrap();
 
     let after = reload(&db, source.id).await;
     assert_eq!(after.last_attempted_digest, Some(digest('a')));
     assert!(
-        service.mark_attempted(&after, &next).await.unwrap(),
+        service
+            .mark_attempted(&after, &next)
+            .await
+            .unwrap()
+            .is_some(),
         "the released digest can be attempted again"
     );
 }
@@ -912,19 +939,22 @@ async fn a_scan_that_finishes_after_a_newer_attempt_marks_nothing() {
     assert!(service
         .mark_attempted(&source, &resolved("latest", &digest('a')))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     // Both scans claimed the source while it held digest `a`.
     let claimed = reload(&db, source.id).await;
 
     assert!(service
         .mark_attempted(&claimed, &resolved("latest", &digest('c')))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     assert!(
         !service
             .mark_attempted(&claimed, &resolved("latest", &digest('b')))
             .await
-            .unwrap(),
+            .unwrap()
+            .is_some(),
         "the slower scan read the registry before `c` was pushed"
     );
 
@@ -943,7 +973,11 @@ async fn an_attempt_is_released_across_a_schedule_only_save_and_no_other_attempt
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
     let first = resolved("latest", &digest('a'));
-    assert!(service.mark_attempted(&source, &first).await.unwrap());
+    let first_at = service
+        .mark_attempted(&source, &first)
+        .await
+        .unwrap()
+        .expect("a digest not attempted yet");
 
     let mut slower = follow_tag("ghcr.io/org/app", "latest");
     slower.interval_seconds = Some(1800);
@@ -955,7 +989,10 @@ async fn an_attempt_is_released_across_a_schedule_only_save_and_no_other_attempt
     assert_ne!(saved.generation, source.generation);
     assert_eq!(saved.last_attempted_digest, Some(digest('a')));
 
-    service.release_attempt(&source, &first).await.unwrap();
+    service
+        .release_attempt(&source, &first, first_at)
+        .await
+        .unwrap();
     let released = reload(&db, source.id).await;
     assert_eq!(
         released.last_attempted_digest, None,
@@ -965,12 +1002,69 @@ async fn an_attempt_is_released_across_a_schedule_only_save_and_no_other_attempt
 
     // A later attempt of another digest is not this one's to release.
     let second = resolved("latest", &digest('b'));
-    assert!(service.mark_attempted(&released, &second).await.unwrap());
-    service.release_attempt(&source, &first).await.unwrap();
+    assert!(service
+        .mark_attempted(&released, &second)
+        .await
+        .unwrap()
+        .is_some());
+    service
+        .release_attempt(&source, &first, first_at)
+        .await
+        .unwrap();
     assert_eq!(
         reload(&db, source.id).await.last_attempted_digest,
         Some(digest('b'))
     );
+}
+
+/// The deployment of an attempt could not be queued, and before that was
+/// known somebody asked for a redeploy and the next scan attempted the same
+/// digest again and queued it. Releasing the first attempt then must not
+/// undo the second: its deployment exists, and a released digest would be
+/// deployed once more by the scan after.
+#[tokio::test]
+async fn a_later_attempt_of_the_same_digest_is_not_released_by_an_earlier_one() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    let image = resolved("latest", &digest('a'));
+    let first_at = service
+        .mark_attempted(&source, &image)
+        .await
+        .unwrap()
+        .expect("a digest not attempted yet");
+
+    let again = service
+        .request_sync(PROJECT, ENVIRONMENT, true)
+        .await
+        .unwrap();
+    assert_eq!(again.last_attempted_digest, None);
+    let second_at = service
+        .mark_attempted(&again, &image)
+        .await
+        .unwrap()
+        .expect("a redeploy attempts the digest again");
+    assert_ne!(first_at, second_at);
+
+    service
+        .release_attempt(&source, &image, first_at)
+        .await
+        .unwrap();
+    let stored = reload(&db, source.id).await;
+    assert_eq!(
+        stored.last_attempted_digest,
+        Some(digest('a')),
+        "the second attempt was queued and stays recorded"
+    );
+    assert_eq!(stored.last_attempted_at, Some(second_at));
+
+    // The attempt's own scan can still release it.
+    service
+        .release_attempt(&again, &image, second_at)
+        .await
+        .unwrap();
+    assert_eq!(reload(&db, source.id).await.last_attempted_digest, None);
 }
 
 #[tokio::test]

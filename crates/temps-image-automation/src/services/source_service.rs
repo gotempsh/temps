@@ -434,9 +434,10 @@ RETURNING s.*
         Ok(())
     }
 
-    /// Record `resolved` as attempted, if it is not already. Returns whether
-    /// this call made the change: `false` means another scan got there first,
-    /// or the source was reconfigured, and the caller must not deploy.
+    /// Record `resolved` as attempted, if it is not already. Returns when
+    /// this call recorded it, or `None` when it changed nothing: another scan
+    /// got there first, or the source was reconfigured, and the caller must
+    /// not deploy. The time names the attempt for [`Self::release_attempt`].
     ///
     /// "Got there first" includes a scan that attempted another digest since
     /// this one claimed the source: two control planes can scan one source at
@@ -447,8 +448,11 @@ RETURNING s.*
         &self,
         source: &sources::Model,
         resolved: &ResolvedImage,
-    ) -> Result<bool, ImageAutomationError> {
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ImageAutomationError> {
+        // To the precision the column keeps, so that the value returned is
+        // the value stored and can be compared with it.
         let now = chrono::Utc::now();
+        let now = chrono::DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now);
         let result = sources::Entity::update_many()
             .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
             .col_expr(
@@ -489,22 +493,26 @@ RETURNING s.*
             .map_err(ImageAutomationError::database(
                 "mark the digest as attempted",
             ))?;
-        Ok(result.rows_affected == 1)
+        Ok((result.rows_affected == 1).then_some(now))
     }
 
     /// Undo [`Self::mark_attempted`] after the deployment could not be
     /// queued, so the next scan tries the digest again. Restores what the
     /// source held before, and only while the attempt is still this one.
     ///
-    /// The attempt is recognised by its digest, not by the configuration
+    /// The attempt is recognised by its digest and by `attempted_at`, the
+    /// time [`Self::mark_attempted`] returned, not by the configuration
     /// generation: saving another interval meanwhile changes the generation
     /// and keeps the attempt, which would otherwise stay recorded for a
     /// deployment nobody queued. Following another image, or asking for a
-    /// redeploy, clears the attempt, and then there is nothing to release.
+    /// redeploy, clears the attempt, and then there is nothing to release;
+    /// and when a later scan attempted the same digest again, that attempt
+    /// carries its own time and is not this one's to release.
     pub(crate) async fn release_attempt(
         &self,
         source: &sources::Model,
         resolved: &ResolvedImage,
+        attempted_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), ImageAutomationError> {
         sources::Entity::update_many()
             .col_expr(
@@ -521,6 +529,7 @@ RETURNING s.*
             )
             .filter(sources::Column::Id.eq(source.id))
             .filter(sources::Column::LastAttemptedDigest.eq(resolved.digest.clone()))
+            .filter(sources::Column::LastAttemptedAt.eq(attempted_at))
             .exec(self.db.as_ref())
             .await
             .map_err(ImageAutomationError::database(

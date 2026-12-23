@@ -560,7 +560,11 @@ async fn a_sync_without_a_body_with_an_empty_one_or_with_null_is_a_plain_scan() 
     ] {
         let current = crate::test_support::reload(&test.connection_arc(), source.id).await;
         assert!(
-            service.mark_attempted(&current, &attempted).await.unwrap()
+            service
+                .mark_attempted(&current, &attempted)
+                .await
+                .unwrap()
+                .is_some()
                 || current.last_attempted_digest == Some(attempted.digest.clone())
         );
         let response = post(body).await.expect("response");

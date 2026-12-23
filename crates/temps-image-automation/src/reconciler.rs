@@ -243,9 +243,9 @@ impl ImageReconciler {
 
         // The compare-and-set is the decision: of two scans that resolved the
         // same digest, exactly one gets `true`.
-        if !self.sources.mark_attempted(source, resolved).await? {
+        let Some(attempted_at) = self.sources.mark_attempted(source, resolved).await? else {
             return Ok(ScanOutcome::Superseded);
-        }
+        };
         if target.current_image.as_deref() == Some(image_ref.as_str()) {
             return Ok(ScanOutcome::AlreadyRunning);
         }
@@ -268,7 +268,11 @@ impl ImageReconciler {
         });
         if let Err(queue_error) = self.queue.send(job).await {
             // Not attempted after all: the next scan must try this digest.
-            if let Err(release_error) = self.sources.release_attempt(source, resolved).await {
+            if let Err(release_error) = self
+                .sources
+                .release_attempt(source, resolved, attempted_at)
+                .await
+            {
                 error!(
                     source_id = source.id,
                     %release_error,
