@@ -88,7 +88,8 @@ pub(super) async fn validate_deps(
     // var, so a startup download uses whatever the admin configured through
     // the UI -- the same value the scheduled refresh job reads each tick.
     let maxmind_license_key = configured_maxmind_license_key(db, encryption_service).await;
-    ensure_geolite2_databases(&config.data_dir, maxmind_license_key).await;
+    let ip2location = configured_geo_provider_is_ip2location(db).await;
+    ensure_geolite2_databases(&config.data_dir, maxmind_license_key, ip2location).await;
 
     // 3. Validate logs directory is writable
     debug!("Checking logs directory...");

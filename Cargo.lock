@@ -14398,6 +14398,7 @@ dependencies = [
  "tracing",
  "url",
  "utoipa",
+ "zip",
 ]
 
 [[package]]

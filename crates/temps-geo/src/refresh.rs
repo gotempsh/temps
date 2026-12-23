@@ -177,6 +177,10 @@ pub enum DbSource {
     MaxMindOfficial,
     /// The `.mmdb` committed to the Temps repository (no license key needed).
     BundledGithub,
+    /// The IP2Location LITE download: DB11 for the city database and ASN for
+    /// the ASN database, both MMDB files in the GeoLite2 layout, served as a
+    /// `.zip`. No license key or account is needed.
+    Ip2Location,
 }
 
 impl DbSource {
@@ -184,6 +188,7 @@ impl DbSource {
         match self {
             Self::MaxMindOfficial => "maxmind_official",
             Self::BundledGithub => "bundled_github",
+            Self::Ip2Location => "ip2location",
         }
     }
 
@@ -191,6 +196,7 @@ impl DbSource {
         match value {
             "maxmind_official" => Some(Self::MaxMindOfficial),
             "bundled_github" => Some(Self::BundledGithub),
+            "ip2location" => Some(Self::Ip2Location),
             _ => None,
         }
     }
@@ -271,6 +277,37 @@ pub fn geo_db_source_url_for(
     }
 }
 
+/// IP2Location LITE downloads. Direct links, no token: the optional download
+/// token from https://www.ip2location.com/register?id=lite is only needed for
+/// the `download/?token=` automation URL.
+const IP2LOCATION_CITY_LITE_URL: &str =
+    "https://download.ip2location.com/lite/ip2location/db11/IP2LOCATION-LITE-DB11.MMDB.ZIP";
+const IP2LOCATION_ASN_LITE_URL: &str =
+    "https://download.ip2location.com/lite/ip2location/asn/IP2LOCATION-LITE-ASN.MMDB.ZIP";
+
+/// [`geo_db_source_url_for`] with the configured provider taken into account.
+///
+/// With `ip2location` set, the IP2Location LITE download is used whether or not
+/// a MaxMind license key is stored. Otherwise the choice is exactly what it was.
+pub fn geo_db_source_url_for_provider(
+    kind: GeoDatabaseKind,
+    license_key: Option<&str>,
+    ip2location: bool,
+) -> Result<(Url, DbSource), GeoIpError> {
+    if !ip2location {
+        return geo_db_source_url_for(kind, license_key);
+    }
+    let raw = match kind {
+        GeoDatabaseKind::City => IP2LOCATION_CITY_LITE_URL,
+        GeoDatabaseKind::Asn => IP2LOCATION_ASN_LITE_URL,
+    };
+    let url = Url::parse(raw).map_err(|e| GeoIpError::InvalidSourceUrl {
+        db_source: DbSource::Ip2Location.as_str(),
+        reason: e.to_string(),
+    })?;
+    Ok((url, DbSource::Ip2Location))
+}
+
 /// User-Agent sent to MaxMind. Versioned, because that request is
 /// authenticated with the operator's own license key and MaxMind already knows
 /// exactly who is asking -- a version there helps them and us diagnose a
@@ -315,7 +352,19 @@ pub async fn fetch_latest_mmdb_bytes_for(
     license_key: Option<&str>,
     http: &reqwest::Client,
 ) -> Result<(Vec<u8>, DbSource), GeoIpError> {
-    let (url, source) = geo_db_source_url_for(kind, license_key)?;
+    fetch_latest_mmdb_bytes_from(kind, license_key, false, http).await
+}
+
+/// [`fetch_latest_mmdb_bytes_for`] with the configured provider: `ip2location`
+/// downloads from the IP2Location LITE download instead of MaxMind or the
+/// bundled copy.
+pub async fn fetch_latest_mmdb_bytes_from(
+    kind: GeoDatabaseKind,
+    license_key: Option<&str>,
+    ip2location: bool,
+    http: &reqwest::Client,
+) -> Result<(Vec<u8>, DbSource), GeoIpError> {
+    let (url, source) = geo_db_source_url_for_provider(kind, license_key, ip2location)?;
     let db_source = source.as_str();
 
     info!(
@@ -364,6 +413,7 @@ pub async fn fetch_latest_mmdb_bytes_for(
     let bytes = match source {
         DbSource::MaxMindOfficial => extract_mmdb_from_tar_gz_blocking(downloaded).await?,
         DbSource::BundledGithub => downloaded,
+        DbSource::Ip2Location => extract_mmdb_from_zip_blocking(downloaded).await?,
     };
 
     let build_epoch = validate_mmdb_bytes_for(kind, &bytes, db_source)?;
@@ -522,6 +572,75 @@ fn has_mmdb_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mmdb"))
+}
+
+/// Decompress on a blocking thread, as for the MaxMind archive.
+async fn extract_mmdb_from_zip_blocking(archive: Vec<u8>) -> Result<Vec<u8>, GeoIpError> {
+    tokio::task::spawn_blocking(move || extract_mmdb_from_zip(&archive))
+        .await
+        .map_err(|e| GeoIpError::ArchiveInvalid {
+            db_source: DbSource::Ip2Location.as_str(),
+            reason: format!("extraction task failed to run: {}", e),
+        })?
+}
+
+/// Pull the single `.mmdb` member out of an IP2Location LITE `.zip`.
+///
+/// The archive also holds a licence and a README, which are skipped. Like the
+/// MaxMind extraction, only a regular file whose path is a plain `.mmdb`
+/// filename is accepted, and the member is read through a size cap so a zip
+/// bomb cannot decide how much memory this process allocates.
+fn extract_mmdb_from_zip(archive: &[u8]) -> Result<Vec<u8>, GeoIpError> {
+    let db_source = DbSource::Ip2Location.as_str();
+    let invalid = |reason: String| GeoIpError::ArchiveInvalid { db_source, reason };
+
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
+        .map_err(|e| invalid(format!("not a readable zip archive: {}", e)))?;
+
+    for index in 0..zip.len() {
+        let entry = zip
+            .by_index(index)
+            .map_err(|e| invalid(format!("failed to read zip entry {}: {}", index, e)))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        if !is_safe_relative_path(&path) || !has_mmdb_extension(&path) {
+            continue;
+        }
+        if entry.size() > MAX_MMDB_BYTES as u64 {
+            return Err(invalid(format!(
+                "'{}' declares {} bytes, over the {} byte limit",
+                path.display(),
+                entry.size(),
+                MAX_MMDB_BYTES
+            )));
+        }
+
+        let mut bytes = Vec::new();
+        entry
+            .take(MAX_MMDB_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                invalid(format!(
+                    "failed to read '{}' from the archive: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+        if bytes.len() > MAX_MMDB_BYTES {
+            return Err(invalid(format!(
+                "'{}' is larger than the {} byte limit",
+                path.display(),
+                MAX_MMDB_BYTES
+            )));
+        }
+        return Ok(bytes);
+    }
+
+    Err(invalid("the archive holds no .mmdb file".to_string()))
 }
 
 /// Size floor plus a real parse. Returns the database's `build_epoch`.
@@ -713,7 +832,17 @@ pub async fn ensure_mmdb_present(
     license_key: Option<&str>,
     http: &reqwest::Client,
 ) -> Result<bool, GeoIpError> {
-    ensure_mmdb_present_for(GeoDatabaseKind::City, path, license_key, http).await
+    ensure_mmdb_present_from(path, license_key, false, http).await
+}
+
+/// [`ensure_mmdb_present`] with the configured provider.
+pub async fn ensure_mmdb_present_from(
+    path: &Path,
+    license_key: Option<&str>,
+    ip2location: bool,
+    http: &reqwest::Client,
+) -> Result<bool, GeoIpError> {
+    ensure_mmdb_present_for_from(GeoDatabaseKind::City, path, license_key, ip2location, http).await
 }
 
 /// [`ensure_mmdb_present`] for a specific database.
@@ -721,6 +850,17 @@ pub async fn ensure_mmdb_present_for(
     kind: GeoDatabaseKind,
     path: &Path,
     license_key: Option<&str>,
+    http: &reqwest::Client,
+) -> Result<bool, GeoIpError> {
+    ensure_mmdb_present_for_from(kind, path, license_key, false, http).await
+}
+
+/// [`ensure_mmdb_present_for`] with the configured provider.
+pub async fn ensure_mmdb_present_for_from(
+    kind: GeoDatabaseKind,
+    path: &Path,
+    license_key: Option<&str>,
+    ip2location: bool,
     http: &reqwest::Client,
 ) -> Result<bool, GeoIpError> {
     if path.exists() {
@@ -732,7 +872,8 @@ pub async fn ensure_mmdb_present_for(
         return Ok(false);
     }
 
-    let (bytes, source) = fetch_latest_mmdb_bytes_for(kind, license_key, http).await?;
+    let (bytes, source) =
+        fetch_latest_mmdb_bytes_from(kind, license_key, ip2location, http).await?;
     let size_bytes = bytes.len();
     write_mmdb_atomically(path, std::sync::Arc::new(bytes)).await?;
     info!(
@@ -756,7 +897,19 @@ pub async fn attempt_refresh(
     http: &reqwest::Client,
     path: &Path,
 ) -> Result<RefreshOutcome, GeoIpError> {
-    let (bytes, source) = fetch_latest_mmdb_bytes(license_key, http).await?;
+    attempt_refresh_from(service, license_key, false, http, path).await
+}
+
+/// `attempt_refresh` with the configured provider.
+pub async fn attempt_refresh_from(
+    service: &GeoIpService,
+    license_key: Option<&str>,
+    ip2location: bool,
+    http: &reqwest::Client,
+    path: &Path,
+) -> Result<RefreshOutcome, GeoIpError> {
+    let (bytes, source) =
+        fetch_latest_mmdb_bytes_from(GeoDatabaseKind::City, license_key, ip2location, http).await?;
     let build_epoch = validate_mmdb_bytes(&bytes, source.as_str())?;
     // One allocation, shared by the comparison and the write below.
     install_downloaded_database(
@@ -852,7 +1005,21 @@ pub async fn run_refresh_cycle(
     http: &reqwest::Client,
     path: &Path,
 ) -> Result<RefreshOutcome, GeoIpError> {
-    let Some(license_key) = license_key.filter(|key| !key.is_empty()) else {
+    // IP2Location needs no license key, and the operator chose it explicitly,
+    // so a scheduled cycle may reach it without one.
+    let ip2location = match settings.load().await {
+        Ok(geo) => geo.uses_ip2location(),
+        Err(error) => {
+            warn!(
+                error = %error,
+                "could not read the geolocation settings to see which database provider is configured; skipping this refresh check"
+            );
+            return Err(error);
+        }
+    };
+
+    let license_key = license_key.filter(|key| !key.is_empty());
+    if license_key.is_none() && !ip2location {
         info!(
             path = %path.display(),
             "skipping the scheduled GeoLite2 refresh: no MaxMind license key is configured. \
@@ -862,10 +1029,9 @@ pub async fn run_refresh_cycle(
         );
         settings.record_check_skipped_no_license_key().await?;
         return Ok(RefreshOutcome::SkippedNoLicenseKey);
-    };
-    let license_key = Some(license_key);
+    }
 
-    match attempt_refresh(service, license_key, http, path).await {
+    match attempt_refresh_from(service, license_key, ip2location, http, path).await {
         Ok(outcome) => {
             let (source, build_epoch, refreshed) = match &outcome {
                 RefreshOutcome::Updated {
@@ -2188,5 +2354,107 @@ mod tests {
             assert_eq!(DbSource::parse(source.as_str()), Some(source));
         }
         assert_eq!(DbSource::parse("something_else"), None);
+    }
+
+    // ── IP2Location as an optional database provider ──────────────────────
+
+    #[test]
+    fn ip2location_provider_selects_the_lite_downloads_for_both_databases() {
+        let (city, source) =
+            geo_db_source_url_for_provider(GeoDatabaseKind::City, None, true).expect("city url");
+        assert_eq!(source, DbSource::Ip2Location);
+        assert_eq!(
+            city.as_str(),
+            "https://download.ip2location.com/lite/ip2location/db11/IP2LOCATION-LITE-DB11.MMDB.ZIP"
+        );
+
+        let (asn, source) =
+            geo_db_source_url_for_provider(GeoDatabaseKind::Asn, Some("stored-maxmind-key"), true)
+                .expect("asn url");
+        assert_eq!(source, DbSource::Ip2Location);
+        assert_eq!(
+            asn.as_str(),
+            "https://download.ip2location.com/lite/ip2location/asn/IP2LOCATION-LITE-ASN.MMDB.ZIP"
+        );
+        assert_eq!(DbSource::parse("ip2location"), Some(DbSource::Ip2Location));
+        assert_eq!(DbSource::Ip2Location.as_str(), "ip2location");
+    }
+
+    #[test]
+    fn without_the_ip2location_provider_the_source_choice_is_unchanged() {
+        let (_, source) =
+            geo_db_source_url_for_provider(GeoDatabaseKind::City, None, false).expect("url");
+        assert_eq!(source, DbSource::BundledGithub);
+        let (_, source) =
+            geo_db_source_url_for_provider(GeoDatabaseKind::City, Some("key"), false).expect("url");
+        assert_eq!(source, DbSource::MaxMindOfficial);
+    }
+
+    fn zip_of(members: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in members {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .expect("start zip member");
+            writer.write_all(bytes).expect("write zip member");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    #[test]
+    fn the_mmdb_is_taken_out_of_the_ip2location_zip_and_the_rest_is_skipped() {
+        let archive = zip_of(&[
+            ("LICENSE-CC-BY-SA-4.0.TXT", b"license"),
+            ("README_LITE.TXT", b"readme"),
+            ("IP2LOCATION-LITE-DB11.MMDB", b"mmdb-bytes"),
+        ]);
+        assert_eq!(
+            extract_mmdb_from_zip(&archive).expect("extract"),
+            b"mmdb-bytes"
+        );
+    }
+
+    #[test]
+    fn a_zip_without_an_mmdb_or_that_is_not_a_zip_is_rejected() {
+        let archive = zip_of(&[("README_LITE.TXT", b"readme")]);
+        assert!(matches!(
+            extract_mmdb_from_zip(&archive),
+            Err(GeoIpError::ArchiveInvalid { .. })
+        ));
+        assert!(matches!(
+            extract_mmdb_from_zip(b"not a zip"),
+            Err(GeoIpError::ArchiveInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn an_mmdb_nested_in_a_parent_directory_path_is_not_taken() {
+        let archive = zip_of(&[("../escape.mmdb", b"mmdb-bytes")]);
+        assert!(extract_mmdb_from_zip(&archive).is_err());
+    }
+
+    /// Runs only when IP2LOCATION_TEST_DB11_ZIP and IP2LOCATION_TEST_ASN_ZIP
+    /// point at the downloaded LITE archives, which are not in this repository.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only: locates optional database fixtures that are not in the repository"
+    )]
+    fn real_ip2location_lite_archives_extract_and_validate() {
+        for (var, kind) in [
+            ("IP2LOCATION_TEST_DB11_ZIP", GeoDatabaseKind::City),
+            ("IP2LOCATION_TEST_ASN_ZIP", GeoDatabaseKind::Asn),
+        ] {
+            let Ok(path) = std::env::var(var) else {
+                eprintln!("{var} is not set; skipping");
+                return;
+            };
+            let archive = std::fs::read(path).expect("read archive");
+            let bytes = extract_mmdb_from_zip(&archive).expect("extract mmdb");
+            let epoch = validate_mmdb_bytes_for(kind, &bytes, DbSource::Ip2Location.as_str())
+                .expect("validate mmdb");
+            assert!(epoch > 0);
+        }
     }
 }

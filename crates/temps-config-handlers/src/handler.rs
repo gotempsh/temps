@@ -823,6 +823,9 @@ pub struct GeoSettingsMasked {
     pub effective_stale_lookup_days: u32,
     /// True when a MaxMind license key is stored. The key is never returned.
     pub maxmind_license_key_saved: bool,
+    /// The configured database provider: `"ip2location"`, or `"maxmind"` /
+    /// absent for the default.
+    pub database_provider: Option<String>,
     /// When new database bytes were last installed (ISO 8601, UTC).
     pub last_refreshed_at: Option<String>,
     /// `maxmind_official` or `bundled_github`.
@@ -843,6 +846,7 @@ impl From<temps_config::GeoSettings> for GeoSettingsMasked {
             effective_refresh_interval_hours: geo.effective_refresh_interval_hours(),
             effective_stale_lookup_days: geo.effective_stale_lookup_days(),
             maxmind_license_key_saved: geo.license_key_configured(),
+            database_provider: geo.database_provider,
             last_refreshed_at: geo.last_refreshed_at.map(iso8601),
             source: geo.source,
             last_check_at: geo.last_check_at.map(iso8601),
@@ -3830,6 +3834,24 @@ fn validate_geo_settings(geo: &temps_config::GeoSettings) -> Result<(), Problem>
         }
     }
 
+    if let Some(provider) = geo.database_provider.as_deref() {
+        let provider = provider.trim();
+        if !provider.is_empty()
+            && !provider.eq_ignore_ascii_case(temps_config::GEO_PROVIDER_MAXMIND)
+            && !provider.eq_ignore_ascii_case(temps_config::GEO_PROVIDER_IP2LOCATION)
+        {
+            return Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .title("Invalid Geolocation Database Provider")
+                .detail(format!(
+                    "geo.database_provider must be '{}' or '{}' (got '{}'); leave it empty to use the default",
+                    temps_config::GEO_PROVIDER_MAXMIND,
+                    temps_config::GEO_PROVIDER_IP2LOCATION,
+                    provider,
+                ))
+                .build());
+        }
+    }
+
     Ok(())
 }
 
@@ -4085,6 +4107,12 @@ async fn update_settings(
             // already be stale by the time the row is locked.
             geo_license_key_intent = settings.geo.license_key_intent();
             settings.geo.preserve_recorded_state(&current_settings.geo);
+            // A settings save that does not mention the database provider (an
+            // older client, or a page that does not edit it) keeps the stored
+            // choice rather than silently switching back to the default.
+            if settings.geo.database_provider.is_none() {
+                settings.geo.database_provider = current_settings.geo.database_provider.clone();
+            }
             settings
                 .geo
                 .apply_license_key_update(

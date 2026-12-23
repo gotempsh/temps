@@ -1871,6 +1871,7 @@ fn serve_static_from(site: &'static Dir<'static>, req: Request) -> Response {
 async fn download_geolite2_database_on_startup(
     dest: &Path,
     license_key: Option<&str>,
+    ip2location: bool,
 ) -> anyhow::Result<()> {
     let http = temps_geo::refresh::build_http_client()
         .map_err(|e| anyhow::anyhow!("Failed to build the GeoLite2 download client: {}", e))?;
@@ -1881,7 +1882,7 @@ async fn download_geolite2_database_on_startup(
         license_key.is_some()
     );
 
-    temps_geo::refresh::ensure_mmdb_present(dest, license_key, &http)
+    temps_geo::refresh::ensure_mmdb_present_from(dest, license_key, ip2location, &http)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1935,15 +1936,41 @@ async fn configured_maxmind_license_key(
     }
 }
 
+/// Whether the admin chose IP2Location as the geo database provider in the
+/// settings row. Unreadable settings mean "no", which keeps the existing
+/// MaxMind / bundled behaviour.
+async fn configured_geo_provider_is_ip2location(db: &Arc<DbConnection>) -> bool {
+    match temps_entities::settings::Entity::find_by_id(1)
+        .one(db.as_ref())
+        .await
+    {
+        Ok(Some(row)) => temps_config::AppSettings::from_json(row.data)
+            .geo
+            .uses_ip2location(),
+        Ok(None) => false,
+        Err(e) => {
+            warn!(
+                "Could not read the settings row for the geo database provider; using the default provider: {}",
+                e
+            );
+            false
+        }
+    }
+}
+
 /// Make sure the optional geo databases are present, without letting a slow or
 /// stalled download hold up the console.
-async fn ensure_geolite2_databases(data_dir: &Path, license_key: Option<String>) {
+async fn ensure_geolite2_databases(
+    data_dir: &Path,
+    license_key: Option<String>,
+    ip2location: bool,
+) {
     let city = data_dir.join("GeoLite2-City.mmdb");
     let asn = data_dir.join(temps_geo::ASN_DB_FILENAME);
     // One after the other: each download is held in memory until it is written.
     let downloads = async move {
-        ensure_geolite2_database(&city, license_key.as_deref()).await;
-        ensure_geolite2_asn_database(&asn, license_key.as_deref()).await;
+        ensure_geolite2_database(&city, license_key.as_deref(), ip2location).await;
+        ensure_geolite2_asn_database(&asn, license_key.as_deref(), ip2location).await;
     };
     let wait = temps_geo::refresh::startup_download_deadline()
         .saturating_duration_since(std::time::Instant::now());
@@ -1974,7 +2001,11 @@ where
 ///
 /// Never fails startup: without the ASN database, datacenter detection is off
 /// and the analytics settings page says so, but everything else works.
-async fn ensure_geolite2_asn_database(default_db_path: &Path, license_key: Option<&str>) {
+async fn ensure_geolite2_asn_database(
+    default_db_path: &Path,
+    license_key: Option<&str>,
+    ip2location: bool,
+) {
     let cwd_path = PathBuf::from(format!("./{}", temps_geo::ASN_DB_FILENAME));
     if cwd_path.exists() || default_db_path.exists() {
         debug!("✓ GeoLite2-ASN database present");
@@ -2000,10 +2031,11 @@ async fn ensure_geolite2_asn_database(default_db_path: &Path, license_key: Optio
         default_db_path.display(),
         license_key.is_some()
     );
-    match temps_geo::ensure_mmdb_present_for(
+    match temps_geo::refresh::ensure_mmdb_present_for_from(
         temps_geo::GeoDatabaseKind::Asn,
         default_db_path,
         license_key,
+        ip2location,
         &http,
     )
     .await
@@ -2023,7 +2055,11 @@ async fn ensure_geolite2_asn_database(default_db_path: &Path, license_key: Optio
 /// Checks current directory and data directory; if neither has the file,
 /// downloads it to `default_db_path`. A failed download is a warning: the
 /// server runs without geolocation until the file is provided.
-async fn ensure_geolite2_database(default_db_path: &Path, license_key: Option<&str>) {
+async fn ensure_geolite2_database(
+    default_db_path: &Path,
+    license_key: Option<&str>,
+    ip2location: bool,
+) {
     // Check multiple locations in order of preference
     let search_paths = vec![
         // 1. Current working directory (most convenient for local development)
@@ -2047,7 +2083,7 @@ async fn ensure_geolite2_database(default_db_path: &Path, license_key: Option<&s
         search_paths[0].display(),
         search_paths[1].display()
     );
-    match download_geolite2_database_on_startup(default_db_path, license_key).await {
+    match download_geolite2_database_on_startup(default_db_path, license_key, ip2location).await {
         Ok(()) => {}
         Err(e) => warn!(
             first_location = %search_paths[0].display(),

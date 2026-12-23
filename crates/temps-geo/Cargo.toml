@@ -31,6 +31,7 @@ temps-core = { path = "../temps-core" }
 temps-entities = { path = "../temps-entities" }
 temps-authz = { path = "../temps-authz" }
 url = { workspace = true }
+zip = { workspace = true }
 utoipa = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["time", "rt", "fs"] }

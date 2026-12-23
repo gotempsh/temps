@@ -1619,4 +1619,41 @@ mod tests {
 
         std::fs::remove_dir_all(&root).expect("remove test directories");
     }
+
+    /// Runs only when IP2LOCATION_TEST_DB11_MMDB and IP2LOCATION_TEST_ASN_MMDB
+    /// point at IP2Location MMDB files, which are not in this repository.
+    #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only: locates optional database fixtures that are not in the repository"
+    )]
+    async fn ip2location_mmdb_files_answer_through_the_existing_reader() {
+        let (Ok(city), Ok(asn)) = (
+            std::env::var("IP2LOCATION_TEST_DB11_MMDB"),
+            std::env::var("IP2LOCATION_TEST_ASN_MMDB"),
+        ) else {
+            eprintln!("IP2Location test databases not set; skipping");
+            return;
+        };
+        let service =
+            MaxMindGeoIpService::load(std::path::Path::new(&city), std::path::Path::new(&asn))
+                .expect("load the IP2Location databases");
+
+        let location = service
+            .geolocate("8.8.8.8".parse().unwrap())
+            .await
+            .expect("geolocate 8.8.8.8");
+        assert_eq!(location.country_code.as_deref(), Some("US"));
+        assert!(location.city.is_some());
+        assert!(location.latitude.is_some() && location.longitude.is_some());
+        assert_eq!(location.timezone.as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(location.asn_number, Some(15169));
+        assert!(location.asn_org.is_some());
+
+        let location = service
+            .geolocate("2001:4860:4860::8888".parse().unwrap())
+            .await
+            .expect("geolocate an IPv6 address");
+        assert_eq!(location.country_code.as_deref(), Some("US"));
+    }
 }

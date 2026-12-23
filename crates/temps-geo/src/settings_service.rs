@@ -262,6 +262,7 @@ mod tests {
             // without covering it here is a compile error rather than a
             // silently untested round trip.
             geo: GeoSettings {
+                database_provider: Some(temps_config::GEO_PROVIDER_IP2LOCATION.to_string()),
                 refresh_interval_hours: Some(8),
                 stale_lookup_days: Some(21),
                 maxmind_license_key: None,

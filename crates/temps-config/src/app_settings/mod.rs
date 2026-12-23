@@ -2336,6 +2336,16 @@ pub const GEO_SOURCE_MAXMIND_OFFICIAL: &str = "maxmind_official";
 /// `GeoSettings::source` when the database came from the copy committed to the
 /// Temps repository (no license key needed).
 pub const GEO_SOURCE_BUNDLED_GITHUB: &str = "bundled_github";
+/// `GeoSettings::source` when the database came from the IP2Location LITE
+/// download (no license key or account needed).
+pub const GEO_SOURCE_IP2LOCATION: &str = "ip2location";
+
+/// `GeoSettings::database_provider`: keep the existing behaviour, MaxMind when a
+/// license key is configured and the copy committed to this repository otherwise.
+pub const GEO_PROVIDER_MAXMIND: &str = "maxmind";
+/// `GeoSettings::database_provider`: download the IP2Location databases (DB11 city
+/// and ASN, in MMDB format) from the IP2Location LITE download.
+pub const GEO_PROVIDER_IP2LOCATION: &str = "ip2location";
 /// `GeoSettings::last_check_status` for a refresh attempt that succeeded.
 pub const GEO_CHECK_STATUS_OK: &str = "ok";
 /// `GeoSettings::last_check_status` for a refresh attempt that failed.
@@ -2403,6 +2413,12 @@ pub enum GeoSettingsError {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct GeoSettings {
+    /// Which database provider downloads come from: `None` or
+    /// `"maxmind"` keeps the existing behaviour, `"ip2location"`
+    /// downloads the IP2Location databases instead. Read it through
+    /// [`GeoSettings::uses_ip2location`].
+    pub database_provider: Option<String>,
+
     /// How often the scheduled refresh job runs. `None` means
     /// [`DEFAULT_GEO_REFRESH_INTERVAL_HOURS`]; read it through
     /// [`GeoSettings::effective_refresh_interval_hours`].
@@ -2467,6 +2483,7 @@ impl std::fmt::Debug for GeoSettings {
         f.debug_struct("GeoSettings")
             .field("refresh_interval_hours", &self.refresh_interval_hours)
             .field("stale_lookup_days", &self.stale_lookup_days)
+            .field("database_provider", &self.database_provider)
             .field("license_key_configured", &self.license_key_configured())
             .field("last_refreshed_at", &self.last_refreshed_at)
             .field("source", &self.source)
@@ -2479,6 +2496,13 @@ impl std::fmt::Debug for GeoSettings {
 }
 
 impl GeoSettings {
+    /// Whether downloads should come from IP2Location.
+    pub fn uses_ip2location(&self) -> bool {
+        self.database_provider
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case(GEO_PROVIDER_IP2LOCATION))
+    }
+
     /// Refresh cadence actually applied, with the default and the safety
     /// bounds resolved.
     pub fn effective_refresh_interval_hours(&self) -> u32 {
