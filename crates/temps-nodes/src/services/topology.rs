@@ -301,11 +301,11 @@ impl TopologyService {
 
     pub async fn status(&self) -> Result<TopologyStatus, TopologyError> {
         let workers = self.worker_roles().await?;
-        // Only a split control plane has separate proxy processes to look for.
-        let proxy_hosts = match self.process.as_deref() {
-            Some(process) if !process.serves_public_traffic => self.live_proxy_hosts().await?,
-            _ => Vec::new(),
-        };
+        // Read whatever this process does: a separate `temps proxy` can run
+        // beside a console that serves traffic itself, and its machine holds
+        // the installation key all the same. Only a separate proxy process
+        // writes these heartbeats, so a single process lists none.
+        let proxy_hosts = self.live_proxy_hosts().await?;
         Ok(describe(
             &self.policy,
             self.process.as_deref(),
@@ -1267,7 +1267,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_reads_the_nodes_and_skips_the_proxy_read_in_a_single_process() {
+    async fn a_single_process_with_no_separate_proxy_reporting_lists_none() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![
                 node_result("control-plane", "active", serde_json::json!({})),
@@ -1278,18 +1278,82 @@ mod tests {
                     serde_json::json!({ "temps.sh/role": "builder" }),
                 ),
             ]])
+            .append_query_results(vec![Vec::<BTreeMap<&'static str, Value>>::new()])
             .into_connection();
         let service = TopologyService::new(
             Arc::new(db),
             Arc::new(LocalWorkloadPolicy::full(true)),
             Some(Arc::new(process(true))),
         );
-        // One result was queued: a second read would fail the test.
         let status = service.status().await.expect("status");
         assert_eq!(status.workers.total, 2);
         assert_eq!(status.workers.builders, 1);
         assert_eq!(status.layout, TopologyLayout::WorkersAndControlPlane);
         assert!(status.proxies.is_empty());
+    }
+
+    /// A separate `temps proxy` can run beside a console that serves traffic
+    /// itself. Its machine holds the installation key, so it is listed, and
+    /// the console's own listener is still reported as in-process.
+    #[tokio::test]
+    async fn a_separate_proxy_beside_a_console_that_serves_traffic_itself_is_listed() {
+        for process in [Some(Arc::new(process(true))), None] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<BTreeMap<&'static str, Value>>::new()])
+                .append_query_results(vec![vec![proxy_result("front-1")]])
+                .into_connection();
+            let knows_itself = process.is_some();
+            let service = TopologyService::new(
+                Arc::new(db),
+                Arc::new(LocalWorkloadPolicy::full(true)),
+                process,
+            );
+            let status = service.status().await.expect("status");
+            assert_eq!(
+                status.proxies,
+                vec![ProxyMachine {
+                    hostname: "front-1".to_string(),
+                    shares_control_plane_host_name: knows_itself.then_some(false),
+                    holds_key_material: true,
+                }]
+            );
+            assert_eq!(
+                status.control_plane.public_proxy,
+                if knows_itself {
+                    PublicProxyPlacement::InProcess
+                } else {
+                    PublicProxyPlacement::Unknown
+                }
+            );
+            // What this machine does is unchanged by the other one.
+            assert_eq!(
+                status
+                    .control_plane
+                    .roles
+                    .contains(&TopologyRole::PublicProxy),
+                knows_itself
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_proxy_read_names_the_read_that_failed() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<BTreeMap<&'static str, Value>>::new()])
+            .append_query_errors(vec![DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        let service = TopologyService::new(
+            Arc::new(db),
+            Arc::new(LocalWorkloadPolicy::full(true)),
+            Some(Arc::new(process(true))),
+        );
+        let error = service.status().await.expect_err("the read fails");
+        assert!(
+            error
+                .to_string()
+                .contains("list the separate proxy processes"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1331,6 +1395,7 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![page_of_nodes(1, full_page)])
             .append_query_results(vec![page_of_nodes(full_page + 1, 1)])
+            .append_query_results(vec![Vec::<BTreeMap<&'static str, Value>>::new()])
             .into_connection();
         let db = Arc::new(db);
         let service = TopologyService::new(
@@ -1348,7 +1413,8 @@ mod tests {
         let log = Arc::try_unwrap(db)
             .expect("service dropped, leaving one DB reference")
             .into_transaction_log();
-        assert_eq!(log.len(), 2, "{log:?}");
+        // Two pages of nodes, then the separate proxy processes.
+        assert_eq!(log.len(), 3, "{log:?}");
         let second = format!("{:?}", log[1]);
         assert!(second.contains("LIMIT"), "{second}");
         assert!(

@@ -130,9 +130,15 @@ mod tests {
         }))
     }
 
+    /// No separate proxy process is reporting: the second read of a status.
+    fn no_proxies() -> Vec<Vec<BTreeMap<&'static str, Value>>> {
+        vec![Vec::new()]
+    }
+
     fn no_nodes() -> MockDatabase {
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![Vec::<BTreeMap<&'static str, Value>>::new()])
+            .append_query_results(no_proxies())
     }
 
     async fn get_status(
@@ -220,10 +226,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_control_plane_without_workloads_reports_the_policy_and_not_isolation() {
-        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results(vec![vec![
-            worker_row(serde_json::json!({})),
-            worker_row(serde_json::json!({ "temps.sh/role": "builder" })),
-        ]]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![
+                worker_row(serde_json::json!({})),
+                worker_row(serde_json::json!({ "temps.sh/role": "builder" })),
+            ]])
+            .append_query_results(no_proxies());
         let (status, _, body) = get_status(
             app(db, LocalWorkloadPolicy::control_plane(false)),
             Some(settings_reader()),
