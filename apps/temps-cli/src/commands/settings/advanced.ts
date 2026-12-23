@@ -167,6 +167,13 @@ export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
  */
 export const OWN_COMMAND_SETTINGS: Record<string, Readonly<Record<string, string>>> = {
   preview_gateway: { enabled: 'temps preview-gateway configure --enable | --disable' },
+  // The server keeps the stored limits on a settings save and answers 200:
+  // without this a limit an operator "saved" here would not be in force.
+  credential_policy: {
+    max_lifetime_days: 'temps apikeys policy set --max-lifetime <days|none>',
+    require_expiry: 'temps apikeys policy set --require-expiry | --no-require-expiry',
+    unused_warning_days: 'temps apikeys policy set --unused-after <days|none>',
+  },
 }
 
 /**

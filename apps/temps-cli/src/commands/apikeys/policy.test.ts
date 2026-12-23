@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { buildPolicy, reasons } from './policy.js'
+import { buildPolicy, namesEveryLimit, nextPageCommand, policyRequest, reasons } from './policy.js'
 
 const current = { max_lifetime_days: 90, require_expiry: false, unused_warning_days: 60 }
 
@@ -24,6 +24,54 @@ describe('temps apikeys policy set', () => {
       expect(() => buildPolicy(current, { unusedAfter: value })).toThrow('--unused-after')
     }
   })
+})
+
+describe('replacing limits the server cannot read', () => {
+  const every = { maxLifetime: '30', requireExpiry: true, unusedAfter: 'none' }
+
+  test('a change that names every limit needs no stored ones', () => {
+    expect(namesEveryLimit(every)).toBe(true)
+    expect(buildPolicy(undefined, every)).toEqual({
+      max_lifetime_days: 30,
+      require_expiry: true,
+      unused_warning_days: null,
+    })
+    // --no-require-expiry names the limit too.
+    expect(namesEveryLimit({ ...every, requireExpiry: false })).toBe(true)
+  })
+
+  test('a partial change is refused without them, and says how to replace', () => {
+    for (const partial of [{ maxLifetime: '30' }, { requireExpiry: true }, { maxLifetime: '30', unusedAfter: '60' }]) {
+      expect(namesEveryLimit(partial)).toBe(false)
+      expect(() => buildPolicy(undefined, partial)).toThrow('name all three')
+    }
+  })
+})
+
+describe('a change made over limits that were read', () => {
+  const read = { max_lifetime_days: 90, require_expiry: true, unused_warning_days: 90 }
+
+  test('names them, so the server can refuse it when they changed meanwhile', () => {
+    expect(policyRequest(read, { unusedAfter: '30' })).toEqual({
+      max_lifetime_days: 90,
+      require_expiry: true,
+      unused_warning_days: 30,
+      replaces: read,
+    })
+  })
+
+  test('one that names every limit read nothing and replaces whatever is stored', () => {
+    const request = policyRequest(undefined, { maxLifetime: '30', requireExpiry: false, unusedAfter: 'none' })
+    expect(request).toEqual({ max_lifetime_days: 30, require_expiry: false, unused_warning_days: null })
+    expect('replaces' in request).toBe(false)
+  })
+})
+
+test('the next page of the report keeps the page size', () => {
+  expect(nextPageCommand(1, 1)).toBe('temps apikeys policy report --page 2 --page-size 1')
+  expect(nextPageCommand(3, 50)).toBe('temps apikeys policy report --page 4 --page-size 50')
+  // The default size needs no flag.
+  expect(nextPageCommand(1, 20)).toBe('temps apikeys policy report --page 2')
 })
 
 test('a reported credential says why', () => {

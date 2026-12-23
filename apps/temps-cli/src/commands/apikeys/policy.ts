@@ -25,6 +25,7 @@ import { info, json, keyValue, newline, success } from '../../ui/output.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 
 const MAX_DAYS = 3650
+const DEFAULT_PAGE_SIZE = 20
 
 export interface PolicySetOptions {
   maxLifetime?: string
@@ -43,18 +44,50 @@ function parseDays(flag: string, value: string): number | null {
   return days
 }
 
-/** The policy to save from the flags over the current one. */
-export function buildPolicy(current: CredentialPolicy, options: PolicySetOptions): UpdateCredentialPolicyRequest {
+/** Whether the flags name every limit, so nothing has to be read first. */
+export function namesEveryLimit(options: PolicySetOptions): boolean {
+  return options.maxLifetime !== undefined && options.requireExpiry !== undefined && options.unusedAfter !== undefined
+}
+
+/**
+ * The policy to save from the flags over the current one. `current` may be
+ * left out only when the flags name every limit: that is how limits the
+ * server cannot read are replaced.
+ */
+export function buildPolicy(current: CredentialPolicy | undefined, options: PolicySetOptions): UpdateCredentialPolicyRequest {
   if (options.maxLifetime === undefined && options.requireExpiry === undefined && options.unusedAfter === undefined) {
     throw new ValidationError('Nothing to change: pass --max-lifetime, --require-expiry, --no-require-expiry or --unused-after')
   }
+  if (current === undefined && !namesEveryLimit(options)) {
+    throw new ValidationError(REPLACE_HINT)
+  }
   return {
     max_lifetime_days:
-      options.maxLifetime === undefined ? (current.max_lifetime_days ?? null) : parseDays('--max-lifetime', options.maxLifetime),
-    require_expiry: options.requireExpiry ?? current.require_expiry ?? false,
+      options.maxLifetime === undefined ? (current?.max_lifetime_days ?? null) : parseDays('--max-lifetime', options.maxLifetime),
+    require_expiry: options.requireExpiry ?? current?.require_expiry ?? false,
     unused_warning_days:
-      options.unusedAfter === undefined ? (current.unused_warning_days ?? null) : parseDays('--unused-after', options.unusedAfter),
+      options.unusedAfter === undefined ? (current?.unused_warning_days ?? null) : parseDays('--unused-after', options.unusedAfter),
   }
+}
+
+/**
+ * What to send. A change made over limits that were read names them in
+ * `replaces`, so the server refuses it when someone stored other limits in
+ * between instead of putting the old ones back. One that names every limit
+ * read nothing and replaces whatever is stored.
+ */
+export function policyRequest(current: CredentialPolicy | undefined, options: PolicySetOptions): UpdateCredentialPolicyRequest {
+  const policy = buildPolicy(current, options)
+  return current === undefined ? policy : { ...policy, replaces: current }
+}
+
+const REPLACE_HINT =
+  'To replace limits that cannot be read, name all three: --max-lifetime <days|none>, --require-expiry or --no-require-expiry, and --unused-after <days|none>'
+
+/** The command that shows the next page of the report, with the same page size. */
+export function nextPageCommand(page: number, pageSize: number): string {
+  const size = pageSize === DEFAULT_PAGE_SIZE ? '' : ` --page-size ${pageSize}`
+  return `temps apikeys policy report --page ${page + 1}${size}`
 }
 
 /** Why the server points a credential out. */
@@ -85,7 +118,7 @@ export function registerPolicyCommands(apikeys: Command): void {
 
   policy
     .command('set')
-    .description('Change the limits (instance admin). Existing keys keep working')
+    .description('Change the limits (instance admin). Existing keys keep working. Naming all three limits replaces them without reading the stored ones')
     .option('--max-lifetime <days>', 'Most days a new key or token may live, or "none"')
     .option('--require-expiry', 'Refuse a new key or token that never expires')
     .option('--no-require-expiry', 'Allow them again')
@@ -97,21 +130,21 @@ export function registerPolicyCommands(apikeys: Command): void {
     .command('report')
     .description('List live keys and tokens outside the limits or unused (instance admin)')
     .option('--page <n>', 'Page number', '1')
-    .option('--page-size <n>', 'Rows per page (max 100)', '20')
+    .option('--page-size <n>', 'Rows per page (max 100)', String(DEFAULT_PAGE_SIZE))
     .option('--json', 'Output in JSON format')
     .action(reportPolicy)
 }
 
-async function readPolicy(): Promise<CredentialPolicy> {
+async function readPolicy(hint?: string): Promise<CredentialPolicy> {
   const { data, error } = await getCredentialPolicy({ client })
-  if (error || !data) fail('Could not read the key limits', error)
+  if (error || !data) fail(hint ? `Could not read the key limits. ${hint}` : 'Could not read the key limits', error)
   return data
 }
 
 async function showPolicy(options: { json?: boolean }): Promise<void> {
   await requireAuth()
   await setupClient()
-  const policy = await withSpinner('Key limits...', readPolicy)
+  const policy = await withSpinner('Key limits...', () => readPolicy())
   if (options.json) {
     json(policy)
     return
@@ -125,8 +158,11 @@ async function setPolicy(options: PolicySetOptions): Promise<void> {
   await requireAuth()
   await setupClient()
   const saved = await withSpinner('Saving key limits...', async () => {
-    const body = buildPolicy(await readPolicy(), options)
-    const { data, error } = await updateCredentialPolicy({ client, body })
+    // Stored limits that do not parse cannot be read, so a change that names
+    // every limit does not read them: it is how they are repaired.
+    const current = namesEveryLimit(options) ? undefined : await readPolicy(REPLACE_HINT)
+    // When the limits changed meanwhile the server says so, with both sets.
+    const { data, error } = await updateCredentialPolicy({ client, body: policyRequest(current, options) })
     if (error || !data) fail('Could not save the key limits', error)
     return data
   })
@@ -174,6 +210,6 @@ async function reportPolicy(options: { page: string; pageSize: string; json?: bo
     { header: 'Expires', accessor: (row) => date(row.expires_at) },
   ]
   printTable(report.credentials, columns, { style: 'minimal' })
-  if (report.total > page * pageSize) info(`More: temps apikeys policy report --page ${page + 1}`)
+  if (report.total > page * pageSize) info(`More: ${nextPageCommand(page, pageSize)}`)
   newline()
 }

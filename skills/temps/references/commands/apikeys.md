@@ -115,7 +115,7 @@ How long API keys and project tokens may live on this server
 **Subcommands:**
 
 - `show` - Show the limits
-- `set` - Change the limits (instance admin). Existing keys keep working
+- `set` - Change the limits (instance admin). Existing keys keep working. Naming all three limits replaces them without reading the stored ones
 - `report` - List live keys and tokens outside the limits or unused (instance admin)
 
 #### `apikeys policy show`
@@ -130,7 +130,7 @@ Show the limits
 
 #### `apikeys policy set`
 
-Change the limits (instance admin). Existing keys keep working
+Change the limits (instance admin). Existing keys keep working. Naming all three limits replaces them without reading the stored ones
 
 **Options:**
 

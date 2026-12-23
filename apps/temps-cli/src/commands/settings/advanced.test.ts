@@ -135,6 +135,30 @@ describe('settings apply helpers', () => {
     })
   })
 
+  test('the key limits are refused with the command that changes them', () => {
+    const stored = { max_lifetime_days: 90, require_expiry: false, unused_warning_days: 60 }
+    const withLimits = { ...current, credential_policy: stored }
+    const commands = {
+      max_lifetime_days: ['30', 'temps apikeys policy set --max-lifetime <days|none>'],
+      require_expiry: ['true', 'temps apikeys policy set --require-expiry | --no-require-expiry'],
+      unused_warning_days: ['null', 'temps apikeys policy set --unused-after <days|none>'],
+    }
+    for (const [field, [value, command]] of Object.entries(commands)) {
+      // The server would keep the stored value and still answer 200.
+      expect(() =>
+        mergeSettings(withLimits, undefined, settingsAssignments([`credential_policy.${field}=${value}`], undefined)),
+      ).toThrow(`"credential_policy.${field}" is not changed by a settings save. Use: ${command}`)
+    }
+    expect(() => mergeSettings(withLimits, { credential_policy: { max_lifetime_days: 30 } }, [])).toThrow(
+      'The settings file changes "credential_policy.max_lifetime_days", which a settings save does not change. Use: temps apikeys policy set --max-lifetime <days|none>',
+    )
+    expect(() =>
+      mergeSettings(withLimits, undefined, settingsAssignments(['credential_policy={"require_expiry":true}'], undefined)),
+    ).toThrow('"credential_policy" changes "credential_policy.require_expiry"')
+    // A file saved from `settings get` carries the stored limits and stays usable.
+    expect(mergeSettings(withLimits, { credential_policy: stored }, []).credential_policy).toEqual(stored)
+  })
+
   test('a known section the GET response leaves out is created from the assignment', () => {
     expect(mergeSettings(current, undefined, settingsAssignments(['geo.refresh_interval_hours=8'], undefined)).geo).toEqual({
       refresh_interval_hours: 8,
