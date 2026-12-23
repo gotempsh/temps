@@ -601,6 +601,34 @@ fn a_failed_compose_build_is_a_build_error_whatever_its_cause() {
     );
 }
 
+/// A Compose service that exits at startup has its log tail appended to
+/// the failure. What the application printed there, the Compose build
+/// diagnostic included, does not make it a build error: with "Build errors"
+/// off and "Deployment failures" on, this failure must still alert.
+#[test]
+fn a_compose_log_tail_does_not_choose_the_build_preference() {
+    for separator in ["\n", "\\n"] {
+        let reason = format!(
+            "Required job 'deploy_compose' failed: Compose deploy failed: Compose stack 'app' \
+             did not become ready within 300s: service 'api' exited{separator}{separator}\
+             Container logs for unhealthy/stopped services:{separator}{separator}--- app-api-1 \
+             (service 'api', state=exited, health=n/a) ---{separator}entrypoint: docker compose \
+             build failed: retry later"
+        );
+        let failure = describe_failure(Some(&reason), Some(3));
+        assert_eq!(
+            failure.as_ref().map(|failure| failure.stage),
+            Some(DeploymentFailureStage::Runtime),
+            "{reason}"
+        );
+        assert_eq!(
+            FailureKind::of_failure(Some(&reason), failure.as_ref()),
+            FailureKind::Deployment,
+            "{reason}"
+        );
+    }
+}
+
 /// A failure event can outlive the failure: a cancellation that raced the
 /// deploy error leaves the deployment cancelled. Nothing is left to fix,
 /// and no later success would close the alarm.

@@ -62,7 +62,8 @@ use tracing::{debug, error, info, warn};
 
 use super::failover_recovery_alarms::recovery_of;
 use super::failure_classifier::{
-    describe_failure, failed_job_id, DeploymentFailureInfo, DeploymentFailureStage,
+    describe_failure, failed_job_id, is_compose_build_failure, DeploymentFailureInfo,
+    DeploymentFailureStage,
 };
 
 /// Attempts per event, as for the failover recovery alarm: a database blip
@@ -210,9 +211,13 @@ impl FailureKind {
     /// (a full disk, say, is classified as a resource failure): a required
     /// `build_image` job that failed, or a `docker compose build` that did,
     /// whose job is `deploy_compose`. Otherwise the classified stage decides.
+    ///
+    /// The Compose diagnostic counts where Compose wrote it, not in the log
+    /// tail of a service that failed to start: what an application prints
+    /// must not choose the preference.
     pub fn of_failure(reason: Option<&str>, failure: Option<&DeploymentFailureInfo>) -> Self {
         if reason.and_then(failed_job_id) == Some("build_image")
-            || reason.is_some_and(|reason| reason.contains(COMPOSE_BUILD_FAILED))
+            || reason.is_some_and(is_compose_build_failure)
         {
             return Self::Build;
         }
@@ -240,10 +245,6 @@ impl FailureKind {
         }
     }
 }
-
-/// What a failed `docker compose build` says, whichever stage the rest of
-/// its output is classified in.
-const COMPOSE_BUILD_FAILED: &str = "docker compose build failed";
 
 /// Whether an alarm of `severity` reaches the notification channels under
 /// the operator's minimum severity. A minimum that does not parse (the API
