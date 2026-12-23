@@ -54,7 +54,7 @@ pub(super) struct BranchTarget<'a> {
 /// A request that names the branch the environment already has changes
 /// nothing and is not asked about. A replayed approval always is, so it is
 /// used here or refused, never passed over.
-pub(super) async fn environment_branch(
+async fn environment_branch(
     change: BranchChange<'_>,
     target: BranchTarget<'_>,
     wanted: Option<&Option<String>>,
@@ -90,6 +90,44 @@ pub(super) async fn environment_branch(
             },
         )
         .await
+}
+
+/// A save of an environment's settings, through the one gate it needs.
+pub(super) async fn environment_settings(
+    change: BranchChange<'_>,
+    project: &temps_entities::projects::Model,
+    environment: &temps_entities::environments::Model,
+    settings: &super::types::UpdateEnvironmentSettingsRequest,
+) -> Result<(), Problem> {
+    if removes_protection_gate(environment.protected, settings.protected) {
+        environment_protection(
+            change,
+            ProtectionTarget {
+                project_id: project.id,
+                project_name: &project.name,
+                environment_id: environment.id,
+                environment_name: &environment.name,
+                currently_protected: environment.protected,
+                current_branch: &environment.branch,
+            },
+            settings.protected,
+            settings.branch.as_ref(),
+        )
+        .await
+    } else {
+        environment_branch(
+            change,
+            BranchTarget {
+                project_id: project.id,
+                project_name: &project.name,
+                environment_id: environment.id,
+                environment_name: &environment.name,
+                current: &environment.branch,
+            },
+            settings.branch.as_ref(),
+        )
+        .await
+    }
 }
 
 /// Who asks to create an environment, and on which request.
@@ -175,7 +213,7 @@ pub(super) async fn environment_restore(
 /// A request that removes the protection and also changes the branch is one
 /// approval under this action, with the branch change among its details:
 /// `branch` is the request's `branch`, as for [`environment_branch`].
-pub(super) async fn environment_protection(
+async fn environment_protection(
     change: BranchChange<'_>,
     target: ProtectionTarget<'_>,
     wanted: Option<bool>,
@@ -244,7 +282,7 @@ pub(super) struct ProtectionTarget<'a> {
 /// changes. Decided by the environment as it is now, for a replayed request
 /// too: a save approved as a branch change that would now remove protection
 /// reaches the protection gate, where that approval does not open it.
-pub(super) fn removes_protection_gate(currently_protected: bool, wanted: Option<bool>) -> bool {
+fn removes_protection_gate(currently_protected: bool, wanted: Option<bool>) -> bool {
     currently_protected && wanted == Some(false)
 }
 

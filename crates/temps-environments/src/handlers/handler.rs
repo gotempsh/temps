@@ -9,6 +9,7 @@ use super::audit::{
     EnvironmentVariableValuesRevealedAudit, EnvironmentVariableWrittenAudit,
     ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
 };
+use super::granted_project::require_granted_project_write_authority;
 use super::types::AppState;
 use axum::Router;
 use axum::{
@@ -120,62 +121,6 @@ impl From<crate::services::env_var_service::EnvVarError> for Problem {
 fn require_plaintext_environment_read(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
     permission_guard!(auth, EnvironmentsRead);
     permission_guard!(auth, SecretsRead);
-    Ok(())
-}
-
-/// ADR 045: an environment variable is delivered into a granted project's
-/// container verbatim, and a secret is materialised as a file under
-/// `/run/secrets/<KEY>` -- either is enough to get arbitrary code execution
-/// in most runtimes once a shell reads it (`NODE_OPTIONS`, `PYTHONSTARTUP`,
-/// `BASH_ENV`, ...). That makes writing one here the same "plant the input a
-/// later deployment executes as host root" attack the runtime-write and
-/// source-field guards in `temps-projects` close -- through a channel neither
-/// of those covers, since env vars and secrets are never part of the same
-/// request as either. `Role::User` holds `EnvironmentsCreate`/
-/// `EnvironmentsWrite`, and OSS never registers a `ProjectAccessChecker`
-/// (`project_access_guard!` is a no-op), so this is reachable against any
-/// project -- including one an admin just created for host Docker access,
-/// which "carries no restrictive access grants of its own" (ADR 045).
-pub(crate) async fn require_granted_project_write_authority(
-    environment_service: &crate::services::environment_service::EnvironmentService,
-    auth: &temps_auth::AuthContext,
-    project_id: i32,
-    field: &str,
-) -> Result<(), Problem> {
-    require_granted_project_write_authority_against(
-        environment_service,
-        temps_core::docker_socket_grant::process_grant(),
-        auth,
-        project_id,
-        field,
-    )
-    .await
-}
-
-/// [`require_granted_project_write_authority`] with the grant injected,
-/// rather than read from the process-wide `OnceLock`, so it is testable
-/// without mutating global state — same reasoning as
-/// `ProjectService::guard_granted_project_write_against` in `temps-projects`.
-async fn require_granted_project_write_authority_against(
-    environment_service: &crate::services::environment_service::EnvironmentService,
-    grant: &temps_core::docker_socket_grant::DockerSocketGrant,
-    auth: &temps_auth::AuthContext,
-    project_id: i32,
-    field: &str,
-) -> Result<(), Problem> {
-    let project = environment_service.get_project(project_id).await?;
-    let caller = temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-        auth.is_instance_admin(),
-    );
-    if temps_core::docker_socket_grant::deploy_requires_instance_admin(grant, &project.slug, caller)
-    {
-        return Err(temps_core::error_builder::forbidden()
-            .title("Host Docker Access Write Requires An Admin")
-            .detail(
-                temps_core::docker_socket_grant::granted_project_write_reason(&project.slug, field),
-            )
-            .build());
-    }
     Ok(())
 }
 
@@ -1846,43 +1791,20 @@ pub async fn update_environment_settings(
     // on the environment as read here, so the save below is refused if it
     // changed before the save took its lock.
     let checked_state = super::approval_gates::settings_fingerprint(&environment);
-    let gate_call = super::approval_gates::BranchChange {
-        gate: &state.approval_gate,
-        auth: &auth,
-        metadata: &metadata,
-        approved: approved.as_deref(),
-        held,
-        precondition: checked_state.clone(),
-    };
-    if super::approval_gates::removes_protection_gate(environment.protected, settings.protected) {
-        super::approval_gates::environment_protection(
-            gate_call,
-            super::approval_gates::ProtectionTarget {
-                project_id,
-                project_name: &project.name,
-                environment_id: environment.id,
-                environment_name: &environment.name,
-                currently_protected: environment.protected,
-                current_branch: &environment.branch,
-            },
-            settings.protected,
-            settings.branch.as_ref(),
-        )
-        .await?;
-    } else {
-        super::approval_gates::environment_branch(
-            gate_call,
-            super::approval_gates::BranchTarget {
-                project_id,
-                project_name: &project.name,
-                environment_id: environment.id,
-                environment_name: &environment.name,
-                current: &environment.branch,
-            },
-            settings.branch.as_ref(),
-        )
-        .await?;
-    }
+    super::approval_gates::environment_settings(
+        super::approval_gates::BranchChange {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+            precondition: checked_state.clone(),
+        },
+        &project,
+        &environment,
+        &settings,
+    )
+    .await?;
 
     let updated_environment = state
         .environment_service
@@ -3242,6 +3164,7 @@ pub struct ApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::granted_project::require_granted_project_write_authority_against;
 
     /// An unreachable worker is a 409 the caller can retry; any other
     /// teardown failure is a 500 naming the environment.

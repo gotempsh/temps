@@ -3,6 +3,7 @@
 
 mod approval_gates;
 pub mod audit;
+mod granted_project;
 pub mod handler;
 pub mod ingress;
 pub mod types;
