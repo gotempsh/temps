@@ -199092,7 +199092,7 @@
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's git connection or repository changed while the request was being saved; reload it and try again"
+            "description": "The project's git connection or repository changed while the request was being saved; reload it and try again. Or another change to its git settings or webhook is still running; try again in a moment"
           },
           "500": {
             "description": "Internal server error"
@@ -199148,6 +199148,9 @@
           "404": {
             "description": "Project not found"
           },
+          "409": {
+            "description": "Another change to the project's git settings or webhook is still running; try again in a moment"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -199201,6 +199204,9 @@
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "Another change to the project's git settings or webhook is still running; try again in a moment"
           },
           "500": {
             "description": "Internal server error"

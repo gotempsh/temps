@@ -105979,7 +105979,7 @@ export type UpdateGitSettingsErrors = {
      */
     404: unknown;
     /**
-     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     * The project's git connection or repository changed while the request was being saved; reload it and try again. Or another change to its git settings or webhook is still running; try again in a moment
      */
     409: unknown;
     /**
@@ -106027,6 +106027,10 @@ export type ReinstallGithubWebhookErrors = {
      */
     404: unknown;
     /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -106070,6 +106074,10 @@ export type ReinstallGitlabWebhookErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
     /**
      * Internal server error
      */
