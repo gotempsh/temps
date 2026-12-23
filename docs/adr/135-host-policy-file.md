@@ -287,7 +287,7 @@ answer whatever the file says:
 | Agent routes | |
 |---|---|
 | `/agent/services/exec` | Not behind `container_exec` yet (see "Not implemented"). |
-| `/agent/containers/deploy`, `/agent/v2/containers/deploy`, `/agent/services`, `/agent/services/workload`, the state stream | Creating containers, with the attachments above. |
+| `/agent/containers/deploy`, `/agent/v2/containers/deploy`, `/agent/v3/containers/deploy`, `/agent/services`, `/agent/services/workload`, the state stream | Creating containers, with the attachments above. |
 | `/agent/containers/{id}` with its `start`, `stop`, `logs`, `stats` and `info` | Container lifecycle and logs. |
 | `/agent/services/{name}` and its sub-routes, and the backup, restore, archiving and credential routes under `/agent/services` | Managed-service lifecycle and data. |
 | `/agent/images/*`, `/agent/plugins/build` | Building and moving images. |
