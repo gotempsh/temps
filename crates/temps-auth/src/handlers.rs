@@ -929,11 +929,15 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
 
     rate_limited_auth_routes
         .merge(oidc_login_routes)
-        .merge(device_poll_routes)
         .merge(authenticated_routes)
         .layer(axum::middleware::from_fn(
             temps_core::completed_writes::run_writes_to_completion,
         ))
+        // Merged after the layer, so outside it: a poll hands the minted key
+        // to the CLI exactly once and writes no audit record. One that
+        // outlived a CLI which stopped waiting would spend the key with
+        // nobody to receive it, and the login could not be resumed.
+        .merge(device_poll_routes)
 }
 
 // Service error conversions will be added as needed

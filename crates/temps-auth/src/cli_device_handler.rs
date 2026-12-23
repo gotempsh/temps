@@ -951,6 +951,9 @@ fn sanitize_device_label(raw: &str) -> String {
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod abandoned_poll_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Duration;
