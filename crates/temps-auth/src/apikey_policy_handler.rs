@@ -16,7 +16,7 @@ use std::sync::Arc;
 use temps_config::credential_policy::CredentialPolicy;
 use temps_core::problemdetails::Problem;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
-use tracing::error;
+use tracing::{error, warn};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::apikey_handler::{ApiKeyState, ListApiKeysQuery};
@@ -29,12 +29,21 @@ use crate::{permission_guard, RequireAuth};
 pub struct UpdateCredentialPolicyRequest {
     /// The most days a new credential may live, 1 to 3650, or `null` for no
     /// limit. Setting it also requires an expiry.
+    #[schema(minimum = 1, maximum = 3650)]
     pub max_lifetime_days: Option<u32>,
     /// Refuse a new credential that would never expire.
     pub require_expiry: bool,
     /// Point out credentials not used for this many days, 1 to 3650, or
     /// `null` for none.
+    #[schema(minimum = 1, maximum = 3650)]
     pub unused_warning_days: Option<u32>,
+    /// The policy this one was worked out from, as `GET /api-keys/policy`
+    /// returned it. When other limits are stored by now, nothing is written
+    /// and the answer is 409: a change made from an old read would undo
+    /// someone else's. Leave it out to replace whatever is stored, which
+    /// also repairs limits that cannot be read.
+    #[serde(default)]
+    pub replaces: Option<CredentialPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +139,7 @@ async fn get_credential_policy(
         (status = 400, description = "A number of days outside 1 to 3650"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Only an instance administrator can change it"),
+        (status = 409, description = "Other limits were stored since the ones in `replaces` were read; nothing was written"),
         (status = 500, description = "The policy could not be written")
     ),
     security(("bearer_auth" = []))
@@ -142,30 +152,76 @@ async fn update_credential_policy(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
     require_instance_admin(&auth, "change the credential policy")?;
-    let (before, after) = state
-        .api_key_service
-        .set_credential_policy(CredentialPolicy {
+    let after = store_and_audit(
+        state.api_key_service.clone(),
+        state.audit_service.clone(),
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        CredentialPolicy {
             max_lifetime_days: request.max_lifetime_days,
             require_expiry: request.require_expiry,
             unused_warning_days: request.unused_warning_days,
-        })
-        .await
-        .map_err(|e| e.to_problem())?;
-    if before.as_ref() != Some(&after) {
-        let audit = CredentialPolicyUpdatedAudit {
-            context: AuditContext {
-                user_id: auth.user_id(),
-                ip_address: Some(metadata.ip_address.clone()),
-                user_agent: metadata.user_agent.clone(),
-            },
-            before,
-            after: after.clone(),
-        };
-        if let Err(error) = state.audit_service.create_audit_log(&audit).await {
-            error!(%error, "Failed to record the credential policy audit log");
+        },
+        request.replaces,
+    )
+    .await?;
+    Ok(Json(after))
+}
+
+/// Store the policy and audit the change, on a task of their own.
+///
+/// Axum drops a handler's future when the client disconnects. Awaited in the
+/// handler, a disconnect between the commit and the audit would leave a
+/// change to a security policy with no record of who made it. On its own
+/// task the two always run to the end; dropping the `JoinHandle` detaches the
+/// task rather than cancelling it.
+async fn store_and_audit(
+    api_key_service: Arc<crate::apikey_service::ApiKeyService>,
+    audit_service: Arc<dyn temps_core::AuditLogger>,
+    context: AuditContext,
+    policy: CredentialPolicy,
+    replaces: Option<CredentialPolicy>,
+) -> Result<CredentialPolicy, Problem> {
+    let user_id = context.user_id;
+    let task = tokio::spawn(async move {
+        let (before, after) = api_key_service
+            .replace_credential_policy(policy, replaces.as_ref())
+            .await
+            .map_err(|error| {
+                // Logged here: once the client is gone, nobody else sees why.
+                warn!(user_id, %error, "Failed to store the credential policy");
+                error.to_problem()
+            })?;
+        if before.as_ref() != Some(&after) {
+            let audit = CredentialPolicyUpdatedAudit {
+                context,
+                before,
+                after: after.clone(),
+            };
+            if let Err(error) = audit_service.create_audit_log(&audit).await {
+                error!(user_id, %error, "Failed to record the credential policy audit log");
+            }
+        }
+        Ok(after)
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(join_error) => {
+            error!(user_id, %join_error, "The credential policy change did not complete");
+            Err(
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .title("Credential Policy Change Did Not Complete")
+                    .detail(format!(
+                        "The credential policy change by user {user_id} did not complete: \
+                         {join_error}. Read the policy to see what is stored, then retry."
+                    ))
+                    .build(),
+            )
         }
     }
-    Ok(Json(after))
 }
 
 /// The live API keys and project tokens of the whole server that are outside

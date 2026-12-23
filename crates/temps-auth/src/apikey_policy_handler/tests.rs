@@ -236,6 +236,85 @@ async fn a_change_is_stored_and_audited_with_before_and_after() {
     );
 }
 
+/// An audit log that records only once it is let through.
+struct GatedAudit {
+    gate: tokio::sync::Notify,
+    recorded: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl temps_core::AuditLogger for GatedAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        self.gate.notified().await;
+        self.recorded
+            .lock()
+            .expect("audit recorder")
+            .push(operation.operation_type());
+        Ok(())
+    }
+}
+
+/// A client that goes away after the policy was stored (its request future
+/// is dropped) must not leave the change without its audit entry.
+#[tokio::test]
+async fn a_change_is_audited_after_its_caller_stops_waiting() {
+    let stored = temps_entities::settings::Model {
+        id: 1,
+        data: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![stored.clone()], vec![stored]])
+        .append_exec_results([MockExecResult {
+            last_insert_id: 1,
+            rows_affected: 1,
+        }])
+        .into_connection();
+    let audit = Arc::new(GatedAudit {
+        gate: tokio::sync::Notify::new(),
+        recorded: Mutex::new(Vec::new()),
+    });
+    let caller = store_and_audit(
+        Arc::new(ApiKeyService::new(Arc::new(db))),
+        audit.clone(),
+        AuditContext {
+            user_id: 1,
+            ip_address: None,
+            user_agent: "policy-test".to_string(),
+        },
+        CredentialPolicy {
+            max_lifetime_days: Some(90),
+            ..CredentialPolicy::default()
+        },
+        None,
+    );
+    // The client disconnects while the audit entry is being written.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), caller)
+            .await
+            .is_err(),
+        "the audit is still held back, so the caller cannot have finished"
+    );
+    assert!(audit.recorded.lock().unwrap().is_empty());
+
+    audit.gate.notify_one();
+    for _ in 0..200 {
+        if !audit.recorded.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *audit.recorded.lock().unwrap(),
+        ["CREDENTIAL_POLICY_UPDATED"],
+        "the change was stored, so it must be audited although nobody waits for it"
+    );
+}
+
 #[tokio::test]
 async fn a_limit_of_no_days_is_a_400_and_writes_nothing() {
     let audit = Arc::new(RecordingAudit::default());
@@ -258,4 +337,93 @@ async fn a_limit_of_no_days_is_a_400_and_writes_nothing() {
         "{body}"
     );
     assert!(audit.0.lock().unwrap().is_empty());
+}
+
+/// Another administrator stored a 30-day limit after this one read "no
+/// limit" and changed only the warning: writing would put "no limit" back.
+#[tokio::test]
+async fn a_change_made_from_an_old_read_is_a_409_and_writes_nothing() {
+    let stored = temps_entities::settings::Model {
+        id: 1,
+        data: serde_json::json!({"credential_policy": {
+            "max_lifetime_days": 30, "require_expiry": false, "unused_warning_days": 90
+        }}),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![stored]])
+        .into_connection();
+    let audit = Arc::new(RecordingAudit::default());
+    let (status, body) = send(
+        db,
+        audit.clone(),
+        PUT,
+        serde_json::json!({
+            "max_lifetime_days": null, "require_expiry": false, "unused_warning_days": 30,
+            "replaces": {
+                "max_lifetime_days": null, "require_expiry": false, "unused_warning_days": 90
+            }
+        }),
+        Some(session(Role::Admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["type"], "https://temps.sh/probs/credential-policy-changed",
+        "{body}"
+    );
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("max_lifetime_days 30"),
+        "{body}"
+    );
+    assert!(audit.0.lock().unwrap().is_empty());
+}
+
+/// The same change made from what is stored goes through.
+#[tokio::test]
+async fn a_change_made_from_the_stored_limits_is_stored() {
+    let stored = temps_entities::settings::Model {
+        id: 1,
+        data: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![stored.clone()], vec![stored]])
+        .append_exec_results([MockExecResult {
+            last_insert_id: 1,
+            rows_affected: 1,
+        }])
+        .into_connection();
+    let mut request = ninety_days();
+    request["replaces"] = serde_json::json!({
+        "max_lifetime_days": null, "require_expiry": false, "unused_warning_days": 90
+    });
+    let audit = Arc::new(RecordingAudit::default());
+    let (status, body) = send(db, audit.clone(), PUT, request, Some(session(Role::Admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, ninety_days());
+    assert_eq!(audit.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_request_schema_states_the_days_the_server_accepts() {
+    let schema =
+        serde_json::to_value(<UpdateCredentialPolicyRequest as utoipa::PartialSchema>::schema())
+            .unwrap();
+    for field in ["max_lifetime_days", "unused_warning_days"] {
+        let days = &schema["properties"][field];
+        assert_eq!(days["minimum"].as_f64(), Some(1.0), "{field}: {days}");
+        assert_eq!(
+            days["maximum"].as_f64(),
+            Some(f64::from(
+                temps_config::credential_policy::CREDENTIAL_POLICY_MAX_DAYS
+            )),
+            "{field}: {days}"
+        );
+    }
 }
