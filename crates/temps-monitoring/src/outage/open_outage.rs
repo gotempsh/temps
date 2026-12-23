@@ -33,7 +33,13 @@ impl OutageDetectionService {
     /// `checked` is the check being processed. An open alarm without an
     /// incident (pausing a deployment resolves only the incident) is enough
     /// for a check that finds the application up to be a recovery, but not for
-    /// one that finds it down to raise no incident.
+    /// one that finds it down to raise no incident: that one opens the outage
+    /// as soon as the saved checks show enough failures in a row (a paused
+    /// deployment records none, so the failures before the pause count), and
+    /// the recovery that follows resolves the alarm instead of leaving it
+    /// behind a state that counts the failure as operational. When the saved
+    /// checks show too few failures to open it, the state remembers the
+    /// alarm, and the next success is its recovery.
     pub(super) async fn restore_state(
         &self,
         monitor: &status_monitors::Model,
@@ -67,10 +73,12 @@ impl OutageDetectionService {
                     MonitorStatus::Down
                 },
                 active_incident_id: Some(incident.id),
-                consecutive_failures: self.failure_threshold,
+                consecutive_failures: self.failure_threshold_of(monitor),
+                unresolved_alarm: None,
             }));
         }
-        if checked.is_outage() {
+        let threshold = self.failure_threshold_of(monitor);
+        if checked.is_outage() && threshold <= 1 {
             return Ok(None);
         }
         let alarm = OpenAlarm::find_by_statement(Statement::from_sql_and_values(
@@ -83,14 +91,27 @@ impl OutageDetectionService {
         ))
         .one(self.db.as_ref())
         .await?;
-        Ok(alarm.map(|alarm| MonitorState {
-            status: if alarm.severity == AlarmSeverity::Critical.as_str() {
+        Ok(alarm.map(|alarm| {
+            let alarmed = if alarm.severity == AlarmSeverity::Critical.as_str() {
                 MonitorStatus::Down
             } else {
                 MonitorStatus::Degraded
-            },
-            active_incident_id: None,
-            consecutive_failures: self.failure_threshold,
+            };
+            if checked.is_outage() {
+                // The saved checks decide whether this failure opens the
+                // outage again. Until one does, the alarm is remembered, so
+                // the next success still resolves it.
+                return MonitorState {
+                    unresolved_alarm: Some(alarmed),
+                    ..MonitorState::OPERATIONAL
+                };
+            }
+            MonitorState {
+                status: alarmed,
+                active_incident_id: None,
+                consecutive_failures: threshold,
+                unresolved_alarm: None,
+            }
         }))
     }
 

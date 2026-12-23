@@ -402,6 +402,7 @@ async fn fixture_on(
                 check_interval_seconds: Some(60),
                 check_path: None,
                 accepted_statuses: None,
+                failure_threshold: None,
             },
         )
         .await
@@ -523,6 +524,7 @@ async fn status_page_mutations_deny_effective_project_viewer() {
             check_interval_seconds: Some(60),
             check_path: None,
             accepted_statuses: None,
+            failure_threshold: None,
         }),
     )
     .await
@@ -611,6 +613,7 @@ async fn status_page_mutations_allow_effective_project_admin() {
                 check_interval_seconds: Some(60),
                 check_path: None,
                 accepted_statuses: None,
+                failure_threshold: None,
             },
         )
         .await
@@ -628,6 +631,7 @@ async fn status_page_mutations_allow_effective_project_admin() {
             check_interval_seconds: Some(60),
             check_path: None,
             accepted_statuses: None,
+            failure_threshold: None,
         }),
     )
     .await;
@@ -862,6 +866,7 @@ async fn status_page_mutations_succeed_when_audit_persistence_fails() {
                 check_interval_seconds: Some(60),
                 check_path: None,
                 accepted_statuses: None,
+                failure_threshold: None,
             },
         )
         .await
@@ -879,6 +884,7 @@ async fn status_page_mutations_succeed_when_audit_persistence_fails() {
             check_interval_seconds: Some(60),
             check_path: None,
             accepted_statuses: None,
+            failure_threshold: None,
         }),
     )
     .await;
@@ -1406,6 +1412,7 @@ async fn project_key_reads_nothing_of_a_neighbour_project() {
                 check_interval_seconds: Some(60),
                 check_path: None,
                 accepted_statuses: None,
+                failure_threshold: None,
             },
         )
         .await
@@ -1840,6 +1847,62 @@ async fn projects_monitor_health_fails_closed_on_incomplete_batch_result() {
     assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(checker.permission_calls.load(Ordering::SeqCst), 1);
     assert_eq!(checker.coarse_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Setting a failure threshold: who may, which values, and what is recorded.
+#[tokio::test]
+async fn failure_threshold_is_authorized_validated_and_audited() {
+    let body = serde_json::json!({"failure_threshold": 3});
+    let user = || AuthContext::new_session(test_user(), Role::User);
+
+    let audit = Arc::new(RecordingAuditLogger::default());
+    let fx = build_fixture_with_audit(status_page_admin_for_this_project, audit.clone()).await;
+    let (status, _) = patch_monitor(&fx, None, body.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for invalid in [0, 11, -3] {
+        let (status, problem) = patch_monitor(
+            &fx,
+            Some(user()),
+            serde_json::json!({"failure_threshold": invalid}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("failure_threshold")),
+            "{problem}"
+        );
+    }
+    assert!(audit.0.lock().expect("entries").is_empty());
+
+    let (status, monitor) = patch_monitor(&fx, Some(user()), body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(monitor["failure_threshold"], 3);
+    let (status, monitor) =
+        patch_monitor(&fx, Some(user()), serde_json::json!({"name": "API"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(monitor["failure_threshold"], 3, "kept when left out");
+    {
+        let entries = audit.0.lock().expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["failure_threshold"], 3);
+        assert!(entries[1].get("failure_threshold").is_none());
+    }
+
+    let audit = Arc::new(RecordingAuditLogger::default());
+    let fx = build_fixture_with_audit(viewer_for_this_project, audit.clone()).await;
+    let (status, _) = patch_monitor(&fx, Some(user()), body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(audit.0.lock().expect("entries").is_empty());
+    let monitor = fx
+        .app_state
+        .status_page_service()
+        .monitor_service()
+        .get_monitor(fx.monitor_id)
+        .await
+        .expect("monitor");
+    assert_eq!(monitor.failure_threshold, 1);
 }
 
 #[tokio::test]

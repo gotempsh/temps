@@ -12054,6 +12054,115 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
     Ok(())
 }
 
+/// A monitor's failure threshold is NULL for existing and old-binary rows, only 2 to 10 is stored, and `down` drops it.
+#[tokio::test]
+async fn test_status_monitor_failure_threshold_default_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261223_000003_status_monitor_failure_threshold";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping monitor failure threshold migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(!column_exists(&db, "status_monitors", "failure_threshold").await?);
+    assert!(!column_exists(&db, "status_checks", "checked_subject").await?);
+    // A constraint of the same name on another table does not stand in for
+    // the range check on this one.
+    db.execute_unprepared(
+        "ALTER TABLE projects ADD CONSTRAINT status_monitors_failure_threshold_range CHECK (true)",
+    )
+    .await?;
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, created_at, updated_at) \
+         VALUES (7, 1, 'Sample monitor', 'web', 60, true, now(), now());",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "status_checks", "checked_subject").await?);
+    let threshold = |id: i32| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT failure_threshold FROM status_monitors WHERE id = {id}"),
+            ))
+            .await?
+            .expect("the monitor")
+            .try_get::<Option<i32>>("", "failure_threshold")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    assert_eq!(
+        threshold(7).await?,
+        None,
+        "an existing monitor keeps the default"
+    );
+    db.execute_unprepared(
+        "UPDATE status_monitors SET failure_threshold = 3 WHERE id = 7; \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, created_at, updated_at) \
+         VALUES (9, 1, 'From the previous binary', 'web', 60, true, now(), now())",
+    )
+    .await?;
+    assert_eq!(threshold(7).await?, Some(3));
+    assert_eq!(threshold(9).await?, None);
+    for refused in [0, 1, 11] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "UPDATE status_monitors SET failure_threshold = {refused} WHERE id = 9"
+            ))
+            .await
+            .is_err(),
+            "{refused} is not a stored threshold"
+        );
+    }
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(
+        !column_exists(&db, "status_monitors", "failure_threshold").await?,
+        "dropped by down"
+    );
+    assert!(
+        !column_exists(&db, "status_checks", "checked_subject").await?,
+        "dropped by down"
+    );
+    // And up again, with the rows that exist by now.
+    Migrator::up(&db, None).await?;
+    assert_eq!(threshold(7).await?, None, "down dropped the stored value");
+    Ok(())
+}
+
 /// The type and nullability of `external_services.<column>`.
 async fn external_services_column(
     db: &DatabaseConnection,
@@ -14614,6 +14723,158 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     Migrator::up(&db, None).await?;
     assert_eq!(existing_email_inbound_tables(&db).await?, expected);
     assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
+    Ok(())
+}
+
+/// #2410: `deployment_tokens.auto_injected` marks, per project and
+/// environment, only the newest token the deploy pipeline minted (no
+/// creator, no sandbox, not a workflow run's, a CI build's or a workspace
+/// session's; renamed or not, and an environment's even when it was also
+/// given an expiry or narrowed), so the pipeline stops reusing or replacing
+/// anyone else's and older superseded tokens are not shown as injected. A
+/// unique index then refuses a second injected token in a scope; `down`
+/// drops both.
+#[tokio::test]
+async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261222_000001_deployment_tokens_auto_injected";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping deployment token auto_injected migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let before = Migrator::migrations().len() as u32 - steps_back_to(MIGRATION);
+    Migrator::up(&db, Some(before)).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO users (id,name,email,created_at,updated_at) VALUES \
+         (9701,'Token owner','owner@example.com',now(),now());
+         INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9701,'Inject test','repo','owner','/','main','nodejs',\
+         'inject-test',now(),now()),(9702,'Inject other','repo','owner','/','main','nodejs',\
+         'inject-other',now(),now()),(9703,'Inject renamed','repo','owner','/','main','nodejs',\
+         'inject-renamed',now(),now()),(9704,'Inject narrowed','repo','owner','/','main','nodejs',\
+         'inject-narrowed',now(),now());
+         INSERT INTO environments (id,name,slug,subdomain,host,upstreams,created_at,updated_at,\
+         project_id) VALUES (9704,'production','production','inject-narrowed-production','',\
+         '[]',now(),now(),9704);
+         INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
+         (9701,'sbx_inject_one','one',9701,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,created_by,sandbox_id,expires_at,created_at,updated_at) VALUES \
+         (9701,9701,'Auto-generated project token','h1','dt_a','[\"*\"]',true,NULL,NULL,NULL,now(),now()),\
+         (9702,9702,'Auto-generated for environment 4 (2)','h2','dt_b','[\"*\"]',false,NULL,NULL,now(),now(),now()),\
+         (9703,9701,'Auto-generated project token (3)','h3','dt_c','[\"*\"]',true,9701,NULL,NULL,now(),now()),\
+         (9704,9701,'Auto-generated for environment 5','h4','dt_d','[\"*\"]',true,NULL,9701,NULL,now(),now()),\
+         (9705,9701,'workflow-run-agent-1','h5','dt_e','[\"*\"]',true,NULL,NULL,now(),now(),now()),\
+         (9706,9702,'Auto-generated for environment 4','h6','dt_f','[\"kv:read\"]',true,NULL,NULL,NULL,\
+          now() - interval '1 day',now()),\
+         (9707,9701,'Auto-generated project token (2)','h7','dt_g','[\"*\"]',true,NULL,NULL,NULL,\
+          now() - interval '1 day',now()),\
+         (9708,9703,'My app token','h8','dt_h','[\"events:write\"]',true,NULL,NULL,NULL,now(),now()),\
+         (9710,9701,'ci-build-7','h10','tbr_','[\"build:execute\"]',true,NULL,NULL,\
+          now() + interval '1 hour',now() + interval '1 minute',now()),\
+         (9711,9701,'workspace-session-3','h11','dt_k','[\"*\"]',false,NULL,NULL,\
+          now() - interval '1 hour',now() + interval '2 minute',now());
+         INSERT INTO deployment_tokens (id,project_id,environment_id,name,token_hash,token_prefix,\
+         permissions,is_active,created_by,sandbox_id,expires_at,created_at,updated_at) VALUES \
+         (9712,9704,9704,'Production app','h12','dt_l','[\"emails:send\"]',true,NULL,NULL,\
+          now() + interval '30 day',now() - interval '1 day',now()),\
+         (9713,9704,9704,'Production app (mine)','h13','dt_m','[\"emails:send\"]',true,9701,\
+          NULL,now() + interval '30 day',now(),now());",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM deployment_tokens WHERE auto_injected ORDER BY id",
+        ))
+        .await?;
+    let marked = rows
+        .iter()
+        .map(|row| row.try_get::<i32>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        marked,
+        vec![9701, 9702, 9708, 9712],
+        "only the newest of the pipeline's own tokens per scope is marked, whatever its \
+         state or name, and an environment's whatever its name, expiry or permissions; the \
+         ones it superseded, a user's (even a newer one of the same shape), a sandbox's, a \
+         workflow run's and a newer CI build's or workspace session's are not"
+    );
+    // The narrowed one keeps its expiry and permissions: marking it is all
+    // the backfill does.
+    let narrowed = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT name, permissions::text AS permissions, expires_at > now() AS expires_later \
+             FROM deployment_tokens WHERE id = 9712"
+                .to_string(),
+        ))
+        .await?
+        .expect("row");
+    assert_eq!(narrowed.try_get::<String>("", "name")?, "Production app");
+    assert_eq!(
+        narrowed.try_get::<String>("", "permissions")?,
+        "[\"emails:send\"]"
+    );
+    assert!(narrowed.try_get::<bool>("", "expires_later")?);
+    let second = db
+        .execute_unprepared(
+            "INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+             is_active,auto_injected,created_at,updated_at) VALUES \
+             (9709,9701,'Second injected','h9','dt_i','[\"*\"]',true,true,now(),now())",
+        )
+        .await;
+    assert!(
+        second.is_err(),
+        "a second injected token in a project's scope is refused"
+    );
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);
+    let index = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('idx_deployment_tokens_one_injected_per_scope') IS NULL AS gone",
+        ))
+        .await?
+        .expect("row");
+    assert!(index.try_get::<bool>("", "gone")?);
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "auto_injected").await?);
     Ok(())
 }
 

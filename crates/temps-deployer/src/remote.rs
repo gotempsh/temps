@@ -2702,6 +2702,7 @@ mod tests {
         .expect("git config");
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -2877,6 +2878,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", source.path().join("linked")).expect("symlink");
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -2913,6 +2915,7 @@ mod tests {
     fn context_request(root: &Path, dockerfile: Option<PathBuf>) -> BuildRequest {
         BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
@@ -4326,6 +4329,7 @@ mod tests {
         let result = deployer
             .build_image(BuildRequest {
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: Vec::new(),
                 image_name: "test:latest".to_string(),
@@ -4357,6 +4361,7 @@ mod tests {
         let result = deployer
             .build_image(BuildRequest {
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: crate::BuildSecrets::new(
                     [("API_KEY".to_string(), "secret-value-1725".to_string())].into(),
                 ),
