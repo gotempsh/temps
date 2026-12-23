@@ -531,7 +531,7 @@ async fn create_rereads_and_patches_when_post_loses_rrset_creation_race() {
 }
 
 #[tokio::test]
-async fn create_refused_for_another_reason_keeps_the_error_and_writes_nothing_else() {
+async fn a_create_desec_refuses_outright_is_a_validation_error_with_its_reason() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/domains/"))
@@ -574,8 +574,10 @@ async fn create_refused_for_another_reason_keeps_the_error_and_writes_nothing_el
         .await
         .expect_err("a refused create with no RRset behind it is the caller's error");
 
+    // Refused and still no RRset: nothing was written, and nothing is left
+    // uncertain for the caller to clean up.
     assert!(
-        matches!(&error, DnsError::ApiError(message)
+        matches!(&error, DnsError::Validation(message)
             if message.contains("HTTP 400") && message.contains("exceeds limit")),
         "{error:?}"
     );

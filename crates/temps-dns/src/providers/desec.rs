@@ -66,10 +66,11 @@ struct DeSecRrsetWrite<'a> {
 #[derive(Debug)]
 enum RrsetWriteOutcome {
     Written,
-    /// deSEC refused to create the RRset. It answers `400 Bad Request` both
-    /// for an RRset it finds invalid and for one that another writer created
-    /// since it was last read; only a second read tells the two apart.
-    CreateRefused(DnsError),
+    /// deSEC refused to create the RRset and wrote nothing; the text is its
+    /// reason. It answers `400 Bad Request` both for an RRset it finds
+    /// invalid and for one that another writer created since it was last
+    /// read; only a second read tells the two apart.
+    CreateRefused(String),
 }
 
 /// Provider for deSEC's DNS API.
@@ -479,11 +480,13 @@ impl DeSecProvider {
             .await
             .map(|body| String::from_utf8_lossy(&body).into_owned())
             .unwrap_or_else(|_| "response body exceeded the safety limit".to_string());
-        let error = Self::status_error(&context, status, &body);
         if !exists && matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
-            return Ok(RrsetWriteOutcome::CreateRefused(error));
+            return Ok(RrsetWriteOutcome::CreateRefused(format!(
+                "deSEC refused to {context} with HTTP {status}: {}",
+                truncate_error_body(&body)
+            )));
         }
-        Err(error)
+        Err(Self::status_error(&context, status, &body))
     }
 
     async fn resolve_zone(&self, domain: &str) -> Result<DeSecDomain, DnsError> {
@@ -862,9 +865,10 @@ impl DeSecProvider {
             )
             .await?;
         if let RrsetWriteOutcome::CreateRefused(refusal) = outcome {
-            // Still no RRset: deSEC refused the request itself.
+            // Still no RRset: deSEC refused the request itself, so nothing
+            // was written and nothing about the outcome is uncertain.
             let Some(rrset) = self.get_rrset(&zone.name, &subname, &type_name).await? else {
-                return Err(refusal);
+                return Err(DnsError::Validation(refusal));
             };
             ttl = Self::kept_ttl(zone, &rrset);
             let mut merged_records = rrset.records;
