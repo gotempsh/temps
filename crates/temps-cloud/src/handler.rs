@@ -16,7 +16,8 @@ use temps_core::{
     problemdetails::Problem,
     security_events::{
         describe_account, CloudSecurityDestination, CLOUD_CONNECTED_OPERATION,
-        CLOUD_DISCONNECTED_OPERATION, CLOUD_FEATURES_OPERATION,
+        CLOUD_CONSOLE_OIDC_REVOKED_OPERATION, CLOUD_DISCONNECTED_OPERATION,
+        CLOUD_FEATURES_OPERATION,
     },
     AuditContext, AuditLogger, AuditOperation, CloudTelemetryActivationTrigger, RequestMetadata,
     TelemetryActivationOutcome, TelemetryActivationSkipped,
@@ -344,6 +345,21 @@ async fn update_cloud_features(
             && state.security_destination.is_approved().await,
     )
     .await;
+    // The switch above says only that console access is off. The sign-in
+    // provider that went with it is a deletion of its own, recorded when one
+    // really was deleted, as disconnecting records it.
+    if change.console_oidc_revoked {
+        audit(
+            &state,
+            &auth,
+            &metadata,
+            CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
+            None,
+            None,
+            false,
+        )
+        .await;
+    }
     change.status.map(Json).map_err(problem)
 }
 
@@ -750,7 +766,7 @@ async fn disconnect_cloud(
             &state,
             &auth,
             &metadata,
-            "cloud.console_oidc_provider.revoked",
+            CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
             None,
             None,
             false,
@@ -2373,6 +2389,8 @@ mod tests {
             assert_eq!(recorded[0].0, "CLOUD_FEATURES_UPDATED");
             (destination.told(), recorded[0].1.clone())
         }
+
+        mod managed_sign_in_provider;
 
         #[tokio::test]
         async fn cloud_is_told_before_its_notifications_are_switched_off() {

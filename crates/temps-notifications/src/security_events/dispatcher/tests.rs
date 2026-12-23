@@ -464,6 +464,14 @@ fn cases() -> Vec<Case> {
             object: &["Mapping ID: 12"],
         },
         Case {
+            operation: "cloud.console_oidc_provider.revoked",
+            actor: Some(1),
+            fields: serde_json::json!({"action": "cloud.console_oidc_provider.revoked"}),
+            rule: "single_sign_on_changed",
+            sentence: "Ada <ada@example.test> deleted the OIDC provider that Temps Cloud manages for console access, and ended its sessions.",
+            object: &[],
+        },
+        Case {
             operation: "project.compose_security.updated",
             actor: Some(1),
             fields: serde_json::json!({

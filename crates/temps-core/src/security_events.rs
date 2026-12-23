@@ -188,6 +188,13 @@ pub const CLOUD_CONNECTED_OPERATION: &str = "CLOUD_LINK_CONNECTED";
 /// Audit operation recorded when the Temps Cloud link is removed.
 pub const CLOUD_DISCONNECTED_OPERATION: &str = "CLOUD_LINK_DISCONNECTED";
 
+/// Audit operation recorded when the OIDC provider Temps Cloud manages for
+/// console access was deleted: console access switched off, or the instance
+/// disconnected. Recorded only when a provider really was deleted, so it is
+/// one notification for each deletion and none when there was nothing to
+/// remove.
+pub const CLOUD_CONSOLE_OIDC_REVOKED_OPERATION: &str = "cloud.console_oidc_provider.revoked";
+
 /// Payload field of a change to a notification provider or to the Temps Cloud
 /// link: whether it affects a destination approved to receive security
 /// notifications.
@@ -304,7 +311,10 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
     SecurityEventRule {
         key: "single_sign_on_changed",
         label: "Single sign-on changed",
-        description: "An OIDC provider or one of its role mappings is created, changed or deleted.",
+        description: "An OIDC provider or one of its role mappings is created, \
+                      changed or deleted. That includes the provider Temps Cloud \
+                      manages, deleted when its console access is switched off \
+                      or the instance is disconnected.",
         severity: SecurityEventSeverity::Critical,
         operations: &[
             op("OIDC_PROVIDER_CREATED", "created an OIDC provider"),
@@ -312,6 +322,11 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
             op("OIDC_PROVIDER_DELETED", "deleted an OIDC provider"),
             op("OIDC_ROLE_MAPPING_CREATED", "created an OIDC role mapping"),
             op("OIDC_ROLE_MAPPING_DELETED", "deleted an OIDC role mapping"),
+            op(
+                CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
+                "deleted the OIDC provider that Temps Cloud manages for console access, \
+                 and ended its sessions",
+            ),
         ],
         condition: SecurityEventCondition::Always,
         details: &[
@@ -1247,6 +1262,32 @@ mod tests {
             assert!(classify(r#"{"receives_security_events": false}"#).is_none());
             assert!(classify("{}").is_none());
         }
+    }
+
+    /// The provider Temps Cloud manages is single sign-on like any other: its
+    /// deletion is reported under that rule. The switch that led to it is
+    /// not, so a switch that deleted nothing reports nothing.
+    #[test]
+    fn deleting_the_provider_temps_cloud_manages_is_a_single_sign_on_change() {
+        let matched = classify_security_event(
+            CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
+            Some(1),
+            r#"{"action": "cloud.console_oidc_provider.revoked"}"#,
+        )
+        .unwrap()
+        .expect("the deletion is a security event");
+        assert_eq!(matched.rule.key, "single_sign_on_changed");
+        assert!(matched
+            .operation
+            .action
+            .starts_with("deleted the OIDC provider that Temps Cloud manages"));
+
+        let switched_off = r#"{"new_features": {"console_access_enabled": false}}"#;
+        assert!(
+            classify_security_event(CLOUD_FEATURES_OPERATION, Some(1), switched_off)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Creating a provider or a route sends nobody security notifications:

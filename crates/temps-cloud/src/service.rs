@@ -224,6 +224,10 @@ pub struct CloudFeatureChange {
     pub status: Result<CloudStatus, CloudServiceError>,
     pub previous: CloudFeatureSwitches,
     pub current: CloudFeatureSwitches,
+    /// Whether switching console access off deleted the managed OIDC
+    /// provider. `false` when there was none to delete, and when deleting it
+    /// failed, which `status` then says.
+    pub console_oidc_revoked: bool,
 }
 
 pub struct CloudService {
@@ -1130,6 +1134,7 @@ impl CloudService {
             .update_cloud_features(telemetry, backups, notifications, console_access)
             .await?;
         let current = saved_cloud_switches(&updated);
+        let mut console_oidc_revoked = false;
         let status = self
             .apply_saved_switches(
                 &updated,
@@ -1137,16 +1142,20 @@ impl CloudService {
                 backup_guard,
                 console_access,
                 authority,
+                &mut console_oidc_revoked,
             )
             .await;
         Ok(CloudFeatureChange {
             status,
             previous,
             current,
+            console_oidc_revoked,
         })
     }
 
-    /// Make the switches just saved take effect.
+    /// Make the switches just saved take effect. `console_oidc_revoked` is
+    /// set once the managed OIDC provider was deleted, whatever fails later,
+    /// so that the deletion is audited either way.
     async fn apply_saved_switches(
         &self,
         updated: &temps_config::AppSettings,
@@ -1154,6 +1163,7 @@ impl CloudService {
         backup_guard: Option<tokio::sync::MutexGuard<'_, ()>>,
         console_access: Option<bool>,
         authority: BackupScheduleAuthority,
+        console_oidc_revoked: &mut bool,
     ) -> Result<CloudStatus, CloudServiceError> {
         let switches = self.publish_cloud_switches(updated)?;
         if backups_changed {
@@ -1173,7 +1183,7 @@ impl CloudService {
         if console_access == Some(false) {
             // Explicit retries must re-attempt revocation even after the
             // persisted switch and relay have already been disabled.
-            self.revoke_console_oidc_provider().await?;
+            *console_oidc_revoked = self.revoke_console_oidc_provider().await?;
         }
         self.status().await
     }
