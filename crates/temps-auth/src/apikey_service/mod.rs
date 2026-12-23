@@ -22,11 +22,10 @@ use tracing::warn;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use temps_config::credential_policy::{CredentialPolicy, CredentialPolicyError};
+use temps_core::{
+    CredentialLimits, CredentialLimitsError, CredentialLimitsProvider, CredentialLimitsSlot,
+};
 use utoipa::ToSchema;
-
-mod policy;
-pub use policy::{CredentialKind, CredentialPolicyReport, ReportedCredential};
 
 /// How many days before its expiry an active key counts as expiring soon.
 pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
@@ -133,28 +132,28 @@ pub struct ApiKeyResponse {
     /// It never expires although new keys have to, or has longer to live than
     /// one made now could. It keeps working. Set in the list of keys only.
     #[serde(default)]
-    pub outside_policy: bool,
-    /// Active and not used for the policy's `unused_warning_days`. Set in the
-    /// list of keys only.
+    pub outside_limits: bool,
+    /// Active and not used for the `unused_warning_days` of
+    /// `GET /api-keys/limits`. Set in the list of keys only.
     #[serde(default)]
     pub unused: bool,
 }
 
 impl ApiKeyResponse {
-    /// Marks what `policy` points out about an active key. `rotated_at` is
+    /// Marks what `limits` point out about an active key. `rotated_at` is
     /// when its secret was last rotated: a key not used since counts from
     /// then, and one never rotated from its creation. Not from its last
     /// edit, or renaming a key nobody uses would hide it again.
     fn judged_by(
         mut self,
-        policy: &CredentialPolicy,
+        limits: &CredentialLimits,
         rotated_at: Option<UtcDateTime>,
         now: UtcDateTime,
     ) -> Self {
         if self.status == ApiKeyStatus::Active {
-            self.outside_policy = policy.is_exceeded_at(self.expires_at, now);
+            self.outside_limits = limits.is_exceeded_at(self.expires_at, now);
             let since = self.last_used_at.or(rotated_at).unwrap_or(self.created_at);
-            self.unused = policy.is_unused_at(since, now);
+            self.unused = limits.is_unused_at(since, now);
         }
         self
     }
@@ -179,7 +178,7 @@ impl ApiKeyResponse {
             expires_at: model.expires_at,
             last_used_at: model.last_used_at,
             created_at: model.created_at,
-            outside_policy: false,
+            outside_limits: false,
             unused: false,
         }
     }
@@ -244,8 +243,6 @@ pub struct ApiKeyListResponse {
     /// Every key the caller owns, across all pages.
     pub total: u64,
     pub summary: ApiKeySummary,
-    /// What a new key has to meet, and when one counts as unused.
-    pub policy: CredentialPolicy,
 }
 
 #[derive(Debug, sea_orm::FromQueryResult)]
@@ -433,7 +430,7 @@ pub enum ApiKeyServiceError {
     },
 
     #[error(transparent)]
-    Policy(#[from] CredentialPolicyError),
+    Limits(#[from] CredentialLimitsError),
 
     #[error(
         "agent key {api_key_id} was revoked, which ended its vault link and sessions; \
@@ -571,7 +568,7 @@ impl ApiKeyServiceError {
                     latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 )
                 .build(),
-            ApiKeyServiceError::Policy(error) => credential_policy_problem(error),
+            ApiKeyServiceError::Limits(error) => credential_limits_problem(error),
             ApiKeyServiceError::ExpiryRequired { .. } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
                 .type_("https://temps.sh/probs/api-key-expiry-required")
                 .title("API Key Expiry Required")
@@ -582,35 +579,30 @@ impl ApiKeyServiceError {
     }
 }
 
-/// The Problem for a credential policy that could not be used or stored.
-pub fn credential_policy_problem(error: &CredentialPolicyError) -> Problem {
-    let (status, slug, title) = match error {
-        CredentialPolicyError::DaysOutOfRange { .. } => (
-            StatusCode::BAD_REQUEST,
-            "invalid-credential-policy",
-            "Invalid Credential Policy",
-        ),
-        CredentialPolicyError::Malformed { .. } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "credential-policy-unreadable",
-            "Credential Policy Unreadable",
-        ),
-        CredentialPolicyError::Changed { .. } => (
-            StatusCode::CONFLICT,
-            "credential-policy-changed",
-            "Credential Policy Changed",
-        ),
-        CredentialPolicyError::Database(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database-error",
-            "Database Error",
-        ),
-    };
-    ErrorBuilder::new(status)
-        .type_(format!("https://temps.sh/probs/{slug}"))
-        .title(title)
+/// The Problem for limits that could not be read: nothing was issued.
+pub fn credential_limits_problem(error: &CredentialLimitsError) -> Problem {
+    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .type_("https://temps.sh/probs/credential-limits-unavailable")
+        .title("Credential Limits Unavailable")
         .detail(error.to_string())
         .build()
+}
+
+/// Check the expiry a key is about to get against the limits in force.
+fn require_allowed_expiry(
+    limits: &CredentialLimits,
+    name: &str,
+    created_at: UtcDateTime,
+    expires_at: UtcDateTime,
+) -> Result<(), ApiKeyServiceError> {
+    match limits.exceeded_by(created_at, expires_at) {
+        Some(latest) => Err(ApiKeyServiceError::LifetimeTooLong {
+            name: name.to_string(),
+            max_days: limits.max_lifetime_days.unwrap_or_default(),
+            latest,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// A validated key retains its immutable scope through authentication adapters.
@@ -648,16 +640,35 @@ pub struct ApiKeyService {
     /// key within the window skip the DB write entirely. See
     /// [`crate::last_used_throttle`].
     last_used_throttle: crate::last_used_throttle::LastUsedThrottle,
+    /// Says how long a key may live and when one counts as unused. Asked in
+    /// every operation that makes, extends, rotates or lists keys.
+    credential_limits: Arc<dyn CredentialLimitsProvider>,
 }
 
 impl ApiKeyService {
+    /// A service under the default limits: no longest lifetime, and a key
+    /// nobody used for 90 days is pointed out. The server's own instances
+    /// get the registered provider through [`Self::with_credential_limits`].
     pub fn new(db: Arc<DbConnection>) -> Self {
         Self {
             db,
             last_used_throttle: crate::last_used_throttle::LastUsedThrottle::new(
                 crate::last_used_throttle::LAST_USED_UPDATE_INTERVAL,
             ),
+            credential_limits: Arc::new(CredentialLimitsSlot::new()),
         }
+    }
+
+    /// Hold every key this service makes, extends or rotates to what
+    /// `provider` returns.
+    pub fn with_credential_limits(mut self, provider: Arc<dyn CredentialLimitsProvider>) -> Self {
+        self.credential_limits = provider;
+        self
+    }
+
+    /// The limits in force now, as the provider reports them.
+    pub async fn credential_limits(&self) -> Result<CredentialLimits, ApiKeyServiceError> {
+        Ok(self.credential_limits.limits().await?)
     }
 
     async fn validate_scope<C: sea_orm::ConnectionTrait>(
@@ -791,6 +802,9 @@ impl ApiKeyService {
                 ApiKeyServiceError::ValidationError(format!("API key '{}': {error}", request.name))
             },
         )?;
+        // Asked before the transaction opens, so no lock is held while a
+        // provider reads its store.
+        let limits = self.credential_limits().await?;
         let txn = self.db.begin().await?;
         if created_by_user_id.is_some() {
             let owner = users::Entity::find_by_id(user_id)
@@ -847,14 +861,13 @@ impl ApiKeyService {
         let key_prefix = api_key.chars().take(8).collect::<String>();
 
         let now = Utc::now();
-        let policy = CredentialPolicy::load(&txn).await?;
         let expires_at = match request.expires_at {
             Some(expires_at) => {
-                policy::require_allowed_expiry(&policy, &request.name, now, expires_at)?;
+                require_allowed_expiry(&limits, &request.name, now, expires_at)?;
                 Some(expires_at)
             }
             // Default expiration: 1 year from now, or the server's limit.
-            None => Some(policy.clamp(now, now + chrono::Duration::days(365))),
+            None => Some(limits.clamp(now, now + chrono::Duration::days(365))),
         };
 
         let new_api_key = ApiKeyActiveModel {
@@ -912,20 +925,28 @@ impl ApiKeyService {
             .fetch_page(temps_core::config::page_index(page))
             .await?;
 
-        let policy = CredentialPolicy::load(self.db.as_ref()).await?;
+        // The notes are advice and stop nothing, so limits that cannot be
+        // read must not hide the list a person needs to find and revoke a
+        // key: it is then returned without notes.
+        let limits = match self.credential_limits.limits().await {
+            Ok(limits) => Some(limits),
+            Err(error) => {
+                warn!(user_id, %error, "Listing API keys without the notes of the limits");
+                None
+            }
+        };
         let api_keys = api_keys_models
             .into_iter()
             .map(|model| {
                 let rotated_at = model.rotated_at;
                 // The key Temps gives a managed service ends with the
-                // service and is not held to the limits, here as in the
-                // report: pointing it out would ask for a fix nobody owes.
+                // service and is not held to the limits: pointing it out
+                // would ask for a fix nobody owes.
                 let covered = model.service_id.is_none();
                 let key = ApiKeyResponse::from_model_at(model, now);
-                if covered {
-                    key.judged_by(&policy, rotated_at, now)
-                } else {
-                    key
+                match &limits {
+                    Some(limits) if covered => key.judged_by(limits, rotated_at, now),
+                    _ => key,
                 }
             })
             .collect();
@@ -939,7 +960,6 @@ impl ApiKeyService {
             api_keys,
             total,
             summary,
-            policy,
         })
     }
 
@@ -1008,6 +1028,14 @@ impl ApiKeyService {
         request: UpdateApiKeyRequest,
         caller_is_admin: bool,
     ) -> Result<ApiKeyResponse, ApiKeyServiceError> {
+        // Asked before the row is locked, so the lock is not held while a
+        // provider reads its store. Only a longer life needs the answer: a
+        // provider that cannot give one must not stop a rename or a
+        // shortening, so its error is raised where the limits are applied.
+        let limits = match request.expires_at {
+            Some(Some(_)) => Some(self.credential_limits.limits().await),
+            Some(None) | None => None,
+        };
         let txn = self.db.begin().await?;
         let api_key = ApiKeyEntity::find_by_id(api_key_id)
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
@@ -1074,8 +1102,8 @@ impl ApiKeyService {
                 // and again does not get past the limit. Shortening a key
                 // that is over it is always allowed.
                 if api_key.expires_at.is_some_and(|stored| expires_at > stored) {
-                    let policy = CredentialPolicy::load(&txn).await?;
-                    policy::require_allowed_expiry(&policy, name, api_key.created_at, expires_at)?;
+                    let limits = limits.transpose()?.unwrap_or_default();
+                    require_allowed_expiry(&limits, name, api_key.created_at, expires_at)?;
                 }
             }
             // Removing an expiry would make the key never expire, which
@@ -1452,6 +1480,10 @@ impl ApiKeyService {
         user_id: i32,
         api_key_id: i32,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        // Asked before the row is locked, so the lock is not held while a
+        // provider reads its store. Its error is raised only for a key the
+        // limits cover.
+        let limits = self.credential_limits.limits().await;
         // Locked like `update_api_key`: the expiry written below is worked
         // out from the row, so an expiry another request shortens meanwhile
         // must not be overwritten with the one read before it.
@@ -1483,9 +1515,7 @@ impl ApiKeyService {
         // service is not covered: it ends with the service.
         let now = Utc::now();
         let expires_at = if api_key.service_id.is_none() {
-            CredentialPolicy::load(&txn)
-                .await?
-                .rotated_expiry(now, api_key.expires_at)
+            limits?.rotated_expiry(now, api_key.expires_at)
         } else {
             api_key.expires_at
         };
@@ -1601,10 +1631,12 @@ impl ApiKeyService {
     /// Insert an agent key (ADR-132) inside the caller's transaction, which
     /// also creates the key's consumer and its vault link: issuing all three
     /// commits or fails together. The caller has checked that the issuer is
-    /// an admin and that the bundle is live. Returns the stored row and the
-    /// secret, which is shown once and never stored.
+    /// an admin and that the bundle is live, and read `limits` from the
+    /// server's provider before opening the transaction. Returns the stored
+    /// row and the secret, which is shown once and never stored.
     pub async fn insert_agent_key<C: sea_orm::ConnectionTrait>(
         db: &C,
+        limits: &CredentialLimits,
         issuer_user_id: i32,
         name: &str,
         bundle_id: &str,
@@ -1623,8 +1655,7 @@ impl ApiKeyService {
         if expires_at > latest {
             return Err(ApiKeyServiceError::AgentKeyLifetimeTooLong { name, latest });
         }
-        let policy = CredentialPolicy::load(db).await?;
-        policy::require_allowed_expiry(&policy, &name, now, expires_at)?;
+        require_allowed_expiry(limits, &name, now, expires_at)?;
         let taken = ApiKeyEntity::find()
             .filter(temps_entities::api_keys::Column::UserId.eq(issuer_user_id))
             .filter(temps_entities::api_keys::Column::Name.eq(&name))

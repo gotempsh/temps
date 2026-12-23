@@ -96,20 +96,20 @@ test('an agent key is never offered a reversible deactivation', () => {
 })
 
 describe('apiKeyNotes', () => {
-  const key = { outside_policy: false, unused: false, expires_at: null }
+  const key = { outside_limits: false, unused: false, expires_at: null }
 
-  test('says nothing about a key within the policy', () => {
+  test('says nothing about a key within the limits', () => {
     expect(apiKeyNotes(key)).toEqual([])
   })
 
-  test('says why a key is outside the policy', () => {
-    expect(apiKeyNotes({ ...key, outside_policy: true })).toEqual([
+  test('says why a key is outside the limits', () => {
+    expect(apiKeyNotes({ ...key, outside_limits: true })).toEqual([
       'Never expires',
     ])
     expect(
       apiKeyNotes({
         ...key,
-        outside_policy: true,
+        outside_limits: true,
         expires_at: '2030-01-01T00:00:00Z',
       })
     ).toEqual(['Lives longer than allowed now'])

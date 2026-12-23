@@ -66,7 +66,6 @@ function mockList() {
         api_keys: pageOfKeys(page, pageSize),
         total: TOTAL,
         summary,
-        policy: {},
       } satisfies ApiKeyListResponse)
     },
   })
@@ -141,7 +140,6 @@ test('the table shows it is loading while the next page is fetched', async () =>
         api_keys: pageOfKeys(page, 20),
         total: TOTAL,
         summary,
-        policy: {},
       } satisfies ApiKeyListResponse)
     },
   })
@@ -177,7 +175,6 @@ test('a page that fails to load keeps the pager so the user can go back', async 
         api_keys: pageOfKeys(page, 20),
         total: TOTAL,
         summary,
-        policy: {},
       } satisfies ApiKeyListResponse)
     },
   })

@@ -10,8 +10,6 @@ use temps_core::{
 };
 use utoipa::ToSchema;
 
-use crate::credential_policy::{CredentialPolicy, CREDENTIAL_POLICY_KEY};
-
 mod env_migration;
 mod error_ingest;
 mod ip_names;
@@ -379,13 +377,6 @@ pub struct AppSettings {
     /// an older client round-tripping the whole document cannot flip it.
     #[serde(default)]
     pub anonymous_telemetry_enabled: Option<bool>,
-
-    /// How long API keys and project tokens may live, and after how long
-    /// without use one is pointed out. Owned by `PUT /api-keys/policy`; the
-    /// generic settings update preserves the stored value. Whoever issues a
-    /// credential reads it with [`CredentialPolicy::load`], never from here.
-    #[serde(default, deserialize_with = "credential_policy_or_default")]
-    pub credential_policy: CredentialPolicy,
 
     /// One-click "Update now" from the console. Enabled by default; an admin
     /// can turn it off here to keep upgrades on the CLI/config-management path.
@@ -2728,7 +2719,6 @@ impl Default for AppSettings {
             require_mfa_for_admins: false,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
-            credential_policy: CredentialPolicy::default(),
             self_update: None,
             console_version: None,
         }
@@ -2938,19 +2928,6 @@ impl SecurityHeadersSettings {
     }
 }
 
-/// A stored policy that does not parse reads as the default in this struct
-/// instead of failing the whole document, which would read every other
-/// setting as its default too. Nothing is issued from this copy:
-/// [`CredentialPolicy::load`] reports the unreadable policy, and
-/// [`AppSettings::to_json_merged`] keeps it stored as it is.
-fn credential_policy_or_default<'de, D>(deserializer: D) -> Result<CredentialPolicy, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let section = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(section).unwrap_or_default())
-}
-
 impl AppSettings {
     /// Create settings from JSON value, using defaults for missing fields
     pub fn from_json(value: serde_json::Value) -> Self {
@@ -3022,10 +2999,8 @@ impl AppSettings {
                     serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
-            let credential_policy = CredentialPolicy::from_document(&value).unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
-                credential_policy,
                 expose_platform_identity,
                 clickhouse,
                 on_demand_tls,
@@ -3061,8 +3036,7 @@ impl AppSettings {
     /// subsystem's sub-document survives an unrelated save.
     ///
     /// Keys this struct owns always win, so a field can still be updated back
-    /// to its default value. The one exception is a stored `credential_policy`
-    /// that cannot be read, which is kept as it is.
+    /// to its default value.
     pub fn to_json_merged(&self, existing: &serde_json::Value) -> serde_json::Value {
         let incoming = self.to_json();
         let (Some(existing_map), serde_json::Value::Object(incoming_map)) =
@@ -3078,16 +3052,6 @@ impl AppSettings {
         // every key and every serialized sub-document.
         let mut merged = existing_map.clone();
         merged.extend(incoming_map);
-        // A stored credential policy that does not parse was read as the
-        // default, which limits nothing. Writing that back would lift the
-        // limits with a save of something else, and without a trace: nothing
-        // is issued while it is unreadable, and only its own writer
-        // (`CredentialPolicy::store`) replaces it.
-        if CredentialPolicy::from_document(existing).is_err() {
-            if let Some(stored) = existing_map.get(CREDENTIAL_POLICY_KEY) {
-                merged.insert(CREDENTIAL_POLICY_KEY.to_string(), stored.clone());
-            }
-        }
         serde_json::Value::Object(merged)
     }
 

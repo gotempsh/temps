@@ -117,8 +117,7 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 11] = [
-    crate::credential_policy::CREDENTIAL_POLICY_KEY,
+const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
     "preview_gateway",
@@ -2262,8 +2261,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
-        // And so has the credential policy (`CredentialPolicy::store`).
-        settings.credential_policy = locked_settings.credential_policy.clone();
         // CA lifecycle and join tokens have dedicated, locked write paths. Generic
         // settings saves must neither erase them nor revert a concurrent rotation.
         settings.multi_node.cluster_ca_cert_pem =
@@ -4744,7 +4741,6 @@ mod tests {
         let mut locked_settings = AppSettings::from_json(locked.data.clone());
         locked_settings.plugin_installation_reporting_enabled = true;
         locked_settings.anonymous_telemetry_enabled = Some(false);
-        locked_settings.credential_policy.max_lifetime_days = Some(30);
         locked_settings.agent_sandbox.providers.insert(
             "codex_cli".into(),
             crate::ProviderConfig {
@@ -4787,7 +4783,6 @@ mod tests {
         assert_eq!(cached.preview_domain, "new.example.com");
         assert!(cached.plugin_installation_reporting_enabled);
         assert_eq!(cached.anonymous_telemetry_enabled, Some(false));
-        assert_eq!(cached.credential_policy.max_lifetime_days, Some(30));
         let provider = &cached.agent_sandbox.providers["codex_cli"];
         assert_eq!(provider.auth_type, "subscription");
         assert_eq!(
@@ -7931,42 +7926,6 @@ mod tests {
         assert!(
             updated.cloud.console_access_enabled,
             "the 4th positional argument must map to console_access_enabled"
-        );
-    }
-
-    /// A credential policy that cannot be read stops issuance. Changing a
-    /// Cloud setting must not store the default, which limits nothing, in
-    /// its place.
-    #[tokio::test]
-    async fn update_cloud_features_keeps_a_credential_policy_it_cannot_read() {
-        let mut document = AppSettings::default().to_json();
-        document["credential_policy"] = serde_json::json!({ "max_lifetime_days": "ninety" });
-        let row = settings_row_with_document(document);
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Sqlite)
-                .append_query_results(vec![vec![row.clone()], vec![row]])
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 1,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
-        let svc = ConfigService::new(test_config(), db.clone());
-
-        svc.update_cloud_features(Some(true), None, None, None)
-            .await
-            .expect("update_cloud_features must succeed");
-
-        drop(svc);
-        let log = format!(
-            "{:?}",
-            Arc::try_unwrap(db)
-                .expect("the service was the only other holder")
-                .into_transaction_log()
-        );
-        assert!(
-            log.contains("ninety"),
-            "the unreadable policy was not written back as stored: {log}"
         );
     }
 

@@ -18,7 +18,7 @@ import { client, getErrorMessage, setupClient } from '../../lib/api-client.js'
 import { colors, header, icons, info, json, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { reasons, registerPolicyCommands } from './policy.js'
+import { reasons, registerLimitsCommand } from './limits.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 
 // Matches crates/temps-auth/src/permissions.rs's Role enum exactly -- the
@@ -192,7 +192,7 @@ export function registerApiKeysCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(listPermissions)
 
-  registerPolicyCommands(apikeys)
+  registerLimitsCommand(apikeys)
 }
 
 const LIST_QUERY = fieldFlags<NonNullable<ListApiKeysData['query']>>({ page: 'int', page_size: { kind: 'int', help: 'Keys per page (max 100)' } }, 'query')
@@ -251,7 +251,7 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
     { header: 'Role', key: 'role_type' },
     // The server's status: an enabled key past its expiry is `expired`.
     { header: 'Status', key: 'status', color: (v) => statusBadge(v) },
-    { header: 'Note', accessor: (k) => reasons({ outside_policy: k.outside_policy ?? false, unused: k.unused ?? false, expires_at: k.expires_at }) },
+    { header: 'Note', accessor: reasons },
     { header: 'Last Used', accessor: (k) => k.last_used_at ? new Date(k.last_used_at).toLocaleDateString() : 'Never' },
     { header: 'Expires', accessor: (k) => k.expires_at ? new Date(k.expires_at).toLocaleDateString() : 'Never' },
   ]

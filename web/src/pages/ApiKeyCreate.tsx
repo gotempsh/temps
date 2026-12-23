@@ -15,7 +15,7 @@ import {
 import {
   createApiKeyMutation,
   getApiKeyPermissionsOptions,
-  getCredentialPolicyOptions,
+  getCredentialLimitsOptions,
   getEnvironmentsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { PermissionPicker } from '@/components/api-keys/PermissionPicker'
@@ -63,7 +63,7 @@ import {
   linkExpiryPreset,
   type ApiKeyExpiryChoice,
 } from './api-key-expiry'
-import { dayCount, latestExpiryDate } from '@/lib/credential-policy'
+import { dayCount, latestExpiryDate } from '@/lib/credential-limits'
 import {
   API_KEY_EXPIRY_LABELS,
   API_KEY_EXPIRY_PRESETS,
@@ -258,13 +258,13 @@ function ApiKeyCreateForm({
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
-  const { data: policy } = useQuery(getCredentialPolicyOptions())
+  const { data: limits } = useQuery(getCredentialLimitsOptions())
   // The server's limit may be lower than the preset the form (or a link)
   // starts with: that stands for the longest lifetime allowed, which stays
   // a choice of its own whatever is selected.
-  const { presets: allowedPresets, longestDays } = expiryChoices(policy)
-  const expiry = effectiveExpiryChoice(chosenExpiry, policy)
-  const latestDate = latestExpiryDate(policy)
+  const { presets: allowedPresets, longestDays } = expiryChoices(limits)
+  const expiry = effectiveExpiryChoice(chosenExpiry, limits)
+  const latestDate = latestExpiryDate(limits)
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
   )

@@ -42,6 +42,17 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// Hold the keys this state issues (the one `temps login` receives) to
+    /// what `provider` returns. Without it the default limits apply.
+    pub fn with_credential_limits(
+        mut self,
+        provider: Arc<dyn temps_core::CredentialLimitsProvider>,
+    ) -> Self {
+        self.api_key_service =
+            Arc::new(ApiKeyService::new(self.db.clone()).with_credential_limits(provider));
+        self
+    }
+
     /// Create new AuthState with all services
     pub fn new(
         db: Arc<DatabaseConnection>,

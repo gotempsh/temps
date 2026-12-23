@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, RequestMetadata};
+use temps_core::{AuditContext, CredentialLimits, RequestMetadata};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
@@ -756,6 +756,41 @@ pub async fn get_ai_harness_status(
     Ok(Json(status))
 }
 
+/// The limits a new API key or project token has to meet, and after how
+/// long without use one is pointed out.
+///
+/// The create forms read it to offer only lifetimes the server accepts.
+/// This server sets no limit of its own, so without a plugin that supplies
+/// limits the answer is always the same: no longest lifetime, no required
+/// expiry, and a warning after 90 unused days.
+#[utoipa::path(
+    get,
+    path = "/api-keys/limits",
+    responses(
+        (status = 200, description = "The limits in force", body = CredentialLimits),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 500, description = "The limits could not be read; no credential is issued until they can")
+    ),
+    tag = "API Keys",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+pub async fn get_credential_limits(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<ApiKeyState>>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, ApiKeysRead);
+
+    let limits = state
+        .api_key_service
+        .credential_limits()
+        .await
+        .map_err(|e| e.to_problem())?;
+    Ok(Json(limits))
+}
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -769,6 +804,7 @@ pub async fn get_ai_harness_status(
         rotate_api_key,
         get_api_key_permissions,
         get_ai_harness_status,
+        get_credential_limits,
     ),
     components(
         schemas(
@@ -785,6 +821,7 @@ pub async fn get_ai_harness_status(
             AiHarnessState,
             AiHarnessCredential,
             AiHarnessCredentialKind,
+            CredentialLimits,
         )
     ),
     tags(
@@ -1109,27 +1146,20 @@ mod tests {
     }
 
     /// API key state over a mock database holding `row` as the result of
-    /// each of `reads` queries (and one delete), with a [`CutListener`]. No
-    /// server settings are stored: a rotation reads its limits just before
-    /// the write.
+    /// each of `reads` queries (and one delete), with a [`CutListener`].
     fn cut_harness(
         row: temps_entities::api_keys::Model,
         reads: usize,
         confirm: bool,
     ) -> CutHarness {
-        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
-        if reads > 1 {
-            db = db
-                .append_query_results(vec![vec![row.clone()]; reads - 1])
-                .append_query_results([Vec::<temps_entities::settings::Model>::new()]);
-        }
-        let db = db.append_query_results([[row]]);
         let db = Arc::new(
-            db.append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
-            .into_connection(),
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![row]; reads])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
         );
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2035,3 +2065,6 @@ mod tests {
         assert!(audit.entries.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod limits_tests;

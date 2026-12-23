@@ -22,16 +22,17 @@ import {
   type ApiKeyListResponse,
   type ApiKeyResponse,
 } from '@/api/client'
-import { listApiKeysOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getCredentialLimitsOptions,
+  listApiKeysOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import {
   invalidateApiKeyQueries,
   keyChangeWasSaved,
 } from '@/lib/api-key-queries'
 import { ApiKeyTable } from '@/components/api-keys'
-import { CredentialPolicyCard } from '@/components/api-keys/CredentialPolicyCard'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 
 export const API_KEYS_PAGE_SIZE = 20
 const API_KEYS_PAGE_SIZE_OPTIONS = [20, 50, 100] as const
@@ -107,7 +108,6 @@ function ApiKeyStatsSkeleton() {
 export default function ApiKeys() {
   usePageTitle('API keys')
   const navigate = useNavigate()
-  const isInstanceAdmin = useIsInstanceAdmin()
   const [keyToDelete, setKeyToDelete] = useState<ApiKeyResponse | null>(null)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState<number>(API_KEYS_PAGE_SIZE)
@@ -122,6 +122,9 @@ export default function ApiKeys() {
     placeholderData: keepPreviousData,
   })
   const { data: apiKeysData, isLoading } = apiKeysQuery
+  // Only for the wording of the "not used" note; the list marks the keys
+  // itself, so the table reads the same when this cannot be read.
+  const { data: limits } = useQuery(getCredentialLimitsOptions())
 
   // The last page that loaded. When a request for another page fails, react-
   // query drops the placeholder, so the cards and pager keep this response
@@ -234,7 +237,7 @@ export default function ApiKeys() {
             apiKeys={apiKeys}
             total={listData?.total}
             expiringSoonDays={listData?.summary.expiring_soon_days}
-            unusedWarningDays={listData?.policy?.unused_warning_days}
+            unusedWarningDays={limits?.unused_warning_days}
             pagination={
               total > API_KEYS_PAGE_SIZE_OPTIONS[0]
                 ? {
@@ -267,8 +270,6 @@ export default function ApiKeys() {
           />
         </CardContent>
       </Card>
-
-      {isInstanceAdmin && <CredentialPolicyCard />}
 
       <ConfirmDeleteDialog
         open={keyToDelete !== null}

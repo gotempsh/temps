@@ -55,6 +55,7 @@ async fn an_agent_key_authenticates_only_as_its_bundle_launcher() {
     let (db, service, issuer, bundle_id) = setup().await;
     let (row, secret) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "laptop agent",
         &bundle_id,
@@ -139,6 +140,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
 
     let error = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "too long",
         &bundle_id,
@@ -152,6 +154,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
     );
     let error = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "already expired",
         &bundle_id,
@@ -167,6 +170,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
     // Neither can the generic update stretch it past 90 days from creation.
     let (row, _) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "bounded",
         &bundle_id,
@@ -224,6 +228,7 @@ async fn a_stale_expiry_from_a_non_administrator_cannot_undo_a_shortening() {
     let (db, service, issuer, bundle_id) = setup().await;
     let (row, _) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "stale expiry",
         &bundle_id,
@@ -283,6 +288,7 @@ async fn rotating_an_agent_key_keeps_its_bundle_and_retires_the_old_secret() {
     let (db, service, issuer, bundle_id) = setup().await;
     let (row, old_secret) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "rotating",
         &bundle_id,
@@ -316,6 +322,7 @@ async fn a_revoked_agent_key_stays_revoked() {
     let (db, service, issuer, bundle_id) = setup().await;
     let (row, _) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "revoked",
         &bundle_id,
@@ -340,6 +347,7 @@ async fn an_agent_key_stops_working_when_its_issuer_is_no_longer_an_admin() {
     let (db, service, issuer, bundle_id) = setup().await;
     let (_, secret) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "demoted",
         &bundle_id,
@@ -373,6 +381,7 @@ async fn an_agent_key_is_refused_before_the_handler_on_routes_any_caller_reaches
     let (db, service, issuer, bundle_id) = setup().await;
     let (_, secret) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
+        &CredentialLimits::default(),
         issuer.id,
         "laptop agent",
         &bundle_id,
@@ -418,17 +427,15 @@ async fn an_agent_key_is_refused_before_the_handler_on_routes_any_caller_reaches
 
 #[tokio::test]
 async fn a_lower_server_limit_also_holds_for_agent_keys() {
-    let (db, service, issuer, bundle_id) = setup().await;
-    service
-        .set_credential_policy(CredentialPolicy {
-            max_lifetime_days: Some(7),
-            ..CredentialPolicy::default()
-        })
-        .await
-        .unwrap();
+    let (db, _service, issuer, bundle_id) = setup().await;
+    let limits = CredentialLimits {
+        max_lifetime_days: Some(7),
+        ..CredentialLimits::default()
+    };
     let issue = |name: &'static str, days: i64| {
         ApiKeyService::insert_agent_key(
             db.db.as_ref(),
+            &limits,
             issuer.id,
             name,
             &bundle_id,

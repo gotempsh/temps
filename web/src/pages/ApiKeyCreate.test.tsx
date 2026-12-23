@@ -449,7 +449,7 @@ test('the longest lifetime allowed stays a choice after picking a shorter one', 
   const api = mockApi({
     'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
     'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
-    'GET /api-keys/policy': () =>
+    'GET /api-keys/limits': () =>
       jsonResponse({
         max_lifetime_days: 45,
         require_expiry: false,

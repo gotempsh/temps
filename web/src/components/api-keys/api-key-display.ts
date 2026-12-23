@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { ApiKeyResponse, ReportedCredential } from '@/api/client'
-import { format } from 'date-fns'
+import type { ApiKeyResponse } from '@/api/client'
 import type { StatusTone } from '@temps-sdk/ds'
-import { dayCount } from '@/lib/credential-policy'
+import { unusedNote } from '@/lib/credential-limits'
 
 /**
  * The badge for a key's status. The server computes `status` with the rule
@@ -106,42 +105,16 @@ export function permissionCountLabel(count: number): string {
   return `${count} ${count === 1 ? 'permission' : 'permissions'}`
 }
 
-/** What the server's credential policy points out about a working key. */
+/** What the server's limits point out about a working key. */
 export function apiKeyNotes(
-  key: Pick<ApiKeyResponse, 'outside_policy' | 'unused' | 'expires_at'>,
+  key: Pick<ApiKeyResponse, 'outside_limits' | 'unused' | 'expires_at'>,
   unusedWarningDays?: number | null
 ): string[] {
   const notes: string[] = []
-  if (key.outside_policy)
+  if (key.outside_limits)
     notes.push(
       key.expires_at ? 'Lives longer than allowed now' : 'Never expires'
     )
-  if (key.unused)
-    notes.push(
-      unusedWarningDays
-        ? `Not used for ${dayCount(unusedWarningDays)}`
-        : 'Not used for a long time'
-    )
+  if (key.unused) notes.push(unusedNote(unusedWarningDays))
   return notes
-}
-
-/** A date of a reported credential, or "Never" for none. */
-export function reportDay(value: string | null | undefined): string {
-  return value ? format(new Date(value), 'MMM d, yyyy') : 'Never'
-}
-
-/**
- * Both dates of a reported credential in one line: what the report's two
- * date columns say, for under the name where a narrow table hides them.
- */
-export function reportDates(
-  row: Pick<ReportedCredential, 'last_used_at' | 'expires_at'>
-): string {
-  const lastUsed = row.last_used_at
-    ? `Last used ${reportDay(row.last_used_at)}`
-    : 'Never used'
-  const expires = row.expires_at
-    ? `expires ${reportDay(row.expires_at)}`
-    : 'never expires'
-  return `${lastUsed} · ${expires}`
 }

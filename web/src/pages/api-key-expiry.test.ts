@@ -52,8 +52,8 @@ describe('the expiry choices under a longest lifetime', () => {
   const limit = (days: number | null) => ({ max_lifetime_days: days })
 
   test('no limit, or one no preset reaches, offers every preset and nothing else', () => {
-    for (const policy of [undefined, limit(null), limit(366), limit(3650)]) {
-      expect(expiryChoices(policy)).toEqual({
+    for (const limits of [undefined, limit(null), limit(366), limit(3650)]) {
+      expect(expiryChoices(limits)).toEqual({
         presets: ['1d', '7d', '30d', '90d', '1y'],
         longestDays: null,
       })

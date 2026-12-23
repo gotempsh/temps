@@ -7,8 +7,6 @@ import { QueryClient } from '@tanstack/react-query'
 import {
   getAiHarnessStatusQueryKey,
   getApiKeyQueryKey,
-  getCredentialPolicyQueryKey,
-  getCredentialPolicyReportQueryKey,
   listApiKeysQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import { invalidateApiKeyQueries } from './api-key-queries'
@@ -28,23 +26,6 @@ describe('invalidateApiKeyQueries', () => {
     expect(client.getQueryState(listKey)?.isInvalidated).toBe(true)
     expect(client.getQueryState(statusKey)?.isInvalidated).toBe(true)
     expect(client.getQueryState(unrelatedKey)?.isInvalidated).toBe(false)
-  })
-
-  // The report sits under the key list: a key deleted or deactivated there
-  // must leave its rows and counts too.
-  test('marks every page of the limits report stale, not the limits', async () => {
-    const client = new QueryClient()
-    const reportKey = getCredentialPolicyReportQueryKey({
-      query: { page: 2, page_size: 20 },
-    })
-    const policyKey = getCredentialPolicyQueryKey()
-    client.setQueryData(reportKey, { credentials: [], total: 0 })
-    client.setQueryData(policyKey, { require_expiry: false })
-
-    await invalidateApiKeyQueries(client)
-
-    expect(client.getQueryState(reportKey)?.isInvalidated).toBe(true)
-    expect(client.getQueryState(policyKey)?.isInvalidated).toBe(false)
   })
 })
 

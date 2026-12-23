@@ -1387,50 +1387,6 @@ fn merge_lets_owned_fields_win_over_stored_values() {
     assert!(merged.get("admin_gate").is_some());
 }
 
-/// A credential policy written around the API that does not parse stops
-/// issuance until an administrator saves it again. Reading the document must
-/// not lose the other settings over it, and a save of something else must
-/// not replace it with the default, which limits nothing.
-#[test]
-fn an_unreadable_credential_policy_survives_an_unrelated_write() {
-    let unreadable = serde_json::json!({ "max_lifetime_days": "ninety" });
-    let existing = serde_json::json!({
-        "preview_domain": "kept.example.com",
-        "credential_policy": unreadable,
-    });
-
-    let mut settings = AppSettings::from_json(existing.clone());
-    assert_eq!(settings.preview_domain, "kept.example.com");
-    assert_eq!(
-        settings.credential_policy,
-        crate::credential_policy::CredentialPolicy::default()
-    );
-
-    settings.cloud.telemetry_enabled = true;
-    let merged = settings.to_json_merged(&existing);
-
-    assert_eq!(merged.get("credential_policy"), Some(&unreadable));
-    assert!(
-        crate::credential_policy::CredentialPolicy::from_document(&merged).is_err(),
-        "the policy must still be reported as unreadable after the write"
-    );
-    assert_eq!(merged["preview_domain"], "kept.example.com");
-    assert_eq!(merged["cloud"]["telemetry_enabled"], true);
-}
-
-/// A readable policy is still written by its struct like any other key.
-#[test]
-fn a_readable_credential_policy_is_written_from_the_struct() {
-    let existing = serde_json::json!({
-        "credential_policy": { "max_lifetime_days": 90 }
-    });
-    let mut settings = AppSettings::from_json(existing.clone());
-    assert_eq!(settings.credential_policy.max_lifetime_days, Some(90));
-    settings.credential_policy.max_lifetime_days = Some(30);
-    let merged = settings.to_json_merged(&existing);
-    assert_eq!(merged["credential_policy"]["max_lifetime_days"], 30);
-}
-
 /// A fresh/corrupt row has nothing to preserve — the serialized settings
 /// become the whole document.
 #[test]

@@ -10,7 +10,7 @@ export const metadata = {
 export const sections = [
   { title: "What you can automate", id: "overview" },
   { title: "Create an API key", id: "api-keys" },
-  { title: "Limit how long keys live", id: "key-limits" },
+  { title: "Key lifetime and unused keys", id: "key-limits" },
   { title: "Make a request", id: "requests" },
   { title: "Explore the API", id: "openapi" },
   { title: "Compatibility and deprecation", id: "compatibility" },
@@ -70,30 +70,25 @@ For more on roles and permission scopes, see [Manage team access](/docs/manage-t
 
 ---
 
-## Limit how long keys live {{ anchor: true, id: 'key-limits' }}
+## Key lifetime and unused keys {{ anchor: true, id: 'key-limits' }}
 
-An instance admin can set limits for every API key and every project token people make, under **Settings → API Keys → Limits for everyone**, with the CLI, or with `PUT /api/api-keys/policy`:
+Every server has limits for the API keys and project tokens people make. Anyone who can list keys can read them, in the console when creating a key, with the CLI, or with `GET /api/api-keys/limits`:
 
 ```bash
-temps apikeys policy set --max-lifetime 90
-temps apikeys policy report
+temps apikeys limits
 ```
 
 | Limit | Default | What it does |
 |-------|---------|--------------|
 | Longest lifetime | No limit | A new key or token cannot expire later than this many days after it was made. Extending one does not get past it |
 | Every key and token must expire | Off | A project token without an expiry is refused. A longest lifetime turns this on by itself |
-| Warn when unused for | 90 days | Marks keys and tokens nobody used for that long. One never used counts from when its secret was made (its creation or last rotation), not from its last edit. It stops nothing |
+| Pointed out when unused for | 90 days | Marks keys and tokens nobody used for that long, in the key list, the token list and `temps apikeys list`. One never used counts from when its secret was made (its creation or last rotation), not from its last edit. It stops nothing |
 
-Setting a limit never ends a key that exists. Those outside it keep working and are listed in the report while they are outside it: one that never expires until someone gives it an expiry, rotates or deletes it, and one that expires too late until what is left of its life fits the limit. Rotating one gives the new secret at most the longest lifetime. Where every key must expire, rotating one that never did gives the new secret the longest lifetime or, without one, 365 days.
+The defaults are what a server applies on its own. A plugin installed on the server can supply other limits; the endpoint above always answers with the ones in force.
 
-A change is made from the limits that were read. When another admin stored other limits in between, the console and `temps apikeys policy set` save nothing and say so, instead of putting the old ones back over theirs: look at the limits again and repeat the change. With the API, send the limits you read as `replaces` in the `PUT` to get the same check (`409` when they changed); without it the request replaces whatever is stored.
+A limit never ends a key that exists. A key outside it keeps working and is marked in its owner's key list while it is outside it: one that never expires until someone gives it an expiry, rotates or deletes it, and one that expires too late until what is left of its life fits the limit. Rotating one gives the new secret at most the longest lifetime. Where every key must expire, rotating one that never did gives the new secret the longest lifetime or, without one, 365 days.
 
-Limits that were written around the API and cannot be read stop new keys and tokens until an instance admin saves them again, in the console or by naming all three:
-
-```bash
-temps apikeys policy set --max-lifetime 90 --require-expiry --unused-after 90
-```
+When the limits cannot be read, new keys and tokens are refused until they can; existing ones keep working and the lists are shown without their notes.
 
 The limits cover:
 
@@ -311,7 +306,7 @@ Deployed applications do not need an API key. Temps injects two environment vari
 | `TEMPS_API_URL` | URL of the Temps API |
 | `TEMPS_API_TOKEN` | A deployment token for the application's project |
 
-Deployment tokens start with `dt_` and are bound to one project. The automatically generated token has full access to its project and does not expire. You can also create additional tokens with narrower permissions, and rotate or revoke tokens, under `/api/projects/{project_id}/deployment-tokens`. Those can be [limited in how long they live](#key-limits).
+Deployment tokens start with `dt_` and are bound to one project. The automatically generated token has full access to its project and does not expire. You can also create additional tokens with narrower permissions, and rotate or revoke tokens, under `/api/projects/{project_id}/deployment-tokens`. The server's [limits on how long keys live](#key-limits) apply to those.
 
 ---
 

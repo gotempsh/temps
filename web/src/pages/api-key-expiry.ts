@@ -10,8 +10,8 @@
  * earlier, every time the key is saved.
  */
 
-import type { CredentialPolicy } from '@/api/client'
-import { withinLifetime } from '@/lib/credential-policy'
+import type { CredentialLimits } from '@/api/client'
+import { withinLifetime } from '@/lib/credential-limits'
 import {
   API_KEY_EXPIRY_DAYS,
   API_KEY_EXPIRY_PRESETS,
@@ -26,21 +26,21 @@ export const LONGEST_ALLOWED = 'longest'
 export type ApiKeyExpiryChoice =
   ApiKeyExpiryPreset | typeof CUSTOM_DATE | typeof LONGEST_ALLOWED
 
-type LifetimeLimit = Pick<CredentialPolicy, 'max_lifetime_days'> | undefined
+type LifetimeLimit = Pick<CredentialLimits, 'max_lifetime_days'> | undefined
 
 /**
  * The presets a new key may take under the server's limit, and the limit in
  * days when it cuts a preset off: that is then a choice of its own, offered
  * whatever is selected.
  */
-export function expiryChoices(policy: LifetimeLimit): {
+export function expiryChoices(limits: LifetimeLimit): {
   presets: ApiKeyExpiryPreset[]
   longestDays: number | null
 } {
   const presets = API_KEY_EXPIRY_PRESETS.filter((preset) =>
-    withinLifetime(policy, API_KEY_EXPIRY_DAYS[preset])
+    withinLifetime(limits, API_KEY_EXPIRY_DAYS[preset])
   )
-  const max = policy?.max_lifetime_days
+  const max = limits?.max_lifetime_days
   return {
     presets,
     longestDays:
@@ -57,10 +57,10 @@ export function expiryChoices(policy: LifetimeLimit): {
  */
 export function effectiveExpiryChoice(
   choice: ApiKeyExpiryChoice,
-  policy: LifetimeLimit
+  limits: LifetimeLimit
 ): ApiKeyExpiryChoice {
   if (choice === CUSTOM_DATE) return choice
-  const { presets, longestDays } = expiryChoices(policy)
+  const { presets, longestDays } = expiryChoices(limits)
   const longestPreset =
     API_KEY_EXPIRY_PRESETS[API_KEY_EXPIRY_PRESETS.length - 1]
   if (choice === LONGEST_ALLOWED)

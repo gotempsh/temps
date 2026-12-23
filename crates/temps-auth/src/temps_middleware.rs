@@ -473,9 +473,9 @@ fn classify_api_key_lookup<T>(
     match lookup {
         Ok(Ok(validated)) => CredentialLookup::Valid(validated),
         Ok(Err(E::DatabaseError(error))) => CredentialLookup::Unavailable(error.to_string()),
-        // Validating a key does not read the policy; if it ever does, a
-        // policy that cannot be read says nothing about the key.
-        Ok(Err(E::Policy(error))) => CredentialLookup::Unavailable(error.to_string()),
+        // Validating a key does not read the limits; if it ever does,
+        // limits that cannot be read say nothing about the key.
+        Ok(Err(E::Limits(error))) => CredentialLookup::Unavailable(error.to_string()),
         // Unknown, inactive, expired or mis-scoped keys, and a key whose
         // stored permissions cannot be read: the key itself is refused.
         Ok(Err(

@@ -24,6 +24,7 @@ pub mod client_ip;
 pub mod cloud_telemetry_activation;
 pub mod config;
 pub mod console_startup;
+pub mod credential_limits;
 pub mod crypto;
 pub mod deployment;
 pub mod dns_automation;
@@ -177,6 +178,10 @@ pub use cloud_telemetry_activation::{
 };
 pub use config::*;
 pub use constants::*;
+pub use credential_limits::{
+    CredentialLimits, CredentialLimitsError, CredentialLimitsProvider, CredentialLimitsSlot,
+    CREDENTIAL_LIMIT_MAX_DAYS, DEFAULT_UNUSED_WARNING_DAYS, ROTATED_WITHOUT_EXPIRY_DAYS,
+};
 pub use deployment::*;
 pub use dns_automation::{
     DnsAutomationDecision, DnsAutomationError, DnsAutomationGate, DnsAutomationGateSlot,
