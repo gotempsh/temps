@@ -429,9 +429,35 @@ pub(crate) fn failed_deployment_alarm(
 }
 
 /// The states of a deployment that finished successfully: `deployed` is a
-/// resumed one. A promoted deployment is still `running` until the proxy
-/// confirms its routes.
-const SUCCEEDED_STATES: [&str; 2] = ["completed", "deployed"];
+/// resumed one, and `paused` one an operator paused, which only a deployment
+/// that had succeeded can be. A promoted deployment is still `running` until
+/// the proxy confirms its routes.
+const SUCCEEDED_STATES: [&str; 3] = ["completed", "deployed", "paused"];
+
+/// A deployment of `deployment`'s environment that is newer than it and
+/// succeeded, if there is one: the environment ran again after `deployment`
+/// was started, so an alarm for its failure would open with nothing to fix
+/// and no later success to close it.
+///
+/// The success of a newer deployment can be published, and handled, before
+/// the failure of an older one is: a rejected deployment announces its
+/// failure only after its own cleanup. Any newer deployment that succeeded
+/// counts, not only the current one: promotion makes a still newer
+/// deployment current before the proxy confirms its routes, and if that one
+/// rolls back, the successful one runs again without publishing another
+/// success. A newer deployment that is only promoted does not count on its
+/// own: it can still fail and roll back.
+pub(crate) async fn newer_successful_deployment(
+    db: &DatabaseConnection,
+    deployment: &deployments::Model,
+) -> Result<Option<deployments::Model>, DbErr> {
+    deployments::Entity::find()
+        .filter(deployments::Column::EnvironmentId.eq(deployment.environment_id))
+        .filter(deployments::Column::Id.gt(deployment.id))
+        .filter(deployments::Column::State.is_in(SUCCEEDED_STATES))
+        .one(db)
+        .await
+}
 
 /// SQL for an alarm [`failed_deployment_alarm`] raised: it names the kind of
 /// failure, which a failover recovery's alarm does not.
@@ -676,19 +702,9 @@ impl DeploymentFailureAlarms {
             return Ok(DeploymentFailureAlarmOutcome::TurnedOff(kind));
         }
 
-        // The success of a newer deployment can be published, and handled,
-        // before this failure is: the environment then already runs again.
-        // Any newer deployment of the environment that completed counts, not
-        // only the current one: promotion makes a still newer deployment
-        // current before the proxy confirms its routes, and if that one rolls
-        // back, the completed one runs again without publishing another
-        // success. A newer deployment that is only promoted does not count on
-        // its own: it can still fail and roll back.
-        let completed_newer = deployments::Entity::find()
-            .filter(deployments::Column::EnvironmentId.eq(deployment.environment_id))
-            .filter(deployments::Column::Id.gt(deployment.id))
-            .filter(deployments::Column::State.is_in(SUCCEEDED_STATES))
-            .one(self.db.as_ref())
+        // The environment already runs again when a newer deployment of it
+        // succeeded; see `newer_successful_deployment`.
+        let completed_newer = newer_successful_deployment(self.db.as_ref(), &deployment)
             .await
             .map_err(database("a newer completed deployment of the environment"))?;
         if let Some(newer) = completed_newer {

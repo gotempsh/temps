@@ -42,7 +42,7 @@ use temps_monitoring::alarm_service::{
 use tracing::{debug, error, info, warn};
 
 use super::deployment_failure_alarms::{
-    next_open_alarms, not_raised_by_failure_alarms, RESOLVE_BATCH,
+    newer_successful_deployment, next_open_alarms, not_raised_by_failure_alarms, RESOLVE_BATCH,
 };
 use super::failure_classifier::describe_failure;
 
@@ -250,8 +250,13 @@ impl FailoverRecoveryAlarms {
         })
     }
 
-    /// Raise the alarm when `event` is about a failover recovery deployment.
-    /// Returns whether it was one.
+    /// Raise the alarm when `event` is about a failover recovery deployment,
+    /// unless a newer deployment of its environment already succeeded: a
+    /// rejected recovery announces its failure only after its own cleanup,
+    /// which can be after the redeploy that fixed the environment succeeded
+    /// and closed the alarms open then. An alarm raised after that would say
+    /// the environment may have no running replica while it runs, and no
+    /// later success would be due to close it. Returns whether it raised one.
     pub async fn on_deployment_failed(
         &self,
         event: &DeploymentFailedJob,
@@ -275,6 +280,21 @@ impl FailoverRecoveryAlarms {
         let Some(replaced) = recovery_of(&deployment) else {
             return Ok(false);
         };
+        // Read when the alarm is about to be raised, not when the failure
+        // was recorded: what matters is what the environment runs now.
+        let newer = newer_successful_deployment(self.db.as_ref(), &deployment)
+            .await
+            .map_err(database("a newer successful deployment of the environment"))?;
+        if let Some(newer) = newer {
+            info!(
+                deployment_id,
+                environment_id = deployment.environment_id,
+                newer_deployment_id = newer.id,
+                "Failover recovery deployment failed after a newer deployment of the \
+                 environment succeeded; no alarm raised"
+            );
+            return Ok(false);
+        }
         let project_slug = projects::Entity::find_by_id(deployment.project_id)
             .one(self.db.as_ref())
             .await
@@ -573,6 +593,8 @@ mod tests {
         let (recovery, sql, jobs) = failed(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![deployment(42, Some(context))]])
+                // No newer deployment of the environment succeeded.
+                .append_query_results([Vec::<deployments::Model>::new()])
                 .append_query_results([vec![project()]])
                 // Cooldown: no recent alarm.
                 .append_query_results([Vec::<alarms::Model>::new()])
@@ -599,6 +621,42 @@ mod tests {
             jobs.iter().any(|job| matches!(job, Job::AlarmFired(_))),
             "the alarm reaches notifications and webhooks"
         );
+    }
+
+    /// A rejected recovery announces its failure after its cleanup; by then
+    /// the redeploy that fixed the environment may have succeeded, and its
+    /// success closed the alarms open at the time. The late failure must not
+    /// open a critical alarm nothing would close. A replacement an operator
+    /// has paused since still proves the environment recovered.
+    #[tokio::test]
+    async fn a_failed_recovery_announced_after_a_newer_success_raises_nothing() {
+        for newer_state in ["completed", "deployed", "paused"] {
+            let context = serde_json::json!({
+                "trigger": "failover_recovery",
+                "recovery_of_deployment_id": 41,
+            });
+            let mut newer = deployment(43, Some(serde_json::json!({ "trigger": "manual" })));
+            newer.state = newer_state.to_string();
+            newer.cancelled_reason = None;
+            let (raised, sql, jobs) = failed(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![deployment(42, Some(context))]])
+                    .append_query_results([vec![newer]]),
+                42,
+            )
+            .await;
+            assert!(!raised, "a newer {newer_state} deployment");
+            assert!(!sql.contains("INSERT INTO"), "{newer_state}: {sql}");
+            assert!(jobs.is_empty(), "{newer_state}: nothing is announced");
+            // The guard asks about this environment's newer deployments that
+            // ended well, and nothing else.
+            assert!(
+                sql.contains(r#"\"deployments\".\"environment_id\" = "#),
+                "{sql}"
+            );
+            assert!(sql.contains(r#"\"deployments\".\"id\" > "#), "{sql}");
+            assert!(sql.contains(r#"\"deployments\".\"state\" IN "#), "{sql}");
+        }
     }
 
     #[tokio::test]
@@ -656,6 +714,7 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_errors([DbErr::Custom("connection reset".into())])
                 .append_query_results([vec![deployment(42, Some(context))]])
+                .append_query_results([Vec::<deployments::Model>::new()])
                 .append_query_results([vec![project()]])
                 .append_query_results([Vec::<alarms::Model>::new()])
                 .append_query_results([vec![inserted_alarm(5)]])

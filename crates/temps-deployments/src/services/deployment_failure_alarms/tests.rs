@@ -1567,6 +1567,39 @@ async fn a_failure_after_a_newer_success_stays_superseded_while_another_is_promo
     assert!(notifications.0.lock().expect("lock").is_empty());
 }
 
+/// A replacement an operator paused had succeeded first: only a completed
+/// or resumed deployment can be paused. Its success closed the alarms open
+/// then, and resuming it publishes no other, so an older deployment's
+/// failure announced while it is paused must not open an alarm either.
+#[tokio::test]
+async fn a_failure_after_a_newer_deployment_that_is_now_paused_raises_no_alarm() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (_project, environment, failed) = failed_deployment_in(&db).await;
+    current_deployment(&db, &environment, "shop-paused", "paused").await;
+
+    let notifications = Arc::new(RecordingNotifications::default());
+    let outcome = listener(
+        db.clone(),
+        notifications.clone(),
+        Arc::new(RecordingQueue::default()),
+    )
+    .on_deployment_failed(&failed_event_of(&failed, &environment))
+    .await
+    .expect("handled");
+
+    assert_eq!(outcome, DeploymentFailureAlarmOutcome::Superseded);
+    let raised = alarms::Entity::find()
+        .filter(alarms::Column::DeploymentId.eq(failed.id))
+        .all(db.as_ref())
+        .await
+        .expect("alarm query");
+    assert!(raised.is_empty(), "{raised:?}");
+    assert!(notifications.0.lock().expect("lock").is_empty());
+}
+
 /// A success closes the alarms of its own and older deployments' failures,
 /// not that of a newer deployment that failed after it: the environment
 /// still runs the succeeded deployment, and the newer one needs fixing.
