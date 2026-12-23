@@ -806,6 +806,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // before responding — the actual provider API key is replaced with "***".
     "get_dns_provider",
     "list_dns_providers",
+    // Registry logins: `password` has no field in the response, only
+    // `has_password`.
+    "get_registry_login",
+    "list_registry_logins",
     // Cloudflare Access tokens (ADR 065 D9): the token is never returned,
     // `api_token` is always "***".
     "list_access_providers",
@@ -1087,6 +1091,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_dns_queries",
     "dns_traffic",
     "NodeCapabilityGet",
+    // Which nodes are reached without mutual TLS and whether the shared join
+    // token is still accepted (ADR-020 rollout phase B): node names, booleans
+    // and setting names, never the token or its hash. SettingsRead.
+    "NodeTransportStatusGet",
     "NodeDockerDiskUsageGet",
     "admin_list_nodes",
     "admin_get_node",
@@ -1118,6 +1126,13 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "admin_get_node_build_limits",
     "admin_list_environment_volumes",
     "get_effective_policy",
+    // The same answer for one environment, for a caller with access to its
+    // project (EnvironmentsRead, narrowed to the project): profile, rules and
+    // whether the nodes it runs on enforce them. No credential.
+    "get_environment_network_policy",
+    // The egress profile new environments start with and whether every node
+    // enforces it. SettingsRead; no credential.
+    "get_network_policy_settings",
     // Which projects may call a project's internal addresses (ADR 101):
     // project and environment ids, names and a description, no credential.
     // ProjectsRead on the project, narrowed to it.
@@ -2040,6 +2055,7 @@ mod tests {
             "reveal_service_parameter",
             "reveal_service_environment_variables",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_resolved_environment_variable_value",
             "get_container_environment_variable",
             "get_service_environment_variable",

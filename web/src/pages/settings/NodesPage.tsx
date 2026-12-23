@@ -44,6 +44,12 @@ import { queryKeyPrefix } from '@/lib/refresh'
 import { workerIngressWay } from '@/lib/worker-ingress'
 import { ingressSetupUrl } from '@/components/nodes/ingress-setup'
 import { NodeSandboxesPanel } from '@/components/nodes/NodeSandboxesPanel'
+import { NodeTransportCard } from '@/components/nodes/NodeTransportCard'
+import {
+  getNodeTransport,
+  nodeTransportQueryKey,
+  sharedJoinTokenAccepted,
+} from '@/lib/node-transport'
 import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
@@ -442,6 +448,14 @@ function JoinTokenSection() {
   } = useQuery({
     ...getJoinTokenStatusOptions(),
   })
+  // Once the shared token is no longer accepted, a join command that needs
+  // it would be refused at registration; the enrollment token replaces it.
+  const transport = useQuery({
+    queryKey: nodeTransportQueryKey,
+    queryFn: getNodeTransport,
+    meta: { errorTitle: 'Could not load node transport' },
+  })
+  const sharedTokenAccepted = sharedJoinTokenAccepted(transport.data)
   const generateToken = useMutation({
     ...generateJoinTokenMutation(),
     meta: { errorTitle: 'Failed to generate join token' },
@@ -531,7 +545,10 @@ function JoinTokenSection() {
           onRetry={() => void refetchStatus()}
           retrying={statusFetching}
         />
-        <WorkerJoinGuide token={null} />
+        <WorkerJoinGuide
+          token={null}
+          sharedTokenRefused={!sharedTokenAccepted}
+        />
       </div>
     )
   }
@@ -552,7 +569,10 @@ function JoinTokenSection() {
           </AlertDescription>
         </Alert>
 
-        <WorkerJoinGuide token={generatedToken} />
+        <WorkerJoinGuide
+          token={generatedToken}
+          sharedTokenRefused={!sharedTokenAccepted}
+        />
 
         <div className="flex items-center gap-2">
           <Button
@@ -587,7 +607,16 @@ function JoinTokenSection() {
           </span>
         </div>
 
-        <WorkerJoinGuide token={null} />
+        {sharedTokenAccepted ? null : (
+          <p className="text-sm text-muted-foreground">
+            The shared join token is no longer accepted at registration, so the
+            join commands below carry a single-use enrollment token instead.
+          </p>
+        )}
+        <WorkerJoinGuide
+          token={null}
+          sharedTokenRefused={!sharedTokenAccepted}
+        />
 
         <div className="flex items-center gap-2">
           <Button
@@ -650,6 +679,7 @@ function JoinTokenSection() {
           onGenerate: () => void handleGenerate(),
           generating: generateToken.isPending,
         }}
+        sharedTokenRefused={!sharedTokenAccepted}
       />
     </div>
   )
@@ -1999,6 +2029,8 @@ export function NodesPage() {
                 clusterNetworkGetQueryKey(),
                 // Where roles run follows the roster.
                 getTopologyQueryKey(),
+                // Which nodes are on mutual TLS, after one re-enrolls.
+                nodeTransportQueryKey,
               ]}
             />
           }
@@ -2129,6 +2161,10 @@ export function NodesPage() {
             )}
           </CardContent>
         </Card>
+
+        <div id="node-transport" className="scroll-mt-20">
+          <NodeTransportCard />
+        </div>
 
         <Collapsible
           open={advancedOpen}

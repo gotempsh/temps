@@ -1289,12 +1289,15 @@ impl MariaDbService {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             init: crate::utils::MANAGED_SERVICE_CONTAINER_INIT,
             ..Default::default()
         };
         resource_limits.apply_to_host_config(&mut host_config);
+        temps_providers_core::utils::limit_service_privileges(
+            &config.docker_image,
+            &mut host_config,
+        );
 
         ensure_network_exists(docker).await.map_err(|e| {
             EngineError::failed(
@@ -1315,7 +1318,7 @@ impl MariaDbService {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from(["3306/tcp".to_string()])),
             env: Some(env_vars),
-            labels: Some(container_labels),
+            labels: Some(crate::utils::pinned_labels(container_labels)),
             // Tuning args + binary-logging args. Binlog is enabled by default
             // so the service is PITR-capable from creation (the MariaDB analog
             // of Postgres WAL archiving). Enabling binlog requires the flags at

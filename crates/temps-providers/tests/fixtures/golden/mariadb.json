@@ -39,6 +39,18 @@
         "Timeout": 5000000000
       },
       "HostConfig": {
+        "CapAdd": [
+          "CHOWN",
+          "DAC_OVERRIDE",
+          "FOWNER",
+          "KILL",
+          "SETGID",
+          "SETPCAP",
+          "SETUID"
+        ],
+        "CapDrop": [
+          "ALL"
+        ],
         "Init": true,
         "LogConfig": {
           "Config": {
@@ -72,6 +84,9 @@
       },
       "Image": "ghcr.io/gotempsh/mariadb-walg@sha256:fa4c9247f82c47ace7c1aa9b77010870f4905bbae57c4f0aa24ae6ba3b6cdbf3",
       "Labels": {
+        "sh.temps.environment": "",
+        "sh.temps.kind": "",
+        "sh.temps.owner_id": "",
         "temps.env_overrides": "",
         "temps.service_name": "golden",
         "temps.service_type": "mariadb"

@@ -12945,6 +12945,7 @@ name = "temps-analytics-events"
 version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "axum",
  "chrono",
@@ -13376,6 +13377,7 @@ dependencies = [
  "temps-providers",
  "temps-proxy",
  "temps-queue",
+ "temps-registry-logins",
  "temps-revenue",
  "temps-routes",
  "temps-sandbox",
@@ -13809,6 +13811,7 @@ dependencies = [
  "temps-presets",
  "temps-providers",
  "temps-queue",
+ "temps-registry-logins",
  "temps-runtime-health",
  "temps-screenshots",
  "temps-test-utils",
@@ -13889,6 +13892,7 @@ name = "temps-docker-capture"
 version = "0.1.0-beta.68"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bollard",
  "serde_json",
  "tokio",
@@ -14359,11 +14363,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "temps-analytics",
  "temps-authz",
  "temps-core",
  "temps-entities",
  "temps-geo",
  "temps-routes",
+ "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -14527,6 +14533,7 @@ dependencies = [
  "temps-import-types",
  "temps-projects",
  "temps-providers",
+ "temps-registry-logins",
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
@@ -15026,6 +15033,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
  "uuid",
 ]
@@ -15282,6 +15290,7 @@ dependencies = [
  "sea-orm-migration 1.1.20",
  "serde",
  "serde_json",
+ "temps-alarms",
  "temps-authz",
  "temps-cloud",
  "temps-cloud-protocol",
@@ -15944,6 +15953,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-registry-logins"
+version = "0.1.0-beta.68"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "reqwest 0.12.28",
+ "sea-orm 1.1.20",
+ "serde",
+ "serde_json",
+ "temps-authz",
+ "temps-config",
+ "temps-core",
+ "temps-docker-util",
+ "temps-entities",
+ "temps-test-utils",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "utoipa",
+]
+
+[[package]]
 name = "temps-revenue"
 version = "0.1.0-beta.68"
 dependencies = [
@@ -16350,6 +16384,7 @@ dependencies = [
  "sea-orm 1.1.20",
  "serde",
  "serde_json",
+ "temps-analytics",
  "temps-authz",
  "temps-core",
  "temps-entities",

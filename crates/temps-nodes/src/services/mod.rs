@@ -18,6 +18,7 @@ pub mod node_service;
 pub mod node_ssh;
 pub mod node_ssh_enrollment;
 pub mod node_state;
+pub mod node_transport;
 pub mod remote_log_source;
 pub mod resolver_coverage;
 pub mod standalone_address_queue;

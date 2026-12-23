@@ -80,6 +80,8 @@ impl TempsPlugin for FlagsPlugin {
         let state = Arc::new(PublicFlagsState {
             flag_service: context.require_service::<FlagService>(),
             route_table: context.require_service::<temps_routes::CachedPeerTable>(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
             // Only feeds the implicit `country` attribute; flags evaluate
             // without it.
             geoip: context.get_service::<temps_geo::GeoIpService>(),

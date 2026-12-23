@@ -507,13 +507,15 @@ impl PostgresService {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            // Security hardening for service containers
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             init: POSTGRES_CONTAINER_INIT,
             ..Default::default()
         };
         resource_limits.apply_to_host_config(&mut host_config);
+        temps_providers_core::utils::limit_service_privileges(
+            &config.docker_image,
+            &mut host_config,
+        );
         // The cluster resolver, so WAL-G reaches a managed store on a worker
         // by its overlay name; Docker's embedded DNS when there is none.
         temps_providers_core::cluster_dns::apply_to_host_config(
@@ -539,7 +541,7 @@ impl PostgresService {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from(["5432/tcp".to_string()])),
             env: Some(env_vars),
-            labels: Some(container_labels),
+            labels: Some(crate::utils::pinned_labels(container_labels)),
             // archive_mode is computed from on-disk truth, not stored state:
             // `/var/lib/postgresql/walg.env` exists on the volume iff WAL-G
             // archiving has been configured for this service. The

@@ -1196,6 +1196,22 @@ fn summary_from_model_copies_fields() {
     assert_eq!(s.status, "running");
     assert_eq!(s.image.as_deref(), Some("node:20"));
     assert_eq!(s.agent_run_id, Some(42));
+    assert_eq!(s.work_dir, "/workspace", "no backend yet: the row's");
+
+    // The row is written with the container path whatever the backend turns
+    // out to be; clients put files and run commands where they really are.
+    for (backend, work_dir) in [
+        ("docker", "/home/temps/workspace"),
+        ("firecracker", "/workspace"),
+        ("microsandbox", "/workspace"),
+    ] {
+        let row = sandboxes::Model {
+            backend: Some(backend.into()),
+            work_dir: temps_sandbox_providers::SANDBOX_WORK_DIR.into(),
+            ..m.clone()
+        };
+        assert_eq!(SandboxSummary::from(&row).work_dir, work_dir, "{backend}");
+    }
 }
 
 /// `extend_timeout` deliberately pushes `expires_at` past the idle window

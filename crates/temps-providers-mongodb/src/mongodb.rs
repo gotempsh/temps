@@ -639,13 +639,15 @@ impl MongodbService {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            // Security hardening for service containers
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             init: crate::utils::MANAGED_SERVICE_CONTAINER_INIT,
             ..Default::default()
         };
         resource_limits.apply_to_host_config(&mut host_config);
+        temps_providers_core::utils::limit_service_privileges(
+            &config.docker_image,
+            &mut host_config,
+        );
 
         ensure_network_exists(docker).await.map_err(|e| {
             EngineError::failed(
@@ -695,7 +697,7 @@ impl MongodbService {
             exposed_ports: Some(Vec::from(["27017/tcp".to_string()])),
             env: Some(env_vars.iter().map(|s| s.to_string()).collect()),
             cmd: cmd_override,
-            labels: Some(container_labels),
+            labels: Some(crate::utils::pinned_labels(container_labels)),
             host_config: Some(bollard::models::HostConfig {
                 restart_policy: Some(bollard::models::RestartPolicy {
                     name: Some(bollard::models::RestartPolicyNameEnum::ALWAYS),

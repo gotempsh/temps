@@ -501,13 +501,17 @@ async fn run_service_create(
         }
     }
 
+    temps_workload_docker::limit_service_privileges(&request.image, &mut host_config);
+
     let container_config = bollard::models::ContainerCreateBody {
         image: Some(request.image.clone()),
         env: Some(env),
         exposed_ports: Some(exposed_ports),
         host_config: Some(host_config),
         cmd: request.command.clone(),
-        labels: Some(HashMap::from([
+        // The control plane knows a service by its container name; its image
+        // must not claim another identity.
+        labels: Some(temps_workload::labels::pinned(HashMap::from([
             ("sh.temps.managed".to_string(), "true".to_string()),
             ("sh.temps.service".to_string(), "true".to_string()),
             (
@@ -516,7 +520,7 @@ async fn run_service_create(
             ),
             ("sh.temps.service.name".to_string(), request.name.clone()),
             (CREATE_ATTEMPT_LABEL.to_string(), attempt.clone()),
-        ])),
+        ]))),
         ..Default::default()
     };
 

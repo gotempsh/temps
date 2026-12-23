@@ -227,7 +227,8 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         title: 'Docker registry',
         url: '/settings/docker-registry',
         icon: Boxes,
-        description: 'The registry built images are pushed to.',
+        description:
+          'Logins for private images, and the mirror for base images.',
       },
       {
         title: 'DNS',

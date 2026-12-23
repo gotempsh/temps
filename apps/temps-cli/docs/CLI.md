@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-22
+> Generated on: 2026-12-23
 
 ## Installation
 
@@ -2564,6 +2564,103 @@ Delete a Temps-owned DNS record
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 
+## `registry-logins`
+
+Accounts used to pull private images from container registries
+
+**Subcommands:**
+
+- `list` (`ls`) - List registry logins
+- `show` - Show a registry login, without its password
+- `add` - Add a login for a registry, such as ghcr.io or docker.io, and try it
+- `update` - Change a registry login; what is not given stays as it is
+- `check` - Ask the registry whether it accepts a login
+- `remove` (`rm`) - Delete a registry login; running containers are not touched
+
+### `registry-logins list` (alias: `ls`)
+
+List registry logins
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number | - | No |
+| `--per-page <n>` | Logins per page (at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins show <id>`
+
+Show a registry login, without its password
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins add <registry>`
+
+Add a login for a registry, such as ghcr.io or docker.io, and try it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-u, --username <username>` | Username at the registry | - | Yes |
+| `--password <password>` | Password or access token (prefer --password-stdin) | - | No |
+| `-n, --name <name>` | Name to recognise it by (default: the registry) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs (default: every project) | - | No |
+| `--expires <date>` | When the password stops working, to be warned a week before | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins update <id>`
+
+Change a registry login; what is not given stays as it is
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-n, --name <name>` | New name | - | No |
+| `--registry <registry>` | Move it to another registry (needs the password again) | - | No |
+| `-u, --username <username>` | New username | - | No |
+| `--password <password>` | New password or access token (prefer --password-stdin) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs | - | No |
+| `--all-projects` | Every project may use it | - | No |
+| `--expires <date>` | When the password stops working, or "never" | - | No |
+| `--enable` | Use it again | - | No |
+| `--disable` | Keep it without using it | - | No |
+| `--expected-revision <revision>` | Refuse the change if the login is no longer at this revision (from show --json) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins check <id>`
+
+Ask the registry whether it accepts a login
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins remove <id>` (alias: `rm`)
+
+Delete a registry login; running containers are not touched
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Skip the confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ## `services` (alias: `svc`)
 
 Manage external services (databases, caches, storage)
@@ -3902,6 +3999,7 @@ Create a new monitor for a project
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
 | `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (default 1) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`
@@ -3919,6 +4017,7 @@ Monitor a URL, port, TLS certificate or DNS record outside Temps
 | `-i, --interval <seconds>` | Check interval in seconds (default 60, at least 30) | - | No |
 | `--keyword-absent` | Fail when --keyword is present instead of missing | - | No |
 | `--from-nodes` | Also check from online worker nodes; down only when most locations agree | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (default 1) | - | No |
 | `--method <method>` | HTTP method (default GET) | - | No |
 | `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
 | `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |
@@ -3949,6 +4048,7 @@ Change a monitor of a target outside Temps; omitted flags keep their value
 | `--resume` | Start checking again | - | No |
 | `--from-nodes` | Also check from online worker nodes | - | No |
 | `--no-from-nodes` | Check from this server only | - | No |
+| `--failure-threshold <n>` | Failed checks in a row before an outage opens, 1 to 10 (1 is the default) | - | No |
 | `--method <method>` | HTTP method (default GET) | - | No |
 | `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
 | `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |
@@ -6012,6 +6112,535 @@ Compile a TypeScript plugin into an executable for plugin dev; --all compiles ev
 ### `plugin publish`
 
 Removed: a plugin is published as an image
+
+## `sandbox`
+
+Manage standalone sandboxes (/v1/sandbox API)
+
+**Subcommands:**
+
+- `create` - Create a new sandbox
+- `list` (`ls`) - List your sandboxes
+- `nodes` - List nodes that can run sandboxes and control which ones take new sandboxes
+- `show` - Show a sandbox: status, image, node, expiry, preview access and outbound policy
+- `rm` (`stop`, `destroy`) - Remove a sandbox permanently (aliases: stop, destroy)
+- `pause` - Pause a running sandbox (non-destructive — resume later with `sandbox resume`)
+- `resume` - Resume a paused sandbox
+- `restart` - Restart a running sandbox (preserves filesystem)
+- `clone` - Clone a git repo or extract a tarball into a running sandbox
+- `shell` (`attach`) - Open an interactive terminal in a sandbox. Detach with Ctrl-P Ctrl-Q to leave the program running; `exit` ends it. Reattach with the same --tab
+- `extend` - Extend a sandbox's idle timeout
+- `exec` - Run a command inside a sandbox, print its output and exit with its exit code. Put `--` before the command: `exec ID -- ls -la`
+- `logs` - Print the output of a job started with `exec --detach`, following it until the job ends
+- `domain` - Resolve the preview URL for a port inside a sandbox
+- `password` - Generate, rotate, or clear the preview-URL password for a sandbox
+- `preview-access` - Show or set who may open the preview URLs: Temps login (default), the preview password, or anyone, optionally from listed networks only
+- `egress` - Show or set where the sandbox may connect to: the internet, nothing, or only listed hosts and CIDRs. Private, loopback and metadata addresses are always refused
+- `recording` - Show or set whether the sandbox records its outbound connections (destination, outcome, bytes; never headers or bodies)
+- `outbound` - List the outbound connections a recording sandbox made, newest first
+- `attach-project` - Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
+- `public-access` - Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
+- `pull` - Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout
+- `fs` - Filesystem operations inside a sandbox
+- `snapshots` - Manage sandbox snapshots (ADR-037)
+- `snapshot` - Take a snapshot of a sandbox
+
+### `sandbox create`
+
+Create a new sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--image <image>` | Docker image override (uses platform default when omitted) | - | No |
+| `--name <name>` | Display name for the sandbox | - | No |
+| `--timeout <seconds>` | Idle timeout in seconds (clamped to [60, 86400]) | - | No |
+| `-e, --env <KEY=VAL>` | Env var baked into the container (repeatable) | - | No |
+| `--cpu-limit <cpu>` | CPU limit (e.g., 0.5 for half a core) | - | No |
+| `--memory-mb <mb>` | Memory limit in megabytes | - | No |
+| `--pids-limit <n>` | Maximum number of processes (default 512) | - | No |
+| `--creation-id <id>` | Your own id for this create (8-64 letters, digits, - or _), to follow its steps with `sandbox get-creation` | - | No |
+| `--git-url <url>` | Git repo URL to clone into the work dir | - | No |
+| `--git-rev <revision>` | Git revision to check out (requires --git-url) | - | No |
+| `--git-depth <n>` | Shallow clone depth (requires --git-url) | - | No |
+| `--git-connection <id>` | ID of a stored git provider connection; temps injects the token server-side | - | No |
+| `--git-username <user>` | HTTP Basic username for private repo clone (requires --git-password) | - | No |
+| `--git-password <token>` | HTTP Basic password/token (paired with --git-username; injected via GIT_ASKPASS) | - | No |
+| `--tarball-url <url>` | Tarball URL to download and extract | - | No |
+| `--workspace` | Create a persistent workspace: suspends when idle, wakes automatically on the next command, and is never destroyed for you | - | No |
+| `--project <slug>` | Seed from a temps project's connected repo (and attribute the sandbox to it). Defaults to the linked project in .temps/config.json | - | No |
+| `--repo <owner/name>` | Seed from a repo on one of your git connections that has no temps project | - | No |
+| `--branch <ref>` | Branch, tag, or SHA to check out (alias of --git-rev) | - | No |
+| `--new-branch <name>` | Create and switch to a new branch after cloning, based on whatever was checked out | - | No |
+| `--preview-password` | Generate a random preview-URL password and print it once on stdout | - | No |
+| `--preview-password-length <n>` | Length of the generated preview password (8..=256, default 24) | - | No |
+| `--egress-allow <host\|cidr[:ports]>` | Restrict outbound traffic to this destination (repeatable; no ports = 80 and 443). IPv6 with ports: [addr/prefix]:port | - | No |
+| `--egress-deny-all` | Allow no outbound traffic at all | - | No |
+| `--from-snapshot <snap-id>` | Create sandbox from a snapshot (mutually exclusive with --image) | - | No |
+| `--node <name\|id>` | Node to run the sandbox on (name, id, or 'control-plane'). Omit to let Temps place it; see `sandbox nodes` | - | No |
+| `--backend <backend>` | Isolation backend: docker, firecracker, microsandbox. Omit for the host default. An unavailable backend fails instead of downgrading | - | No |
+| `--allow-docker` | Allow installing/running Docker inside microsandbox; relaxes guest privilege restrictions. Requires --backend microsandbox | - | No |
+| `--json` | Output as JSON | - | No |
+| `--git-password-file <path>` | Read the Git HTTP password or token from a file (- reads stdin) instead of --git-password | - | No |
+| `--git-password-stdin` | Read the Git HTTP password or token from stdin instead of --git-password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `sandbox list` (alias: `ls`)
+
+List your sandboxes
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page (1-indexed) | - | No |
+| `--page-size <n>` | Items per page (default 20, max 100) | - | No |
+| `--workspace` | Show only persistent workspaces | - | No |
+| `--lifecycle <class>` | Filter by lifecycle class: ephemeral \| workspace | - | No |
+| `--project <slug>` | Show only sandboxes created from this project | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox nodes`
+
+List nodes that can run sandboxes and control which ones take new sandboxes
+
+**Subcommands:**
+
+- `list` - List nodes with their sandbox placement state (the default)
+- `show` - Show a node's placement state and every live sandbox on it, from all users (name, id, or 'control-plane'). Admin only
+- `set` - Allow exactly these nodes to run new sandboxes, replacing the list (names, ids, or 'control-plane'). Admin only
+- `allow` - Add nodes to the list allowed to run new sandboxes. Admin only
+- `deny` - Stop nodes from taking new sandboxes (existing ones keep running). Admin only
+- `allow-all` - Allow every node, including the control plane, to run sandboxes (the default). Admin only
+- `deny-all` - Stop every node from taking new sandboxes (existing ones keep running). Admin only
+- `evict` - Destroy every sandbox on a worker node, from all users, so the node can be removed. Works on a node that is offline for good. Admin only
+
+#### `sandbox nodes list`
+
+List nodes with their sandbox placement state (the default)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox nodes show <node>`
+
+Show a node's placement state and every live sandbox on it, from all users (name, id, or 'control-plane'). Admin only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number (default 1) | - | No |
+| `--page-size <n>` | Items per page (default 20, max 100) | - | No |
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox nodes set <nodes...>`
+
+Allow exactly these nodes to run new sandboxes, replacing the list (names, ids, or 'control-plane'). Admin only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox nodes allow <nodes...>`
+
+Add nodes to the list allowed to run new sandboxes. Admin only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox nodes deny <nodes...>`
+
+Stop nodes from taking new sandboxes (existing ones keep running). Admin only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox nodes allow-all`
+
+Allow every node, including the control plane, to run sandboxes (the default). Admin only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox nodes deny-all`
+
+Stop every node from taking new sandboxes (existing ones keep running). Admin only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox nodes evict <node>`
+
+Destroy every sandbox on a worker node, from all users, so the node can be removed. Works on a node that is offline for good. Admin only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-f, --force` | Skip confirmation prompt | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox show <id>`
+
+Show a sandbox: status, image, node, expiry, preview access and outbound policy
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+### `sandbox rm <id>` (alias: `stop`, `destroy`)
+
+Remove a sandbox permanently (aliases: stop, destroy)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-f, --force` | Skip confirmation prompt | - | No |
+
+### `sandbox pause <id>`
+
+Pause a running sandbox (non-destructive — resume later with `sandbox resume`)
+
+### `sandbox resume <id>`
+
+Resume a paused sandbox
+
+### `sandbox restart <id>`
+
+Restart a running sandbox (preserves filesystem)
+
+### `sandbox clone <id>`
+
+Clone a git repo or extract a tarball into a running sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--git-url <url>` | Git repo URL to clone | - | No |
+| `--git-rev <revision>` | Git revision (branch/tag/SHA) to check out | - | No |
+| `--git-depth <n>` | Shallow clone depth | - | No |
+| `--git-connection <id>` | ID of a stored git provider connection; temps injects the token server-side | - | No |
+| `--git-username <user>` | HTTP Basic username (pairs with --git-password) | - | No |
+| `--git-password <token>` | HTTP Basic password/token (injected via GIT_ASKPASS) | - | No |
+| `--tarball-url <url>` | Tarball URL to download and extract | - | No |
+| `--strip-git-metadata` | Remove the .git directory after cloning | - | No |
+| `--git-password-file <path>` | Read the Git HTTP password or token from a file (- reads stdin) instead of --git-password | - | No |
+| `--git-password-stdin` | Read the Git HTTP password or token from stdin instead of --git-password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `sandbox shell <id>` (alias: `attach`)
+
+Open an interactive terminal in a sandbox. Detach with Ctrl-P Ctrl-Q to leave the program running; `exit` ends it. Reattach with the same --tab
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--tab <name>` | Tab to attach to; reusing a name reattaches to the program already running in it | `main` | No |
+| `--cmd <command>` | Program to start when the tab is created, e.g. "claude" (default: login shell) | - | No |
+
+### `sandbox extend <id>`
+
+Extend a sandbox's idle timeout
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--secs <seconds>` | Extra seconds to add to the current expiry | - | Yes |
+
+### `sandbox exec <id> [args...]`
+
+Run a command inside a sandbox, print its output and exit with its exit code. Put `--` before the command: `exec ID -- ls -la`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--detach` | Start in background and print a job ID instead of waiting | - | No |
+| `--cwd <path>` | Working directory inside the sandbox | - | No |
+| `-e, --env <KEY=VAL>` | Env var for this exec (repeatable) | - | No |
+
+### `sandbox logs <id> <jobId>`
+
+Print the output of a job started with `exec --detach`, following it until the job ends
+
+### `sandbox domain <id>`
+
+Resolve the preview URL for a port inside a sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--port <port>` | Port inside the sandbox (1..=65535) | - | Yes |
+
+### `sandbox password <id>`
+
+Generate, rotate, or clear the preview-URL password for a sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--rotate` | Generate a new random password and set it (default when no flag is given) | - | No |
+| `--length <n>` | Length of the generated password (8..=256, default 24) | - | No |
+| `--clear` | Remove the preview password — preview URLs become open again | - | No |
+
+### `sandbox preview-access <id>`
+
+Show or set who may open the preview URLs: Temps login (default), the preview password, or anyone, optionally from listed networks only
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--access <mode>` | temps_login (alias 'login'), password, or public. 'password' needs a preview password first (`sandbox password`) | - | No |
+| `--allow-ip <ip\|cidr>` | Only these client networks may open previews, in every mode (repeatable; replaces the list) | - | No |
+| `--any-ip` | Clear the allow-list: any client address may open previews | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox egress <id>`
+
+Show or set where the sandbox may connect to: the internet, nothing, or only listed hosts and CIDRs. Private, loopback and metadata addresses are always refused
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--internet` | Remove the restriction | - | No |
+| `--deny-all` | Allow no outbound traffic at all | - | No |
+| `--allow <host\|cidr[:ports]>` | Allow only these destinations (repeatable; replaces the policy; no ports = 80 and 443). IPv6 with ports: [addr/prefix]:port | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox recording <id>`
+
+Show or set whether the sandbox records its outbound connections (destination, outcome, bytes; never headers or bodies)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--on` | Record its outbound connections | - | No |
+| `--off` | Stop recording | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox outbound <id>`
+
+List the outbound connections a recording sandbox made, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number (default 1) | - | No |
+| `--per-page <n>` | Records per page (default 20, max 100) | - | No |
+| `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox attach-project <id>`
+
+Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project to attach (default: the linked project) | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox public-access <id>`
+
+Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--port <n>` | Make this port public: the whole port, or only the --path entries | - | No |
+| `--path <path>` | Only this path on --port is public: exact ('/api/hook') or a prefix ('/api/events/*'). Repeatable; replaces the port's paths | - | No |
+| `--remove <n>` | Remove this port's rule; its paths follow preview access again | - | No |
+| `--clear` | Remove every rule; every path follows preview access again | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox pull`
+
+Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--sandbox <id>` | Pull from this sandbox instead of the one linked to this directory | - | No |
+| `--mark-synced` | Apply nothing; record the sandbox's current state as synced (after resolving a conflict by hand). After a sync that stopped while applying, record only that sync; later sandbox changes still pull | - | No |
+
+### `sandbox fs`
+
+Filesystem operations inside a sandbox
+
+**Subcommands:**
+
+- `read` - Read a file from the sandbox
+- `write` - Write a file to the sandbox
+- `stat` - Stat a path inside the sandbox
+- `mkdir` - Create a directory inside the sandbox (mkdir -p)
+
+#### `sandbox fs read <id>`
+
+Read a file from the sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--path <path>` | Absolute file path inside the sandbox | - | Yes |
+| `--out <localPath>` | Write to this local file (stdout when omitted) | - | No |
+
+#### `sandbox fs write <id>`
+
+Write a file to the sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--path <path>` | Absolute target path inside the sandbox | - | Yes |
+| `--file <localPath>` | Local source file to upload (mutually exclusive with --content) | - | No |
+| `--content <string>` | Inline string content to write | - | No |
+| `--mode <octal>` | Unix permission mask (default: 0644) | - | No |
+
+#### `sandbox fs stat <id>`
+
+Stat a path inside the sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--path <path>` | Absolute path inside the sandbox | - | Yes |
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox fs mkdir <id>`
+
+Create a directory inside the sandbox (mkdir -p)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--path <path>` | Absolute path inside the sandbox | - | Yes |
+
+### `sandbox snapshots`
+
+Manage sandbox snapshots (ADR-037)
+
+**Subcommands:**
+
+- `list` (`ls`) - List your snapshots
+- `show` - Show details for a snapshot
+- `delete` (`rm`) - Delete a snapshot permanently
+- `storage` - Show snapshot storage usage and quota
+
+#### `sandbox snapshots list` (alias: `ls`)
+
+List your snapshots
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Filter by project ID | - | No |
+| `--status <status>` | Filter by status: creating \| ready \| failed \| deleted | - | No |
+| `--page <n>` | Page number (1-indexed) | - | No |
+| `--page-size <n>` | Items per page (default 20, max 100) | - | No |
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox snapshots show <snapId>`
+
+Show details for a snapshot
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+#### `sandbox snapshots delete <snapId>` (alias: `rm`)
+
+Delete a snapshot permanently
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-f, --force` | Skip confirmation prompt | - | No |
+
+#### `sandbox snapshots storage`
+
+Show snapshot storage usage and quota
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+### `sandbox snapshot <id>`
+
+Take a snapshot of a sandbox
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--label <label>` | Human-readable label for the snapshot | - | No |
+| `--wait` | Wait until the snapshot reaches ready or failed status | - | No |
+| `--json` | Output as JSON | - | No |
+
+## `run <agent> [args...]`
+
+Run a coding agent (claude, codex, …) in this directory's sandbox as if it were local
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--sandbox <id>` | Use this sandbox instead of the one linked to this directory | - | No |
+| `--new` | Create a fresh sandbox for this directory | - | No |
+| `--no-upload` | Do not upload the working tree when creating the sandbox | - | No |
+| `--no-bypass` | Keep the agent's own approval prompts (also kept when its arguments choose an approval mode) | - | No |
+| `--no-pull` | Do not apply the sandbox's changes locally when the agent exits | - | No |
+| `-e, --env <NAME[=VALUE]>` | Extra variable for the agent (repeatable) | - | No |
+| `--image <image>` | Image for a new sandbox | - | No |
+| `--backend <backend>` | Backend for a new sandbox | - | No |
+| `--tab <tab>` | Terminal tab id (reattaches if it is still running) | - | No |
+| `--workspace <dir>` | Local directory to run in (default: the current directory) | - | No |
+| `--sync-every <seconds>` | Also apply the sandbox's changes locally every N seconds while the agent runs | - | No |
+| `--no-path-map` | In piped mode, do not translate between local and sandbox paths | - | No |
+| `--allow-plaintext` | Send the agent's credentials even over a plain http:// API URL to another host | - | No |
 
 
 ---
