@@ -10,8 +10,8 @@ use crate::routing::{
 };
 use crate::security_events::departed::{actor_name, departed_destination_notice};
 use crate::services::{
-    DestinationSnapshot, NotificationPreferences, NotificationPreferencesError,
-    NotificationPreferencesService, NotificationProviderConfigError,
+    CheckedProviderUpdate, DestinationSnapshot, NotificationPreferences,
+    NotificationPreferencesError, NotificationPreferencesService, NotificationProviderConfigError,
     NotificationProviderCreateError, NotificationProviderRevealError, NotificationService, TlsMode,
 };
 use crate::telegram::TELEGRAM_PROVIDER_TYPE;
@@ -237,6 +237,15 @@ async fn begin_provider_change(
         channel_change,
         approved: Some(approved),
     })
+}
+
+/// The part of an update that waits for the network, done before
+/// [`begin_provider_change`] takes the lock every channel change shares.
+/// Nothing is written yet, so a client that disconnects here stops it.
+async fn check_update(request: UpdateProviderRequest) -> CheckedProviderUpdate {
+    crate::services::UpdateProviderRequest::from(request)
+        .check_destination()
+        .await
 }
 
 /// Provider `id` was not changed: who receives security notifications could
@@ -1150,12 +1159,13 @@ async fn update_notification_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating notification provider {}", id);
+    let update = check_update(request).await;
     run_to_completion("notification provider update", id, async move {
         let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
         let receives_security_events = change.receives_security_events();
         match app_state
             .notification_service
-            .update_provider(id, request.into())
+            .update_provider(id, update)
             .await
         {
             Ok(Some(provider)) => {
@@ -1531,12 +1541,13 @@ async fn update_slack_provider(
         config: request.config.map(SlackConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let update = check_update(update_request).await;
     run_to_completion("Slack notification provider update", id, async move {
         let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
         let receives_security_events = change.receives_security_events();
         match app_state
             .notification_service
-            .update_provider_of_type(id, "slack", update_request.into())
+            .update_provider_of_type(id, "slack", update)
             .await
         {
             Ok(Some(provider)) => {
@@ -1632,12 +1643,13 @@ async fn update_notification_email_provider(
         config: request.config.map(EmailConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let update = check_update(update_request).await;
     run_to_completion("Email notification provider update", id, async move {
         let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
         let receives_security_events = change.receives_security_events();
         match app_state
             .notification_service
-            .update_provider_of_type(id, "email", update_request.into())
+            .update_provider_of_type(id, "email", update)
             .await
         {
             Ok(Some(provider)) => {
@@ -1814,12 +1826,13 @@ async fn update_webhook_provider(
         config: request.config.map(WebhookConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let update = check_update(update_request).await;
     run_to_completion("Webhook notification provider update", id, async move {
         let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
         let receives_security_events = change.receives_security_events();
         match app_state
             .notification_service
-            .update_provider_of_type(id, "webhook", update_request.into())
+            .update_provider_of_type(id, "webhook", update)
             .await
         {
             Ok(Some(provider)) => {
@@ -1988,12 +2001,13 @@ async fn update_cloudflare_provider(
         config: request.config.map(CloudflareConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let update = check_update(update_request).await;
     run_to_completion("Cloudflare notification provider update", id, async move {
         let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
         let receives_security_events = change.receives_security_events();
         match app_state
             .notification_service
-            .update_provider_of_type(id, "cloudflare", update_request.into())
+            .update_provider_of_type(id, "cloudflare", update)
             .await
         {
             Ok(Some(provider)) => {
@@ -2152,12 +2166,13 @@ async fn update_telegram_provider(
         config: request.config.map(TelegramConfig::into_stored_value),
         enabled: request.enabled,
     };
+    let update = check_update(update_request).await;
     run_to_completion("Telegram notification provider update", id, async move {
         let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
         let receives_security_events = change.receives_security_events();
         let provider = app_state
             .notification_service
-            .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update_request.into())
+            .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update)
             .await
             .map_err(|e| {
                 error!(
@@ -3348,6 +3363,72 @@ mod tests {
         )
         .await
         .expect("the notice task releases the channel-change lock after comparing");
+    }
+
+    /// Whoever may edit a provider chooses the host of its webhook. While
+    /// that host is looked up, which can take as long as its name server
+    /// likes, others can still change who receives security notifications.
+    #[test]
+    fn a_slow_webhook_lookup_does_not_hold_up_other_channel_changes() {
+        // Lookups run on the blocking threads. The only one is kept busy, so
+        // this lookup cannot answer until `release` is dropped.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("the test runtime starts");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || released.recv());
+
+        let state = state_over(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<
+                    temps_entities::security_notification_destinations::Model,
+                >::new()])
+                .append_query_results(
+                    [Vec::<temps_entities::notification_providers::Model>::new()],
+                ),
+        );
+        let notifications = state.notification_service.clone();
+        runtime.block_on(async {
+            let mut update = Box::pin(update_webhook_provider(
+                State(state),
+                Path(9),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+                None,
+                Json(UpdateWebhookProviderRequest {
+                    name: None,
+                    config: Some(
+                        serde_json::from_value(
+                            serde_json::json!({"url": "https://hooks.example.invalid/alerts"}),
+                        )
+                        .expect("a webhook configuration"),
+                    ),
+                    enabled: None,
+                }),
+            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), &mut update)
+                    .await
+                    .is_err(),
+                "the update waits for the lookup"
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                notifications.lock_channel_changes(),
+            )
+            .await
+            .expect("another channel change can be made meanwhile");
+
+            drop(release);
+            let problem = tokio::time::timeout(std::time::Duration::from_secs(5), update)
+                .await
+                .expect("the update goes on after the lookup")
+                .map(|_| ())
+                .expect_err("provider 9 does not exist");
+            assert_eq!(problem.status_code, StatusCode::NOT_FOUND);
+        });
     }
 
     /// A client that disconnects while its channel change is still waiting

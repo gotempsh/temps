@@ -339,6 +339,9 @@ fn validate_recipient_addresses(addresses: &[String]) -> std::result::Result<(),
     Ok(())
 }
 
+/// Longest a webhook provider's host is looked up when the provider is saved.
+const DESTINATION_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The part of delivery's URL check that needs DNS: a webhook host that
 /// resolves to a loopback, private, link-local or metadata address is refused
 /// when it is saved, as project webhooks are, instead of only failing later at
@@ -346,11 +349,20 @@ fn validate_recipient_addresses(addresses: &[String]) -> std::result::Result<(),
 ///
 /// A name that does not resolve right now is accepted: DNS may be published
 /// after the provider is configured, and every delivery resolves and checks
-/// it again, so `POST /notification-providers/{id}/test` reports it.
+/// it again, so `POST /notification-providers/{id}/test` reports it. So is
+/// one whose lookup takes longer than [`DESTINATION_LOOKUP_TIMEOUT`].
 /// Call after [`validate_provider_config`], which has checked the URL's shape.
 pub async fn validate_provider_destination(
     provider_type: &str,
     config: &serde_json::Value,
+) -> std::result::Result<(), NotificationProviderConfigError> {
+    validate_provider_destination_within(provider_type, config, DESTINATION_LOOKUP_TIMEOUT).await
+}
+
+async fn validate_provider_destination_within(
+    provider_type: &str,
+    config: &serde_json::Value,
+    within: std::time::Duration,
 ) -> std::result::Result<(), NotificationProviderConfigError> {
     if provider_type != "webhook" {
         // Slack only accepts hooks.slack.com, a public host; the other types
@@ -374,7 +386,17 @@ pub async fn validate_provider_destination(
     let Some(port) = parsed.port_or_known_default() else {
         return Ok(());
     };
-    match resolve_and_validate_domain(domain, port).await {
+    let Ok(resolved) =
+        tokio::time::timeout(within, resolve_and_validate_domain(domain, port)).await
+    else {
+        tracing::warn!(
+            host = %domain,
+            timeout_secs = within.as_secs(),
+            "looking up a webhook provider's host timed out; delivery will check it again"
+        );
+        return Ok(());
+    };
+    match resolved {
         Ok(_) => Ok(()),
         Err(temps_core::url_validation::UrlValidationError::DnsResolutionFailed(reason)) => {
             tracing::debug!(
@@ -391,7 +413,7 @@ pub async fn validate_provider_destination(
     }
 }
 
-/// Every check a config must pass before it is stored.
+/// Every check a new provider's config must pass before it is stored.
 async fn validate_provider_config_for_storage(
     provider_type: &str,
     config: &serde_json::Value,
@@ -501,6 +523,40 @@ pub struct UpdateProviderRequest {
     pub name: Option<String>,
     pub config: Option<serde_json::Value>,
     pub enabled: Option<bool>,
+}
+
+impl UpdateProviderRequest {
+    /// Look up the host a webhook is given, the one check of an update that
+    /// needs the network. It is a step of its own, which
+    /// [`NotificationService::update_provider`] requires, because provider
+    /// changes are made under [`NotificationService::lock_channel_changes`]:
+    /// whoever may edit any provider chooses the host, and a slow name server
+    /// must not hold up everybody's changes. Call it before taking that lock.
+    ///
+    /// A URL sent masked is the stored one, which was checked when it was
+    /// stored and is checked again by every delivery.
+    pub async fn check_destination(self) -> CheckedProviderUpdate {
+        let destination = match &self.config {
+            // The provider's type is not known yet; only a webhook has a
+            // `url`, and only a webhook's update reads the result.
+            Some(config) => validate_provider_destination("webhook", config).await,
+            None => Ok(()),
+        };
+        CheckedProviderUpdate {
+            update: self,
+            destination,
+        }
+    }
+}
+
+/// An update from [`UpdateProviderRequest::check_destination`]. What that
+/// found is reported by the update itself, after the checks that come first
+/// (the provider exists, is of the expected type and has a valid
+/// configuration).
+#[derive(Debug)]
+pub struct CheckedProviderUpdate {
+    update: UpdateProviderRequest,
+    destination: std::result::Result<(), NotificationProviderConfigError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -3243,7 +3299,7 @@ impl NotificationService {
     pub async fn update_provider(
         &self,
         provider_id: i32,
-        update: UpdateProviderRequest,
+        update: CheckedProviderUpdate,
     ) -> Result<Option<notification_providers::Model>> {
         self.update_provider_checked(provider_id, None, update)
             .await
@@ -3257,7 +3313,7 @@ impl NotificationService {
         &self,
         provider_id: i32,
         expected_type: &'static str,
-        update: UpdateProviderRequest,
+        update: CheckedProviderUpdate,
     ) -> Result<Option<notification_providers::Model>> {
         self.update_provider_checked(provider_id, Some(expected_type), update)
             .await
@@ -3267,8 +3323,12 @@ impl NotificationService {
         &self,
         provider_id: i32,
         expected_type: Option<&'static str>,
-        update: UpdateProviderRequest,
+        update: CheckedProviderUpdate,
     ) -> Result<Option<notification_providers::Model>> {
+        let CheckedProviderUpdate {
+            update,
+            destination,
+        } = update;
         // First check if the provider exists
         let provider = notification_providers::Entity::find_by_id(provider_id)
             .one(self.db.as_ref())
@@ -3313,7 +3373,10 @@ impl NotificationService {
                 Self::merge_masked_values(&decrypted_existing, &mut new_config, "")?;
                 // Validate after the merge, so an unchanged masked secret is
                 // checked as the stored value it stands for.
-                validate_provider_config_for_storage(&provider_type, &new_config).await?;
+                validate_provider_config(&provider_type, &new_config)?;
+                if provider_type == "webhook" {
+                    destination?;
+                }
                 let config_json = serde_json::to_string(&new_config).map_err(|e| {
                     NotificationError::ConfigSerialization {
                         provider_id,
@@ -6897,7 +6960,9 @@ mod tests {
                         "timeout_secs": 30
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect_err("the stored Authorization header must not follow a new URL");
@@ -6964,7 +7029,9 @@ mod tests {
                         "accept_invalid_certs": false
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("editing recipients must keep working without re-entering the password");
@@ -7300,7 +7367,9 @@ mod tests {
                     name: None,
                     config: None,
                     enabled: Some(true),
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("disabled provider should be enableable")
@@ -7711,6 +7780,105 @@ mod tests {
             .expect("only webhook URLs are resolved");
     }
 
+    /// A name server that never answers does not keep a provider from being
+    /// saved: like a name that does not resolve yet, it is checked again at
+    /// every delivery.
+    #[test]
+    fn a_webhook_host_is_looked_up_for_a_limited_time() {
+        // The only blocking thread, where lookups run, is kept busy.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || released.recv());
+
+        let checked = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                validate_provider_destination_within(
+                    "webhook",
+                    &serde_json::json!({"url": "https://hooks.example.invalid/x"}),
+                    std::time::Duration::from_millis(50),
+                ),
+            )
+            .await
+        });
+        drop(release);
+
+        checked
+            .expect("the lookup is given up")
+            .expect("a host that could not be looked up in time is not refused");
+    }
+
+    /// An update to a host whose lookup found this server is refused before
+    /// anything is written, and only for a webhook: another type's update
+    /// answers as if it had no `url`.
+    #[tokio::test]
+    async fn an_update_refuses_a_webhook_host_that_resolves_to_this_server() {
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-update-destination-test",
+        ));
+        let stored = |provider_type: &str| notification_providers::Model {
+            id: 9,
+            name: "Hook".to_string(),
+            provider_type: provider_type.to_string(),
+            config: encryption
+                .encrypt_string(r#"{"url": "https://hooks.example.com/x"}"#)
+                .unwrap(),
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([[stored("webhook")], [stored("slack")]])
+            .into_connection();
+        let service = NotificationService::new(Arc::new(db), encryption.clone());
+        let update_to = |url: &str| UpdateProviderRequest {
+            name: None,
+            config: Some(serde_json::json!({ "url": url })),
+            enabled: None,
+        };
+        let found_this_server = async || {
+            update_to("https://localhost/x")
+                .check_destination()
+                .await
+                .destination
+                .expect_err("localhost resolves to this server")
+        };
+        // Nothing in the URL itself is wrong, as with a public name that
+        // points here: only the lookup can refuse it. (`localhost` would be
+        // refused by its name.)
+        let found_here = CheckedProviderUpdate {
+            update: update_to("https://hooks.example.com/x"),
+            destination: Err(found_this_server().await),
+        };
+        let found_here_too = CheckedProviderUpdate {
+            update: update_to("https://hooks.example.com/x"),
+            destination: Err(found_this_server().await),
+        };
+
+        let error = service
+            .update_provider(9, found_here)
+            .await
+            .expect_err("a host resolving to loopback cannot be delivered to");
+        assert!(
+            matches!(error, NotificationError::InvalidProviderConfig(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("https://localhost"), "{error}");
+
+        let error = service
+            .update_provider_of_type(9, "webhook", found_here_too)
+            .await
+            .expect_err("the stored provider is a Slack one");
+        assert!(
+            matches!(error, NotificationError::ProviderTypeMismatch { .. }),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn telegram_update_refuses_a_provider_of_another_type() {
         let test_db = test_database_or_skip!();
@@ -7743,7 +7911,9 @@ mod tests {
                         "chat_id": "-1001234567890",
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect_err("a Telegram update must not land on a Slack provider");
@@ -7782,7 +7952,9 @@ mod tests {
                     name: Some("Nobody".to_string()),
                     config: None,
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("a missing provider is not an error");
@@ -7847,7 +8019,9 @@ mod tests {
                         "message_thread_id": 12,
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("an update with the masked token should succeed")
@@ -7869,7 +8043,9 @@ mod tests {
                         "chat_id": "not a chat",
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect_err("an invalid chat id must be refused on update");
@@ -7915,7 +8091,9 @@ mod tests {
                     name: Some("Slack team alerts (renamed)".to_string()),
                     config: None,
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("provider rename should succeed")
@@ -7942,7 +8120,9 @@ mod tests {
                     name: None,
                     config: None,
                     enabled: Some(false),
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("disabling the provider should succeed")
