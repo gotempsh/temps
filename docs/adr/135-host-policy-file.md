@@ -288,6 +288,24 @@ the workload state stream. The host paths a worker does bind, a container's
 secret files and an ADR-079 socket grant, are its own and not part of a
 request.
 
+The control plane names the app network as it calls its own, and a worker
+installed another way calls its own differently: a Compose install's is
+`temps-docker-workloads`, a standalone worker's `temps-app-network`. Before
+this check the worker handed that name to Docker and created only a network
+of its own name, so such a create worked only where a bridge of the control
+plane's name happened to exist on the worker, and failed with Docker's
+"network not found" everywhere else. The check reads a request for the app network
+under any name Temps ships for it (`APP_NETWORK_NAMES`) as a request for this
+machine's own app network, and joins that one. The requested name is never
+what is joined, and a name that is neither one of this machine's networks nor
+one Temps ships is refused, whoever sent it; a test fails when a Compose file
+ships a default the list does not have. No message changed, so a worker and a
+control plane of different versions keep working together. An operator who
+gives the app network a name of their own (`TEMPS_NETWORK_NAME`) sets the same
+name on every machine: a custom name that differs between the two is refused
+by name where it used to fail in Docker, or to join whatever bridge carried
+that name.
+
 #### Agent routes no entry in the file covers
 
 The file narrows what a worker does to its own machine. It is not a permission

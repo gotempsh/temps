@@ -12,8 +12,46 @@
 //! The two host paths a worker does bind, a container's secret files and
 //! the socket of an ADR-045 project, are added by the worker itself and
 //! never pass through here.
+//!
+//! A control plane names the app network as it calls its own, and a worker
+//! may call its own differently: a Compose install and a standalone worker
+//! do. A request for the app network, under any name Temps ships for it
+//! ([`APP_NETWORK_NAMES`]), is therefore joined to this machine's own app
+//! network, never to a network of the requested name. Any other name is not
+//! a request for the app network and is refused.
 
 use crate::{Attachments, SecurityProfile};
+
+/// Every name Temps ships for the app network: the binary's default and the
+/// Compose files' (`TEMPS_NETWORK_NAME`). A worker reads any of them as "the
+/// app network" and joins its own, whatever that one is called here.
+pub const APP_NETWORK_NAMES: [&str; 2] = ["temps-app-network", "temps-docker-workloads"];
+
+/// The Docker networks Temps manages on one machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedNetworks {
+    /// The app network, under the name this machine gives it.
+    pub app: Option<String>,
+    /// The others: the overlay.
+    pub others: Vec<String>,
+}
+
+impl ManagedNetworks {
+    /// A machine whose app network is `app`, with `others` beside it.
+    pub fn new(app: impl Into<String>, others: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            app: Some(app.into()),
+            others: others.into_iter().collect(),
+        }
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.app
+            .as_deref()
+            .into_iter()
+            .chain(self.others.iter().map(String::as_str))
+    }
+}
 
 /// The longest volume name accepted. Docker keeps a volume in a directory
 /// of that name, which the filesystem limits to 255 bytes.
@@ -69,11 +107,11 @@ pub enum AttachmentRefused {
 #[derive(Debug, Clone, Copy)]
 pub struct AttachmentGuard<'a> {
     container: &'a str,
-    networks: &'a [String],
+    networks: &'a ManagedNetworks,
 }
 
 impl<'a> AttachmentGuard<'a> {
-    pub fn new(container: &'a str, networks: &'a [String]) -> Self {
+    pub fn new(container: &'a str, networks: &'a ManagedNetworks) -> Self {
         Self {
             container,
             networks,
@@ -120,33 +158,51 @@ impl<'a> AttachmentGuard<'a> {
         }
     }
 
-    /// `None` is Docker's default bridge, which shares nothing with the host.
-    pub fn network(&self, network: Option<&str>) -> Result<(), AttachmentRefused> {
+    /// The network to join for `network`. `None` is Docker's default bridge,
+    /// which shares nothing with the host.
+    ///
+    /// A network this machine manages is joined under its own name. The app
+    /// network under another of the names Temps ships for it is this
+    /// machine's own app network: the name the control plane used is never
+    /// what is joined.
+    pub fn network(&self, network: Option<&str>) -> Result<Option<String>, AttachmentRefused> {
         let Some(network) = network else {
-            return Ok(());
+            return Ok(None);
         };
         // `host`, `container:<id>` and `ns:<path>` are refused whatever the
         // machine calls its own networks.
-        if !is_namespace_mode(network) && self.networks.iter().any(|name| name == network) {
-            return Ok(());
+        if !is_namespace_mode(network) {
+            if self.networks.names().any(|name| name == network) {
+                return Ok(Some(network.to_string()));
+            }
+            if let Some(app) = self
+                .networks
+                .app
+                .as_deref()
+                .filter(|app| !is_namespace_mode(app) && APP_NETWORK_NAMES.contains(&network))
+            {
+                return Ok(Some(app.to_string()));
+            }
         }
+        let managed = self.networks.names().collect::<Vec<_>>();
         Err(AttachmentRefused::UnmanagedNetwork {
             container: self.container.to_string(),
             network: network.to_string(),
-            managed: if self.networks.is_empty() {
+            managed: if managed.is_empty() {
                 "none".to_string()
             } else {
-                self.networks.join(", ")
+                managed.join(", ")
             },
         })
     }
 
-    /// Everything an instance of the state stream attaches to.
+    /// Everything an instance of the state stream attaches to, with each
+    /// network as this machine joins it (see [`Self::network`]).
     pub fn attachments(
         &self,
         security: SecurityProfile,
         attach: &Attachments,
-    ) -> Result<(), AttachmentRefused> {
+    ) -> Result<Attachments, AttachmentRefused> {
         if security == SecurityProfile::HostPrivileged {
             return Err(AttachmentRefused::DockerSocket {
                 container: self.container.to_string(),
@@ -155,16 +211,19 @@ impl<'a> AttachmentGuard<'a> {
         for bind in &attach.volumes {
             self.bind(bind)?;
         }
-        self.network(attach.network.primary.as_deref())?;
-        for network in attach
+        let mut resolved = attach.clone();
+        resolved.network.primary = self.network(attach.network.primary.as_deref())?;
+        for network in resolved
             .network
             .required
-            .iter()
-            .chain(attach.network.optional.iter())
+            .iter_mut()
+            .chain(resolved.network.optional.iter_mut())
         {
-            self.network(Some(network))?;
+            if let Some(joined) = self.network(Some(network))? {
+                *network = joined;
+            }
         }
-        Ok(())
+        Ok(resolved)
     }
 }
 
@@ -190,8 +249,8 @@ mod tests {
     use super::*;
     use crate::NetworkAttachment;
 
-    fn managed() -> Vec<String> {
-        vec!["temps-app-network".to_string(), "temps0".to_string()]
+    fn managed() -> ManagedNetworks {
+        ManagedNetworks::new("temps-app-network", ["temps0".to_string()])
     }
 
     #[test]
@@ -273,19 +332,87 @@ mod tests {
             let error = guard.network(Some(network)).expect_err(network);
             assert!(error.to_string().contains("temps-app-network"), "{error}");
         }
-        assert_eq!(guard.network(None), Ok(()));
-        assert_eq!(guard.network(Some("temps-app-network")), Ok(()));
-        assert_eq!(guard.network(Some("temps0")), Ok(()));
+        assert_eq!(guard.network(None), Ok(None));
+        assert_eq!(
+            guard.network(Some("temps-app-network")),
+            Ok(Some("temps-app-network".to_string()))
+        );
+        assert_eq!(
+            guard.network(Some("temps0")),
+            Ok(Some("temps0".to_string()))
+        );
 
         // A machine told to call its own network `host` still never shares it.
-        let host = ["host".to_string()];
-        assert!(AttachmentGuard::new("db", &host)
-            .network(Some("host"))
-            .is_err());
+        let host = ManagedNetworks::new("host", []);
+        let guard = AttachmentGuard::new("db", &host);
+        assert!(guard.network(Some("host")).is_err());
+        assert!(guard.network(Some("temps-app-network")).is_err());
         // Nothing configured: nothing named is joined.
-        assert!(AttachmentGuard::new("db", &[])
+        let none = ManagedNetworks::default();
+        assert!(AttachmentGuard::new("db", &none)
             .network(Some("temps-app-network"))
             .is_err());
+    }
+
+    /// A control plane names the app network as it calls its own. A machine
+    /// that calls its own differently joins its own, under every name Temps
+    /// ships for the app network, and never a network of the requested name.
+    #[test]
+    fn the_app_network_under_another_shipped_name_is_this_machines_own() {
+        for (own, asked) in [
+            ("temps-app-network", "temps-docker-workloads"),
+            ("temps-docker-workloads", "temps-app-network"),
+            ("custom-app", "temps-app-network"),
+            ("custom-app", "temps-docker-workloads"),
+        ] {
+            let networks = ManagedNetworks::new(own, ["temps0".to_string()]);
+            let guard = AttachmentGuard::new("db", &networks);
+            assert_eq!(
+                guard.network(Some(asked)),
+                Ok(Some(own.to_string())),
+                "{asked} on a machine whose app network is {own}"
+            );
+        }
+
+        // A name Temps does not ship is not a request for the app network,
+        // on any machine: not another machine's custom name, and not the
+        // overlay under another name.
+        let networks = ManagedNetworks::new("temps-app-network", ["temps0".to_string()]);
+        let guard = AttachmentGuard::new("db", &networks);
+        for arbitrary in ["custom-app", "temps-overlay", "bridge", "shop_default"] {
+            assert!(guard.network(Some(arbitrary)).is_err(), "{arbitrary}");
+        }
+        // A machine with only an overlay has no app network to stand in.
+        let overlay_only = ManagedNetworks {
+            app: None,
+            others: vec!["temps0".to_string()],
+        };
+        assert!(AttachmentGuard::new("db", &overlay_only)
+            .network(Some("temps-docker-workloads"))
+            .is_err());
+    }
+
+    /// A Compose install's control plane sends the name its Compose file
+    /// gives the app network. A default added there has to be read as the
+    /// app network by every worker.
+    #[test]
+    fn every_app_network_name_a_compose_file_ships_is_known() {
+        let files = [
+            include_str!("../../../docker-compose.yml"),
+            include_str!("../../../docker-compose.release.yml"),
+        ];
+        let mut shipped = 0;
+        for file in files {
+            for (_, rest) in file
+                .match_indices("${TEMPS_NETWORK_NAME:-")
+                .map(|(at, marker)| (at, &file[at + marker.len()..]))
+            {
+                let name = rest.split('}').next().unwrap_or_default();
+                assert!(APP_NETWORK_NAMES.contains(&name), "{name}");
+                shipped += 1;
+            }
+        }
+        assert!(shipped >= 2, "the Compose files no longer name the network");
     }
 
     #[test]
@@ -301,7 +428,19 @@ mod tests {
             volumes: vec!["uploads:/srv/uploads".into(), "cache:/cache:ro".into()],
         };
         let trusted = SecurityProfile::Trusted;
-        assert_eq!(guard.attachments(trusted, &fine), Ok(()));
+        assert_eq!(guard.attachments(trusted, &fine), Ok(fine.clone()));
+
+        // The control plane's name for the app network becomes this
+        // machine's, wherever the instance names it.
+        let mut named_elsewhere = fine.clone();
+        named_elsewhere.network.primary = Some("temps-docker-workloads".into());
+        named_elsewhere
+            .network
+            .optional
+            .push("temps-docker-workloads".into());
+        let mut joined = fine.clone();
+        joined.network.optional.push("temps-app-network".into());
+        assert_eq!(guard.attachments(trusted, &named_elsewhere), Ok(joined));
         assert!(guard
             .attachments(SecurityProfile::HostPrivileged, &fine)
             .is_err());

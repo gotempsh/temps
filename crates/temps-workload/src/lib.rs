@@ -31,7 +31,9 @@ pub mod sandbox;
 pub mod spec;
 pub mod stream;
 
-pub use attachment_guard::{AttachmentGuard, AttachmentRefused};
+pub use attachment_guard::{
+    AttachmentGuard, AttachmentRefused, ManagedNetworks, APP_NETWORK_NAMES,
+};
 pub use capability::{
     decode_file_capabilities, CapabilityError, ContainerCapability, FileCapabilities,
     LINUX_CAPABILITIES,

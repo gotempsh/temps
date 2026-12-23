@@ -106,14 +106,14 @@ pub struct NodeRuntime {
     /// The networks Temps manages on this node, read at each create. An
     /// instance that names any other is refused, so without this only one
     /// that names none is created.
-    managed_networks: Option<ManagedNetworks>,
+    managed_networks: Option<ManagedNetworksSource>,
 }
 
 /// Answers this node's current private address.
 pub type PublishHostIp = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// Answers the Docker networks Temps manages on this node.
-pub type ManagedNetworks = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub type ManagedNetworksSource = Arc<dyn Fn() -> temps_workload::ManagedNetworks + Send + Sync>;
 
 /// A condition with a caller-chosen transition time, so a state reported on
 /// every pass compares equal to the last report (and is not re-sent, nor
@@ -201,7 +201,7 @@ impl NodeRuntime {
     }
 
     /// Let instances join the networks `networks` answers at create time.
-    pub fn with_managed_networks(mut self, networks: ManagedNetworks) -> Self {
+    pub fn with_managed_networks(mut self, networks: ManagedNetworksSource) -> Self {
         self.managed_networks = Some(networks);
         self
     }
@@ -616,26 +616,31 @@ impl NodeRuntime {
             .as_ref()
             .map(|networks| networks())
             .unwrap_or_default();
-        if let Err(refused) = temps_workload::AttachmentGuard::new(&handle.name, &networks)
+        // What is joined is this node's own network for each name: the
+        // control plane's name for the app network may differ from ours.
+        let attachments = match temps_workload::AttachmentGuard::new(&handle.name, &networks)
             .attachments(instance.template.security, &instance.template.attachments)
         {
-            outcome.errors += 1;
-            tracing::warn!(
-                node_id = self.node_id,
-                instance = %handle.name,
-                "Refused an instance's attachments: {refused}"
-            );
-            return Some(InstanceReport {
-                phase: "failed".to_string(),
-                finished_at: Some(Utc::now()),
-                conditions: vec![condition(
-                    ConditionKind::Running,
-                    "AttachmentRefused",
-                    format!("node {}: {refused}", self.node_id),
-                )],
-                ..base
-            });
-        }
+            Ok(attachments) => attachments,
+            Err(refused) => {
+                outcome.errors += 1;
+                tracing::warn!(
+                    node_id = self.node_id,
+                    instance = %handle.name,
+                    "Refused an instance's attachments: {refused}"
+                );
+                return Some(InstanceReport {
+                    phase: "failed".to_string(),
+                    finished_at: Some(Utc::now()),
+                    conditions: vec![condition(
+                        ConditionKind::Running,
+                        "AttachmentRefused",
+                        format!("node {}: {refused}", self.node_id),
+                    )],
+                    ..base
+                });
+            }
+        };
         let kept = match self.link.instance_env(instance.id).await {
             Ok(env) => {
                 let kept = KeptEnv {
@@ -696,7 +701,7 @@ impl NodeRuntime {
                 });
             }
         };
-        let mut attach = instance.template.attachments.clone();
+        let mut attach = attachments;
         if let Some(dns) = &self.cluster_dns {
             dns.apply(&mut attach.network);
         }
@@ -913,6 +918,8 @@ mod tests {
         ports: Mutex<HashMap<String, Vec<temps_workload::PortBinding>>>,
         /// The resolvers each container was created with.
         dns: Mutex<HashMap<String, Option<Vec<String>>>>,
+        /// The networks each container was created on.
+        networks: Mutex<HashMap<String, temps_workload::NetworkAttachment>>,
     }
 
     fn caps() -> &'static DriverCapabilities {
@@ -950,6 +957,10 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .insert(spec.name.clone(), attach.network.dns.clone());
+            self.networks
+                .lock()
+                .expect("lock")
+                .insert(spec.name.clone(), attach.network.clone());
             self.containers.lock().expect("lock").insert(
                 spec.name.clone(),
                 (InstanceState::Created, spec.env.clone()),
@@ -1234,7 +1245,7 @@ mod tests {
                 .push("/var/run/docker.sock:/var/run/docker.sock".into());
         }
         type Attach = fn(&mut Attachments);
-        let attached: [(&str, Attach); 6] = [
+        let attached: [(&str, Attach); 7] = [
             ("'/'", |a| a.volumes.push("/:/host".into())),
             ("/var/run/docker.sock", socket),
             ("'host'", |a| a.network.primary = Some("host".into())),
@@ -1243,13 +1254,18 @@ mod tests {
             }),
             ("'host'", |a| a.network.required.push("host".into())),
             ("other", |a| a.network.optional.push("other".into())),
+            ("someone-elses-network", |a| {
+                a.network.primary = Some("someone-elses-network".into())
+            }),
         ];
         for (names, attach) in attached {
             let dir = tempfile::tempdir().expect("tempdir");
             // The control plane does not answer: a create that asked it for
             // the environment would report that instead.
             let (runtime, docker, _) = runtime(dir.path(), false);
-            let runtime = runtime.with_managed_networks(Arc::new(|| vec!["temps-app".into()]));
+            let runtime = runtime.with_managed_networks(Arc::new(|| {
+                temps_workload::ManagedNetworks::new("temps-app", [])
+            }));
             let mut bad = instance(11, 1, "pending");
             attach(&mut bad.template.attachments);
             runtime
@@ -1273,7 +1289,9 @@ mod tests {
     async fn an_instance_on_a_managed_network_with_a_named_volume_is_created() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (runtime, _, _) = runtime(dir.path(), true);
-        let runtime = runtime.with_managed_networks(Arc::new(|| vec!["temps-app".into()]));
+        let runtime = runtime.with_managed_networks(Arc::new(|| {
+            temps_workload::ManagedNetworks::new("temps-app", [])
+        }));
         let mut good = instance(11, 1, "pending");
         good.template.attachments.network.primary = Some("temps-app".into());
         good.template.attachments.volumes = vec!["temps-vol-environment-3-uploads:/data".into()];
@@ -1282,6 +1300,37 @@ mod tests {
             .await
             .expect("applied");
         assert_eq!(runtime.reconcile().await.created, 1);
+    }
+
+    /// Regression: the control plane names the app network as it calls its
+    /// own, which a node installed another way calls differently. The
+    /// replica joins this node's app network, never one of that name.
+    #[tokio::test]
+    async fn an_instance_naming_the_control_planes_app_network_joins_this_nodes() {
+        for (own, asked) in [
+            ("temps-app-network", "temps-docker-workloads"),
+            ("temps-docker-workloads", "temps-app-network"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (runtime, docker, _) = runtime(dir.path(), true);
+            let runtime = runtime.with_managed_networks(Arc::new(move || {
+                temps_workload::ManagedNetworks::new(own, ["temps0".to_string()])
+            }));
+            let mut replica = instance(11, 1, "pending");
+            replica.template.attachments.network.primary = Some(asked.into());
+            replica.template.attachments.network.optional = vec!["temps0".into()];
+            runtime
+                .apply(full("100", vec![replica]))
+                .await
+                .expect("applied");
+
+            let outcome = runtime.reconcile().await;
+            assert_eq!((outcome.created, outcome.errors), (1, 0), "{asked}");
+            let joined = docker.networks.lock().expect("lock");
+            let network = joined.values().next().expect("the replica's network");
+            assert_eq!(network.primary.as_deref(), Some(own), "{asked}");
+            assert_eq!(network.optional, vec!["temps0".to_string()]);
+        }
     }
 
     #[tokio::test]

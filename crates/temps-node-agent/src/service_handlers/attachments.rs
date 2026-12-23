@@ -9,41 +9,56 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use temps_service_protocol::AdmittedWorkload;
-use temps_workload::{AttachmentGuard, AttachmentRefused};
+use temps_workload::{AttachmentGuard, AttachmentRefused, ManagedNetworks};
 
 use super::error_response;
 use crate::ServiceCreateRequest;
 
 /// The Docker networks Temps manages on this machine: the app network and
 /// the overlay, under the names this agent uses for them. The only ones a
-/// container the control plane asks for may name.
-pub(crate) fn managed_networks() -> Vec<String> {
-    vec![
-        temps_core::NETWORK_NAME.to_string(),
-        temps_network::overlay_name::current().docker_network,
-    ]
+/// container the control plane asks for is joined to.
+pub(crate) fn managed_networks() -> ManagedNetworks {
+    ManagedNetworks::new(
+        temps_core::NETWORK_NAME.as_str(),
+        [temps_network::overlay_name::current().docker_network],
+    )
 }
 
-/// `POST /agent/services`.
+/// `POST /agent/services`. Answers the network to join: this machine's own
+/// name for the one the request asks for.
 pub(super) fn ensure_create_allowed(
     request: &ServiceCreateRequest,
-) -> Result<(), AttachmentRefused> {
-    let networks = managed_networks();
-    let guard = AttachmentGuard::new(&request.name, &networks);
+) -> Result<Option<String>, AttachmentRefused> {
+    create_allowed_on(&managed_networks(), request)
+}
+
+pub(super) fn create_allowed_on(
+    networks: &ManagedNetworks,
+    request: &ServiceCreateRequest,
+) -> Result<Option<String>, AttachmentRefused> {
+    let guard = AttachmentGuard::new(&request.name, networks);
     for (volume, path) in &request.volumes {
         guard.mount(volume, path)?;
     }
     guard.network(request.network.as_deref())
 }
 
-/// `POST /agent/services/workload`. Admission already refuses a volume that
-/// is a path; the network is not part of the plan it admits.
+/// `POST /agent/services/workload`, which also recreates a database.
+/// Admission already refuses a volume that is a path; the network is not
+/// part of the plan it admits. Answers the network to join.
 pub(super) fn ensure_plan_allowed(
     plan: &dyn AdmittedWorkload,
     network: Option<&str>,
-) -> Result<(), AttachmentRefused> {
-    let networks = managed_networks();
-    let guard = AttachmentGuard::new(plan.container_name(), &networks);
+) -> Result<Option<String>, AttachmentRefused> {
+    plan_allowed_on(&managed_networks(), plan, network)
+}
+
+pub(super) fn plan_allowed_on(
+    networks: &ManagedNetworks,
+    plan: &dyn AdmittedWorkload,
+    network: Option<&str>,
+) -> Result<Option<String>, AttachmentRefused> {
+    let guard = AttachmentGuard::new(plan.container_name(), networks);
     for volume in plan.volumes() {
         guard.volume(&volume)?;
     }
