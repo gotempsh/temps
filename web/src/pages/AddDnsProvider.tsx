@@ -147,6 +147,7 @@ type DigitalOceanFormData = z.infer<typeof digitaloceanFormSchema>
 const desecFormSchema = z.object({
   name: z.string().trim().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   api_token: z.string().trim().min(1, 'API token is required'),
 })
 type DeSecFormData = z.infer<typeof desecFormSchema>
@@ -468,7 +469,12 @@ export function AddDnsProvider() {
 
   const desecForm = useForm<DeSecFormData>({
     resolver: zodResolver(desecFormSchema),
-    defaultValues: { name: '', description: '', api_token: '' },
+    defaultValues: {
+      name: '',
+      description: '',
+      record_scope: '',
+      api_token: '',
+    },
   })
 
   const gcpForm = useForm<GcpFormData>({
@@ -577,7 +583,7 @@ export function AddDnsProvider() {
           nameValid = await digitaloceanForm.trigger(INFO_STEP_FIELDS)
           break
         case 'desec':
-          nameValid = await desecForm.trigger('name')
+          nameValid = await desecForm.trigger(INFO_STEP_FIELDS)
           break
         case 'gcp':
           nameValid = await gcpForm.trigger(INFO_STEP_FIELDS)
@@ -695,6 +701,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'desec',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     })
   }
@@ -1143,6 +1150,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={desecForm.control} />
             </div>
           </Form>
         )

@@ -971,6 +971,8 @@ export function rotatedCredentials(
       return { type: 'bunny', api_key: newKey }
     case 'digitalocean':
       return { type: 'digitalocean', api_token: newKey }
+    case 'desec':
+      return { type: 'desec', api_token: newKey }
     case 'cloudflare':
       if (present(stored.account_id)) {
         throw new Error(

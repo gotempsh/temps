@@ -59,3 +59,29 @@ test('a Namecheap provider says why it cannot be limited to a scope', async () =
   ).toBeTruthy()
   expect(view.queryByLabelText(/Only manage records under/)).toBeNull()
 })
+
+test('a deSEC provider can be limited to a record scope, checked at the step it is typed in', async () => {
+  const view = renderWizard('desec')
+  fireEvent.click(view.getByRole('button', { name: /Next/ }))
+
+  fireEvent.change(await view.findByLabelText(/^Name/), {
+    target: { value: 'deSEC (example)' },
+  })
+  fireEvent.change(view.getByLabelText(/Only manage records under/), {
+    target: { value: 'not a domain' },
+  })
+  fireEvent.click(view.getByRole('button', { name: /Next/ }))
+
+  expect(
+    await view.findByText(/Not a domain like apps\.example\.com/)
+  ).toBeTruthy()
+  expect(view.queryByLabelText(/deSEC API token/)).toBeNull()
+
+  fireEvent.change(view.getByLabelText(/Only manage records under/), {
+    target: { value: 'apps.example.com' },
+  })
+  fireEvent.click(view.getByRole('button', { name: /Next/ }))
+  await waitFor(() =>
+    expect(view.queryByLabelText(/deSEC API token/)).toBeTruthy()
+  )
+})

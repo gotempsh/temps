@@ -365,6 +365,10 @@ describe('rotatedCredentials', () => {
       type: 'digitalocean',
       api_token: 't',
     })
+    expect(rotatedCredentials('desec', { type: 'desec', api_token: 'abc***' }, 't')).toEqual({
+      type: 'desec',
+      api_token: 't',
+    })
     expect(
       rotatedCredentials('cloudflare', { type: 'cloudflare', api_token: 'abc***', account_id: null }, 't'),
     ).toEqual({ type: 'cloudflare', api_token: 't' })
