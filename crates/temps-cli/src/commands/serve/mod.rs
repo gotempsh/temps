@@ -1600,7 +1600,10 @@ impl ServeCommand {
         {
             let listener_service = Arc::new(admin_gate_service.clone());
             let database_url = database_url.clone();
-            rt.block_on(async { listener_service.start_settings_listener(database_url) });
+            rt.block_on(async {
+                listener_service.start_settings_listener(database_url);
+                listener_service.start_open_reminder();
+            });
         }
 
         // Shared retention-resolver slot: constructed ONCE here (before either

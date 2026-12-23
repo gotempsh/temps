@@ -2590,6 +2590,10 @@
             "description": "True when the config is writable through this API. False when env\nvars are dictating the active config.",
             "type": "boolean"
           },
+          "open": {
+            "description": "True when neither list restricts anything: anyone who reaches this\nserver gets the console's sign-in page.",
+            "type": "boolean"
+          },
           "source": {
             "$ref": "#/components/schemas/AdminGateSource",
             "description": "Where the active config came from."
@@ -2604,7 +2608,8 @@
           "allowed_hosts",
           "trust_forwarded_for",
           "source",
-          "editable"
+          "editable",
+          "open"
         ],
         "type": "object"
       },
