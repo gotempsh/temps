@@ -36,7 +36,6 @@ use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, DeploymentCreatedJob, Job, RequestMetadata, UtcDateTime};
 use temps_entities::deployments::DeploymentMetadata;
 use temps_entities::source_type::SourceType;
-use temps_entities::types::PipelineStatus;
 use temps_entities::{deployments, environments, projects, source_bundles};
 use temps_plugin_protocol::VerifiedPluginApiCaller;
 use tokio::io::AsyncWriteExt;
@@ -1588,19 +1587,7 @@ pub async fn deploy_from_image(
                 .await;
             });
         }
-        Err(e) => {
-            error!("Failed to create jobs for deployment: {}", e);
-            // Mark deployment as failed
-            let _ = crate::services::job_processor::JobProcessorService::update_deployment_status_with_message(
-                &state.db,
-                deployment.id,
-                PipelineStatus::Failed,
-                Some(e.to_string()),
-            )
-            .await;
-
-            return Err(job_creation_problem(e.as_ref()));
-        }
+        Err(e) => return Err(refuse_unplanned_deployment(&state, deployment.id, e.as_ref()).await),
     }
 
     // 8. Audit log
@@ -1824,19 +1811,7 @@ pub async fn deploy_from_static(
                 .await;
             });
         }
-        Err(e) => {
-            error!("Failed to create jobs for deployment: {}", e);
-            // Mark deployment as failed
-            let _ = crate::services::job_processor::JobProcessorService::update_deployment_status_with_message(
-                &state.db,
-                deployment.id,
-                PipelineStatus::Failed,
-                Some(e.to_string()),
-            )
-            .await;
-
-            return Err(job_creation_problem(e.as_ref()));
-        }
+        Err(e) => return Err(refuse_unplanned_deployment(&state, deployment.id, e.as_ref()).await),
     }
 
     // 9. Audit log
@@ -2251,25 +2226,7 @@ pub async fn deploy_from_image_upload(
                 .await;
             });
         }
-        Err(e) => {
-            error!(
-                "Failed to create jobs for deployment {}: {}",
-                deployment.id, e
-            );
-            // Update deployment status to Failed
-            if let Err(e) =
-                crate::services::job_processor::JobProcessorService::update_deployment_status(
-                    &state.db,
-                    deployment.id,
-                    PipelineStatus::Failed,
-                )
-                .await
-            {
-                error!("Failed to update deployment status: {}", e);
-            }
-
-            return Err(job_creation_problem(e.as_ref()));
-        }
+        Err(e) => return Err(refuse_unplanned_deployment(&state, deployment.id, e.as_ref()).await),
     }
 
     // 14. Audit log
@@ -3148,6 +3105,34 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
 /// The response for a deployment whose jobs could not be created: 409 when
 /// a linked service's node is lost (the operator has to bring the node back
 /// or replace the service; retrying changes nothing), 500 for anything else.
+/// The answer to a deploy request whose deployment was created and then
+/// could not be planned. The deployment is recorded as failed and its
+/// failure announced once, like a failure of its workflow would be:
+/// webhooks, pull-request comments and the failed-deployment alarm all wait
+/// for that event, and the row alone tells none of them.
+async fn refuse_unplanned_deployment(
+    state: &AppState,
+    deployment_id: i32,
+    planning_error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Problem {
+    error!(
+        deployment_id,
+        "Failed to create jobs for deployment: {planning_error}"
+    );
+    if let Err(error) = state
+        .workflow_executor
+        .mark_planning_failed(deployment_id, planning_error.to_string())
+        .await
+    {
+        error!(
+            deployment_id,
+            %error,
+            "Failed to record a deployment that could not be planned as failed"
+        );
+    }
+    job_creation_problem(planning_error)
+}
+
 fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Problem {
     use crate::services::workflow_planner::WorkflowPlanningError;
     match error.downcast_ref::<WorkflowPlanningError>() {
@@ -3167,6 +3152,7 @@ use committed_source_upload::{start_committed_source_upload, CommittedSourceUplo
 
 #[cfg(test)]
 mod tests {
+    mod planning_failure;
     mod upload_request_access;
 
     /// CodeRabbit on #2287: a deploy refused because a linked service's node

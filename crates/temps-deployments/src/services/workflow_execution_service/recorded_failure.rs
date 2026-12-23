@@ -34,6 +34,18 @@ const ENDED_DEPLOYMENT_STATES: [&str; 5] =
 /// announcement is given up.
 const RECORDED_FAILURE_LOOKUP_ATTEMPTS: u32 = 3;
 
+/// What the `DeploymentFailed` event of a recorded failure says went wrong.
+#[derive(Debug, Clone, Copy)]
+enum Announced {
+    /// The reason stored on the deployment, as a failed workflow's event
+    /// has always carried it.
+    Reason,
+    /// The classified cause of the stored reason. For an error that never
+    /// went through a job: a planner's or a resolver's message can name a
+    /// host or carry a URL, and webhooks forward the event as it is.
+    ClassifiedCause,
+}
+
 /// The jobs of `workflow`, kept to ask them once it failed whether one
 /// recorded the failure itself: the executor takes the workflow.
 pub(super) fn tasks_of(workflow: &WorkflowConfig) -> Vec<Arc<dyn WorkflowTask>> {
@@ -58,6 +70,34 @@ impl WorkflowExecutionService {
         &self,
         deployment_id: i32,
         reason: Option<String>,
+    ) -> Result<(), WorkflowExecutionError> {
+        self.record_failure(deployment_id, reason, Announced::Reason)
+            .await
+    }
+
+    /// Record a deployment whose jobs could not be planned as failed with
+    /// `reason`, the planner's error, and publish `DeploymentFailed` for it
+    /// once, like every other failure: under the same guard as
+    /// [`Self::mark_deployment_failed`], so one that already ended is left
+    /// alone and announced by nobody.
+    ///
+    /// For a deployment an API request created and could not plan. `reason`
+    /// is stored on the deployment, where the console shows it to whoever
+    /// may read the deployment; the event carries only its classified cause.
+    pub async fn mark_planning_failed(
+        &self,
+        deployment_id: i32,
+        reason: String,
+    ) -> Result<(), WorkflowExecutionError> {
+        self.record_failure(deployment_id, Some(reason), Announced::ClassifiedCause)
+            .await
+    }
+
+    async fn record_failure(
+        &self,
+        deployment_id: i32,
+        reason: Option<String>,
+        announced: Announced,
     ) -> Result<(), WorkflowExecutionError> {
         // Everything the announcement needs is read before the write. Once
         // `failed` is committed, a second call changes nothing and announces
@@ -110,7 +150,14 @@ impl WorkflowExecutionService {
             );
             String::new()
         });
-        let event_message = reason.clone();
+        let event_message = match announced {
+            Announced::Reason => reason.clone(),
+            Announced::ClassifiedCause => crate::services::failure_classifier::describe_failure(
+                reason.as_deref(),
+                Some(deployment.project_id),
+            )
+            .map(|failure| failure.title),
+        };
         self.publish_deployment_failure(&deployment, environment_name, reason, event_message)
             .await;
         Ok(())
