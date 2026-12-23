@@ -3872,6 +3872,50 @@ async fn reuse_failure_publishes_deployment_failed_once_without_the_raw_reason(
     Ok(())
 }
 
+/// The deployment is failed before its DeploymentFailed is built from a
+/// second read, and no later call announces it again. One read that fails
+/// (a dropped connection) must not leave the failure without its alarm and
+/// webhooks: it is read again. The rows are real ones, replayed by a
+/// connection whose first read fails.
+#[tokio::test]
+async fn the_read_a_reuse_failure_is_published_from_is_tried_again_when_it_fails(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment) = setup_test_data(&db).await?;
+    let dropped = || sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal("connection reset".into()));
+    let retry =
+        temps_core::retry::RetryConfig::new(3).with_base_delay(std::time::Duration::from_millis(1));
+
+    let flaky = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_errors([dropped()])
+        .append_query_results([vec![(deployment.clone(), environment.clone())]])
+        .into_connection();
+    let found = super::reuse::load_failed_reuse_deployment(&flaky, deployment.id, &retry).await?;
+    assert_eq!(found, Some((deployment.clone(), Some(environment))));
+    assert_eq!(flaky.into_transaction_log().len(), 2, "one read, one retry");
+
+    // A read that never succeeds is given up on after the configured
+    // attempts, with the error of the last one.
+    let down = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_errors([dropped(), dropped(), dropped()])
+        .into_connection();
+    let gave_up = super::reuse::load_failed_reuse_deployment(&down, deployment.id, &retry).await;
+    assert!(
+        matches!(gave_up, Err(sea_orm::DbErr::Conn(_))),
+        "{gave_up:?}"
+    );
+    assert_eq!(down.into_transaction_log().len(), 3);
+    Ok(())
+}
+
 /// A deployment whose failed deploy step already marked it failed (and
 /// published that) or that was cancelled publishes nothing more.
 #[tokio::test]

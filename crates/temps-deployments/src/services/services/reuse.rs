@@ -39,6 +39,41 @@ fn resolve_reused_health(
     Ok(health)
 }
 
+/// How many times the row of a failed promotion or rollback is read before
+/// its `DeploymentFailed` is given up on.
+const FAILED_REUSE_LOOKUP_ATTEMPTS: u32 = 3;
+
+/// The retries of [`load_failed_reuse_deployment`]: short, because the
+/// request that started the promotion or rollback waits for them.
+fn failed_reuse_lookup_retry() -> temps_core::retry::RetryConfig {
+    temps_core::retry::RetryConfig::new(FAILED_REUSE_LOOKUP_ATTEMPTS)
+        .with_base_delay(std::time::Duration::from_millis(200))
+        .with_max_delay(std::time::Duration::from_secs(2))
+}
+
+/// Read a failed promotion's or rollback's deployment and its environment
+/// for the `DeploymentFailed` event, trying again when the read fails.
+///
+/// The failed state is committed before this read and is announced only
+/// once: a later call for the same deployment finds it failed and publishes
+/// nothing. One read that fails (a dropped connection, a pool with no free
+/// connection) would otherwise leave the failure without its alarm,
+/// webhooks and pull request comment for good.
+pub(super) async fn load_failed_reuse_deployment(
+    db: &sea_orm::DatabaseConnection,
+    deployment_id: i32,
+    retry: &temps_core::retry::RetryConfig,
+) -> Result<Option<(deployments::Model, Option<environments::Model>)>, DbErr> {
+    retry
+        .retry(|| async {
+            deployments::Entity::find_by_id(deployment_id)
+                .find_also_related(environments::Entity)
+                .one(db)
+                .await
+        })
+        .await
+}
+
 /// Run a failed mark-complete job's cleanup and describe both outcomes.
 ///
 /// Promotion and rollback drive their jobs by hand instead of through the
@@ -540,14 +575,18 @@ impl DeploymentService {
     /// the classified cause, not the reason: that can hold container output
     /// or a probed URL with a credential, and webhooks and plugins forward
     /// the event as it is. The cause is the one stored on the deployment,
-    /// which the console shows; `reason` stands in for a row without one. A
-    /// lookup or queue failure is logged: the deployment still shows as
-    /// failed.
+    /// which the console shows; `reason` stands in for a row without one.
+    /// The deployment is already failed when this runs and nothing announces
+    /// it again, so a lookup that fails is retried
+    /// ([`load_failed_reuse_deployment`]). A lookup that keeps failing or a
+    /// queue failure is logged: the deployment still shows as failed.
     pub(super) async fn publish_reuse_failure(&self, deployment_id: i32, reason: &str) {
-        let found = deployments::Entity::find_by_id(deployment_id)
-            .find_also_related(environments::Entity)
-            .one(self.db.as_ref())
-            .await;
+        let found = load_failed_reuse_deployment(
+            self.db.as_ref(),
+            deployment_id,
+            &failed_reuse_lookup_retry(),
+        )
+        .await;
         let (deployment, environment) = match found {
             Ok(Some(found)) => found,
             Ok(None) => {
@@ -561,6 +600,7 @@ impl DeploymentService {
                 warn!(
                     deployment_id,
                     error = %error,
+                    attempts = FAILED_REUSE_LOOKUP_ATTEMPTS,
                     "Could not load the failed promotion or rollback deployment; DeploymentFailed not published"
                 );
                 return;
