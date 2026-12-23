@@ -19033,12 +19033,23 @@
             },
             "type": "array"
           },
+          "always_writable": {
+            "description": "Folders a read-only root filesystem always leaves writable.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "can_edit": {
-            "description": "Whether the caller may change the setting.",
+            "description": "Whether the caller may change the allowed capabilities.",
+            "type": "boolean"
+          },
+          "can_edit_read_only_root": {
+            "description": "Whether the caller may change the read-only root filesystem.",
             "type": "boolean"
           },
           "edit_requirement": {
-            "description": "Who may change it, for a caller who cannot.",
+            "description": "Who may change them, for a caller who cannot.",
             "type": "string"
           },
           "options": {
@@ -19047,6 +19058,16 @@
               "$ref": "#/components/schemas/ContainerCapabilityOption"
             },
             "type": "array"
+          },
+          "read_only_root_paths": {
+            "description": "`null` (the default): this project's containers can write to their\nroot filesystem. A list: it is read-only, except for these folders,\n`always_writable` and the volumes of the project. Applies from the\nnext deployment, and to `job` crons from their next run.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -19054,7 +19075,9 @@
           "options",
           "always_enforced",
           "can_edit",
-          "edit_requirement"
+          "edit_requirement",
+          "always_writable",
+          "can_edit_read_only_root"
         ],
         "type": "object"
       },
@@ -102462,6 +102485,40 @@
         ],
         "type": "object"
       },
+      "UpdateReadOnlyRootRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_writable_paths": {
+            "description": "The value the editor loaded; the save fails with 409 if it changed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "writable_paths": {
+            "description": "`null`: containers can write to their root filesystem. A list\n(possibly empty): it is read-only except for these folders, named\nwith their full path, and `/tmp`. Each is an in-memory folder that\nstarts empty and is gone when the container stops.",
+            "example": [
+              "/var/cache/nginx",
+              "/run"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "writable_paths",
+          "expected_writable_paths"
+        ],
+        "type": "object"
+      },
       "UpdateRegistryLoginRequest": {
         "additionalProperties": false,
         "description": "A field left out keeps its value",
@@ -170209,6 +170266,70 @@
           },
           "428": {
             "description": "Recent MFA verification required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/projects/{id}/container-security/read-only-root": {
+      "put": {
+        "operationId": "update_read_only_root",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateReadOnlyRootRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerSecurityResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A folder that cannot be made writable"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden, or the assistant tried to loosen the setting without the owner's confirmation"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "409": {
+            "description": "The setting changed since it was loaded; refresh before retrying"
           },
           "500": {
             "description": "Internal server error"

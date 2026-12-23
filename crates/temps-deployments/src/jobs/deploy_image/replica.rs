@@ -394,6 +394,7 @@ impl DeployImageJob {
             // was built. The executing host applies it in the one hardened
             // host-config function every project container goes through.
             allowed_capabilities: self.config.allowed_capabilities.clone(),
+            read_only_root: self.config.read_only_root.clone(),
             // The names this placement's variables were rewritten to. The
             // host creating the container refuses it if its cluster resolver
             // is not answering at that moment (it may have stopped since

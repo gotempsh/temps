@@ -1266,6 +1266,8 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // runs it, never a permission mode, and the handler still requires an
     // instance administrator. Narrowing back is an ordinary confirmed write.
     "update_container_security",
+    // Loosening it needs the owner's confirmation, as above.
+    "update_read_only_root",
     // ── Identical builds (reversible: `parallel` is today's behaviour) ──
     "update_identical_builds",
     // ── Container runtime control (reversible) ──
