@@ -55,6 +55,46 @@ struct DeSecDomain {
     name: String,
     #[serde(default)]
     minimum_ttl: Option<u32>,
+    #[serde(default)]
+    status: Option<DeSecDomainStatus>,
+}
+
+/// What deSEC found when it last checked how the domain is delegated.
+#[derive(Debug, Default, Deserialize)]
+struct DeSecDomainStatus {
+    /// `correctly_delegated`, `multi_provider`, `other_provider`,
+    /// `not_delegated` or `error`; `None` before the first check.
+    #[serde(default)]
+    nameserver_status: Option<String>,
+    #[serde(default)]
+    nameservers: Vec<String>,
+}
+
+impl DeSecDomain {
+    /// The zone as callers see it. It is `active` only when deSEC found the
+    /// parent zone delegating to it; any other finding is passed on in
+    /// deSEC's words, and a domain it has not checked is `unknown`.
+    fn into_zone(self) -> DnsZone {
+        let status = self.status.unwrap_or_default();
+        DnsZone {
+            id: self.name.clone(),
+            name: self.name,
+            status: match status.nameserver_status.as_deref() {
+                Some("correctly_delegated") => "active".to_string(),
+                Some(other) => other.to_string(),
+                None => "unknown".to_string(),
+            },
+            nameservers: status
+                .nameservers
+                .iter()
+                .map(|nameserver| nameserver.trim_end_matches('.').to_string())
+                .collect(),
+            metadata: self
+                .minimum_ttl
+                .map(|ttl| HashMap::from([("minimum_ttl".to_string(), ttl.to_string())]))
+                .unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1288,16 +1328,7 @@ impl DnsProvider for DeSecProvider {
         Self::operation(async {
             let url = self.endpoint(&["domains"])?;
             let domains: Vec<DeSecDomain> = self.list_all(url, "domain listing").await?;
-            Ok(domains
-                .into_iter()
-                .map(|domain| DnsZone {
-                    id: domain.name.clone(),
-                    name: domain.name,
-                    status: "active".to_string(),
-                    nameservers: Vec::new(),
-                    metadata: HashMap::new(),
-                })
-                .collect())
+            Ok(domains.into_iter().map(DeSecDomain::into_zone).collect())
         })
         .await
     }
@@ -1305,16 +1336,7 @@ impl DnsProvider for DeSecProvider {
     async fn get_zone(&self, domain: &str) -> Result<Option<DnsZone>, DnsError> {
         Self::operation(async {
             match self.resolve_zone(domain).await {
-                Ok(zone) => Ok(Some(DnsZone {
-                    id: zone.name.clone(),
-                    name: zone.name,
-                    status: "active".to_string(),
-                    nameservers: Vec::new(),
-                    metadata: zone
-                        .minimum_ttl
-                        .map(|ttl| HashMap::from([("minimum_ttl".to_string(), ttl.to_string())]))
-                        .unwrap_or_default(),
-                })),
+                Ok(zone) => Ok(Some(zone.into_zone())),
                 Err(DnsError::ZoneNotFound(_)) => Ok(None),
                 Err(error) => Err(error),
             }

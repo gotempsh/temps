@@ -1816,3 +1816,72 @@ async fn a_write_probe_without_a_verdict_does_not_fail_the_zone_access_check() {
             .unwrap();
     }
 }
+
+/// deSEC reports how each domain is delegated. A zone whose parent points
+/// elsewhere serves nothing Temps writes, and is not shown as active.
+#[tokio::test]
+async fn zones_report_the_delegation_desec_found_instead_of_always_active() {
+    let server = MockServer::start().await;
+    let status = |nameserver_status: serde_json::Value, nameservers: &[&str]| {
+        json!({
+            "checked": "2026-01-01T00:00:00Z",
+            "nameserver_status": nameserver_status,
+            "nameservers": nameservers,
+            "secure_since": null,
+            "security_status": null
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .and(query_param("owns_qname", "delegated.example"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"name": "delegated.example", "minimum_ttl": 60,
+             "status": status(json!("correctly_delegated"), &["ns1.desec.io.", "ns2.desec.org."])}
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"name": "delegated.example", "minimum_ttl": 60,
+             "status": status(json!("correctly_delegated"), &["ns1.desec.io.", "ns2.desec.org."])},
+            {"name": "elsewhere.example", "minimum_ttl": 60,
+             "status": status(json!("other_provider"), &["ns.other.example."])},
+            {"name": "parked.example", "minimum_ttl": 60,
+             "status": status(json!("not_delegated"), &[])},
+            {"name": "unchecked.example", "minimum_ttl": 60,
+             "status": status(json!(null), &[])},
+            {"name": "no-status.example", "minimum_ttl": 60}
+        ])))
+        .mount(&server)
+        .await;
+    let provider = provider(&server);
+
+    let zones = provider.list_zones().await.unwrap();
+    assert_eq!(
+        zones
+            .iter()
+            .map(|zone| (zone.name.as_str(), zone.status.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("delegated.example", "active"),
+            ("elsewhere.example", "other_provider"),
+            ("parked.example", "not_delegated"),
+            ("unchecked.example", "unknown"),
+            ("no-status.example", "unknown"),
+        ]
+    );
+    assert_eq!(zones[0].nameservers, ["ns1.desec.io", "ns2.desec.org"]);
+    assert_eq!(zones[1].nameservers, ["ns.other.example"]);
+    assert!(zones[2].nameservers.is_empty());
+
+    // The single-zone lookup reads the first of them the same way.
+    let zone = provider
+        .get_zone("delegated.example")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(zone.status, "active");
+    assert_eq!(zone.nameservers, ["ns1.desec.io", "ns2.desec.org"]);
+    assert_eq!(zone.metadata["minimum_ttl"], "60");
+}
