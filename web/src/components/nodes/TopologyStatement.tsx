@@ -6,7 +6,16 @@ import { ExternalLink } from 'lucide-react'
 import { getTopologyOptions } from '@/api/client/@tanstack/react-query.gen'
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
+import { refetchUnlessRefused } from '@/lib/query-retry'
 import { isForbiddenRead } from '@/lib/read-failure'
+
+/**
+ * How often the statement is read again while it is on screen. Whether a
+ * worker can take work depends on how recent its heartbeat is, and so does
+ * which separate proxies are reporting: both change as time passes, with no
+ * change in the roster the page could react to.
+ */
+export const TOPOLOGY_REFRESH_MS = 30_000
 
 /**
  * Says where applications and builds are placed relative to the machine that
@@ -14,10 +23,19 @@ import { isForbiddenRead } from '@/lib/read-failure'
  * documented layouts. The wording is the server's (`summary`), so the
  * console and the CLI say the same thing. It is a statement, not a warning: a
  * single host is the default and a supported way to run Temps.
+ *
+ * It is read again every `refreshMs`, so a worker whose heartbeat became
+ * recent (after a console restart) or went quiet is counted correctly
+ * without a manual refresh. A refused read is not repeated.
  */
-export function TopologyStatement() {
+export function TopologyStatement({
+  refreshMs = TOPOLOGY_REFRESH_MS,
+}: {
+  refreshMs?: number
+}) {
   const query = useQuery({
     ...getTopologyOptions(),
+    refetchInterval: refetchUnlessRefused(refreshMs),
     meta: { errorTitle: 'Could not load where each role runs' },
   })
 
