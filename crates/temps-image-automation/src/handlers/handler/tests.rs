@@ -77,7 +77,7 @@ fn put_request() -> PutImageSourceRequest {
         semver_range: None,
         tag_pattern: None,
         interval_seconds: None,
-        paused: false,
+        paused: None,
     }
 }
 
@@ -250,6 +250,64 @@ async fn a_deployment_token_reaches_none_of_these_routes() {
         "another project"
     );
     assert_eq!(writes_forbidden(token, 77).await, [true; 3]);
+}
+
+/// Lets a caller into project 1 only, as a plugin that keeps project members
+/// does.
+struct MembersOfProjectOne;
+
+#[async_trait::async_trait]
+impl temps_core::ProjectAccessChecker for MembersOfProjectOne {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        project_id: i32,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(project_id == 1)
+    }
+}
+
+/// A user whose role may deploy, asking about a project they are not a member
+/// of: refused on every route before anything is read.
+#[tokio::test]
+async fn a_member_of_another_project_reaches_none_of_these_routes() {
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    let state = Arc::new(ImageAutomationAppState {
+        source_service: Arc::new(ImageSourceService::new(db)),
+        audit_service: RecordingAudit::new(),
+        project_access_checker: Some(Arc::new(MembersOfProjectOne)),
+    });
+    let auth = || RequireAuth(AuthContext::new_session(test_user(1), Role::User));
+    let metadata = || Extension(test_metadata());
+
+    let mut refused = Vec::new();
+    for project_id in [1, 77] {
+        let path = || Path((project_id, 2));
+        let state = || State(state.clone());
+        let answers = [
+            get_image_source(auth(), state(), path()).await.err(),
+            put_image_source(auth(), state(), metadata(), path(), Json(put_request()))
+                .await
+                .err(),
+            delete_image_source(auth(), state(), metadata(), path())
+                .await
+                .err(),
+            sync_image_source(auth(), state(), metadata(), path(), None)
+                .await
+                .err(),
+        ];
+        refused.push(answers.map(|problem| {
+            matches!(
+                problem.map(|problem| problem.status_code),
+                Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+            )
+        }));
+    }
+    assert_eq!(
+        refused,
+        [[false; 4], [true; 4]],
+        "their own project, then another one"
+    );
 }
 
 fn problem_of(error: ImageAutomationError) -> (StatusCode, serde_json::Value) {

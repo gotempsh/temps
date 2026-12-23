@@ -486,6 +486,38 @@ mod tests {
         );
     }
 
+    /// An image source deploys `repository@sha256:...` (ADR-140 D3), also
+    /// from a control plane that has no Docker: the worker is told to pull
+    /// exactly that reference.
+    #[tokio::test]
+    async fn a_dockerless_process_hands_a_digest_reference_to_the_worker_unchanged() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for repository in ["ghcr.io/org/app", "registry.example.com:5000/team/app"] {
+            let pinned = format!("{repository}@{digest}");
+            let job = PullExternalImageJob::new(
+                "pull_external_image".to_string(),
+                pinned.clone(),
+                None,
+                disabled_handle(),
+            );
+
+            let context = crate::test_utils::create_test_context("run-dockerless".into(), 1, 1, 1);
+            let result = job
+                .execute(context)
+                .await
+                .expect("a deferred pull is not a job error");
+
+            assert_eq!(result.status, crate::workflow::JobStatus::Success);
+            let output = |name: &str| {
+                result
+                    .context
+                    .get_output::<String>("pull_external_image", name)
+                    .expect("output")
+            };
+            assert_eq!(output("image_tag"), Some(pinned));
+        }
+    }
+
     #[test]
     fn test_parse_image_ref_with_registry_and_tag() {
         let docker = Arc::new(DockerHandle::available(Arc::new(

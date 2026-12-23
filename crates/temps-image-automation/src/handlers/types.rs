@@ -12,7 +12,9 @@ use temps_entities::environment_image_sources as sources;
 use utoipa::ToSchema;
 
 use crate::policy::PolicyKind;
-use crate::services::{ImageSourceConfig, ImageSourceService, ImageSourceStatus};
+use crate::services::{
+    ImageSourceConfig, ImageSourceService, ImageSourceStatus, SourceDeployment, SourceHistory,
+};
 
 pub struct ImageAutomationAppState {
     pub source_service: Arc<ImageSourceService>,
@@ -43,9 +45,10 @@ pub struct PutImageSourceRequest {
     /// Seconds between scans, 60 to 86400. Defaults to 300.
     #[schema(example = 300)]
     pub interval_seconds: Option<i32>,
-    /// Keep the configuration but stop scanning.
-    #[serde(default)]
-    pub paused: bool,
+    /// Keep the configuration but stop scanning. When omitted, a source
+    /// stays paused or running as it is, and a new one starts running, so
+    /// editing a source that was paused after a rollback does not resume it.
+    pub paused: Option<bool>,
 }
 
 impl From<PutImageSourceRequest> for ImageSourceConfig {
@@ -73,6 +76,28 @@ pub struct SyncImageSourceRequest {
     pub redeploy: bool,
 }
 
+/// A deployment an image source asked for.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ImageSourceDeploymentResponse {
+    pub deployment_id: i32,
+    /// The deployment's state now (`pending`, `running`, `completed`,
+    /// `failed`, ...).
+    pub state: String,
+    pub tag: Option<String>,
+    pub digest: Option<String>,
+}
+
+impl From<SourceDeployment> for ImageSourceDeploymentResponse {
+    fn from(deployment: SourceDeployment) -> Self {
+        Self {
+            deployment_id: deployment.deployment_id,
+            state: deployment.state,
+            tag: deployment.tag,
+            digest: deployment.digest,
+        }
+    }
+}
+
 /// An environment's image source and the state of its last scan.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ImageSourceResponse {
@@ -90,14 +115,22 @@ pub struct ImageSourceResponse {
     pub tag_pattern: Option<String>,
     pub interval_seconds: i32,
     pub paused: bool,
+    /// Why it is paused: `manual`, or `rollback` when Temps paused it because
+    /// its protected or production environment was rolled back.
+    pub pause_reason: Option<String>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub paused_at: Option<DateTime<Utc>>,
+    /// The rollback deployment that paused it, for reason `rollback`.
+    pub paused_by_deployment_id: Option<i32>,
     #[schema(value_type = String, format = DateTime)]
     pub next_scan_at: DateTime<Utc>,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub last_scan_at: Option<DateTime<Utc>>,
-    /// `ok`, `no_match` (the registry was read and no tag qualifies) or
-    /// `failed`. Absent before the first scan.
+    /// `ok`, `no_match` (the registry was read and no tag qualifies), `held`
+    /// (a new image was found and is not deployed for now) or `failed`.
+    /// Absent before the first scan.
     pub last_scan_status: Option<String>,
-    /// Why the last scan failed.
+    /// Why the last scan failed or held the image back.
     pub last_scan_error: Option<String>,
     pub consecutive_failures: i32,
     /// The tag the policy selected in the last successful scan.
@@ -109,6 +142,14 @@ pub struct ImageSourceResponse {
     pub last_attempted_digest: Option<String>,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub last_attempted_at: Option<DateTime<Utc>>,
+    /// The deployment of the last attempted digest. Absent while it is
+    /// queued, or when the environment already ran that image.
+    pub last_deployment: Option<ImageSourceDeploymentResponse>,
+    /// The newest deployment of this source that went live.
+    pub last_deployed: Option<ImageSourceDeploymentResponse>,
+    /// The newest deployment of this source that failed. Its digest is not
+    /// deployed again unless asked for.
+    pub last_failed: Option<ImageSourceDeploymentResponse>,
     /// The user who last changed the configuration.
     pub configured_by: Option<i32>,
     #[schema(value_type = String, format = DateTime)]
@@ -117,8 +158,8 @@ pub struct ImageSourceResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-impl From<sources::Model> for ImageSourceResponse {
-    fn from(source: sources::Model) -> Self {
+impl ImageSourceResponse {
+    pub fn new(source: sources::Model, history: SourceHistory) -> Self {
         Self {
             id: source.id,
             project_id: source.project_id,
@@ -134,6 +175,9 @@ impl From<sources::Model> for ImageSourceResponse {
             tag_pattern: source.tag_pattern,
             interval_seconds: source.interval_seconds,
             paused: source.paused,
+            pause_reason: source.pause_reason,
+            paused_at: source.paused_at,
+            paused_by_deployment_id: source.paused_by_deployment_id,
             next_scan_at: source.next_scan_at,
             last_scan_at: source.last_scan_at,
             last_scan_status: source.last_scan_status,
@@ -144,6 +188,9 @@ impl From<sources::Model> for ImageSourceResponse {
             last_attempted_tag: source.last_attempted_tag,
             last_attempted_digest: source.last_attempted_digest,
             last_attempted_at: source.last_attempted_at,
+            last_deployment: history.last_attempt.map(Into::into),
+            last_deployed: history.last_deployed.map(Into::into),
+            last_failed: history.last_failed.map(Into::into),
             configured_by: source.configured_by,
             created_at: source.created_at,
             updated_at: source.updated_at,
@@ -172,7 +219,9 @@ impl From<ImageSourceStatus> for ImageSourceStatusResponse {
             configured: status.source.is_some(),
             available: status.unavailable_reason.is_none(),
             unavailable_reason: status.unavailable_reason,
-            source: status.source.map(ImageSourceResponse::from),
+            source: status
+                .source
+                .map(|source| ImageSourceResponse::new(source, status.history)),
         }
     }
 }

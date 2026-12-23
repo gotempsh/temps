@@ -24298,7 +24298,7 @@ export const getImageSourceOptions = (options: Options<GetImageSourceData>) => q
  *
  * Changing the repository or the policy forgets the scan state: the next
  * scan deploys what it resolves. Changing only the interval or `paused`
- * keeps it.
+ * keeps it. A source stays paused unless `paused` is `false`.
  */
 export const putImageSourceMutation = (options?: Partial<Options<PutImageSourceData>>): UseMutationOptions<PutImageSourceResponse, DefaultError, Options<PutImageSourceData>> => {
     const mutationOptions: UseMutationOptions<PutImageSourceResponse, DefaultError, Options<PutImageSourceData>> = {

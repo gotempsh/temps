@@ -26,6 +26,7 @@ pub use temps_nodes::services::worker_metrics_collector;
 pub mod egress_recording;
 pub mod failover_recovery_alarms;
 pub use failover_recovery_alarms::{FailoverRecoveryAlarmError, FailoverRecoveryAlarms};
+mod deployment_generation;
 pub mod identical_builds;
 mod image_trigger_context;
 

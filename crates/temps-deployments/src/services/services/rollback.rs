@@ -140,6 +140,11 @@ impl DeploymentService {
             .one(self.db.as_ref())
             .await?;
 
+        // When the row is not there yet, the registry reconciler pauses the
+        // source instead, before it deploys anything.
+        self.pause_image_source_after_rollback(project_id, environment_id)
+            .await;
+
         let model = match created {
             Some(dep) => dep,
             // The job is queued; the row may not be visible yet. Surface the
@@ -150,6 +155,59 @@ impl DeploymentService {
         Ok(self
             .map_db_deployment_to_deployment(model, false, None)
             .await)
+    }
+
+    /// Pause the image source of a protected or production environment that
+    /// was just rolled back, so the next push to the registry does not
+    /// replace what the operator chose (ADR-140 D10).
+    ///
+    /// Never fails the rollback. The registry reconciler makes the same
+    /// check, under the environment's lock, before every deployment it
+    /// decides on.
+    async fn pause_image_source_after_rollback(&self, project_id: i32, environment_id: i32) {
+        let paused = match temps_entities::environment_image_sources::pause_after_rollback(
+            self.db.as_ref(),
+            environment_id,
+        )
+        .await
+        {
+            Ok(Some(paused)) => paused,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(
+                    project_id,
+                    environment_id,
+                    %error,
+                    "Could not pause the image source after a rollback; its next scan will"
+                );
+                return;
+            }
+        };
+        info!(
+            project_id,
+            environment_id,
+            source_id = paused.source_id,
+            rollback_deployment_id = paused.deployment_id,
+            "Paused the environment's image source after a rollback"
+        );
+        let Some(audit_logger) = self.audit_logger.get() else {
+            return;
+        };
+        let audit = temps_core::audit::ImageSourcePausedAfterRollbackAudit {
+            project_id,
+            environment_id,
+            source_id: paused.source_id,
+            rollback_deployment_id: paused.deployment_id,
+        };
+        if let Err(error) = audit_logger.create_audit_log(&audit).await {
+            error!(
+                project_id,
+                environment_id,
+                source_id = paused.source_id,
+                %error,
+                "Failed to create the audit log for an image source paused after a rollback"
+            );
+        }
     }
 
     /// The metadata of a rollback to deployment `target_id`, whose metadata
@@ -484,6 +542,9 @@ impl DeploymentService {
             deployment_id,
             image_name.as_deref().unwrap_or("static")
         );
+
+        self.pause_image_source_after_rollback(project_id, environment_id)
+            .await;
 
         let admitted = match super::job_processor::JobProcessorService::try_admit_deployment(
             self.db.as_ref(),

@@ -27,8 +27,8 @@ use tracing::error;
 use utoipa::OpenApi;
 
 use super::types::{
-    ImageAutomationAppState, ImageSourceResponse, ImageSourceStatusResponse, PutImageSourceRequest,
-    SyncImageSourceRequest,
+    ImageAutomationAppState, ImageSourceDeploymentResponse, ImageSourceResponse,
+    ImageSourceStatusResponse, PutImageSourceRequest, SyncImageSourceRequest,
 };
 use crate::audit::{
     AuditContext, ImageSourceDeletedAudit, ImageSourceSavedAudit, ImageSourceSnapshot,
@@ -49,6 +49,7 @@ use crate::policy::PolicyKind;
         PutImageSourceRequest,
         SyncImageSourceRequest,
         ImageSourceResponse,
+        ImageSourceDeploymentResponse,
         ImageSourceStatusResponse,
         PolicyKind,
     )),
@@ -205,7 +206,7 @@ pub async fn get_image_source(
 ///
 /// Changing the repository or the policy forgets the scan state: the next
 /// scan deploys what it resolves. Changing only the interval or `paused`
-/// keeps it.
+/// keeps it. A source stays paused unless `paused` is `false`.
 #[utoipa::path(
     tag = "Image Automation",
     put,
@@ -266,7 +267,8 @@ pub async fn put_image_source(
         error!("Failed to create audit log for image source save: {}", e);
     }
 
-    Ok(Json(ImageSourceResponse::from(saved.after)))
+    let history = state.source_service.history(&saved.after).await?;
+    Ok(Json(ImageSourceResponse::new(saved.after, history)))
 }
 
 /// Stop an environment following an image. Its deployments are untouched.
@@ -384,9 +386,10 @@ pub async fn sync_image_source(
         error!("Failed to create audit log for image source sync: {}", e);
     }
 
+    let history = state.source_service.history(&source).await?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(ImageSourceResponse::from(source)),
+        Json(ImageSourceResponse::new(source, history)),
     ))
 }
 

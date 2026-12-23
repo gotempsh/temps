@@ -99,6 +99,45 @@ pub trait AuditOperation: Send + Sync {
     fn serialize(&self) -> AuditResult<String>;
 }
 
+/// Temps paused an environment's image source because the environment was
+/// rolled back (ADR-140 D10). Shared by the rollback itself and by the
+/// registry reconciler, which catches a rollback that could not pause it.
+///
+/// The actor is the system user: nobody asked for the pause. Who rolled back
+/// is in the rollback's own entry, which names the same deployment.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageSourcePausedAfterRollbackAudit {
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub source_id: i32,
+    pub rollback_deployment_id: i32,
+}
+
+/// The user that automated actions are recorded as.
+pub const SYSTEM_USER_ID: i32 = 0;
+
+impl AuditOperation for ImageSourcePausedAfterRollbackAudit {
+    fn operation_type(&self) -> String {
+        "IMAGE_SOURCE_PAUSED_AFTER_ROLLBACK".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(SYSTEM_USER_ID)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        None
+    }
+
+    fn user_agent(&self) -> &str {
+        "temps-image-automation"
+    }
+
+    fn serialize(&self) -> AuditResult<String> {
+        serialize_audit_operation(self)
+    }
+}
+
 /// Trait for services that can create audit logs
 #[async_trait::async_trait]
 pub trait AuditLogger: Send + Sync {

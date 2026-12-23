@@ -107,7 +107,23 @@ If the environment already runs exactly that image, nothing is deployed.
 A scan deploys only when the registry shows a digest it has not deployed yet. Two consequences:
 
 - **A rollback stays.** After you roll back, the next scans find the same digest as before and do nothing. The environment moves forward again when a new image is pushed.
-- **A failed deployment is not retried in a loop.** An image that fails its health check is not deployed again every interval.
+- **A failed deployment is not retried in a loop.** An image that fails its health check is not deployed again every interval, and not when the tag moves away and back to it either.
+
+### Production is paused after a rollback
+
+When you roll back a protected environment, or the one named `production`, Temps also pauses its image source: the next push must not replace what you rolled back to. The Image source section and `image-source show` say which deployment paused it. Once the fix is on its way, click **Resume** or run:
+
+```bash
+temps environments image-source resume production --project web
+```
+
+New images are deployed again from then on. Changing other settings of the source does not resume it.
+
+### Your own deployments come first
+
+A scan never cancels a deployment somebody else started. While one is in progress, or while the environment's deployment is paused, a new image is held back and looked at again on the next scan. An update that was already queued is dropped when you deploy, roll back or pause the source before it starts.
+
+### Deploy it again
 
 To deploy what the registry serves now anyway, click **Deploy again** in the Image source section, or:
 
@@ -158,15 +174,16 @@ temps environments image-source remove production --project web
 
 ## Troubleshooting {{ anchor: true, id: 'troubleshooting' }}
 
-The Image source section and `temps environments image-source show` report the last scan and the image a deployment was last requested for. How that deployment went is in the deployment list.
+The Image source section and `temps environments image-source show` report the last scan, the image a deployment was last requested for and how that deployment went.
 
 | Last scan | Meaning | What to do |
 |---|---|---|
 | No tag matches the policy | The registry was read, and no tag is in the range or matches the pattern | Check the range and the pattern against the tags that exist |
+| Found an image that is not deployed | It was held back; the message says why: another deployment is in progress, the environment is paused, or this image failed before | Wait for the next scan, resume the environment, or click **Deploy again** |
 | `refused access to repository` | The registry answered 401 or 403 | Configure the registry under **Settings → Docker registry**, or make the image public |
 | `has no '<tag>' in repository` | The repository or the tag does not exist on that registry | Check the image name and the tag |
 | `is rate limiting requests` | The registry asked Temps to slow down | Nothing: the next scan waits as long as the registry asked. A longer interval avoids it |
 | `is not an allowed destination` | The registry is not served over HTTPS at a public address | Add its network under **Settings → Security → Trusted private networks** |
 | `has more than 30000 tags`, or `the tag list did not end within 300 pages` | The repository has too many tags to list on every scan | Follow one tag with the `tag` policy |
 
-After repeated failures scans slow down, up to once every six hours, and return to the configured interval after the first success. **Scan now** scans immediately at any time.
+After repeated failures scans slow down, up to once every six hours, and return to the configured interval after the first success. After five failures in a row, Temps sends one notification through the providers configured under **Settings → Notifications**. **Scan now** scans immediately at any time.

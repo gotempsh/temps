@@ -619,7 +619,7 @@ Follow an image, or replace what the environment follows
 | `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, <2.0.0" (policy semver) | - | No |
 | `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
 | `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
-| `--paused` | Save the configuration without scanning | - | No |
+| `--paused` | Save the configuration without scanning (without this flag a paused source stays paused; see resume) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source sync`

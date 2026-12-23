@@ -4,10 +4,26 @@
 use super::*;
 use crate::image_ref::ImageRefError;
 use crate::policy::PolicyError;
+use crate::registry::ResolvedImage;
+use crate::services::Decision;
 use crate::test_support::{
     database, digest, follow_tag, reload, resolved, saved_source, ENVIRONMENT, OTHER_ENVIRONMENT,
     PROJECT, USER,
 };
+
+/// Store `image` as attempted, as a scan does; whether it was this call's to
+/// deploy.
+async fn attempts(
+    service: &ImageSourceService,
+    source: &sources::Model,
+    image: &ResolvedImage,
+) -> bool {
+    let pinned = format!("ghcr.io/org/app@{}", image.digest);
+    matches!(
+        service.decide(source, image, &pinned).await.unwrap(),
+        Decision::Deploy(_)
+    )
+}
 
 fn within(actual: chrono::DateTime<chrono::Utc>, expected_seconds_from_now: i64, slack: i64) {
     let delta = (actual - chrono::Utc::now()).num_seconds();
@@ -276,14 +292,13 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
     let db = test.connection_arc();
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
-    assert!(service
-        .mark_attempted(&source, &resolved("latest", &digest('a')))
-        .await
-        .unwrap());
+    assert!(attempts(&service, &source, &resolved("latest", &digest('a'))).await);
+
+    let attempted = reload(&db, source.id).await;
 
     let mut slower = follow_tag("ghcr.io/org/app", "latest");
     slower.interval_seconds = Some(900);
-    slower.paused = true;
+    slower.paused = Some(true);
     let saved = service
         .put(PROJECT, ENVIRONMENT, slower, Some(USER))
         .await
@@ -301,17 +316,35 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
         "pausing must not forget what was deployed"
     );
 
-    let retargeted = service
+    assert_eq!(saved.after.pause_reason.as_deref(), Some("manual"));
+    assert_eq!(saved.after.attempt_id, attempted.attempt_id);
+
+    // Not saying whether to pause leaves it as it is: an edit must not
+    // resume a source somebody, or a rollback, paused.
+    let edited = service
         .put(
             PROJECT,
             ENVIRONMENT,
-            follow_tag("ghcr.io/org/app", "stable"),
+            follow_tag("ghcr.io/org/app", "latest"),
             Some(USER),
         )
         .await
         .unwrap()
         .after;
-    assert_eq!(retargeted.generation, source.generation + 2);
+    assert!(edited.paused);
+    assert_eq!(edited.pause_reason.as_deref(), Some("manual"));
+    assert_eq!(edited.interval_seconds, 300);
+
+    let mut other_tag = follow_tag("ghcr.io/org/app", "stable");
+    other_tag.paused = Some(false);
+    let retargeted = service
+        .put(PROJECT, ENVIRONMENT, other_tag, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(retargeted.generation, source.generation + 3);
+    assert_eq!(retargeted.attempt_id, None);
+    assert_eq!(retargeted.pause_reason, None);
     assert_eq!(retargeted.last_attempted_digest, None);
     assert_eq!(retargeted.last_seen_digest, None);
     assert_eq!(retargeted.last_scan_status, None);
@@ -402,10 +435,7 @@ async fn a_sync_makes_the_source_due_and_redeploy_forgets_the_attempt() {
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
     assert_eq!(service.claim_due(8).await.unwrap().len(), 1);
-    assert!(service
-        .mark_attempted(&source, &resolved("latest", &digest('a')))
-        .await
-        .unwrap());
+    assert!(attempts(&service, &source, &resolved("latest", &digest('a'))).await);
     assert!(service.claim_due(8).await.unwrap().is_empty());
 
     let synced = service
@@ -429,7 +459,7 @@ async fn a_sync_makes_the_source_due_and_redeploy_forgets_the_attempt() {
     );
 
     let mut paused = follow_tag("ghcr.io/org/app", "latest");
-    paused.paused = true;
+    paused.paused = Some(true);
     service
         .put(PROJECT, ENVIRONMENT, paused, Some(USER))
         .await
@@ -548,9 +578,9 @@ async fn a_digest_is_marked_attempted_exactly_once() {
     let source = saved_source(&service).await;
     let image = resolved("latest", &digest('a'));
 
-    assert!(service.mark_attempted(&source, &image).await.unwrap());
+    assert!(attempts(&service, &source, &image).await);
     assert!(
-        !service.mark_attempted(&source, &image).await.unwrap(),
+        !attempts(&service, &source, &image).await,
         "the second scan that resolved the same digest must not deploy"
     );
 
@@ -562,10 +592,7 @@ async fn a_digest_is_marked_attempted_exactly_once() {
     assert!(stored.last_attempted_at.is_some());
 
     // A different digest is a new attempt.
-    assert!(service
-        .mark_attempted(&stored, &resolved("latest", &digest('b')))
-        .await
-        .unwrap());
+    assert!(attempts(&service, &stored, &resolved("latest", &digest('b'))).await);
 }
 
 #[tokio::test]
@@ -587,8 +614,8 @@ async fn a_scan_that_read_an_older_configuration_stores_nothing() {
         .after;
     let image = resolved("latest", &digest('a'));
 
-    assert!(!service.mark_attempted(&stale, &image).await.unwrap());
-    service.record_seen(&stale, Some(&image)).await.unwrap();
+    assert!(!attempts(&service, &stale, &image).await);
+    service.record_no_match(&stale).await.unwrap();
     service
         .record_failure(&stale, "boom", Duration::from_secs(600))
         .await
@@ -603,20 +630,24 @@ async fn a_released_attempt_restores_what_was_attempted_before() {
     let db = test.connection_arc();
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
-    assert!(service
-        .mark_attempted(&source, &resolved("latest", &digest('a')))
-        .await
-        .unwrap());
+    assert!(attempts(&service, &source, &resolved("latest", &digest('a'))).await);
     let before = reload(&db, source.id).await;
     let next = resolved("latest", &digest('b'));
-    assert!(service.mark_attempted(&before, &next).await.unwrap());
+    let Decision::Deploy(attempt) = service
+        .decide(&before, &next, "ghcr.io/org/app@next")
+        .await
+        .unwrap()
+    else {
+        panic!("a new digest is deployed");
+    };
 
-    service.release_attempt(&before, &next).await.unwrap();
+    service.release_attempt(&attempt).await.unwrap();
 
     let after = reload(&db, source.id).await;
     assert_eq!(after.last_attempted_digest, Some(digest('a')));
+    assert_eq!(after.attempt_id, before.attempt_id);
     assert!(
-        service.mark_attempted(&after, &next).await.unwrap(),
+        attempts(&service, &after, &next).await,
         "the released digest can be attempted again"
     );
 }
@@ -653,14 +684,11 @@ async fn a_failure_is_counted_bounded_and_scheduled() {
     assert!(!message.contains('\n') && !message.contains('\u{7}'));
 
     // A successful scan clears it.
-    service
-        .record_seen(&stored, Some(&resolved("latest", &digest('a'))))
-        .await
-        .unwrap();
+    service.record_no_match(&stored).await.unwrap();
     let recovered = reload(&db, source.id).await;
     assert_eq!(recovered.consecutive_failures, 0);
     assert_eq!(recovered.last_scan_error, None);
-    assert_eq!(recovered.last_scan_status.as_deref(), Some("ok"));
+    assert_eq!(recovered.last_scan_status.as_deref(), Some("no_match"));
     assert_eq!(recovered.last_attempted_digest, None);
 }
 
@@ -708,11 +736,22 @@ async fn a_rate_limited_registry_defers_only_its_own_sources_and_never_brings_on
 async fn a_new_deployment_inherits_the_runtime_of_the_one_it_replaces() {
     let Some(test) = database().await else { return };
     let db = test.connection_arc();
-    let service = ImageSourceService::new(db.clone());
-    let source = saved_source(&service).await;
+    let target = || {
+        let db = db.clone();
+        async move {
+            let environment = environments::Entity::find_by_id(ENVIRONMENT)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+            ImageSourceService::deployment_target(db.as_ref(), PROJECT, &environment)
+                .await
+                .unwrap()
+        }
+    };
 
     assert_eq!(
-        service.deployment_target(&source).await.unwrap(),
+        target().await,
         DeploymentTarget::default(),
         "nothing is deployed yet"
     );
@@ -729,7 +768,7 @@ async fn a_new_deployment_inherits_the_runtime_of_the_one_it_replaces() {
     .unwrap();
 
     assert_eq!(
-        service.deployment_target(&source).await.unwrap(),
+        target().await,
         DeploymentTarget {
             current_image: Some("ghcr.io/org/app:latest".to_string()),
             health_check_path: Some("/healthz".to_string()),
@@ -738,6 +777,7 @@ async fn a_new_deployment_inherits_the_runtime_of_the_one_it_replaces() {
                 "--port".to_string(),
                 "8080".to_string()
             ]),
+            paused_deployment_id: None,
         }
     );
 }

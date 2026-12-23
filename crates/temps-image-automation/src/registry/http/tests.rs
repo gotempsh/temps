@@ -588,7 +588,8 @@ async fn a_request_is_held_to_the_registry_where_it_leaves() {
     let origin = Origin::Fixed(Url::parse(&registry.uri()).expect("mock registry URL"));
     let repository = repository();
     let access = with_credentials();
-    let mut session = Session::open(&origin, &repository, &access)
+    let tokens = TokenCache::default();
+    let mut session = Session::open(&origin, &tokens, &repository, &access)
         .await
         .expect("session");
 
@@ -830,4 +831,161 @@ async fn an_invalid_ca_certificate_is_reported_before_any_request() {
         matches!(error, RegistryError::HostNotAllowed { .. }),
         "{error:?}"
     );
+}
+
+/// The realm comes from the registry, so it is checked like the registry: an
+/// address inside the network, or plain HTTP, is refused before the
+/// credentials are sent anywhere.
+#[tokio::test]
+async fn production_refuses_an_internal_token_realm() {
+    let origin = Origin::Https;
+    let repository = repository();
+    let access = with_credentials();
+    let tokens = TokenCache::default();
+    let session = Session {
+        origin: &origin,
+        repository: &repository,
+        access: &access,
+        host: "registry.example.com".to_string(),
+        base: Url::parse("https://registry.example.com/").unwrap(),
+        client: reqwest::Client::new(),
+        authorization: Authorization::Anonymous,
+        tokens: &tokens,
+        token_key: TokenKey::new("registry.example.com", "org/app", None),
+    };
+
+    for (realm, internal_address) in [
+        ("https://169.254.169.254/token", true),
+        ("https://10.0.0.5/token", true),
+        ("https://localhost/token", true),
+        ("http://auth.example.com/token", false),
+        ("https://user:pass@auth.example.com/token", false),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            WWW_AUTHENTICATE,
+            format!(r#"Bearer realm="{realm}""#).parse().unwrap(),
+        );
+        let Err(error) = session.answer_challenge(&headers).await else {
+            panic!("{realm} was asked for a token");
+        };
+        assert_eq!(
+            matches!(error, RegistryError::HostNotAllowed { .. }),
+            internal_address,
+            "{realm}: {error:?}"
+        );
+        assert_eq!(
+            matches!(error, RegistryError::InvalidChallenge { .. }),
+            !internal_address,
+            "{realm}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_manifest_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b' '; MAX_MANIFEST_BYTES + 1]))
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &follow("latest"))
+        .await
+        .expect_err("capped");
+
+    assert!(
+        matches!(
+            error,
+            RegistryError::ResponseTooLarge {
+                limit_bytes: MAX_MANIFEST_BYTES,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+/// Two scans of a repository exchange one token; one the registry stopped
+/// accepting is replaced within the same scan.
+#[tokio::test]
+async fn a_token_is_reused_until_the_registry_refuses_it() {
+    let server = MockServer::start().await;
+    let accepted = Mock::given(method("HEAD"))
+        .and(bearer_token("first"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .mount_as_scoped(&server)
+        .await;
+    let first_token = Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "first", "expires_in": 300})),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(bearer_token("second"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .respond_with(bearer_challenge(&server))
+        .mount(&server)
+        .await;
+
+    let registry = HttpImageRegistry::for_test_server(&server.uri());
+    let digest = || async {
+        registry
+            .resolve(&repository(), &with_credentials(), &follow("latest"))
+            .await
+            .expect("resolves")
+            .expect("a tag")
+            .digest
+    };
+    assert_eq!(digest().await, DIGEST_A);
+    assert_eq!(digest().await, DIGEST_A);
+
+    // The first token is revoked.
+    drop(accepted);
+    drop(first_token);
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "second", "expires_in": 300})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(digest().await, DIGEST_B);
+    assert_eq!(digest().await, DIGEST_B);
+}
+
+#[test]
+fn retry_after_is_seconds_or_a_date() {
+    let wait = |value: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, value.parse().unwrap());
+        retry_after_seconds(&headers)
+    };
+    assert_eq!(wait("120"), Some(120));
+
+    let in_ten_minutes = chrono::Utc::now() + chrono::Duration::minutes(10);
+    let seconds = wait(
+        &in_ten_minutes
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string(),
+    )
+    .expect("a date");
+    assert!((590..=600).contains(&seconds), "{seconds}");
+
+    assert_eq!(wait("Wed, 21 Oct 2015 07:28:00 GMT"), None, "in the past");
+    assert_eq!(wait("soon"), None);
 }

@@ -15266,6 +15266,7 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
 #[tokio::test]
 async fn test_environment_image_sources_is_created_checked_and_reverses() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261223_000004_create_environment_image_sources";
+    const PAUSE_AND_ATTEMPTS: &str = "m20261223_000005_image_source_pause_and_attempts";
     if external_db_configured() {
         return Ok(());
     }
@@ -15364,6 +15365,47 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
         );
     }
 
+    // ADR-140 D10: a source that existed before the pause columns starts
+    // from its environment's newest deployment, so an old rollback does not
+    // pause it, and one that was already paused says who by.
+    roll_back_through(&db, PAUSE_AND_ATTEMPTS).await?;
+    db.execute_unprepared(
+        "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+         created_at, updated_at) VALUES \
+         (9821, 9801, 9811, 'follows-1', 'completed', '{\"isRollback\": true}', now(), now()); \
+         INSERT INTO environment_image_sources (project_id, environment_id, registry_host, \
+         repository, policy, tag, paused) \
+         VALUES (9801, 9812, 'ghcr.io', 'org/app', 'tag', 'latest', true);",
+    )
+    .await?;
+    Migrator::up(&db, None).await?;
+    let upgraded = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT acknowledged_deployment_id, pause_reason FROM environment_image_sources \
+             ORDER BY environment_id"
+                .to_string(),
+        ))
+        .await?;
+    assert_eq!(
+        upgraded[0].try_get::<i32>("", "acknowledged_deployment_id")?,
+        9821
+    );
+    assert_eq!(
+        upgraded[0].try_get::<Option<String>>("", "pause_reason")?,
+        None
+    );
+    assert_eq!(
+        upgraded[1].try_get::<i32>("", "acknowledged_deployment_id")?,
+        0
+    );
+    assert_eq!(
+        upgraded[1]
+            .try_get::<Option<String>>("", "pause_reason")?
+            .as_deref(),
+        Some("manual")
+    );
+
     // The source belongs to its environment and goes with it.
     db.execute_unprepared("DELETE FROM environments WHERE id = 9811")
         .await?;
@@ -15374,7 +15416,11 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
         ))
         .await?
         .expect("a count");
-    assert_eq!(remaining.try_get::<i64>("", "n")?, 0);
+    assert_eq!(
+        remaining.try_get::<i64>("", "n")?,
+        1,
+        "its neighbour's source is untouched"
+    );
 
     roll_back_through(&db, MIGRATION).await?;
     assert_eq!(

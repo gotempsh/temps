@@ -12356,7 +12356,7 @@ export const getImageSource = <ThrowOnError extends boolean = false>(options: Op
  *
  * Changing the repository or the policy forgets the scan state: the next
  * scan deploys what it resolves. Changing only the interval or `paused`
- * keeps it.
+ * keeps it. A source stays paused unless `paused` is `false`.
  */
 export const putImageSource = <ThrowOnError extends boolean = false>(options: Options<PutImageSourceData, ThrowOnError>): RequestResult<PutImageSourceResponses, PutImageSourceErrors, ThrowOnError> => (options.client ?? client).put<PutImageSourceResponses, PutImageSourceErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

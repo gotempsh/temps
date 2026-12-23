@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 use temps_core::jobs::{JobQueue, JobReceiver, QueueError};
+use temps_core::notifications::{
+    EmailMessage, NotificationData, NotificationError, NotificationService,
+};
 use temps_core::{AuditLogger, AuditOperation, AuditResult, Job};
 use temps_entities::environment_image_sources as sources;
 use temps_test_utils::TestDatabase;
@@ -69,7 +72,7 @@ pub(crate) fn follow_tag(image: &str, tag: &str) -> ImageSourceConfig {
         semver_range: None,
         tag_pattern: None,
         interval_seconds: None,
-        paused: false,
+        paused: None,
     }
 }
 
@@ -246,6 +249,92 @@ impl AuditLogger for RecordingAudit {
         ));
         Ok(())
     }
+}
+
+/// Records every notification; `reachable` says whether somebody got it.
+pub(crate) struct RecordingNotifications {
+    pub(crate) reachable: std::sync::atomic::AtomicBool,
+    sent: Mutex<Vec<NotificationData>>,
+}
+
+impl RecordingNotifications {
+    pub(crate) fn new(reachable: bool) -> Arc<Self> {
+        Arc::new(Self {
+            reachable: reachable.into(),
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn sent(&self) -> Vec<NotificationData> {
+        self.sent.lock().expect("sent lock").clone()
+    }
+}
+
+#[async_trait]
+impl NotificationService for RecordingNotifications {
+    async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+        Ok(())
+    }
+
+    async fn send_notification(
+        &self,
+        notification: NotificationData,
+    ) -> Result<(), NotificationError> {
+        self.sent.lock().expect("sent lock").push(notification);
+        Ok(())
+    }
+
+    async fn is_configured(&self) -> Result<bool, NotificationError> {
+        Ok(true)
+    }
+
+    async fn send_notification_confirmed(
+        &self,
+        notification: NotificationData,
+    ) -> Result<bool, NotificationError> {
+        self.send_notification(notification).await?;
+        Ok(self.reachable.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// A deployment row in `environment`, as the deployment paths write it.
+/// `context` and `metadata` are JSON.
+pub(crate) async fn insert_deployment(
+    db: &DatabaseConnection,
+    id: i32,
+    environment: i32,
+    state: &str,
+    context: &str,
+    metadata: &str,
+) {
+    db.execute_unprepared(&format!(
+        "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+             context_vars, created_at, updated_at) \
+         VALUES ({id}, {PROJECT}, {environment}, 'shop-{id}', '{state}', '{metadata}'::jsonb, \
+             '{context}'::jsonb, now(), now())"
+    ))
+    .await
+    .expect("insert deployment");
+}
+
+/// What the queue consumer does with an attempt: the deployment it creates,
+/// in `state`.
+pub(crate) async fn insert_attempt_deployment(
+    db: &DatabaseConnection,
+    id: i32,
+    environment: i32,
+    state: &str,
+    job: &temps_core::DeployImageRequestedJob,
+) {
+    let trigger = job.image_automation.as_ref().expect("an automated job");
+    let context = serde_json::json!({
+        "trigger": "image_automation",
+        "image_source_id": trigger.source_id,
+        "image_tag": trigger.tag,
+        "image_digest": trigger.digest,
+        "image_attempt_id": trigger.attempt_id,
+    });
+    insert_deployment(db, id, environment, state, &context.to_string(), "{}").await;
 }
 
 /// Anonymous access for every registry.

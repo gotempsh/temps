@@ -15,6 +15,10 @@ use std::sync::Arc;
 use temps_config::deployment_config::DeploymentConfigExt;
 use temps_core::{Job, JobQueue, JobReceiver};
 use temps_database::DbConnection;
+use temps_entities::deployments::IN_FLIGHT_STATES as IN_FLIGHT_DEPLOYMENT_STATES;
+pub(crate) use temps_entities::deployments::{
+    CONTROL_PLANE_RESTART_FAILED_REASON, SERVER_RESTART_CANCELLED_REASON,
+};
 use temps_entities::{
     deployments, environments,
     prelude::{DeploymentConfigSnapshot, DeploymentMetadata, GitPushEvent},
@@ -22,6 +26,10 @@ use temps_entities::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
+
+use super::deployment_generation::{
+    image_deployment_duplicate_key, DeploymentCreationOutcome, DeploymentDuplicateKey,
+};
 
 #[derive(Debug)]
 pub enum JobProcessorError {
@@ -107,56 +115,7 @@ pub(crate) fn source_bundle_lineage(
     ))
 }
 
-enum DeploymentDuplicateKey {
-    Manual,
-    Commit(String),
-    Image(String),
-    /// Uploaded-source redeploy, keyed by the retained archive path.
-    SourceBundle(String),
-    DurableCommand(uuid::Uuid),
-    /// Uploaded-source redeploy delivered as a durable queue job. Both keys
-    /// apply: a replay of the same job is detected by its id, and a second job
-    /// for the same archive (a concurrent drain, or a retried partial drain)
-    /// by the in-flight rebuild of that archive. The durable id alone would
-    /// let the second job cancel the first rebuild and start another.
-    DurableSourceBundle {
-        job_id: uuid::Uuid,
-        bundle_path: String,
-    },
-}
-
-/// States in which a deployment is still being built or rolled out.
-const IN_FLIGHT_DEPLOYMENT_STATES: [&str; 5] =
-    ["pending", "running", "deploying", "built", "ready"];
-
-enum DeploymentCreationOutcome {
-    Created {
-        deployment: Box<deployments::Model>,
-        cancellation_events: Vec<Job>,
-    },
-    Duplicate {
-        deployment_id: i32,
-        state: String,
-    },
-    StaleRecovery {
-        source_deployment_id: i32,
-        current_deployment_id: Option<i32>,
-        newer_deployment_id: Option<i32>,
-    },
-}
-
-pub(crate) const SERVER_RESTART_CANCELLED_REASON: &str = "Server restarted";
 const CONTROL_PLANE_RESTART_JOB_REASON: &str = "Control plane restarted while this job was running";
-pub(crate) const CONTROL_PLANE_RESTART_FAILED_REASON: &str =
-    "Control plane restarted during deployment";
-
-fn is_restart_interrupted_durable_deployment(deployment: &deployments::Model) -> bool {
-    matches!(deployment.state.as_str(), "cancelled" | "failed")
-        && matches!(
-            deployment.cancelled_reason.as_deref(),
-            Some(SERVER_RESTART_CANCELLED_REASON | CONTROL_PLANE_RESTART_FAILED_REASON)
-        )
-}
 
 /// Shared slot for the optional [`temps_core::DeploymentGate`] — see the
 /// `deployment_gate` field doc on [`JobProcessorService`] for why this is
@@ -385,14 +344,31 @@ impl JobProcessorService {
             }
         }
 
-        let should_check_duplicate = recovery_of_deployment_id.is_some()
-            || matches!(
-                &duplicate_key,
-                DeploymentDuplicateKey::Commit(_)
-                    | DeploymentDuplicateKey::SourceBundle(_)
-                    | DeploymentDuplicateKey::DurableCommand(_)
-                    | DeploymentDuplicateKey::DurableSourceBundle { .. }
-            );
+        if let DeploymentDuplicateKey::ImageAutomation {
+            source_id,
+            attempt_id,
+        } = &duplicate_key
+        {
+            let stale = super::image_trigger_context::stale_image_attempt(
+                &transaction,
+                environment_id,
+                *source_id,
+                *attempt_id,
+            )
+            .await
+            .map_err(|error| {
+                creation_error("check the image source attempt before creating", error)
+            })?;
+            if let Some(reason) = stale {
+                transaction.commit().await.map_err(|error| {
+                    creation_error("finish image source attempt validation for", error)
+                })?;
+                return Ok(DeploymentCreationOutcome::StaleAutomation { reason });
+            }
+        }
+
+        let should_check_duplicate =
+            recovery_of_deployment_id.is_some() || duplicate_key.applies_to_every_delivery();
         if let DeploymentDuplicateKey::DurableSourceBundle { bundle_path, .. } = &duplicate_key {
             // Checked before the durable-id replay logic below, which may
             // deliberately create a fresh generation: that must never happen
@@ -481,6 +457,11 @@ impl JobProcessorService {
                         "context_vars ->> 'durable_job_id' = $1",
                         [job_id.to_string()],
                     )),
+                DeploymentDuplicateKey::ImageAutomation { attempt_id, .. } => duplicate_query
+                    .filter(Expr::cust_with_values(
+                        "context_vars ->> 'image_attempt_id' = $1",
+                        [attempt_id.to_string()],
+                    )),
             };
             if let Some(existing) = duplicate_query
                 .order_by_desc(deployments::Column::CreatedAt)
@@ -496,12 +477,7 @@ impl JobProcessorService {
                 // as history and create a fresh generation with fresh jobs. If
                 // a retry is already active or completed, it sorts first and
                 // remains an ordinary duplicate, preventing two workflows.
-                if matches!(
-                    duplicate_key,
-                    DeploymentDuplicateKey::DurableCommand(_)
-                        | DeploymentDuplicateKey::DurableSourceBundle { .. }
-                ) && is_restart_interrupted_durable_deployment(&existing)
-                {
+                if duplicate_key.is_replayed() && existing.interrupted_by_restart() {
                     let newer_generation = deployments::Entity::find()
                         .filter(deployments::Column::ProjectId.eq(project_id))
                         .filter(deployments::Column::EnvironmentId.eq(environment_id))
@@ -1350,10 +1326,7 @@ WHERE d.id = a.deployment_id
                     project.id,
                     environment.id,
                     job.recovery_of_deployment_id,
-                    durable_job_id.map_or_else(
-                        || DeploymentDuplicateKey::Image(job.image_ref.clone()),
-                        DeploymentDuplicateKey::DurableCommand,
-                    ),
+                    image_deployment_duplicate_key(&job, durable_job_id),
                     new_deployment,
                 )
                 .await
@@ -1389,6 +1362,15 @@ WHERE d.id = a.deployment_id
                             newer_deployment_id = ?newer_deployment_id,
                             recovery_kind = "image",
                             "Skipping stale failover recovery generation"
+                        );
+                        continue;
+                    }
+                    Ok(DeploymentCreationOutcome::StaleAutomation { reason }) => {
+                        info!(
+                            project_id = project.id,
+                            environment_id = environment.id,
+                            %reason,
+                            "Skipping a queued image update that no longer applies"
                         );
                         continue;
                     }
@@ -1651,6 +1633,15 @@ WHERE d.id = a.deployment_id
                         newer_deployment_id = ?newer_deployment_id,
                         recovery_kind = "source_bundle",
                         "Skipping stale failover recovery generation"
+                    );
+                    return Ok(());
+                }
+                DeploymentCreationOutcome::StaleAutomation { reason } => {
+                    info!(
+                        project_id = project.id,
+                        environment_id = environment.id,
+                        %reason,
+                        "Skipping a queued image update that no longer applies"
                     );
                     return Ok(());
                 }
@@ -2855,6 +2846,15 @@ async fn process_git_push_event(
                     );
                     continue;
                 }
+                Ok(DeploymentCreationOutcome::StaleAutomation { reason }) => {
+                    info!(
+                        project_id = project.id,
+                        environment_id = environment.id,
+                        %reason,
+                        "Skipping a queued image update that no longer applies"
+                    );
+                    continue;
+                }
                 Err(e) => {
                     error!(
                         "Failed to create deployment for project {} environment {}: {}",
@@ -3406,6 +3406,271 @@ mod tests {
         active.update(db).await.expect("set current deployment");
     }
 
+    /// An environment that follows an image, with one attempt decided over
+    /// its newest deployment.
+    async fn seed_image_attempt(
+        db: &DbConnection,
+        project_id: i32,
+        environment_id: i32,
+        baseline: i32,
+    ) -> (i32, uuid::Uuid) {
+        let attempt_id = uuid::Uuid::new_v4();
+        let source = temps_entities::environment_image_sources::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            registry_host: Set("ghcr.io".to_string()),
+            repository: Set("org/app".to_string()),
+            policy: Set("tag".to_string()),
+            tag: Set(Some("latest".to_string())),
+            attempt_id: Set(Some(attempt_id)),
+            attempt_baseline_deployment_id: Set(Some(baseline)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert image source");
+        (source.id, attempt_id)
+    }
+
+    /// Deliver the job of an attempt, as the queue consumer does.
+    async fn deliver_attempt(
+        db: &DbConnection,
+        project_id: i32,
+        environment_id: i32,
+        source_id: i32,
+        attempt_id: uuid::Uuid,
+        slug: &str,
+    ) -> DeploymentCreationOutcome {
+        let job = temps_core::DeployImageRequestedJob {
+            project_id,
+            target_environment_id: Some(environment_id),
+            image_ref: "ghcr.io/org/app@sha256:abc".to_string(),
+            health_check_path: None,
+            command: None,
+            recovery_of_deployment_id: None,
+            docker_socket_authorized: false,
+            image_automation: Some(temps_core::ImageAutomationTrigger {
+                source_id,
+                tag: "latest".to_string(),
+                digest: "sha256:abc".to_string(),
+                attempt_id: Some(attempt_id),
+            }),
+        };
+        // Every delivery is its own queue row: only the attempt is shared.
+        let durable_job_id = Some(uuid::Uuid::new_v4());
+        let mut model = generation_model(
+            project_id,
+            environment_id,
+            slug,
+            "pending",
+            "unused",
+            Utc::now(),
+        );
+        model.context_vars = Set(Some(
+            crate::services::image_trigger_context::image_deployment_trigger_context(
+                &job,
+                durable_job_id,
+            ),
+        ));
+        JobProcessorService::create_deployment_with_generation_fence(
+            db,
+            project_id,
+            environment_id,
+            None,
+            image_deployment_duplicate_key(&job, durable_job_id),
+            model,
+        )
+        .await
+        .expect("fence the image update")
+    }
+
+    /// ADR-140 D11 and D12: however often the job of an attempt arrives, it
+    /// becomes one deployment, and a failover in between does not stop it.
+    #[tokio::test]
+    async fn test_image_source_attempt_becomes_one_deployment() {
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping image source attempt test");
+            return;
+        }
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("create test database");
+        let db = test_db.connection_arc();
+        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref())
+            .await
+            .expect("seed project and environment");
+        let (source_id, attempt_id) =
+            seed_image_attempt(db.as_ref(), project_id, environment_id, 0).await;
+        let mut recovery = generation_model(
+            project_id,
+            environment_id,
+            "recovery",
+            "completed",
+            "recovered",
+            Utc::now(),
+        );
+        recovery.context_vars = Set(Some(serde_json::json!({"trigger": "failover_recovery"})));
+        recovery
+            .insert(db.as_ref())
+            .await
+            .expect("insert recovery deployment");
+
+        let deliver = |slug: &'static str| {
+            let db = db.clone();
+            async move {
+                deliver_attempt(
+                    db.as_ref(),
+                    project_id,
+                    environment_id,
+                    source_id,
+                    attempt_id,
+                    slug,
+                )
+                .await
+            }
+        };
+        let (first, second) = tokio::join!(deliver("update-1"), deliver("update-2"));
+
+        let created: Vec<i32> = [&first, &second]
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                DeploymentCreationOutcome::Created { deployment, .. } => Some(deployment.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(created.len(), 1, "one attempt, one deployment");
+        assert!([first, second].iter().any(|outcome| matches!(
+            outcome,
+            DeploymentCreationOutcome::Duplicate { deployment_id, .. }
+                if *deployment_id == created[0]
+        )));
+
+        // It finished; a very late second delivery still creates nothing.
+        db.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "UPDATE deployments SET state = 'completed' WHERE id = {}",
+                created[0]
+            ),
+        ))
+        .await
+        .expect("finish the update");
+        assert!(matches!(
+            deliver("update-3").await,
+            DeploymentCreationOutcome::Duplicate { .. }
+        ));
+    }
+
+    /// ADR-140 D11: an update that waited in the queue does not undo what a
+    /// person did meanwhile.
+    #[tokio::test]
+    async fn test_queued_image_update_is_dropped_once_somebody_decided_otherwise() {
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping stale image update test");
+            return;
+        }
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("create test database");
+        let db = test_db.connection_arc();
+        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref())
+            .await
+            .expect("seed project and environment");
+        let (source_id, attempt_id) =
+            seed_image_attempt(db.as_ref(), project_id, environment_id, 0).await;
+
+        for (what, change, undo) in [
+            (
+                "is paused",
+                "UPDATE environment_image_sources SET paused = true",
+                "UPDATE environment_image_sources SET paused = false",
+            ),
+            (
+                "was changed",
+                "UPDATE environment_image_sources \
+                 SET attempt_id = '00000000-0000-0000-0000-000000000001'",
+                "",
+            ),
+        ] {
+            db.execute_unprepared(change).await.expect(what);
+            let outcome = deliver_attempt(
+                db.as_ref(),
+                project_id,
+                environment_id,
+                source_id,
+                attempt_id,
+                "stale",
+            )
+            .await;
+            assert!(
+                matches!(
+                    &outcome,
+                    DeploymentCreationOutcome::StaleAutomation { reason } if reason.contains(what)
+                ),
+                "the source {what}"
+            );
+            if undo.is_empty() {
+                db.execute_unprepared(&format!(
+                    "UPDATE environment_image_sources SET attempt_id = '{attempt_id}'"
+                ))
+                .await
+                .expect("restore attempt");
+            } else {
+                db.execute_unprepared(undo).await.expect("undo");
+            }
+        }
+
+        // A rollback, still rolling out, and any other deployment.
+        let rollback = generation_model(
+            project_id,
+            environment_id,
+            "rollback",
+            "running",
+            "rolled-back",
+            Utc::now(),
+        )
+        .insert(db.as_ref())
+        .await
+        .expect("insert rollback");
+        let outcome = deliver_attempt(
+            db.as_ref(),
+            project_id,
+            environment_id,
+            source_id,
+            attempt_id,
+            "stale",
+        )
+        .await;
+        assert!(matches!(
+            &outcome,
+            DeploymentCreationOutcome::StaleAutomation { reason }
+                if reason.contains(&rollback.id.to_string())
+        ));
+        let state = deployments::Entity::find_by_id(rollback.id)
+            .one(db.as_ref())
+            .await
+            .expect("reload rollback")
+            .expect("rollback exists")
+            .state;
+        assert_eq!(state, "running", "the rollback was not cancelled");
+
+        db.execute_unprepared("DELETE FROM environment_image_sources")
+            .await
+            .expect("remove source");
+        assert!(matches!(
+            deliver_attempt(
+                db.as_ref(),
+                project_id,
+                environment_id,
+                source_id,
+                attempt_id,
+                "stale",
+            )
+            .await,
+            DeploymentCreationOutcome::StaleAutomation { reason } if reason.contains("removed")
+        ));
+    }
+
     /// A recovery queued before its source was paused finds it paused when
     /// it runs: it creates nothing, so the pause holds.
     #[tokio::test]
@@ -3627,6 +3892,9 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("current recovery source must not be stale")
             }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
+            }
         };
         assert_ne!(recovery.id, source.id);
         assert_eq!(recovery.state, "pending");
@@ -3707,6 +3975,9 @@ mod tests {
             ),
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("current recovery source must not be stale")
+            }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
             }
         };
         assert_ne!(recovery.id, source.id);
@@ -4019,6 +4290,9 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary image redeploy cannot be stale recovery")
             }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
+            }
         };
         assert_ne!(created.id, obsolete.id);
         assert_eq!(created.state, "pending");
@@ -4249,6 +4523,9 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary Git delivery cannot be stale recovery")
             }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
+            }
         }
         let rows = deployments::Entity::find()
             .filter(deployments::Column::EnvironmentId.eq(environment_id))
@@ -4334,6 +4611,9 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
+            }
         };
         assert_ne!(replayed.id, interrupted.id);
         assert_eq!(replayed.state, "pending");
@@ -4372,6 +4652,9 @@ mod tests {
             ),
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
+            }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
             }
         }
         let rows = deployments::Entity::find()
@@ -4572,6 +4855,9 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
+            }
         }
     }
 
@@ -4664,6 +4950,9 @@ mod tests {
                 DeploymentCreationOutcome::StaleRecovery { .. } => {
                     panic!("ordinary durable replay cannot be failover recovery")
                 }
+                DeploymentCreationOutcome::StaleAutomation { reason } => {
+                    panic!("not an image source attempt: {reason}")
+                }
             }
         }
     }
@@ -4755,6 +5044,9 @@ mod tests {
                 DeploymentCreationOutcome::StaleRecovery { .. } => {
                     panic!("ordinary durable replay cannot be failover recovery")
                 }
+                DeploymentCreationOutcome::StaleAutomation { reason } => {
+                    panic!("not an image source attempt: {reason}")
+                }
             }
         }
     }
@@ -4827,6 +5119,9 @@ mod tests {
             ),
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
+            }
+            DeploymentCreationOutcome::StaleAutomation { reason } => {
+                panic!("not an image source attempt: {reason}")
             }
         }
         let count = deployments::Entity::find()

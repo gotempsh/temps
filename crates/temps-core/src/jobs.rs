@@ -126,6 +126,12 @@ pub struct ImageAutomationTrigger {
     pub tag: String,
     /// The manifest digest that tag resolved to (`sha256:...`).
     pub digest: String,
+    /// The source's attempt this job was sent for. The consumer creates one
+    /// deployment per attempt, and none once the source or its environment
+    /// moved on. `None` on a job queued before the field existed, which is
+    /// deployed as any other image job.
+    #[serde(default)]
+    pub attempt_id: Option<uuid::Uuid>,
 }
 
 /// Request to deploy a prebuilt Docker image to a project (no build step).
@@ -897,6 +903,7 @@ mod tests {
             source_id: 3,
             tag: "v1.4.0".to_string(),
             digest: "sha256:abc".to_string(),
+            attempt_id: None,
         };
         let job: DeployImageRequestedJob = serde_json::from_value(serde_json::json!({
             "project_id": 42,
@@ -905,9 +912,20 @@ mod tests {
         }))
         .expect("payload");
 
-        assert_eq!(job.image_automation, Some(trigger));
+        assert_eq!(
+            job.image_automation,
+            Some(trigger),
+            "a scan's job queued before attempts were numbered still deserializes"
+        );
         let written = serde_json::to_value(&job).expect("json");
         assert_eq!(written["image_automation"]["source_id"], 3);
+
+        let attempt = uuid::Uuid::from_u128(7);
+        let numbered: ImageAutomationTrigger = serde_json::from_value(serde_json::json!({
+            "source_id": 3, "tag": "v1.4.0", "digest": "sha256:abc", "attempt_id": attempt
+        }))
+        .expect("payload");
+        assert_eq!(numbered.attempt_id, Some(attempt));
     }
 
     #[test]

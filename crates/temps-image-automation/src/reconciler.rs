@@ -8,25 +8,32 @@
 //! registry, and queues a digest-pinned deployment for every source whose
 //! registry resolved to a digest it has not attempted yet. Nothing here holds
 //! a database connection or a lock across a registry call: the claim is one
-//! statement, the scan is network only, and each result is one conditional
-//! update.
+//! statement, the scan is network only, and what its result means is decided
+//! in one short transaction (`ImageSourceService::decide`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
 use temps_core::jobs::JobQueue;
-use temps_core::{AuditLogger, DeployImageRequestedJob, ImageAutomationTrigger, Job};
+use temps_core::notifications::{
+    NotificationData, NotificationPriority, NotificationService, NotificationType,
+};
+use temps_core::{
+    AuditLogger, DeployImageRequestedJob, ImageAutomationTrigger,
+    ImageSourcePausedAfterRollbackAudit, Job,
+};
 use temps_entities::environment_image_sources as sources;
 use tracing::{debug, error, info, warn};
 
 use crate::access::RegistryAccessSource;
 use crate::audit::ImageAutomationDeploymentRequestedAudit;
 use crate::error::ImageAutomationError;
+use crate::host_limits::HostLimits;
 use crate::image_ref::ImageRepository;
 use crate::policy::{Policy, PolicyError, PolicyKind};
 use crate::registry::{ImageRegistry, RegistryError, ResolvedImage};
-use crate::services::ImageSourceService;
+use crate::services::{Attempt, Decision, ImageSourceService};
 
 /// How often the loop looks for due sources. A source's own interval decides
 /// how often it is scanned; this only bounds how late a scan can start.
@@ -44,6 +51,11 @@ const SCAN_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 /// Longest a rate-limited registry can hold back its other sources.
 const MAX_REGISTRY_DEFERRAL: Duration = Duration::from_secs(60 * 60);
+/// Failed scans in a row before people are told. The third wait is already
+/// four intervals long, so this is a registry that stays broken, not a blip.
+const NOTIFY_AFTER_FAILURES: i32 = 5;
+/// Ceiling on sending that notification, which happens inside a scan's slot.
+const NOTIFY_DEADLINE: Duration = Duration::from_secs(30);
 /// Deferral applied to a rate-limited registry that named no wait.
 const DEFAULT_REGISTRY_DEFERRAL: Duration = Duration::from_secs(5 * 60);
 
@@ -61,6 +73,14 @@ pub enum ScanOutcome {
     NoMatchingTag,
     /// Another scan, or a configuration change, got there first.
     Superseded,
+    /// There is a new image and it is not deployed for now; the reason is
+    /// stored on the source.
+    Held { reason: String },
+    /// The environment was rolled back, so the source was paused instead.
+    PausedAfterRollback { deployment_id: i32 },
+    /// The registry asked callers to wait, so it was not contacted. The
+    /// source is scanned again once that time has passed.
+    Deferred,
     /// The scan failed; the message is stored on the source.
     Failed { message: String },
 }
@@ -71,6 +91,10 @@ pub struct ImageReconciler {
     access: Arc<dyn RegistryAccessSource>,
     queue: Arc<dyn JobQueue>,
     audit: Arc<dyn AuditLogger>,
+    /// `None` when no notification plugin is registered: failures are then
+    /// only shown on the source.
+    notifications: Option<Arc<dyn NotificationService>>,
+    host_limits: HostLimits,
 }
 
 impl ImageReconciler {
@@ -80,6 +104,7 @@ impl ImageReconciler {
         access: Arc<dyn RegistryAccessSource>,
         queue: Arc<dyn JobQueue>,
         audit: Arc<dyn AuditLogger>,
+        notifications: Option<Arc<dyn NotificationService>>,
     ) -> Self {
         Self {
             sources,
@@ -87,6 +112,8 @@ impl ImageReconciler {
             access,
             queue,
             audit,
+            notifications,
+            host_limits: HostLimits::default(),
         }
     }
 
@@ -136,6 +163,12 @@ impl ImageReconciler {
     /// Scan one claimed source and store the result.
     pub async fn scan(&self, source: &sources::Model) -> ScanOutcome {
         let repository = ImageRepository::from_parts(&source.registry_host, &source.repository);
+        // Outside the deadline: waiting for a turn is not the scan's failure.
+        // The turn ends with the registry read; deciding what it means needs
+        // no turn.
+        let Some(turn) = self.host_limits.enter(&source.registry_host).await else {
+            return ScanOutcome::Deferred;
+        };
         let resolved =
             match tokio::time::timeout(SCAN_DEADLINE, self.resolve(source, &repository)).await {
                 Ok(Ok(resolved)) => resolved,
@@ -154,6 +187,8 @@ impl ImageReconciler {
                     return self.failed(source, message, None).await;
                 }
             };
+
+        drop(turn);
 
         match self.apply(source, &repository, resolved.as_ref()).await {
             Ok(outcome) => outcome,
@@ -185,7 +220,7 @@ impl ImageReconciler {
         Ok(self.registry.resolve(repository, &access, &policy).await?)
     }
 
-    /// Decide what a successful registry read means for the environment.
+    /// Act on a successful registry read.
     async fn apply(
         &self,
         source: &sources::Model,
@@ -193,35 +228,40 @@ impl ImageReconciler {
         resolved: Option<&ResolvedImage>,
     ) -> Result<ScanOutcome, ImageAutomationError> {
         let Some(resolved) = resolved else {
-            self.sources.record_seen(source, None).await?;
+            self.sources.record_no_match(source).await?;
             return Ok(ScanOutcome::NoMatchingTag);
         };
-        if source.last_attempted_digest.as_deref() == Some(resolved.digest.as_str()) {
-            self.sources.record_seen(source, Some(resolved)).await?;
-            return Ok(ScanOutcome::Unchanged);
-        }
-
-        // Checked on every scan, not only when the source was saved: the
-        // project may have been moved outside Temps or granted host Docker
-        // access since.
-        let target = self.sources.deployment_target(source).await?;
         let image_ref = repository.pinned(&resolved.digest);
-
-        // The compare-and-set is the decision: of two scans that resolved the
-        // same digest, exactly one gets `true`.
-        if !self.sources.mark_attempted(source, resolved).await? {
-            return Ok(ScanOutcome::Superseded);
+        match self.sources.decide(source, resolved, &image_ref).await? {
+            Decision::Superseded => Ok(ScanOutcome::Superseded),
+            Decision::Unchanged => Ok(ScanOutcome::Unchanged),
+            Decision::AlreadyRunning => Ok(ScanOutcome::AlreadyRunning),
+            Decision::Held { reason } => Ok(ScanOutcome::Held { reason }),
+            Decision::PausedAfterRollback { deployment_id } => {
+                self.paused_after_rollback(source, deployment_id).await;
+                Ok(ScanOutcome::PausedAfterRollback { deployment_id })
+            }
+            Decision::Deploy(attempt) => {
+                self.deploy(source, repository, resolved, image_ref, *attempt)
+                    .await
+            }
         }
-        if target.current_image.as_deref() == Some(image_ref.as_str()) {
-            return Ok(ScanOutcome::AlreadyRunning);
-        }
+    }
 
+    async fn deploy(
+        &self,
+        source: &sources::Model,
+        repository: &ImageRepository,
+        resolved: &ResolvedImage,
+        image_ref: String,
+        attempt: Attempt,
+    ) -> Result<ScanOutcome, ImageAutomationError> {
         let job = Job::DeployImageRequested(DeployImageRequestedJob {
             project_id: source.project_id,
             target_environment_id: Some(source.environment_id),
             image_ref: image_ref.clone(),
-            health_check_path: target.health_check_path,
-            command: target.command,
+            health_check_path: attempt.target.health_check_path.clone(),
+            command: attempt.target.command.clone(),
             recovery_of_deployment_id: None,
             // Nobody is behind this deployment, so it carries no authority
             // to deploy a project that holds host Docker access (ADR 045).
@@ -230,16 +270,18 @@ impl ImageReconciler {
                 source_id: source.id,
                 tag: resolved.tag.clone(),
                 digest: resolved.digest.clone(),
+                attempt_id: Some(attempt.attempt_id),
             }),
         });
         if let Err(queue_error) = self.queue.send(job).await {
-            // Not attempted after all: the next scan must try this digest.
-            if let Err(release_error) = self.sources.release_attempt(source, resolved).await {
+            // Not attempted after all: the next scan must try this digest. If
+            // this fails too, the attempt has no deployment and is sent again
+            // later like any other lost one.
+            if let Err(release_error) = self.sources.release_attempt(&attempt).await {
                 error!(
                     source_id = source.id,
                     %release_error,
-                    "Could not release an attempted digest after its deployment failed to queue; \
-                     request a sync with redeploy to deploy it"
+                    "Could not release an attempted digest after its deployment failed to queue"
                 );
             }
             return Err(ImageAutomationError::Queue {
@@ -250,10 +292,22 @@ impl ImageReconciler {
             });
         }
 
+        if attempt.resend {
+            warn!(
+                source_id = source.id,
+                project_id = source.project_id,
+                environment_id = source.environment_id,
+                attempt_id = %attempt.attempt_id,
+                digest = %resolved.digest,
+                "An image deployment that was queued never started; queued it again"
+            );
+            return Ok(ScanOutcome::Deployed { image_ref });
+        }
         info!(
             source_id = source.id,
             project_id = source.project_id,
             environment_id = source.environment_id,
+            attempt_id = %attempt.attempt_id,
             image = %repository.name(),
             tag = %resolved.tag,
             digest = %resolved.digest,
@@ -280,6 +334,31 @@ impl ImageReconciler {
         Ok(ScanOutcome::Deployed { image_ref })
     }
 
+    /// The rollback itself pauses the source when it can; this is the case
+    /// where it could not, found before anything was deployed.
+    async fn paused_after_rollback(&self, source: &sources::Model, rollback_deployment_id: i32) {
+        info!(
+            source_id = source.id,
+            project_id = source.project_id,
+            environment_id = source.environment_id,
+            rollback_deployment_id,
+            "Paused an image source because its environment was rolled back"
+        );
+        let audit = ImageSourcePausedAfterRollbackAudit {
+            project_id: source.project_id,
+            environment_id: source.environment_id,
+            source_id: source.id,
+            rollback_deployment_id,
+        };
+        if let Err(audit_error) = self.audit.create_audit_log(&audit).await {
+            error!(
+                source_id = source.id,
+                %audit_error,
+                "Failed to create the audit log for an image source paused after a rollback"
+            );
+        }
+    }
+
     async fn registry_failed(&self, source: &sources::Model, error: &RegistryError) -> ScanOutcome {
         let mut wait = None;
         if let Some(retry_after) = error.rate_limited_for() {
@@ -289,6 +368,7 @@ impl ImageReconciler {
                 .min(MAX_REGISTRY_DEFERRAL);
             // The limit is per registry, not per repository: every source on
             // the host would hit it too.
+            self.host_limits.defer(&source.registry_host, deferral);
             if let Err(defer_error) = self
                 .sources
                 .defer_registry(&source.registry_host, deferral)
@@ -335,7 +415,73 @@ impl ImageReconciler {
                 "Could not store an image source scan failure"
             );
         }
+        self.notify_repeated_failure(source, &message).await;
         ScanOutcome::Failed { message }
+    }
+
+    /// Tell people once that a source keeps failing. It counts as told only
+    /// when somebody received it; until then every further failure tries
+    /// again, and those are already spaced out by the backoff.
+    async fn notify_repeated_failure(&self, source: &sources::Model, message: &str) {
+        let failures = source.consecutive_failures.saturating_add(1);
+        if failures < NOTIFY_AFTER_FAILURES || source.failure_notified_at.is_some() {
+            return;
+        }
+        let Some(notifications) = &self.notifications else {
+            return;
+        };
+        let (project, environment) = match self.sources.names(source).await {
+            Ok(names) => names,
+            Err(error) => {
+                warn!(source_id = source.id, %error, "Could not name a failing image source");
+                return;
+            }
+        };
+        let image = format!("{}/{}", source.registry_host, source.repository);
+        let notification = NotificationData {
+            id: format!("image-source-failing-{}", source.id),
+            title: format!("Image updates of {project} ({environment}) are failing"),
+            message: format!(
+                "The last {failures} scans of {image} failed, so new images are not deployed to \
+                 the {environment} environment of {project}. Last error: {message}"
+            ),
+            notification_type: NotificationType::Warning,
+            priority: NotificationPriority::Normal,
+            severity: Some("warning".to_string()),
+            timestamp: chrono::Utc::now(),
+            metadata: std::collections::HashMap::from([
+                ("project_id".to_string(), source.project_id.to_string()),
+                (
+                    "environment_id".to_string(),
+                    source.environment_id.to_string(),
+                ),
+                ("image".to_string(), image),
+            ]),
+            bypass_throttling: false,
+        };
+        let sent = tokio::time::timeout(
+            NOTIFY_DEADLINE,
+            notifications.send_notification_confirmed(notification),
+        )
+        .await;
+        match sent {
+            Ok(Ok(true)) => {
+                if let Err(error) = self.sources.record_failure_notified(source).await {
+                    warn!(source_id = source.id, %error, "Could not store that a failing image source was notified");
+                }
+            }
+            Ok(Ok(false)) => debug!(
+                source_id = source.id,
+                "Nobody received the notification about a failing image source"
+            ),
+            Ok(Err(error)) => {
+                warn!(source_id = source.id, %error, "Could not notify about a failing image source");
+            }
+            Err(_) => warn!(
+                source_id = source.id,
+                "Notifying about a failing image source timed out"
+            ),
+        }
     }
 }
 

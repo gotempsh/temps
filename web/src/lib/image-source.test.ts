@@ -5,11 +5,13 @@ import { expect, test } from 'bun:test'
 import type { ImageSourceResponse } from '@/api/client'
 import {
   EMPTY_IMAGE_SOURCE,
+  deploymentOutcome,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
   nextPoll,
   requestOf,
+  rollbackPause,
   scanIsDue,
   scanSummary,
   shortDigest,
@@ -43,6 +45,12 @@ function source(
     last_attempted_tag: null,
     last_attempted_digest: null,
     last_attempted_at: null,
+    last_deployment: null,
+    last_deployed: null,
+    last_failed: null,
+    pause_reason: null,
+    paused_at: null,
+    paused_by_deployment_id: null,
     configured_by: 1,
     created_at: '2026-12-23T10:00:00Z',
     updated_at: '2026-12-23T10:00:00Z',
@@ -135,7 +143,7 @@ test('the request carries only the fields of the chosen policy', () => {
     semver_range: '>=1.0.0, <2.0.0',
     tag_pattern: null,
     interval_seconds: 300,
-    paused: false,
+    paused: undefined,
   })
 
   expect(
@@ -366,4 +374,72 @@ test('a card left open wakes up for every later scan', () => {
     nextPoll(source({ next_scan_at: '2026-12-23T10:05:00Z' }), null, later)
       .interval
   ).toBe(5000)
+})
+
+test('saving something else never resumes a source a rollback paused', () => {
+  const paused = source({ paused: true, pause_reason: 'rollback' })
+  // The form was opened before the rollback, so it still says "not paused".
+  const opened = formValuesOf(source())
+  expect(requestOf(opened, source()).paused).toBeUndefined()
+
+  // Left alone, and changed on purpose, both ways.
+  expect(requestOf(formValuesOf(paused), paused).paused).toBeUndefined()
+  expect(
+    requestOf({ ...formValuesOf(paused), paused: false }, paused).paused
+  ).toBe(false)
+  expect(requestOf({ ...opened, paused: true }, source()).paused).toBe(true)
+})
+
+test('a pause names the rollback only when a rollback caused it', () => {
+  expect(rollbackPause(source())).toBeNull()
+  expect(
+    rollbackPause(source({ paused: true, pause_reason: 'manual' }))
+  ).toBeNull()
+  expect(
+    rollbackPause(
+      source({
+        paused: true,
+        pause_reason: 'rollback',
+        paused_by_deployment_id: 41,
+      })
+    )
+  ).toContain('Deployment #41 rolled this environment back')
+  // The rollback's record may be gone.
+  expect(
+    rollbackPause(source({ paused: true, pause_reason: 'rollback' }))
+  ).toContain('This environment was rolled back')
+})
+
+test('an image that was held back says why', () => {
+  expect(
+    scanSummary(
+      source({
+        last_scan_status: 'held',
+        last_seen_tag: 'v2',
+        last_scan_error: 'Deployment 7 of this image failed.',
+      })
+    )
+  ).toEqual({
+    tone: 'warning',
+    text: 'Found v2. Deployment 7 of this image failed.',
+  })
+})
+
+test('the last deployment shows its state, and stands out when it failed', () => {
+  const deployment = {
+    deployment_id: 7,
+    state: 'completed',
+    tag: 'v2',
+    digest: DIGEST,
+  }
+  expect(deploymentOutcome(source())).toEqual({ tone: 'neutral', text: '' })
+  expect(deploymentOutcome(source({ last_deployment: deployment }))).toEqual({
+    tone: 'neutral',
+    text: '#7 completed',
+  })
+  expect(
+    deploymentOutcome(
+      source({ last_deployment: { ...deployment, state: 'failed' } })
+    )
+  ).toEqual({ tone: 'error', text: '#7 failed' })
 })

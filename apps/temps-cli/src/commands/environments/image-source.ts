@@ -81,7 +81,7 @@ export function registerEnvironmentImageSourceCommands(environments: Command): v
     .option('--semver-range <range>', 'Version requirement, e.g. ">=1.0.0, <2.0.0" (policy semver)')
     .option('--tag-pattern <regex>', 'Only tags matching this expression count; its first group is what is compared (not with policy tag)')
     .option('--interval <seconds>', 'Seconds between scans, 60 to 86400 (default 300)')
-    .option('--paused', 'Save the configuration without scanning')
+    .option('--paused', 'Save the configuration without scanning (without this flag a paused source stays paused; see resume)')
     .option('--json', 'Output in JSON format')
     .addHelpText('after', SET_EXAMPLES)
     .action(setCmd)
@@ -166,7 +166,9 @@ export function buildImageSourceRequest(options: SetOptions): PutImageSourceRequ
     tag_pattern: policy === 'tag' ? null : (tagPattern ?? null),
     interval_seconds:
       options.interval === undefined ? undefined : parseIntegerFlag(options.interval, '--interval', 60, 86400),
-    paused: options.paused ?? false,
+    // Left out, the server keeps a paused source paused: changing a source must
+    // not resume one that a rollback paused.
+    paused: options.paused ? true : undefined,
   }
 }
 
@@ -207,6 +209,25 @@ function describePolicy(source: ImageSourceResponse): string {
   }
 }
 
+/** `scanning`'s counterpart for a paused source, with who or what paused it. */
+export function describePause(source: ImageSourceResponse): string {
+  if (source.pause_reason === 'rollback') {
+    const rollback = source.paused_by_deployment_id ? ` (deployment ${source.paused_by_deployment_id})` : ''
+    return `paused by Temps after a rollback${rollback}; resume it to deploy new images again`
+  }
+  return 'paused'
+}
+
+/** The last image a deployment was requested for, and how that went. */
+export function describeLastDeployment(source: ImageSourceResponse): string {
+  if (!source.last_attempted_digest) return 'nothing yet'
+  const when = source.last_attempted_at ? ` (${formatRelativeTime(source.last_attempted_at)})` : ''
+  const outcome = source.last_deployment
+    ? `, deployment ${source.last_deployment.deployment_id} ${source.last_deployment.state}`
+    : ''
+  return `${source.last_attempted_tag ?? ''} ${source.last_attempted_digest}`.trim() + when + outcome
+}
+
 function describeScan(source: ImageSourceResponse): string {
   const when = source.last_scan_at ? ` (${formatRelativeTime(source.last_scan_at)})` : ''
   switch (source.last_scan_status) {
@@ -214,6 +235,8 @@ function describeScan(source: ImageSourceResponse): string {
       return `found ${source.last_seen_tag ?? '?'} ${source.last_seen_digest ?? ''}`.trimEnd() + when
     case 'no_match':
       return `no tag matches the policy${when}`
+    case 'held':
+      return `found ${source.last_seen_tag ?? '?'}, not deployed: ${source.last_scan_error ?? 'no reason given'}${when}`
     case 'failed':
       return `failed: ${source.last_scan_error ?? 'unknown error'}${when}` +
         (source.consecutive_failures > 1 ? `, ${source.consecutive_failures} in a row` : '')
@@ -227,15 +250,12 @@ function printSource(name: string, source: ImageSourceResponse): void {
   keyValue('Environment', name)
   keyValue('Image', source.image)
   keyValue('Deploys', describePolicy(source))
-  keyValue('Scans', source.paused ? 'paused' : `every ${source.interval_seconds}s, next ${describeNextScan(source.next_scan_at)}`)
+  keyValue('Scans', source.paused ? describePause(source) : `every ${source.interval_seconds}s, next ${describeNextScan(source.next_scan_at)}`)
   keyValue('Last scan', describeScan(source))
-  keyValue(
-    'Deploy requested',
-    source.last_attempted_digest
-      ? `${source.last_attempted_tag ?? ''} ${source.last_attempted_digest}`.trim() +
-          (source.last_attempted_at ? ` (${formatRelativeTime(source.last_attempted_at)})` : '')
-      : 'nothing yet',
-  )
+  keyValue('Deploy requested', describeLastDeployment(source))
+  if (source.last_failed) {
+    keyValue('Last failure', `deployment ${source.last_failed.deployment_id}, ${source.last_failed.tag ?? ''} ${source.last_failed.digest ?? ''}`.trimEnd())
+  }
   newline()
 }
 

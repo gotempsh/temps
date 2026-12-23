@@ -42,11 +42,13 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { problemDetail } from '@/lib/api-problem'
 import {
   POLICIES,
+  deploymentOutcome,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
   nextPoll,
   requestOf,
+  rollbackPause,
   scanSummary,
   shortDigest,
   type ImageSourceFormValues,
@@ -156,7 +158,7 @@ function ImageSourceForm({
       (
         await putImageSource({
           path,
-          body: requestOf(values),
+          body: requestOf(values, source),
           throwOnError: true,
         })
       ).data,
@@ -215,6 +217,7 @@ function ImageSourceForm({
   const policy = useWatch({ control: form.control, name: 'policy' })
   const busy = save.isPending || scan.isPending || remove.isPending
   const editable = status.available
+  const pausedByRollback = source ? rollbackPause(source) : null
 
   return (
     <div className="space-y-4">
@@ -224,6 +227,31 @@ function ImageSourceForm({
           <AlertTitle>This environment cannot follow an image</AlertTitle>
           <AlertDescription className="[overflow-wrap:anywhere]">
             {status.unavailable_reason}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {pausedByRollback && (
+        <Alert variant="warning">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Paused after a rollback</AlertTitle>
+          <AlertDescription className="space-y-2 [overflow-wrap:anywhere]">
+            <p>{pausedByRollback}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!editable || busy}
+              title="Check the registry again and deploy the next new image"
+              onClick={() =>
+                save.mutate({ ...formValuesOf(source), paused: false })
+              }
+            >
+              {save.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+              Resume
+            </Button>
           </AlertDescription>
         </Alert>
       )}
@@ -487,11 +515,12 @@ function ImageSourceForm({
 }
 
 /**
- * What the source resolved last, the image it last asked to be deployed (the
- * deployment list says how that went), and when it is read next.
+ * What the source resolved last, the image it last asked to be deployed and
+ * how that went, and when it is read next.
  */
 function ImageSourceState({ source }: { source: ImageSourceResponse }) {
   const summary = scanSummary(source)
+  const outcome = deploymentOutcome(source)
   return (
     <section
       aria-label="Image source state"
@@ -533,6 +562,12 @@ function ImageSourceState({ source }: { source: ImageSourceResponse }) {
                     className="text-muted-foreground"
                   />
                 </>
+              )}
+              {outcome.text && (
+                <span className={TONE[outcome.tone]}>
+                  {' · '}
+                  {outcome.text}
+                </span>
               )}
             </>
           ) : (

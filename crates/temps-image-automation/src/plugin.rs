@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use sea_orm::DatabaseConnection;
 use temps_core::jobs::JobQueue;
+use temps_core::notifications::NotificationService;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
@@ -73,11 +74,12 @@ impl TempsPlugin for ImageAutomationPlugin {
                 )),
                 context.require_service::<dyn JobQueue>(),
                 context.require_service::<dyn AuditLogger>(),
+                context.get_service::<dyn NotificationService>(),
             ));
             // Runs for the life of the process. Nothing needs to stop it: a
             // scan that is cut short by shutdown left a claim that expires by
-            // itself, and at most a digest marked attempted whose queued job
-            // the durable queue still holds.
+            // itself, and at most an attempt without a deployment, which a
+            // later scan sends again (the queue may be in memory only).
             tokio::spawn(reconciler.run());
 
             debug!("Image source reconciler started");

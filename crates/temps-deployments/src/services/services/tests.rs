@@ -3136,6 +3136,91 @@ async fn test_rollback_to_deployment() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// ADR-140 D10. Rolling back a protected or production environment pauses the
+/// image it follows, with the reason. Another environment keeps following,
+/// and so does the neighbour of the one that was rolled back.
+#[tokio::test]
+async fn a_rollback_pauses_the_image_source_of_a_protected_environment_only(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::environment_image_sources as sources;
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, target) = setup_test_data(&db).await?;
+    let neighbour = environments::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("Neighbour".to_string()),
+        slug: Set("neighbour".to_string()),
+        host: Set("neighbour.example.com".to_string()),
+        upstreams: Set(UpstreamList::default()),
+        subdomain: Set("neighbour.example.com".to_string()),
+        protected: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    for environment_id in [environment.id, neighbour.id] {
+        sources::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment_id),
+            registry_host: Set("ghcr.io".to_string()),
+            repository: Set("org/app".to_string()),
+            policy: Set("tag".to_string()),
+            tag: Set(Some("latest".to_string())),
+            acknowledged_deployment_id: Set(Some(target.id)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+    }
+    let source_of = |environment_id: i32| {
+        let db = db.clone();
+        async move {
+            sources::Entity::find()
+                .filter(sources::Column::EnvironmentId.eq(environment_id))
+                .one(db.as_ref())
+                .await
+                .expect("query the source")
+                .expect("the source exists")
+        }
+    };
+    let set_protected = |name: &'static str, protected: bool| {
+        let db = db.clone();
+        let mut model: environments::ActiveModel = environment.clone().into();
+        async move {
+            model.name = Set(name.to_string());
+            model.slug = Set(name.to_string());
+            model.protected = Set(protected);
+            model.update(db.as_ref()).await.expect("update environment")
+        }
+    };
+    let service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+
+    set_protected("staging", false).await;
+    service
+        .rollback_to_deployment(project.id, target.id)
+        .await?;
+    assert!(!source_of(environment.id).await.paused);
+
+    set_protected("staging", true).await;
+    let rollback = service
+        .rollback_to_deployment(project.id, target.id)
+        .await?;
+
+    let paused = source_of(environment.id).await;
+    assert!(paused.paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some(sources::PAUSED_AFTER_ROLLBACK)
+    );
+    assert_eq!(paused.paused_by_deployment_id, Some(rollback.id));
+    assert!(!source_of(neighbour.id).await.paused);
+    Ok(())
+}
+
 /// A rollback and a promotion record the variables their containers were
 /// started with, as a normal deployment does: that is where a cron finds the
 /// `CRON_SECRET` the app compares with. It is the deployment's own secret,

@@ -35,7 +35,7 @@ use crate::error::{
 };
 use crate::image_ref::ImageRepository;
 use crate::policy::{Policy, PolicyKind};
-use crate::registry::ResolvedImage;
+use crate::services::SourceHistory;
 
 /// Longest failure message stored on a source.
 const MAX_STORED_ERROR_CHARS: usize = 500;
@@ -44,6 +44,7 @@ const MAX_STORED_ERROR_CHARS: usize = 500;
 pub(crate) const STATUS_OK: &str = "ok";
 pub(crate) const STATUS_NO_MATCH: &str = "no_match";
 pub(crate) const STATUS_FAILED: &str = "failed";
+pub(crate) const STATUS_HELD: &str = "held";
 
 /// What a person configures on an image source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,13 +57,17 @@ pub struct ImageSourceConfig {
     pub tag_pattern: Option<String>,
     /// Seconds between scans; the default when `None`.
     pub interval_seconds: Option<i32>,
-    pub paused: bool,
+    /// Whether to scan; as it is now (or scanning, for a new source) when
+    /// `None`.
+    pub paused: Option<bool>,
 }
 
 /// An environment's source, and whether it could have one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageSourceStatus {
     pub source: Option<sources::Model>,
+    /// What became of the deployments the source asked for.
+    pub history: SourceHistory,
     /// Why this environment cannot follow an image, when it cannot. A source
     /// saved before the project changed can exist alongside a reason; its
     /// scans fail with the same reason.
@@ -84,6 +89,8 @@ pub struct DeploymentTarget {
     pub current_image: Option<String>,
     pub health_check_path: Option<String>,
     pub command: Option<Vec<String>>,
+    /// The environment's current deployment, when a person paused it.
+    pub paused_deployment_id: Option<i32>,
 }
 
 pub struct ImageSourceService {
@@ -93,6 +100,10 @@ pub struct ImageSourceService {
 impl ImageSourceService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
         Self { db }
+    }
+
+    pub(super) fn db(&self) -> &DatabaseConnection {
+        self.db.as_ref()
     }
 
     /// The image source of an environment, or `None` when it follows none.
@@ -119,7 +130,7 @@ impl ImageSourceService {
         project_id: i32,
         environment_id: i32,
     ) -> Result<ImageSourceStatus, ImageAutomationError> {
-        let project = self.project(project_id).await?;
+        let project = Self::project(self.db(), project_id).await?;
         let environment = self.environment(project_id, environment_id).await?;
         let source = sources::Entity::find()
             .filter(sources::Column::EnvironmentId.eq(environment_id))
@@ -127,8 +138,13 @@ impl ImageSourceService {
             .one(self.db.as_ref())
             .await
             .map_err(ImageAutomationError::database("load the image source"))?;
+        let history = match &source {
+            Some(source) => self.history(source).await?,
+            None => SourceHistory::default(),
+        };
         Ok(ImageSourceStatus {
             source,
+            history,
             unavailable_reason: refuse_ineligible(&project, &environment)
                 .err()
                 .map(|refusal| refusal.to_string()),
@@ -140,6 +156,10 @@ impl ImageSourceService {
     /// Changing what is followed (the repository or the policy) forgets the
     /// scan state, so the first scan of the new target deploys what it
     /// resolves. Changing only the interval or pausing keeps it.
+    ///
+    /// Creating, repointing or resuming a source confirms what the
+    /// environment runs now: rollbacks and failures up to its newest
+    /// deployment no longer hold the source back.
     pub async fn put(
         &self,
         project_id: i32,
@@ -172,7 +192,7 @@ impl ImageSourceService {
             return Err(ImageAutomationError::InvalidInterval { interval_seconds });
         }
 
-        let project = self.project(project_id).await?;
+        let project = Self::project(self.db(), project_id).await?;
         let environment = self.environment(project_id, environment_id).await?;
         refuse_ineligible(&project, &environment)?;
 
@@ -191,6 +211,8 @@ impl ImageSourceService {
             .await
             .map_err(ImageAutomationError::database("lock the image source"))?;
 
+        let newest_deployment = Self::newest_deployment(&txn, environment_id).await?;
+        let now = chrono::Utc::now();
         let after = match existing.clone() {
             Some(current) => {
                 let retargeted = current.registry_host != repository.registry_host
@@ -199,7 +221,9 @@ impl ImageSourceService {
                     || current.tag != tag
                     || current.semver_range != semver_range
                     || current.tag_pattern != tag_pattern;
-                let resumed = current.paused && !config.paused;
+                let paused = config.paused.unwrap_or(current.paused);
+                let resumed = current.paused && !paused;
+                let newly_paused = paused && !current.paused;
                 let rescheduled = current.interval_seconds != interval_seconds;
                 let generation = current.generation.wrapping_add(1);
 
@@ -211,7 +235,20 @@ impl ImageSourceService {
                 model.semver_range = Set(semver_range);
                 model.tag_pattern = Set(tag_pattern);
                 model.interval_seconds = Set(interval_seconds);
-                model.paused = Set(config.paused);
+                model.paused = Set(paused);
+                if newly_paused {
+                    model.pause_reason = Set(Some(sources::PAUSED_MANUALLY.to_string()));
+                    model.paused_at = Set(Some(now));
+                    model.paused_by_deployment_id = Set(None);
+                }
+                if resumed {
+                    model.pause_reason = Set(None);
+                    model.paused_at = Set(None);
+                    model.paused_by_deployment_id = Set(None);
+                }
+                if resumed || (retargeted && !paused) {
+                    model.acknowledged_deployment_id = Set(Some(newest_deployment));
+                }
                 model.generation = Set(generation);
                 model.configured_by = Set(configured_by);
                 if retargeted {
@@ -224,6 +261,9 @@ impl ImageSourceService {
                     model.last_attempted_tag = Set(None);
                     model.last_attempted_digest = Set(None);
                     model.last_attempted_at = Set(None);
+                    model.attempt_id = Set(None);
+                    model.attempt_baseline_deployment_id = Set(None);
+                    model.failure_notified_at = Set(None);
                 }
                 let updated = model
                     .update(&txn)
@@ -237,39 +277,45 @@ impl ImageSourceService {
                     updated
                 }
             }
-            None => sources::ActiveModel {
-                project_id: Set(project_id),
-                environment_id: Set(environment_id),
-                registry_host: Set(repository.registry_host.clone()),
-                repository: Set(repository.repository.clone()),
-                policy: Set(config.policy.as_str().to_string()),
-                tag: Set(tag),
-                semver_range: Set(semver_range),
-                tag_pattern: Set(tag_pattern),
-                interval_seconds: Set(interval_seconds),
-                paused: Set(config.paused),
-                generation: Set(0),
-                // `next_scan_at` is left to its column default, `now()`.
-                consecutive_failures: Set(0),
-                configured_by: Set(configured_by),
-                ..Default::default()
-            }
-            .insert(&txn)
-            .await
-            .map_err(|error| {
-                // Two creates for one environment: the unique index decides.
-                if is_unique_violation(&error) {
-                    ImageAutomationError::ConcurrentWrite {
-                        project_id,
-                        environment_id,
-                    }
-                } else {
-                    ImageAutomationError::Database {
-                        operation: "create the image source",
-                        source: error,
-                    }
+            None => {
+                let paused = config.paused.unwrap_or(false);
+                sources::ActiveModel {
+                    project_id: Set(project_id),
+                    environment_id: Set(environment_id),
+                    registry_host: Set(repository.registry_host.clone()),
+                    repository: Set(repository.repository.clone()),
+                    policy: Set(config.policy.as_str().to_string()),
+                    tag: Set(tag),
+                    semver_range: Set(semver_range),
+                    tag_pattern: Set(tag_pattern),
+                    interval_seconds: Set(interval_seconds),
+                    paused: Set(paused),
+                    pause_reason: Set(paused.then(|| sources::PAUSED_MANUALLY.to_string())),
+                    paused_at: Set(paused.then_some(now)),
+                    acknowledged_deployment_id: Set(Some(newest_deployment)),
+                    generation: Set(0),
+                    // `next_scan_at` is left to its column default, `now()`.
+                    consecutive_failures: Set(0),
+                    configured_by: Set(configured_by),
+                    ..Default::default()
                 }
-            })?,
+                .insert(&txn)
+                .await
+                .map_err(|error| {
+                    // Two creates for one environment: the unique index decides.
+                    if is_unique_violation(&error) {
+                        ImageAutomationError::ConcurrentWrite {
+                            project_id,
+                            environment_id,
+                        }
+                    } else {
+                        ImageAutomationError::Database {
+                            operation: "create the image source",
+                            source: error,
+                        }
+                    }
+                })?
+            }
         };
         txn.commit()
             .await
@@ -330,7 +376,17 @@ impl ImageSourceService {
             .filter(sources::Column::Id.eq(source.id))
             .filter(sources::Column::ProjectId.eq(project_id));
         if redeploy {
+            let newest = Self::newest_deployment(self.db(), environment_id).await?;
             update = update
+                .col_expr(
+                    sources::Column::AcknowledgedDeploymentId,
+                    Expr::value(Some(newest)),
+                )
+                .col_expr(sources::Column::AttemptId, Expr::value(None::<uuid::Uuid>))
+                .col_expr(
+                    sources::Column::AttemptBaselineDeploymentId,
+                    Expr::value(None::<i32>),
+                )
                 .col_expr(
                     sources::Column::LastAttemptedDigest,
                     Expr::value(None::<String>),
@@ -390,124 +446,6 @@ RETURNING s.*
         .map_err(ImageAutomationError::database("claim due image sources"))
     }
 
-    /// Store a scan that read the registry and found nothing new to deploy:
-    /// `resolved` is what the policy selected, or `None` when no tag
-    /// qualifies.
-    pub(crate) async fn record_seen(
-        &self,
-        source: &sources::Model,
-        resolved: Option<&ResolvedImage>,
-    ) -> Result<(), ImageAutomationError> {
-        let now = chrono::Utc::now();
-        let status = if resolved.is_some() {
-            STATUS_OK
-        } else {
-            STATUS_NO_MATCH
-        };
-        sources::Entity::update_many()
-            .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
-            .col_expr(
-                sources::Column::LastScanStatus,
-                Expr::value(Some(status.to_string())),
-            )
-            .col_expr(sources::Column::LastScanError, Expr::value(None::<String>))
-            .col_expr(sources::Column::ConsecutiveFailures, Expr::value(0))
-            .col_expr(
-                sources::Column::LastSeenTag,
-                Expr::value(resolved.map(|image| image.tag.clone())),
-            )
-            .col_expr(
-                sources::Column::LastSeenDigest,
-                Expr::value(resolved.map(|image| image.digest.clone())),
-            )
-            .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::Generation.eq(source.generation))
-            .exec(self.db.as_ref())
-            .await
-            .map_err(ImageAutomationError::database("store the scan result"))?;
-        Ok(())
-    }
-
-    /// Record `resolved` as attempted, if it is not already. Returns whether
-    /// this call made the change: `false` means another scan got there first,
-    /// or the source was reconfigured, and the caller must not deploy.
-    pub(crate) async fn mark_attempted(
-        &self,
-        source: &sources::Model,
-        resolved: &ResolvedImage,
-    ) -> Result<bool, ImageAutomationError> {
-        let now = chrono::Utc::now();
-        let result = sources::Entity::update_many()
-            .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
-            .col_expr(
-                sources::Column::LastScanStatus,
-                Expr::value(Some(STATUS_OK.to_string())),
-            )
-            .col_expr(sources::Column::LastScanError, Expr::value(None::<String>))
-            .col_expr(sources::Column::ConsecutiveFailures, Expr::value(0))
-            .col_expr(
-                sources::Column::LastSeenTag,
-                Expr::value(Some(resolved.tag.clone())),
-            )
-            .col_expr(
-                sources::Column::LastSeenDigest,
-                Expr::value(Some(resolved.digest.clone())),
-            )
-            .col_expr(
-                sources::Column::LastAttemptedTag,
-                Expr::value(Some(resolved.tag.clone())),
-            )
-            .col_expr(
-                sources::Column::LastAttemptedDigest,
-                Expr::value(Some(resolved.digest.clone())),
-            )
-            .col_expr(sources::Column::LastAttemptedAt, Expr::value(Some(now)))
-            .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::Generation.eq(source.generation))
-            .filter(Expr::cust_with_values(
-                "last_attempted_digest IS DISTINCT FROM $1",
-                [resolved.digest.clone()],
-            ))
-            .exec(self.db.as_ref())
-            .await
-            .map_err(ImageAutomationError::database(
-                "mark the digest as attempted",
-            ))?;
-        Ok(result.rows_affected == 1)
-    }
-
-    /// Undo [`Self::mark_attempted`] after the deployment could not be
-    /// queued, so the next scan tries the digest again. Restores what the
-    /// source held before, and only if nothing else changed it since.
-    pub(crate) async fn release_attempt(
-        &self,
-        source: &sources::Model,
-        resolved: &ResolvedImage,
-    ) -> Result<(), ImageAutomationError> {
-        sources::Entity::update_many()
-            .col_expr(
-                sources::Column::LastAttemptedTag,
-                Expr::value(source.last_attempted_tag.clone()),
-            )
-            .col_expr(
-                sources::Column::LastAttemptedDigest,
-                Expr::value(source.last_attempted_digest.clone()),
-            )
-            .col_expr(
-                sources::Column::LastAttemptedAt,
-                Expr::value(source.last_attempted_at),
-            )
-            .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::Generation.eq(source.generation))
-            .filter(sources::Column::LastAttemptedDigest.eq(resolved.digest.clone()))
-            .exec(self.db.as_ref())
-            .await
-            .map_err(ImageAutomationError::database(
-                "release the attempted digest",
-            ))?;
-        Ok(())
-    }
-
     /// Store a failed scan and when to try again.
     pub(crate) async fn record_failure(
         &self,
@@ -541,6 +479,39 @@ RETURNING s.*
         Ok(())
     }
 
+    /// Remember that people were told this source keeps failing, so they are
+    /// told once per run of failures.
+    pub(crate) async fn record_failure_notified(
+        &self,
+        source: &sources::Model,
+    ) -> Result<(), ImageAutomationError> {
+        sources::Entity::update_many()
+            .col_expr(
+                sources::Column::FailureNotifiedAt,
+                Expr::value(Some(chrono::Utc::now())),
+            )
+            .filter(sources::Column::Id.eq(source.id))
+            .filter(sources::Column::Generation.eq(source.generation))
+            .exec(self.db())
+            .await
+            .map_err(ImageAutomationError::database(
+                "store that the scan failure was notified",
+            ))?;
+        Ok(())
+    }
+
+    /// `(project name, environment name)` of a source, for a notification.
+    pub(crate) async fn names(
+        &self,
+        source: &sources::Model,
+    ) -> Result<(String, String), ImageAutomationError> {
+        let project = Self::project(self.db(), source.project_id).await?;
+        let environment = self
+            .environment(source.project_id, source.environment_id)
+            .await?;
+        Ok((project.name, environment.name))
+    }
+
     /// A registry asked callers to wait: no source on that host is scanned
     /// before `wait` has passed. Never brings a scan forward.
     pub(crate) async fn defer_registry(
@@ -565,21 +536,19 @@ RETURNING s.*
     /// run with. The project's saved image runtime wins; without one, the
     /// command and health-check path of the current deployment carry over, so
     /// an automated deployment changes the image and nothing else.
-    pub(crate) async fn deployment_target(
-        &self,
-        source: &sources::Model,
+    pub(super) async fn deployment_target<C: ConnectionTrait>(
+        connection: &C,
+        project_id: i32,
+        environment: &environments::Model,
     ) -> Result<DeploymentTarget, ImageAutomationError> {
-        let project = self.project(source.project_id).await?;
+        let project = Self::project(connection, project_id).await?;
         refuse_undeployable_project(&project)?;
-        let environment = self
-            .environment(source.project_id, source.environment_id)
-            .await?;
 
         let current = match environment.current_deployment_id {
             Some(deployment_id) => deployments::Entity::find_by_id(deployment_id)
-                .filter(deployments::Column::ProjectId.eq(source.project_id))
-                .filter(deployments::Column::EnvironmentId.eq(source.environment_id))
-                .one(self.db.as_ref())
+                .filter(deployments::Column::ProjectId.eq(project_id))
+                .filter(deployments::Column::EnvironmentId.eq(environment.id))
+                .one(connection)
                 .await
                 .map_err(ImageAutomationError::database(
                     "load the environment's current deployment",
@@ -589,6 +558,10 @@ RETURNING s.*
         let current_image = current
             .as_ref()
             .and_then(|deployment| deployment.image_name.clone());
+        let paused_deployment_id = current
+            .as_ref()
+            .filter(|deployment| deployment.state == "paused")
+            .map(|deployment| deployment.id);
 
         if let Some(PresetConfig::Dockerfile(config)) = &project.preset_config {
             if let Some(runtime) = &config.image_runtime {
@@ -596,6 +569,7 @@ RETURNING s.*
                     current_image,
                     health_check_path: runtime.health_check_path.clone(),
                     command: runtime.command.clone(),
+                    paused_deployment_id,
                 });
             }
         }
@@ -606,6 +580,7 @@ RETURNING s.*
                 .as_ref()
                 .and_then(|metadata| metadata.health_check_path.clone()),
             command: metadata.and_then(|metadata| metadata.command),
+            paused_deployment_id,
         })
     }
 
@@ -678,10 +653,13 @@ RETURNING *
             })
     }
 
-    async fn project(&self, project_id: i32) -> Result<projects::Model, ImageAutomationError> {
+    async fn project<C: ConnectionTrait>(
+        connection: &C,
+        project_id: i32,
+    ) -> Result<projects::Model, ImageAutomationError> {
         projects::Entity::find_by_id(project_id)
             .filter(projects::Column::IsDeleted.eq(false))
-            .one(self.db.as_ref())
+            .one(connection)
             .await
             .map_err(ImageAutomationError::database("load the project"))?
             .ok_or(ImageAutomationError::ProjectNotFound { project_id })

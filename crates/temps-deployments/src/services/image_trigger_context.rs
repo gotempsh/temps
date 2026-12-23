@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! What a deployment created from a queued image job records about why it
-//! exists.
+//! exists, and whether a job an image source queued still applies.
+
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use temps_entities::{deployments, environment_image_sources};
 
 /// Why a queued image deployment exists, as stored in the deployment's
 /// `context_vars`. A failover names the deployment it recovers, an
@@ -27,6 +31,7 @@ pub(super) fn image_deployment_trigger_context(
             "image_source_id": automation.source_id,
             "image_tag": automation.tag,
             "image_digest": automation.digest,
+            "image_attempt_id": automation.attempt_id,
             "durable_job_id": durable_job_id,
         }),
         None => serde_json::json!({
@@ -35,6 +40,61 @@ pub(super) fn image_deployment_trigger_context(
             "durable_job_id": durable_job_id,
         }),
     }
+}
+
+/// Why the queued attempt of an image source must not be deployed any more,
+/// or `None` when it still applies (ADR-140 D11).
+///
+/// A job can wait in the queue while a person rolls back, deploys something
+/// else, or pauses, repoints or removes the source. Deploying it then would
+/// undo what they did. Call with the environment row locked: every path that
+/// creates a deployment holds that lock, so none can appear between this
+/// check and the insert.
+///
+/// A failover recovery is not somebody's decision, so it does not count: it
+/// replaced a lost node's copy of what ran before, and the update still goes
+/// ahead.
+pub(super) async fn stale_image_attempt(
+    transaction: &sea_orm::DatabaseTransaction,
+    environment_id: i32,
+    source_id: i32,
+    attempt_id: uuid::Uuid,
+) -> Result<Option<String>, DbErr> {
+    let Some(source) = environment_image_sources::Entity::find_by_id(source_id)
+        .filter(environment_image_sources::Column::EnvironmentId.eq(environment_id))
+        .lock_exclusive()
+        .one(transaction)
+        .await?
+    else {
+        return Ok(Some(format!("image source {source_id} was removed")));
+    };
+    if source.paused {
+        return Ok(Some(format!("image source {source_id} is paused")));
+    }
+    if source.attempt_id != Some(attempt_id) {
+        return Ok(Some(format!(
+            "image source {source_id} was changed or found a newer image"
+        )));
+    }
+    let deployed_since = deployments::Entity::find()
+        .select_only()
+        .column(deployments::Column::Id)
+        .filter(deployments::Column::EnvironmentId.eq(environment_id))
+        .filter(
+            deployments::Column::Id.gt(source.attempt_baseline_deployment_id.unwrap_or_default()),
+        )
+        .filter(Expr::cust_with_values(
+            "context_vars ->> 'image_attempt_id' IS DISTINCT FROM $1 \
+             AND context_vars ->> 'trigger' IS DISTINCT FROM 'failover_recovery'",
+            [attempt_id.to_string()],
+        ))
+        .order_by_desc(deployments::Column::Id)
+        .into_tuple::<i32>()
+        .one(transaction)
+        .await?;
+    Ok(deployed_since.map(|deployment_id| {
+        format!("deployment {deployment_id} was requested after image source {source_id} was read")
+    }))
 }
 
 #[cfg(test)]
@@ -71,6 +131,7 @@ mod tests {
             source_id: 9,
             tag: "v1.4.0".to_string(),
             digest: "sha256:abc".to_string(),
+            attempt_id: Some(uuid::Uuid::from_u128(7)),
         });
         let automation = image_deployment_trigger_context(&scanned, None);
         assert_eq!(automation["trigger"], "image_automation");
@@ -78,6 +139,10 @@ mod tests {
         assert_eq!(automation["image_source_id"], 9);
         assert_eq!(automation["image_tag"], "v1.4.0");
         assert_eq!(automation["image_digest"], "sha256:abc");
+        assert_eq!(
+            automation["image_attempt_id"],
+            uuid::Uuid::from_u128(7).to_string()
+        );
         assert!(automation["durable_job_id"].is_null());
 
         // A failover recovery of a deployment that an image source created is

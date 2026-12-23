@@ -22780,6 +22780,20 @@ export type ImageRuntimeConfig = {
 };
 
 /**
+ * A deployment an image source asked for.
+ */
+export type ImageSourceDeploymentResponse = {
+    deployment_id: number;
+    digest?: string | null;
+    /**
+     * The deployment's state now (`pending`, `running`, `completed`,
+     * `failed`, ...).
+     */
+    state: string;
+    tag?: string | null;
+};
+
+/**
  * An environment's image source and the state of its last scan.
  */
 export type ImageSourceResponse = {
@@ -22803,14 +22817,18 @@ export type ImageSourceResponse = {
      * only when the registry resolves to a different digest.
      */
     last_attempted_tag?: string | null;
+    last_deployed?: ImageSourceDeploymentResponse | null;
+    last_deployment?: ImageSourceDeploymentResponse | null;
+    last_failed?: ImageSourceDeploymentResponse | null;
     last_scan_at?: string | null;
     /**
-     * Why the last scan failed.
+     * Why the last scan failed or held the image back.
      */
     last_scan_error?: string | null;
     /**
-     * `ok`, `no_match` (the registry was read and no tag qualifies) or
-     * `failed`. Absent before the first scan.
+     * `ok`, `no_match` (the registry was read and no tag qualifies), `held`
+     * (a new image was found and is not deployed for now) or `failed`.
+     * Absent before the first scan.
      */
     last_scan_status?: string | null;
     last_seen_digest?: string | null;
@@ -22819,7 +22837,17 @@ export type ImageSourceResponse = {
      */
     last_seen_tag?: string | null;
     next_scan_at: string;
+    /**
+     * Why it is paused: `manual`, or `rollback` when Temps paused it because
+     * its protected or production environment was rolled back.
+     */
+    pause_reason?: string | null;
     paused: boolean;
+    paused_at?: string | null;
+    /**
+     * The rollback deployment that paused it, for reason `rollback`.
+     */
+    paused_by_deployment_id?: number | null;
     policy: PolicyKind;
     project_id: number;
     registry_host: string;
@@ -35253,9 +35281,11 @@ export type PutImageSourceRequest = {
      */
     interval_seconds?: number | null;
     /**
-     * Keep the configuration but stop scanning.
+     * Keep the configuration but stop scanning. When omitted, a source
+     * stays paused or running as it is, and a new one starts running, so
+     * editing a source that was paused after a rollback does not resume it.
      */
-    paused?: boolean;
+    paused?: boolean | null;
     policy: PolicyKind;
     /**
      * Version requirement. Required for policy `semver`, refused otherwise.
@@ -52128,6 +52158,10 @@ export type RecordSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type RecordSpeedMetricsError = RecordSpeedMetricsErrors[keyof RecordSpeedMetricsErrors];
@@ -52172,6 +52206,10 @@ export type UpdateSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type UpdateSpeedMetricsError = UpdateSpeedMetricsErrors[keyof UpdateSpeedMetricsErrors];

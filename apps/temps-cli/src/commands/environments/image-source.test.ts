@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { registerEnvironmentsCommands } from './index.js'
-import { buildImageSourceRequest, describeNextScan, withPaused } from './image-source.js'
+import { buildImageSourceRequest, describeLastDeployment, describeNextScan, describePause, withPaused } from './image-source.js'
 import type { ImageSourceResponse } from '../../api/types.gen.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -34,6 +34,12 @@ function source(overrides: Partial<ImageSourceResponse> = {}): ImageSourceRespon
     last_attempted_tag: null,
     last_attempted_digest: null,
     last_attempted_at: null,
+    last_deployment: null,
+    last_deployed: null,
+    last_failed: null,
+    pause_reason: null,
+    paused_at: null,
+    paused_by_deployment_id: null,
     configured_by: 1,
     created_at: '2026-12-23T10:00:00Z',
     updated_at: '2026-12-23T10:00:00Z',
@@ -60,7 +66,7 @@ describe('buildImageSourceRequest', () => {
       semver_range: null,
       tag_pattern: null,
       interval_seconds: undefined,
-      paused: false,
+      paused: undefined,
     })
   })
 
@@ -138,6 +144,21 @@ test('the next scan is described as a time ahead, never as "ago"', () => {
   expect(describeNextScan('2026-12-23T16:00:00Z', now)).toBe('in 6h')
 })
 
+test('a pause says when a rollback caused it, and how to end it', () => {
+  expect(describePause(source({ paused: true, pause_reason: 'manual' }))).toBe('paused')
+  const rollback = describePause(source({ paused: true, pause_reason: 'rollback', paused_by_deployment_id: 41 }))
+  expect(rollback).toContain('after a rollback (deployment 41)')
+  expect(rollback).toContain('resume')
+})
+
+test('the last deployment names its number and state', () => {
+  expect(describeLastDeployment(source())).toBe('nothing yet')
+  const last_deployment = { deployment_id: 7, state: 'failed', tag: 'v2', digest: DIGEST }
+  expect(describeLastDeployment(source({ last_attempted_tag: 'v2', last_attempted_digest: DIGEST, last_deployment }))).toBe(
+    `v2 ${DIGEST}, deployment 7 failed`,
+  )
+})
+
 describe('temps environments image-source', () => {
   test('invalid flags fail before any request', async () => {
     const run = await runWithApi(registerEnvironmentsCommands, [...base, 'set', 'production', '-p', '4', '--image', 'ghcr.io/org/app:v1', '--tag', 'v1'], {})
@@ -155,7 +176,7 @@ describe('temps environments image-source', () => {
     expect(run.bodies).toEqual([
       {
         request: `PUT ${SOURCE}`,
-        body: { image: 'ghcr.io/org/app', policy: 'tag', tag: 'latest', semver_range: null, tag_pattern: null, interval_seconds: 120, paused: false },
+        body: { image: 'ghcr.io/org/app', policy: 'tag', tag: 'latest', semver_range: null, tag_pattern: null, interval_seconds: 120 },
       },
     ])
     expect(run.stdout).toContain('follows ghcr.io/org/app')
@@ -196,6 +217,27 @@ describe('temps environments image-source', () => {
     expect(run.stdout).toContain('failed: The registry refused the credentials')
     expect(run.stdout).toContain('3 in a row')
     expect(run.stdout).toContain(DIGEST)
+  })
+
+  test('show says why Temps paused a source and which image it holds back', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, 'show', 'production', '-p', '4'], {
+      ...ENVIRONMENTS,
+      [`GET ${SOURCE}`]: status(
+        source({
+          paused: true,
+          pause_reason: 'rollback',
+          paused_by_deployment_id: 41,
+          last_scan_status: 'held',
+          last_seen_tag: 'v2',
+          last_scan_error: 'Deployment 40 of this image failed',
+          last_failed: { deployment_id: 40, state: 'failed', tag: 'v2', digest: DIGEST },
+        }),
+      ),
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('after a rollback (deployment 41)')
+    expect(run.stdout).toContain('not deployed: Deployment 40 of this image failed')
+    expect(run.stdout).toContain('deployment 40')
   })
 
   test('show --json prints the status as the server sent it', async () => {

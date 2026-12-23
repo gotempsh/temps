@@ -275,6 +275,26 @@ impl Related<super::deployment_domains::Entity> for Entity {
     }
 }
 
+/// `cancelled_reason` of a deployment a server restart cut short.
+pub const SERVER_RESTART_CANCELLED_REASON: &str = "Server restarted";
+/// The same, found by the startup reconciliation of a control plane.
+pub const CONTROL_PLANE_RESTART_FAILED_REASON: &str = "Control plane restarted during deployment";
+
+/// States in which a deployment is still being built or rolled out.
+pub const IN_FLIGHT_STATES: [&str; 5] = ["pending", "running", "deploying", "built", "ready"];
+
+impl Model {
+    /// Whether a restart of the control plane ended this deployment before
+    /// its own work did: it says nothing about the artifact it was deploying.
+    pub fn interrupted_by_restart(&self) -> bool {
+        matches!(self.state.as_str(), "cancelled" | "failed")
+            && matches!(
+                self.cancelled_reason.as_deref(),
+                Some(SERVER_RESTART_CANCELLED_REASON | CONTROL_PLANE_RESTART_FAILED_REASON)
+            )
+    }
+}
+
 #[async_trait]
 impl ActiveModelBehavior for ActiveModel {
     async fn before_save<C>(mut self, _db: &C, insert: bool) -> Result<Self, DbErr>

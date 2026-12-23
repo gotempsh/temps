@@ -53,6 +53,12 @@ function source(
     last_attempted_tag: null,
     last_attempted_digest: null,
     last_attempted_at: null,
+    last_deployment: null,
+    last_deployed: null,
+    last_failed: null,
+    pause_reason: null,
+    paused_at: null,
+    paused_by_deployment_id: null,
     configured_by: 1,
     created_at: '2026-12-23T10:00:00Z',
     updated_at: '2026-12-23T10:00:00Z',
@@ -132,7 +138,6 @@ test('an environment that follows nothing offers the form, and following an imag
     semver_range: null,
     tag_pattern: null,
     interval_seconds: 300,
-    paused: false,
   })
   expect(
     await view.findByText(
@@ -425,5 +430,36 @@ test('a failed load offers a retry instead of an empty form', async () => {
 
   await click(view, 'Try again')
   expect(await view.findByRole('button', { name: 'Follow image' })).toBeTruthy()
+  api.restore()
+})
+
+test('a source paused by a rollback says so, and Resume starts it again', async () => {
+  let saved: unknown
+  const paused = {
+    paused: true,
+    pause_reason: 'rollback',
+    paused_by_deployment_id: 41,
+  }
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse(configured(paused)),
+    [`PUT ${SOURCE}`]: async (request) => {
+      saved = await request.json()
+      return jsonResponse(source())
+    },
+  })
+  const view = renderCard()
+
+  expect(await view.findByText('Paused after a rollback')).toBeTruthy()
+  expect(
+    view.getByText(/Deployment #41 rolled this environment back/)
+  ).toBeTruthy()
+
+  await click(view, 'Resume')
+
+  await waitFor(() => expect(api.called('PUT', SOURCE)).toBe(true))
+  expect(saved).toMatchObject({ image: 'ghcr.io/org/app', paused: false })
+  await waitFor(() =>
+    expect(view.queryByText('Paused after a rollback')).toBeNull()
+  )
   api.restore()
 })

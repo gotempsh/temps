@@ -137,10 +137,13 @@ export function formValuesOf(
  * The request for the form's values. Only the fields the chosen policy reads
  * are sent: the server refuses a tag with a version policy and a range or a
  * pattern with the tag policy, and a field hidden by a policy change may
- * still hold what was typed before.
+ * still hold what was typed before. `paused` is sent only when it was changed
+ * here: a rollback can pause `source` while the form is open, and saving
+ * something else must not resume it.
  */
 export function requestOf(
-  values: ImageSourceFormValues
+  values: ImageSourceFormValues,
+  source?: ImageSourceResponse | null
 ): PutImageSourceRequest {
   const text = (value: string) => (value.trim() === '' ? null : value.trim())
   const followsOneTag = values.policy === 'tag'
@@ -151,7 +154,8 @@ export function requestOf(
     semver_range: values.policy === 'semver' ? text(values.semverRange) : null,
     tag_pattern: followsOneTag ? null : text(values.tagPattern),
     interval_seconds: Number(values.intervalSeconds),
-    paused: values.paused,
+    paused:
+      values.paused === (source?.paused ?? false) ? undefined : values.paused,
   }
 }
 
@@ -179,6 +183,11 @@ export function scanSummary(source: ImageSourceResponse): ScanSummary {
       }
     case 'no_match':
       return { tone: 'warning', text: 'No tag matches the policy' }
+    case 'held':
+      return {
+        tone: 'warning',
+        text: `Found ${source.last_seen_tag ?? 'a new image'}. ${source.last_scan_error ?? 'It is not deployed for now'}`,
+      }
     case 'failed': {
       const reason = source.last_scan_error ?? 'The scan failed'
       return {
@@ -194,6 +203,26 @@ export function scanSummary(source: ImageSourceResponse): ScanSummary {
         tone: 'neutral',
         text: source.paused ? 'Not scanned yet' : 'First scan is on its way',
       }
+  }
+}
+
+/** Why Temps paused the source by itself, or `null` if it did not. */
+export function rollbackPause(source: ImageSourceResponse): string | null {
+  if (!source.paused || source.pause_reason !== 'rollback') return null
+  const rollback = source.paused_by_deployment_id
+    ? `Deployment #${source.paused_by_deployment_id} rolled this environment back`
+    : 'This environment was rolled back'
+  return `${rollback}, so new images are not deployed.`
+}
+
+/** How the deployment of the last attempted image went. */
+export function deploymentOutcome(source: ImageSourceResponse): ScanSummary {
+  const deployment = source.last_deployment
+  if (!deployment) return { tone: 'neutral', text: '' }
+  const failed = deployment.state === 'failed'
+  return {
+    tone: failed ? 'error' : 'neutral',
+    text: `#${deployment.deployment_id} ${deployment.state}`,
   }
 }
 

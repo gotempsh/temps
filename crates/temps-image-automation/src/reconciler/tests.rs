@@ -5,8 +5,9 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 
 use super::*;
 use crate::test_support::{
-    database, digest, follow_tag, reload, resolved, saved_source, AnonymousAccess, RecordingAudit,
-    RecordingQueue, ScriptedRegistry, ENVIRONMENT, OTHER_ENVIRONMENT, PROJECT, USER,
+    database, digest, follow_tag, insert_attempt_deployment, insert_deployment, reload, resolved,
+    saved_source, AnonymousAccess, RecordingAudit, RecordingNotifications, RecordingQueue,
+    ScriptedRegistry, ENVIRONMENT, OTHER_ENVIRONMENT, PROJECT, USER,
 };
 
 struct Harness {
@@ -15,6 +16,7 @@ struct Harness {
     registry: Arc<ScriptedRegistry>,
     queue: Arc<RecordingQueue>,
     audit: Arc<RecordingAudit>,
+    notifications: Arc<RecordingNotifications>,
     reconciler: Arc<ImageReconciler>,
 }
 
@@ -25,12 +27,14 @@ fn harness(
 ) -> Harness {
     let sources = Arc::new(ImageSourceService::new(db.clone()));
     let audit = RecordingAudit::new();
+    let notifications = RecordingNotifications::new(true);
     let reconciler = Arc::new(ImageReconciler::new(
         sources.clone(),
         registry.clone(),
         Arc::new(AnonymousAccess),
         queue.clone(),
         audit.clone(),
+        Some(notifications.clone()),
     ));
     Harness {
         db,
@@ -38,6 +42,7 @@ fn harness(
         registry,
         queue,
         audit,
+        notifications,
         reconciler,
     }
 }
@@ -59,7 +64,7 @@ fn rate_limited(retry_after_seconds: Option<u64>) -> RegistryError {
 }
 
 #[tokio::test]
-async fn a_new_digest_queues_one_pinned_deployment_and_says_who_did_not_do_it() {
+async fn a_new_digest_queues_one_pinned_deployment_as_the_system_user() {
     let Some(test) = database().await else { return };
     let h = harness(
         test.connection_arc(),
@@ -88,10 +93,12 @@ async fn a_new_digest_queues_one_pinned_deployment_and_says_who_did_not_do_it() 
             source_id: source.id,
             tag: "latest".to_string(),
             digest: digest('a'),
+            attempt_id: reload(&h.db, source.id).await.attempt_id,
         })
     );
 
     let stored = reload(&h.db, source.id).await;
+    assert!(stored.attempt_id.is_some());
     assert_eq!(stored.last_attempted_digest, Some(digest('a')));
     assert_eq!(stored.last_scan_status.as_deref(), Some("ok"));
 
@@ -99,7 +106,7 @@ async fn a_new_digest_queues_one_pinned_deployment_and_says_who_did_not_do_it() 
     assert_eq!(entries.len(), 1);
     let (operation, user_id, body) = &entries[0];
     assert_eq!(operation, "IMAGE_AUTOMATION_DEPLOYMENT_REQUESTED");
-    assert_eq!(*user_id, None, "nobody deployed this");
+    assert_eq!(*user_id, Some(0), "Temps deployed this, not a person");
     assert!(body.contains(&digest('a')), "{body}");
     assert!(
         body.contains(&format!(r#""configured_by":{USER}"#)),
@@ -148,17 +155,29 @@ async fn a_rollback_is_not_undone_until_the_registry_changes() {
         ScriptedRegistry::serving("latest", &digest('b')),
         RecordingQueue::new(),
     );
-    let source = saved_source(&h.sources).await;
+    // Staging: a rollback there leaves the source running.
+    let source = h
+        .sources
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/app", "latest"),
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
     h.reconciler.tick().await.unwrap();
-    assert_eq!(h.queue.image_jobs().len(), 1);
+    let first = h.queue.image_jobs().remove(0);
+    insert_attempt_deployment(&h.db, 7300, OTHER_ENVIRONMENT, "stopped", &first).await;
 
     // The rollback: the environment now runs the previous image again.
     h.db.execute_unprepared(&format!(
         "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
              image_name, created_at, updated_at) \
-         VALUES (7301, {PROJECT}, {ENVIRONMENT}, 'shop-3', 'completed', \
+         VALUES (7301, {PROJECT}, {OTHER_ENVIRONMENT}, 'shop-3', 'completed', \
              '{{\"isRollback\": true}}'::jsonb, 'ghcr.io/org/app@{}', now(), now()); \
-         UPDATE environments SET current_deployment_id = 7301 WHERE id = {ENVIRONMENT}",
+         UPDATE environments SET current_deployment_id = 7301 WHERE id = {OTHER_ENVIRONMENT}",
         digest('a')
     ))
     .await
@@ -454,8 +473,15 @@ async fn a_rate_limit_holds_back_every_source_on_that_registry_only() {
         .await
         .unwrap()
         .after;
-    assert!(matches!(
+    assert_eq!(
         h.reconciler.scan(&limited).await,
+        ScanOutcome::Deferred,
+        "this process remembers the limit"
+    );
+    // Another control plane finds out by itself.
+    let other = harness(h.db.clone(), h.registry.clone(), RecordingQueue::new());
+    assert!(matches!(
+        other.reconciler.scan(&limited).await,
         ScanOutcome::Failed { .. }
     ));
     assert!(seconds_until(reload(&h.db, hub.id).await.next_scan_at) <= 5);
@@ -545,7 +571,7 @@ async fn a_paused_source_is_not_scanned() {
         RecordingQueue::new(),
     );
     let mut paused = follow_tag("ghcr.io/org/app", "latest");
-    paused.paused = true;
+    paused.paused = Some(true);
     h.sources
         .put(PROJECT, ENVIRONMENT, paused, Some(USER))
         .await
@@ -629,4 +655,357 @@ fn backoff_doubles_from_one_interval_up_to_the_ceiling() {
     assert_eq!(backoff(300, -4), Duration::from_secs(300));
     assert_eq!(backoff(0, 0), Duration::from_secs(1));
     assert_eq!(backoff(-10, 2), Duration::from_secs(4));
+}
+
+// ---------------------------------------------------------------------------
+// Rollbacks, other people's deployments, lost and failed attempts
+// ---------------------------------------------------------------------------
+
+const ROLLBACK: &str = r#"{"isRollback": true}"#;
+
+async fn scan_again(h: &Harness) -> ScanOutcome {
+    interval_passes(&h.db).await;
+    let claimed = h.sources.claim_due(8).await.unwrap();
+    assert_eq!(claimed.len(), 1, "one source is due");
+    h.reconciler.scan(&claimed[0]).await
+}
+
+/// ADR-140 D10. The rollback path pauses the source itself; this is a
+/// rollback that could not (it was rebuilt from source, or the process died).
+/// A newer image must still not replace it.
+#[tokio::test]
+async fn a_rolled_back_production_environment_is_paused_instead_of_upgraded() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    h.reconciler.tick().await.unwrap();
+    let job = h.queue.image_jobs().remove(0);
+    insert_attempt_deployment(&h.db, 7300, ENVIRONMENT, "completed", &job).await;
+    insert_deployment(&h.db, 7301, ENVIRONMENT, "completed", "{}", ROLLBACK).await;
+    h.registry.serve(Ok(Some(resolved("latest", &digest('b')))));
+
+    assert_eq!(
+        scan_again(&h).await,
+        ScanOutcome::PausedAfterRollback {
+            deployment_id: 7301
+        }
+    );
+
+    assert_eq!(h.queue.image_jobs().len(), 1, "nothing new was deployed");
+    let stored = reload(&h.db, source.id).await;
+    assert!(stored.paused);
+    assert_eq!(stored.pause_reason.as_deref(), Some("rollback"));
+    assert_eq!(stored.paused_by_deployment_id, Some(7301));
+    assert!(stored.paused_at.is_some());
+    let entries = h.audit.entries();
+    let (operation, user_id, body) = entries.last().unwrap();
+    assert_eq!(operation, "IMAGE_SOURCE_PAUSED_AFTER_ROLLBACK");
+    assert_eq!(*user_id, Some(0));
+    assert!(body.contains(r#""rollback_deployment_id":7301"#), "{body}");
+
+    // Resuming confirms the rollback: the same one does not pause it again.
+    let mut resume = follow_tag("ghcr.io/org/app", "latest");
+    resume.paused = Some(false);
+    let resumed = h
+        .sources
+        .put(PROJECT, ENVIRONMENT, resume, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(resumed.pause_reason, None);
+    assert_eq!(resumed.paused_by_deployment_id, None);
+    assert!(matches!(scan_again(&h).await, ScanOutcome::Deployed { .. }));
+}
+
+#[tokio::test]
+async fn an_update_waits_for_a_deployment_somebody_else_started() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    insert_deployment(
+        &h.db,
+        7301,
+        ENVIRONMENT,
+        "running",
+        r#"{"trigger": "manual"}"#,
+        "{}",
+    )
+    .await;
+
+    let outcome = scan_again(&h).await;
+    assert!(
+        matches!(&outcome, ScanOutcome::Held { reason } if reason.contains("7301")),
+        "{outcome:?}"
+    );
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.last_scan_status.as_deref(), Some("held"));
+    assert_eq!(stored.last_seen_digest, Some(digest('a')));
+    assert_eq!(
+        stored.last_attempted_digest, None,
+        "it is still to be deployed"
+    );
+
+    h.db.execute_unprepared("UPDATE deployments SET state = 'completed' WHERE id = 7301")
+        .await
+        .unwrap();
+    assert!(matches!(scan_again(&h).await, ScanOutcome::Deployed { .. }));
+}
+
+#[tokio::test]
+async fn an_update_waits_while_the_environment_is_paused() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    saved_source(&h.sources).await;
+    insert_deployment(&h.db, 7301, ENVIRONMENT, "paused", "{}", "{}").await;
+    h.db.execute_unprepared(&format!(
+        "UPDATE environments SET current_deployment_id = 7301 WHERE id = {ENVIRONMENT}"
+    ))
+    .await
+    .unwrap();
+
+    let outcome = scan_again(&h).await;
+
+    assert!(
+        matches!(&outcome, ScanOutcome::Held { reason } if reason.contains("paused")),
+        "{outcome:?}"
+    );
+    assert!(h.queue.image_jobs().is_empty());
+}
+
+/// The newer image of a source replaces its older one, even one that is still
+/// rolling out or waiting for an approval.
+#[tokio::test]
+async fn a_newer_image_does_not_wait_for_the_source_s_own_older_one() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    saved_source(&h.sources).await;
+    h.reconciler.tick().await.unwrap();
+    let job = h.queue.image_jobs().remove(0);
+    insert_attempt_deployment(&h.db, 7301, ENVIRONMENT, "pending", &job).await;
+
+    h.registry.serve(Ok(Some(resolved("latest", &digest('b')))));
+    assert!(matches!(scan_again(&h).await, ScanOutcome::Deployed { .. }));
+}
+
+/// ADR-140 D12. The in-memory queue loses its jobs with the process.
+#[tokio::test]
+async fn a_lost_deployment_job_is_sent_again_as_the_same_attempt() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    saved_source(&h.sources).await;
+    h.reconciler.tick().await.unwrap();
+
+    assert_eq!(
+        scan_again(&h).await,
+        ScanOutcome::Unchanged,
+        "the job may still be waiting in the queue"
+    );
+    let ten_minutes_pass = "UPDATE environment_image_sources \
+         SET last_attempted_at = last_attempted_at - interval '11 minutes'";
+    h.db.execute_unprepared(ten_minutes_pass).await.unwrap();
+    assert!(matches!(scan_again(&h).await, ScanOutcome::Deployed { .. }));
+
+    let jobs = h.queue.image_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].image_automation, jobs[1].image_automation);
+    assert_eq!(h.audit.entries().len(), 1, "one decision, audited once");
+
+    // Once it is a deployment, no time passing sends it again.
+    insert_attempt_deployment(&h.db, 7301, ENVIRONMENT, "completed", &jobs[1]).await;
+    h.db.execute_unprepared(ten_minutes_pass).await.unwrap();
+    assert_eq!(scan_again(&h).await, ScanOutcome::Unchanged);
+
+    // Unless a restart of the control plane cut that deployment short.
+    h.db.execute_unprepared(
+        "UPDATE deployments SET state = 'failed', \
+             cancelled_reason = 'Control plane restarted during deployment' WHERE id = 7301",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(scan_again(&h).await, ScanOutcome::Deployed { .. }));
+}
+
+#[tokio::test]
+async fn a_lost_job_is_not_sent_over_what_somebody_deployed_since() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    saved_source(&h.sources).await;
+    h.reconciler.tick().await.unwrap();
+    insert_deployment(&h.db, 7301, ENVIRONMENT, "completed", "{}", "{}").await;
+    h.db.execute_unprepared(
+        "UPDATE environment_image_sources \
+         SET last_attempted_at = last_attempted_at - interval '1 hour'",
+    )
+    .await
+    .unwrap();
+
+    let outcome = scan_again(&h).await;
+
+    assert!(
+        matches!(&outcome, ScanOutcome::Held { reason } if reason.contains("7301")),
+        "{outcome:?}"
+    );
+    assert_eq!(h.queue.image_jobs().len(), 1);
+}
+
+/// ADR-140 D4. Neither while the tag stays, nor when it moves away and back.
+#[tokio::test]
+async fn a_digest_that_failed_is_not_deployed_again_until_asked() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    h.reconciler.tick().await.unwrap();
+    let bad = h.queue.image_jobs().remove(0);
+    insert_attempt_deployment(&h.db, 7301, ENVIRONMENT, "failed", &bad).await;
+    h.db.execute_unprepared(
+        "UPDATE environment_image_sources \
+         SET last_attempted_at = last_attempted_at - interval '1 hour'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_again(&h).await, ScanOutcome::Unchanged);
+
+    h.registry.serve(Ok(Some(resolved("latest", &digest('b')))));
+    assert!(matches!(scan_again(&h).await, ScanOutcome::Deployed { .. }));
+    let good = h.queue.image_jobs().remove(1);
+    insert_attempt_deployment(&h.db, 7302, ENVIRONMENT, "completed", &good).await;
+
+    h.registry.serve(Ok(Some(resolved("latest", &digest('a')))));
+    for _ in 0..2 {
+        let outcome = scan_again(&h).await;
+        assert!(
+            matches!(&outcome, ScanOutcome::Held { reason } if reason.contains("7301")),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(h.queue.image_jobs().len(), 2);
+
+    let history = h
+        .sources
+        .history(&reload(&h.db, source.id).await)
+        .await
+        .unwrap();
+    let failed = history.last_failed.unwrap();
+    assert_eq!(failed.deployment_id, 7301);
+    assert_eq!(failed.digest, Some(digest('a')));
+    let deployed = history.last_deployed.unwrap();
+    assert_eq!(deployed.deployment_id, 7302);
+    assert_eq!(deployed.digest, Some(digest('b')));
+    assert_eq!(history.last_attempt.unwrap().deployment_id, 7302);
+
+    h.sources
+        .request_sync(PROJECT, ENVIRONMENT, true)
+        .await
+        .unwrap();
+    assert!(matches!(scan_again(&h).await, ScanOutcome::Deployed { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Registry hosts and notifications
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sources_already_claimed_leave_a_rate_limited_registry_alone() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([Err(rate_limited(Some(900)))]),
+        RecordingQueue::new(),
+    );
+    let first = saved_source(&h.sources).await;
+    let second = h
+        .sources
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "latest"),
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+
+    assert!(matches!(
+        h.reconciler.scan(&first).await,
+        ScanOutcome::Failed { .. }
+    ));
+    assert_eq!(h.reconciler.scan(&second).await, ScanOutcome::Deferred);
+
+    assert_eq!(h.registry.calls().len(), 1);
+    assert_eq!(reload(&h.db, second.id).await.last_scan_status, None);
+}
+
+#[tokio::test]
+async fn a_source_that_keeps_failing_notifies_once_until_it_recovers() {
+    let Some(test) = database().await else { return };
+    let missing = RegistryError::NotFound {
+        host: "ghcr.io".to_string(),
+        repository: "org/app".to_string(),
+        reference: "latest".to_string(),
+    };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([Err(missing.clone())]),
+        RecordingQueue::new(),
+    );
+    saved_source(&h.sources).await;
+
+    for _ in 0..4 {
+        scan_again(&h).await;
+    }
+    assert!(h.notifications.sent().is_empty(), "not yet");
+
+    // Nobody received the first one, so the next failure tries again.
+    let reachable = &h.notifications.reachable;
+    reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+    scan_again(&h).await;
+    assert_eq!(h.notifications.sent().len(), 1);
+    reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+    scan_again(&h).await;
+    scan_again(&h).await;
+    let sent = h.notifications.sent();
+    assert_eq!(sent.len(), 2, "received once, then quiet");
+    assert!(sent[1].title.contains("Shop") && sent[1].title.contains("Production"));
+    assert!(
+        sent[1].message.contains(&missing.to_string()),
+        "{:?}",
+        sent[1]
+    );
+
+    // It recovers, and a new run of failures is news again.
+    h.registry.serve(Ok(Some(resolved("latest", &digest('a')))));
+    scan_again(&h).await;
+    h.registry.serve(Err(missing));
+    for _ in 0..5 {
+        scan_again(&h).await;
+    }
+    assert_eq!(h.notifications.sent().len(), 3);
 }
