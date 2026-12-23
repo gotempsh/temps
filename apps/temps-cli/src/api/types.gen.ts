@@ -27534,6 +27534,11 @@ export type MonitorConfig = {
      */
     schedule: MonitorSchedule;
     /**
+     * Severity of the alarm raised when the monitor fails: `info`, `warning`
+     * or `critical`. Defaults to `warning`.
+     */
+    severity?: MonitorSeverity;
+    /**
      * IANA time zone the crontab is read in, e.g. `UTC` or `Europe/Madrid`.
      * Defaults to `UTC`.
      */
@@ -27551,6 +27556,7 @@ export type MonitorConfigPatch = {
     max_runtime?: number | null;
     recovery_threshold?: number | null;
     schedule?: MonitorSchedule | null;
+    severity?: MonitorSeverity | null;
     timezone?: string | null;
 };
 
@@ -27641,6 +27647,12 @@ export type MonitorSchedule = {
     unit: string;
     value: number;
 };
+
+/**
+ * Severity of a failing cron monitor's alarm, which notification routes
+ * filter on.
+ */
+export type MonitorSeverity = 'info' | 'warning' | 'critical';
 
 export type MonitorStatus = {
     avg_response_time_ms?: number | null;
@@ -46702,6 +46714,12 @@ export type UpdateContainerSecurityRequest = {
 export type UpdateCronMonitor = {
     config?: MonitorConfigPatch | null;
     enabled?: boolean | null;
+    /**
+     * Refuse the change with a 409 if the monitor already has a
+     * configuration. Set it when `config` was written for a monitor read as
+     * unconfigured, so it cannot replace what a check-in has configured since.
+     */
+    expect_unconfigured?: boolean;
 };
 
 /**
@@ -93553,7 +93571,7 @@ export type UpdateCronMonitorErrors = {
      */
     404: unknown;
     /**
-     * Already exists
+     * Configured since it was read, with `expect_unconfigured`
      */
     409: unknown;
     /**
