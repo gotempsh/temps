@@ -12,7 +12,6 @@ import {
   parseNonNegativeInt,
   parsePositiveInt,
   registerApprovalsCommands,
-  requestFieldLines,
   settingsUpdate,
   wantsJson,
 } from './index.js'
@@ -103,29 +102,9 @@ describe('formatPerson', () => {
   })
 })
 
-describe('requestFieldLines', () => {
-  test('lists every field whole and marks the hidden ones', () => {
-    expect(
-      requestFieldLines({
-        request_fields: [
-          { name: 'command', value: '["sh","-c","x"]', masked: false },
-          { name: 'environment.TOKEN', value: '***', masked: true },
-        ],
-      }),
-    ).toEqual([
-      ['command', '["sh","-c","x"]'],
-      ['environment.TOKEN', '*** (secret, hidden)'],
-    ])
-  })
-
-  test('is empty for someone who cannot decide', () => {
-    expect(requestFieldLines({})).toEqual([])
-  })
-})
-
 describe('the decision hint', () => {
   test('says where to approve or reject, or that only rejecting is left', () => {
-    expect(decisionHint({ can_decide: true, can_approve: true })).toContain('Approve or reject')
+    expect(decisionHint({ can_decide: true, can_approve: true })).toContain('everything it sets, and approve or reject')
     expect(decisionHint({ can_decide: true, can_approve: false })).toContain('cannot be approved')
     expect(decisionHint({ can_decide: false, can_approve: false })).toBeUndefined()
   })

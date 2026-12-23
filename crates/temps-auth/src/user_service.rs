@@ -599,9 +599,8 @@ impl PasswordRecipient {
         })
     }
 
-    /// Replace who holds the password of `account_id`. The caller has locked
-    /// the account's row, so the last password written and the last recipient
-    /// recorded are of the same reset.
+    /// Record that they were shown a password of `account_id`, next to
+    /// everyone who was shown an earlier one.
     async fn record<C: sea_orm::ConnectionTrait>(
         self,
         conn: &C,
@@ -615,13 +614,15 @@ impl PasswordRecipient {
             received_at: Set(Utc::now()),
         })
         .on_conflict(
-            sea_orm::sea_query::OnConflict::column(recipients::Column::UserId)
-                .update_columns([
-                    recipients::Column::RecipientId,
-                    recipients::Column::ApprovalRequestId,
-                    recipients::Column::ReceivedAt,
-                ])
-                .to_owned(),
+            sea_orm::sea_query::OnConflict::columns([
+                recipients::Column::UserId,
+                recipients::Column::RecipientId,
+            ])
+            .update_columns([
+                recipients::Column::ApprovalRequestId,
+                recipients::Column::ReceivedAt,
+            ])
+            .to_owned(),
         )
         .exec_without_returning(conn)
         .await?;
@@ -1415,7 +1416,7 @@ impl UserService {
     ///
     /// `shown_to` is who approved the reset, if it needed an approval, and is
     /// shown the password. It is recorded with the password itself: from then
-    /// on that person and this account cannot approve for each other.
+    /// on that person and this account can never approve for each other.
     pub async fn admin_reset_password(
         &self,
         user_id: i32,

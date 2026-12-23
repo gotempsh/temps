@@ -3048,7 +3048,7 @@ async fn an_administrator_who_holds_the_others_password_does_not_count_as_an_app
             matches!(refused, ApprovalError::NoEligibleApprover { user_id, .. } if user_id == actor),
             "{refused:?}"
         );
-        user_password_recipients::Entity::delete_by_id(target)
+        user_password_recipients::Entity::delete_by_id((target, approver))
             .exec(db.as_ref())
             .await
             .expect("forget the reset");
@@ -3060,7 +3060,9 @@ async fn an_administrator_who_holds_the_others_password_does_not_count_as_an_app
 }
 
 #[tokio::test]
-async fn the_reset_that_wrote_last_decides_who_holds_the_password_not_the_one_approved_last() {
+async fn a_later_reset_does_not_make_someone_shown_the_password_a_second_person_again() {
+    // `first` was shown the account's password, signed in as it and made a
+    // key. The next reset ends the sessions and leaves the key.
     let Some(database) = real_database().await else {
         return;
     };
@@ -3068,6 +3070,7 @@ async fn the_reset_that_wrote_last_decides_who_holds_the_password_not_the_one_ap
     let account = real_requester(db.as_ref(), "reset-twice@example.test").await;
     let first = real_requester(db.as_ref(), "approved-first@example.test").await;
     let second = real_requester(db.as_ref(), "approved-second@example.test").await;
+    let bystander = real_requester(db.as_ref(), "approved-none@example.test").await;
     let service = ApprovalService::new(
         db.clone(),
         encryption(),
@@ -3077,43 +3080,18 @@ async fn the_reset_that_wrote_last_decides_who_holds_the_password_not_the_one_ap
         db.clone(),
         crate::mfa_guard::test_support::encryption(),
     );
-    // Request 30 was approved before request 31, and wrote after it: the
-    // password that stayed is the one `first` was shown.
-    let approved_at = Utc::now() - Duration::hours(1);
-    for (id, approver, decided_at) in [
-        (30, first, approved_at),
-        (31, second, approved_at + Duration::minutes(1)),
-    ] {
-        let mut reset = request_row(id, Some(second), ApprovalStatus::Executed);
-        reset.action = "reset_user_password".to_string();
-        reset.target_user_id = Some(account);
-        reset.requester_credential_id = None;
-        reset.decided_by = Some(approver);
-        reset.decided_at = Some(decided_at);
-        approval_requests::Entity::insert(reset.into_active_model())
-            .exec_without_returning(db.as_ref())
-            .await
-            .expect("record the reset");
-    }
-    let mut written = None;
-    for (user_id, approval_request_id) in [(second, 31), (first, 30)] {
+    // `first` approved two of them, which is one record of the latest.
+    for (user_id, approval_request_id) in [(first, 30), (second, 31), (first, 32), (second, 33)] {
         let shown_to = crate::user_service::PasswordRecipient {
             user_id,
             approval_request_id,
         };
-        let (reset, _) = accounts
+        accounts
             .admin_reset_password(account, Some(shown_to))
             .await
             .expect("reset");
-        written = reset.password_hash;
     }
 
-    let stored = users::Entity::find_by_id(account)
-        .one(db.as_ref())
-        .await
-        .expect("read the account")
-        .expect("it exists");
-    assert_eq!(stored.password_hash, written);
     let asked = service
         .request_approval(from_requester(account, STORED_BODY.to_vec()))
         .await
@@ -3123,22 +3101,54 @@ async fn the_reset_that_wrote_last_decides_who_holds_the_password_not_the_one_ap
         .await
         .expect("read request")
         .expect("it exists");
-    let refused = service
-        .ensure_not_in_control_of_requester(&row, RequestCredential::default(), first)
+    for (approver, reset) in [(first, 32), (second, 33)] {
+        let refused = service
+            .ensure_not_in_control_of_requester(&row, RequestCredential::default(), approver)
+            .await
+            .expect_err("they were shown a password of the account");
+        assert!(
+            matches!(
+                refused,
+                ApprovalError::ApproverHoldsRequesterPassword { user_id, reset_request_id, .. }
+                    if user_id == approver && reset_request_id == reset
+            ),
+            "{refused:?}"
+        );
+    }
+    service
+        .ensure_not_in_control_of_requester(&row, RequestCredential::default(), bystander)
         .await
-        .expect_err("they hold the password that stayed");
+        .expect("they were never shown one");
+}
+
+#[tokio::test]
+async fn everyone_ever_shown_the_password_is_refused_not_only_the_last() {
+    const LATER: i32 = 56;
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![pending(41)]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([vec![
+            password_reset(31, REQUESTER, LATER),
+            password_reset(30, REQUESTER, APPROVER),
+        ]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
     assert!(
         matches!(
-            refused,
-            ApprovalError::ApproverHoldsRequesterPassword { user_id, reset_request_id: 30, .. }
-                if user_id == first
+            error,
+            ApprovalError::ApproverHoldsRequesterPassword {
+                user_id: APPROVER,
+                requester_id: REQUESTER,
+                reset_request_id: 30,
+                ..
+            }
         ),
-        "{refused:?}"
+        "{error:?}"
     );
-    service
-        .ensure_not_in_control_of_requester(&row, RequestCredential::default(), second)
-        .await
-        .expect("the password they were shown was replaced");
+    assert_nothing_ran(&recorder, service, db);
 }
 
 #[tokio::test]

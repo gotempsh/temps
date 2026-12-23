@@ -205,7 +205,7 @@ export function ApprovalSettingsPage() {
               the role and two-factor authentication in Temps for{' '}
               {stored.approver_mfa_min_age_hours} hours, the age set below, or
               the first request could never be approved. An administrator who
-              was shown your password by an approved reset, or you theirs, does
+              was ever shown your password by an approved reset, or you theirs, does
               not count.{' '}
               <Link
                 to="/settings/users"

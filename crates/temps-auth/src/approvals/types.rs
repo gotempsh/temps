@@ -168,8 +168,8 @@ pub struct ApprovalRequestResponse {
     /// What the change will do.
     pub details: Vec<ApprovalDetailResponse>,
     /// Every field the held request sets, whole. Present only when one
-    /// request is read by someone who can decide it; values that are secrets
-    /// are hidden, their names are not.
+    /// request is read in a browser session by someone who can decide it;
+    /// values that are secrets are hidden, their names are not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_fields: Option<Vec<ApprovalRequestFieldResponse>>,
     /// How the requester authenticated: `user_session`, `api_key`,

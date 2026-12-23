@@ -799,8 +799,18 @@ async fn the_list_returns_a_page_without_the_stored_body() {
 }
 
 #[tokio::test]
-async fn the_assistant_reads_a_request_without_what_it_sets() {
-    // The assistant carries the administrator's own identity.
+async fn only_a_person_in_a_browser_session_reads_what_a_request_sets() {
+    // The assistant carries the administrator's own identity; a key can hold
+    // every permission deciding needs, and still decides nothing.
+    let key = || {
+        AuthContext::new_api_key(
+            user(9001, true),
+            Some(Role::Admin),
+            None,
+            "automation".to_string(),
+            5,
+        )
+    };
     let mut row = request_row(41, 9001, "pending");
     row.details = serde_json::json!([{ "label": "Command", "value": "shown on opening" }]);
     row.sealed_details_encrypted = Some(
@@ -808,7 +818,11 @@ async fn the_assistant_reads_a_request_without_what_it_sets() {
             .encrypt(br#"[{"index":0,"value":"run --token s3aled"}]"#)
             .expect("test details encrypt"),
     );
-    for (assistant, opened) in [(false, true), (true, false)] {
+    for (auth, assistant, opened) in [
+        (admin(), false, true),
+        (admin(), true, false),
+        (key(), false, false),
+    ] {
         let db = mock()
             .append_exec_results([wrote(0), wrote(0)])
             .append_query_results([vec![row.clone()]])
@@ -817,7 +831,8 @@ async fn the_assistant_reads_a_request_without_what_it_sets() {
             .uri("/approvals/requests/41")
             .body(Body::empty())
             .expect("a valid request");
-        request.extensions_mut().insert(admin());
+        let who = format!("{:?}", auth.source);
+        request.extensions_mut().insert(auth);
         if assistant {
             request.extensions_mut().insert(AiToolCall);
         }
@@ -833,7 +848,7 @@ async fn the_assistant_reads_a_request_without_what_it_sets() {
             .await
             .expect("the body reads");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("a JSON body");
-        let what = format!("assistant: {assistant}, {body}");
+        let what = format!("assistant: {assistant}, {who}, {body}");
         assert_eq!(body["request_fields"].is_array(), opened, "{what}");
         assert_eq!(body.to_string().contains("s3aled"), opened, "{what}");
         // It still reads what waits, and for whom.

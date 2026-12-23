@@ -123,7 +123,8 @@ export function registerApprovalsCommands(program: Command): void {
 // ============================================================================
 
 /**
- * What the caller can do about a request, in the console. A request whose
+ * What the caller can do about a request, in the console: only a browser
+ * session is shown everything the request sets. A request whose
  * credential was revoked, or that a workload's own token asked for, can be
  * rejected but not approved.
  */
@@ -133,21 +134,8 @@ export function decisionHint(request: {
 }): string | undefined {
   if (!request.can_decide) return undefined
   return request.can_approve
-    ? 'Approve or reject it in the console: Settings → Approvals'
+    ? 'See everything it sets, and approve or reject it, in the console: Settings → Approvals'
     : 'It cannot be approved (the credential that asked no longer stands); reject it in the console: Settings → Approvals'
-}
-
-/**
- * Every field the held request sets, which the server lists only for someone
- * who can decide it. Secrets keep their name and hide their value.
- */
-export function requestFieldLines(
-  request: Pick<ApprovalRequestResponse, 'request_fields'>,
-): Array<[string, string]> {
-  return (request.request_fields ?? []).map((field) => [
-    field.name,
-    field.masked ? `${field.value} (secret, hidden)` : field.value,
-  ])
 }
 
 /** A positive whole number from a flag, or an error naming the flag. */
@@ -407,12 +395,6 @@ function printRequest(request: ApprovalRequestResponse): void {
   if (request.error) keyValue('Error', request.error)
   for (const detail of request.details) {
     keyValue(detail.label, detail.value)
-  }
-  const fields = requestFieldLines(request)
-  if (fields.length > 0) {
-    newline()
-    header('What the request sets')
-    for (const [name, value] of fields) keyValue(name, value)
   }
   const hint = decisionHint(request)
   if (hint) info(hint)

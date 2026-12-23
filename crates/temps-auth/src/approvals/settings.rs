@@ -110,7 +110,7 @@ impl ApprovalSettingsService {
     /// How many administrators other than `user_id` could approve that
     /// user's requests now, under `settings`: their second factor and their
     /// administrator role are both at least as old as those ask, and neither
-    /// was shown the other's password by an approved reset.
+    /// was ever shown the other's password by an approved reset.
     pub async fn other_eligible_approvers(
         &self,
         user_id: i32,

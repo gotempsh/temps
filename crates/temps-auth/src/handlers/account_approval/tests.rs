@@ -288,6 +288,11 @@ async fn an_approved_password_reset_hands_the_password_to_the_approver_only() {
         password_set < recorded && recorded < sessions_ended,
         "{statements}"
     );
+    // Next to whoever was shown an earlier password, not in their place.
+    assert!(
+        statements.contains(r#"ON CONFLICT ("user_id", "recipient_id")"#),
+        "{statements}"
+    );
     // A reset assumes the account's credentials are in other hands, so what
     // it asked for is withdrawn with its sessions.
     assert!(

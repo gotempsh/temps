@@ -25,8 +25,8 @@
 //!   it still finds `user_mfa_enrollments` when a backup restore loads
 //!   `users` with an empty `search_path`, as `pg_dump` archives do, and in
 //!   the per-test schemas of `TestDatabase`.
-//! - `user_password_recipients` records who was last shown each account's
-//!   password by approving its reset; they and that account are not two
+//! - `user_password_recipients` records everyone who was shown a password of
+//!   an account by approving its reset; they and that account are not two
 //!   people. `approval_request_id` is not a foreign key, because the record
 //!   has to outlive the request.
 //!
@@ -111,10 +111,11 @@ INSERT INTO user_mfa_enrollments (user_id, enrolled_at)
     ON CONFLICT (user_id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS user_password_recipients (
-    user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     recipient_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     approval_request_id integer NOT NULL,
-    received_at timestamptz NOT NULL DEFAULT now()
+    received_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, recipient_id)
 );
 
 CREATE OR REPLACE FUNCTION temps_track_mfa_enrollment() RETURNS trigger

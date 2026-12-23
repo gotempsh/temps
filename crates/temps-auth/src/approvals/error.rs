@@ -82,9 +82,10 @@ pub enum ApprovalError {
     ApproverIsTarget { request_id: i32, user_id: i32 },
 
     #[error(
-        "User {user_id} approved the latest password reset of user {requester_id} (request \
+        "User {user_id} approved a password reset of user {requester_id} (request \
          {reset_request_id}) and was shown the new password, so someone else must approve \
-         request {request_id}, which user {requester_id} stands behind"
+         request {request_id}, which user {requester_id} stands behind; a later reset does not \
+         change that"
     )]
     ApproverHoldsRequesterPassword {
         request_id: i32,
@@ -94,9 +95,10 @@ pub enum ApprovalError {
     },
 
     #[error(
-        "User {requester_id}, who stands behind request {request_id}, approved the latest \
+        "User {requester_id}, who stands behind request {request_id}, approved a \
          password reset of user {user_id} (request {reset_request_id}) and was shown the new \
-         password, so user {user_id} cannot approve it; someone else must"
+         password, so user {user_id} cannot approve it; someone else must, and a later reset \
+         does not change that"
     )]
     RequesterHoldsApproverPassword {
         request_id: i32,
@@ -165,8 +167,8 @@ pub enum ApprovalError {
     #[error(
         "These approval settings were not saved: nobody could approve a request from user \
          {user_id}. It takes another administrator who has had both a second factor and the \
-         administrator role for {min_age_hours} hours, and neither of the two may have been shown \
-         the other's password by an approved reset"
+         administrator role for {min_age_hours} hours, and neither of the two may ever have been \
+         shown the other's password by an approved reset"
     )]
     NoEligibleApprover { user_id: i32, min_age_hours: i32 },
 

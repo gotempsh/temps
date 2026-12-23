@@ -134,8 +134,8 @@ characters is cut, and says so.
 
 An approver has to see what will run, and that can hold a secret: a command, a
 build setting, a Compose file. Two things carry it, and both are answered only
-when a person who can decide the request opens it, never in the list, a log or
-an audit event:
+when a person who can decide the request opens it in a browser session, never
+in the list, a log or an audit event:
 
 - A **sealed detail** is encrypted beside the body. It holds what the request
   does not say itself: the project's saved command, the build settings a
@@ -149,8 +149,10 @@ an audit event:
   hiding part of it would hide what runs. Characters that are invisible or
   reorder the text around them are written out.
 
-The AI assistant reads as the administrator it works for, but it decides
-nothing and what it reads goes to a model provider: it gets neither of the two.
+An API key gets neither of the two, whatever its permissions, because no key
+can decide a request. Nor does the AI assistant: it reads as the administrator
+it works for, but it decides nothing and what it reads goes to a model
+provider.
 
 Lifecycle: `pending` to `executing` to `executed`, `failed` or
 `interrupted`; `pending` to `rejected`, `cancelled` or `expired`. The move
@@ -257,10 +259,10 @@ and not against the session's cached copy:
 1. The approver is signed in with a browser session. API keys and CLI tokens
    can request; they can never approve or reject.
 2. The approver is not the requester, did not create the credential that
-   asked, is not the account the request changes, and did not approve the
-   latest password reset of anyone who stands behind the request, which showed
-   them that account's new password (D8). Nor did anyone behind the request
-   approve the latest reset of the approver. An API key issued for another
+   asked, is not the account the request changes, and never approved a
+   password reset of anyone who stands behind the request, which showed them
+   that account's new password (D8). Nor did anyone behind the request ever
+   approve a reset of the approver. An API key issued for another
    user records who issued it, and that person stands behind the request as
    much as its owner does. A key made with a key records the person behind the
    key that made it; made for a third account, it would have two people behind
@@ -408,11 +410,14 @@ It is not stored, logged or audited. The approver then held a password of
 that account, so they cannot approve what it asks for, nor what is asked with
 a key it issued, and it cannot approve what they ask for. The owner choosing a
 new password does not lift this: whoever holds the temporary one can sign in
-and choose the new one too, and Temps cannot tell the two apart. Another
-approved reset lifts it, once somebody else approves that one.
-`user_password_recipients` records who was shown each account's password, in
-the transaction that writes the password: when two resets overlap, the record
-is of the password that stayed, not of the reset that was approved last.
+and choose the new one too, and Temps cannot tell the two apart. Nor does a
+later reset, whoever approves it: it ends the account's sessions, but not a key
+that was made, rotated or issued while somebody else could sign in, nor an
+email address that was changed. `user_password_recipients` records everyone
+who was shown a password of an account, in the transaction that writes it, and
+nothing removes a record except deleting one of the two accounts for good. An
+installation whose administrators have approved resets for each other until
+nobody is left to approve gives the person a new account.
 
 #### Protected environments
 

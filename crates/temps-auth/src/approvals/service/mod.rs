@@ -463,7 +463,9 @@ impl ApprovalService {
         })
     }
 
-    /// One request. A viewer who can decide it also reads what it sets.
+    /// One request. A viewer who can decide it also reads what it sets, so
+    /// this is only for a person in a browser session ([`interactive_session`]);
+    /// everyone else gets [`Self::get_undisclosed`].
     pub async fn get(
         &self,
         request_id: i32,
@@ -477,9 +479,9 @@ impl ApprovalService {
     }
 
     /// [`Self::get`] with the sealed details closed and no fields of the held
-    /// request, whoever the viewer is. For the AI assistant: it reads as the
-    /// administrator it works for, but it decides nothing, and what it reads
-    /// goes to a model provider.
+    /// request, whoever the viewer is. For whoever may read the request but
+    /// cannot decide it as they are: an API key, a plugin's call, and the AI
+    /// assistant, whose reading goes to a model provider.
     pub async fn get_undisclosed(
         &self,
         request_id: i32,
@@ -1055,7 +1057,8 @@ impl ApprovalService {
     }
 
     /// The approver is not the person the change is about, and neither they
-    /// nor whoever stands behind the request was handed the other's password.
+    /// nor whoever stands behind the request was ever shown the other's
+    /// password.
     /// Either would let one person act as both.
     async fn ensure_not_in_control_of_requester(
         &self,
@@ -1080,17 +1083,17 @@ impl ApprovalService {
         if behind.is_empty() {
             return Ok(());
         }
-        // Whoever approves a password reset is shown the new password; the
-        // reset records them in the transaction that writes it, replacing
-        // whoever held the one before. That the account has chosen another
-        // since proves nothing, as whoever held the temporary one could have
-        // been the one to choose it.
+        // Whoever approves a password reset is shown the new password, and
+        // could sign in with it. That does not end with the password, however
+        // it is replaced: in the meantime they could have made or rotated a
+        // key of the account, or changed where its reset links go.
         let shown = user_password_recipients::Entity::find()
             .filter(
                 user_password_recipients::Column::UserId
                     .is_in(behind.iter().copied().chain([approver_id])),
             )
             .order_by_asc(user_password_recipients::Column::UserId)
+            .order_by_asc(user_password_recipients::Column::RecipientId)
             .all(self.db.as_ref())
             .await?;
         for reset in shown {
@@ -1559,7 +1562,7 @@ impl ChangeApprovals for ApprovalService {
 /// The user and stored session behind `auth`, when it is a browser session a
 /// person is sitting at. API keys, CLI tokens, deployment tokens and plugin
 /// calls are not.
-fn interactive_session(auth: &AuthContext) -> Option<(i32, i32)> {
+pub(super) fn interactive_session(auth: &AuthContext) -> Option<(i32, i32)> {
     if auth.is_plugin_delegated() {
         return None;
     }

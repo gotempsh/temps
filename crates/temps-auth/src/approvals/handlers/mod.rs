@@ -21,7 +21,7 @@ use utoipa::OpenApi;
 use super::audit::{ApprovalCancelledAudit, ApprovalSettingsUpdatedAudit, AuditContext};
 use super::error::ApprovalError;
 use super::gate::{ApprovalSubmission, HeldJson};
-use super::service::ApprovalViewer;
+use super::service::{interactive_session, ApprovalViewer};
 use super::settings::ApprovalSettings;
 use super::types::*;
 use crate::context::AuthContext;
@@ -346,7 +346,8 @@ pub async fn get_approval_settings(
 ///
 /// A save that leaves approvals on needs another administrator who could
 /// approve under it: their second factor and their administrator role are at
-/// least `approver_mfa_min_age_hours` old. While approvals are on, any change
+/// least `approver_mfa_min_age_hours` old, and neither was ever shown the
+/// other's password by an approved reset. While approvals are on, any change
 /// here, turning them off included, is itself held for a second person's
 /// approval.
 #[utoipa::path(
@@ -359,7 +360,7 @@ pub async fn get_approval_settings(
         (status = 400, description = "A value is out of range"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: approvals are on, so the change was recorded and waits for a second person"),
-        (status = 409, description = "Approvals cannot be on under these settings: no other administrator has a second factor and the administrator role for as long as they ask (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"),
+        (status = 409, description = "Approvals cannot be on under these settings: no other administrator could approve for the caller, by the age of their second factor and role or because one of the two was shown the other's password (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -506,8 +507,9 @@ pub async fn list_approval_requests(
 
 /// Get an approval request
 ///
-/// Someone who can decide it also gets `request_fields`: everything the held
-/// request sets, with the values of secrets hidden.
+/// Someone who can decide it and reads it in a browser session also gets
+/// `request_fields`: everything the held request sets, with the values of
+/// secrets hidden. An API key never does, whatever its permissions.
 #[utoipa::path(
     tag = "Approvals",
     get,
@@ -530,12 +532,13 @@ pub async fn get_approval_request(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ApprovalsRead);
     let viewer = ApprovalViewer::from_auth(&auth);
-    // The assistant reads as the person it works for; what the encrypted
-    // request sets is for that person's eyes, not for a model provider.
-    let view = if ai_call.is_some() {
-        state.approvals.get_undisclosed(id, viewer).await?
-    } else {
+    // What the encrypted request sets is for the eyes of the person deciding
+    // it. A key or a plugin's call decides nothing, and the assistant, which
+    // reads as the person it works for, answers to a model provider.
+    let view = if ai_call.is_none() && interactive_session(&auth).is_some() {
         state.approvals.get(id, viewer).await?
+    } else {
+        state.approvals.get_undisclosed(id, viewer).await?
     };
     // For someone who can decide it, the answer shows what the encrypted
     // request sets.

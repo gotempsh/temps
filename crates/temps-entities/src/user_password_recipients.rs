@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Who was last shown the password of each account (ADR-136).
+//! Who was ever shown a password of each account (ADR-136).
 //!
 //! An approved password reset answers the new password to its approver, who
 //! could then sign in as that account and be both people. The reset writes
-//! this row in the transaction that replaces the password, so two resets of
-//! one account that overlap leave the person who was shown the password that
-//! stayed, whichever of them was approved first.
+//! this row in the transaction that replaces the password. A later reset
+//! adds its own and removes none: a key made while someone could sign in as
+//! the account outlives the password they were shown.
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,10 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub user_id: i32,
     /// Who approved the reset and was shown the password.
+    #[sea_orm(primary_key, auto_increment = false)]
     pub recipient_id: i32,
-    /// The approved reset. Not a foreign key: the row outlives the request.
+    /// The last reset of the account they approved. Not a foreign key: the
+    /// row outlives the request.
     pub approval_request_id: i32,
     pub received_at: DBDateTime,
 }
