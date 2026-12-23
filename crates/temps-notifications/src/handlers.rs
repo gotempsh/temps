@@ -3003,6 +3003,7 @@ async fn get_notification_delivery_coverage(
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::problemdetails::ProblemDetails),
         (status = 404, description = "Route not found", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "The route forwards other projects than when the request was authorized; nothing was sent", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Notification Routes",

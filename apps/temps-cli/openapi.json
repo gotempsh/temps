@@ -159198,6 +159198,16 @@
             },
             "description": "Route not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The route forwards other projects than when the request was authorized; nothing was sent"
+          },
           "500": {
             "content": {
               "application/json": {

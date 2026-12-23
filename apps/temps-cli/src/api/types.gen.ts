@@ -81764,6 +81764,10 @@ export type TestNotificationRouteErrors = {
      */
     404: ProblemDetails;
     /**
+     * The route forwards other projects than when the request was authorized; nothing was sent
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: ProblemDetails;

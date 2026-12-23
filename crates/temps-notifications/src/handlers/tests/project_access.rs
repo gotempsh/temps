@@ -853,3 +853,74 @@ async fn a_starting_route_never_names_more_projects_than_a_route_may() {
 
     test_db.cleanup_all_tables().await.ok();
 }
+
+/// A route names at most `MAX_PROJECTS`. A longer list is refused before the
+/// access checker is asked about any of its projects, on create and on update:
+/// the limit bounds the access checks of one request too.
+#[tokio::test]
+async fn a_project_list_over_the_limit_is_refused_before_access_is_asked() {
+    let Some((test_db, state)) = console_flow_state().await else {
+        return;
+    };
+    let instance = SharedInstance::new(&test_db, state).await;
+    let (member, asked) = instance.member(None);
+    let provider = routeless_provider(&instance.state, "over-limit-hook").await;
+    let too_many: Vec<serde_json::Value> = (0..=NotificationRoutingService::MAX_PROJECTS)
+        .map(|offset| serde_json::json!({"project_id": 1_000_000 + offset as i32}))
+        .collect();
+
+    let (status, problem) = create_route(
+        &member,
+        member_auth_context(),
+        serde_json::json!({
+            "name": "Too many projects",
+            "min_severity": "debug",
+            "max_severity": "emergency",
+            "provider_ids": [provider],
+            "projects": too_many,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert!(
+        problem["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("101 projects; the maximum is 100")),
+        "{problem}"
+    );
+    assert!(take_asked(&asked).is_empty(), "no project is asked about");
+
+    let own_route = instance.routes[0];
+    let (status, problem) = outcome(
+        update_notification_route(
+            State(member.clone()),
+            Path(own_route),
+            RequireAuth(member_auth_context()),
+            Extension(test_request_metadata()),
+            Json(
+                serde_json::from_value(serde_json::json!({"projects": too_many}))
+                    .expect("update request should parse"),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    // Only the route's own project, checked to authorize the route itself.
+    assert_eq!(take_asked(&asked), vec![instance.own[0]]);
+
+    test_db.cleanup_all_tables().await.ok();
+}
+
+/// Testing a route is refused with a conflict when the route changed projects
+/// after the access check; the API description lists that answer.
+#[test]
+fn the_route_test_endpoint_documents_its_conflict() {
+    use utoipa::OpenApi;
+    let spec = serde_json::to_value(NotificationProvidersApiDoc::openapi())
+        .expect("the API description serializes");
+    let responses = &spec["paths"]["/notification-routes/{id}/test"]["post"]["responses"];
+    for status in ["200", "401", "403", "404", "409", "500"] {
+        assert!(responses.get(status).is_some(), "{status}: {responses}");
+    }
+}

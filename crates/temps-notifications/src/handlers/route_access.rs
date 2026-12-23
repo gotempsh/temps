@@ -223,7 +223,8 @@ fn every_project_refused(what: String) -> Problem {
 }
 
 /// Refuses a route project filter a confined caller may not save: a project
-/// they cannot access, or none at all (every project).
+/// they cannot access, or none at all (every project). A filter naming more
+/// projects than a route may is refused for anyone, before access is asked.
 pub(super) async fn authorize_requested_projects(
     auth: &AuthContext,
     checker: &Checker,
@@ -234,7 +235,22 @@ pub(super) async fn authorize_requested_projects(
             "A route without projects".to_string(),
         ));
     }
-    authorize_route_projects(auth, checker, requested.iter().map(|row| row.project_id)).await
+    // Before any project is asked about: a route names at most
+    // `MAX_PROJECTS`, so a longer list is refused as the service would
+    // refuse it, without one access check per listed project first.
+    let mut project_ids: Vec<i32> = requested.iter().map(|row| row.project_id).collect();
+    project_ids.sort_unstable();
+    project_ids.dedup();
+    let max = NotificationRoutingService::MAX_PROJECTS;
+    if project_ids.len() > max {
+        return Err(notification_route_problem(
+            NotificationRouteError::TooManyProjects {
+                count: project_ids.len(),
+                max,
+            },
+        ));
+    }
+    authorize_route_projects(auth, checker, project_ids).await
 }
 
 /// One page of the routes this caller may see. Access is checked for the
