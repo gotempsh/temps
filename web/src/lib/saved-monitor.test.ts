@@ -51,15 +51,17 @@ test('an answer shows the whole monitor, with what another tab saved', async () 
   expect(p.asksAgain()).toBe(false)
 })
 
-test('a late answer keeps another setting saved after it was sent', async () => {
+test('a late answer keeps another setting saved after it was sent, and the page asks the server', async () => {
   const p = page()
   // The server takes the threshold first: its answer has the old codes.
   const threshold = p.send({ failure_threshold: 3 })
   await p.send({ accepted_statuses: ['200', '204'] }).answer()
+  expect(p.asksAgain()).toBe(false)
   const shown = await threshold.answer()
   expect(shown.failure_threshold).toBe(3)
   expect(shown.accepted_statuses).toEqual(['200', '204'])
-  expect(p.asksAgain()).toBe(false)
+  // The codes in that answer could as well be newer, saved in another tab.
+  expect(p.asksAgain()).toBe(true)
 })
 
 test('a setting saved before a request was sent comes from its answer', async () => {

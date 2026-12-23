@@ -300,6 +300,10 @@ test('a late threshold answer keeps the status codes saved meanwhile', async () 
   )
   expect(page.shown()?.failure_threshold).toBe(3)
   expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  // The page kept its own codes over the answer's, so it asks the server.
+  await waitFor(() => expect(page.reads()).toBe(1))
+  await waitFor(() => expect(page.reading()).toBe(false))
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
 
   fireEvent.click(button('Accept HTTP 401'))
   await waitFor(() =>
@@ -307,8 +311,37 @@ test('a late threshold answer keeps the status codes saved meanwhile', async () 
       accepted_statuses: ['200', '201', '204', '401'],
     })
   )
-  // Nothing here needed the monitor to be read again.
-  expect(page.reads()).toBe(0)
+})
+
+test('a late threshold answer does not hide status codes another tab saved after the ones saved here', async () => {
+  const page = showDetail('failure_threshold')
+  save('Failed checks before an outage', '3', 'Save threshold')
+  await waitFor(() => expect(page.saved).toEqual([{ failure_threshold: 3 }]))
+  save('Status codes', '200, 201, 204', 'Save status codes')
+  await waitFor(() =>
+    expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  )
+  page.elsewhere({ accepted_statuses: ['200', '418'] })
+
+  page.release()
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Failure threshold updated')
+  )
+  // The late answer cannot say which list is newer, so the page reads again.
+  await waitFor(() =>
+    expect(page.shown()?.accepted_statuses).toEqual(['200', '418'])
+  )
+  expect(page.reads()).toBe(1)
+  expect(page.shown()?.failure_threshold).toBe(3)
+  await waitFor(() => expect(valueOf('Status codes')).toBe('200, 418'))
+
+  // The button builds its list from the one shown: the other tab's stays.
+  fireEvent.click(button('Accept HTTP 401'))
+  await waitFor(() =>
+    expect(page.saved[page.saved.length - 1]).toEqual({
+      accepted_statuses: ['200', '418', '401'],
+    })
+  )
 })
 
 test('a threshold save shows the status codes another tab saved at once, so the next save keeps them', async () => {

@@ -44,9 +44,13 @@ export function monitorSaveStarted(queryClient: QueryClient): number {
  * sent) must not put back:
  *
  * - a setting another control saved meanwhile, which the answer may predate;
- * - its own setting, when a save of it sent later has already answered. The
- *   server may have taken the two in either order, so the monitor is read
- *   again.
+ * - its own setting, when a save of it sent later has already answered.
+ *
+ * Whenever something shown is kept over the answer, the monitor is read
+ * again: the server may have taken two saves of one setting in either order,
+ * and the answer's value of another setting may be newer than the one kept
+ * (another tab saved it meanwhile), which nothing here can tell apart from
+ * an older one.
  *
  * Returns the monitor as it is shown now, which is what a form goes back to:
  * not always what its own save was answered with.
@@ -69,12 +73,10 @@ export async function showSavedMonitor(
 
   const current = queryClient.getQueryData<MonitorResponse>(queryKey)
   const kept: Partial<MonitorResponse> = {}
-  let overtaken = false
   for (const [field, last] of current ? shown : []) {
     const own = fields.includes(field)
     if (own ? last.sent > started : last.at > started) {
       Object.assign(kept, { [field]: current?.[field] })
-      overtaken ||= own
     }
   }
   for (const field of fields) {
@@ -82,6 +84,8 @@ export async function showSavedMonitor(
   }
   const shownNow = { ...saved, ...kept }
   queryClient.setQueryData<MonitorResponse>(queryKey, shownNow)
-  if (overtaken) void queryClient.invalidateQueries({ queryKey })
+  if (Object.keys(kept).length > 0) {
+    void queryClient.invalidateQueries({ queryKey })
+  }
   return shownNow
 }
