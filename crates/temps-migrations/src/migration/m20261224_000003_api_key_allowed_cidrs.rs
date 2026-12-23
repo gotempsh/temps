@@ -60,7 +60,7 @@ mod tests {
             .collect();
         assert!(names
             .iter()
-            .any(|n| n == "m20261223_000005_api_key_allowed_cidrs"));
+            .any(|n| n == "m20261224_000003_api_key_allowed_cidrs"));
     }
 
     #[tokio::test]
