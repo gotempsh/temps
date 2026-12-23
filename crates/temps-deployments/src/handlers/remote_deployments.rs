@@ -19,7 +19,7 @@ use super::protected_environment::{self, Upload};
 use super::types::AppState;
 use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
 use crate::services::uploaded_source::rollback_uploaded_source;
-use crate::services::SecondPerson;
+use crate::services::NOBODY_ASKED;
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -529,7 +529,7 @@ pub async fn deploy_from_uploaded_source(
         &transaction,
         project_id,
         environment_id,
-        SecondPerson::NotAsked,
+        &NOBODY_ASKED,
     )
     .await
     {
@@ -1433,7 +1433,8 @@ pub async fn deploy_from_image(
     }
     let saved_runtime = persisted_project_image_runtime(project.preset_config.as_ref());
     let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
-    gate.deploy_image(&environment, &req, saved_runtime.as_ref(), held)
+    let clearance = gate
+        .deploy_image(&environment, &req, saved_runtime.as_ref(), held)
         .await?;
 
     let effective_command = match req.command.as_ref() {
@@ -1549,7 +1550,7 @@ pub async fn deploy_from_image(
         state.db.as_ref(),
         project_id,
         environment_id,
-        SecondPerson::from(approved.as_deref()),
+        &clearance,
         new_deployment,
     )
     .await
@@ -1735,7 +1736,7 @@ pub async fn deploy_from_static(
         temps_core::ApprovalDetail::new("Static bundle", bundle),
         temps_core::ApprovalDetail::new("Health check", health_check),
     ];
-    gate.deploy(&environment, details, held).await?;
+    let clearance = gate.deploy(&environment, details, held).await?;
 
     // 3. Verify static bundle exists and belongs to project
     let bundle = state
@@ -1795,7 +1796,7 @@ pub async fn deploy_from_static(
         state.db.as_ref(),
         project_id,
         environment_id,
-        SecondPerson::from(approved.as_deref()),
+        &clearance,
         new_deployment,
     )
     .await
@@ -2154,7 +2155,7 @@ pub async fn deploy_from_image_upload(
         state.db.as_ref(),
         project_id,
         environment_id,
-        SecondPerson::NotAsked,
+        &NOBODY_ASKED,
         new_deployment,
     )
     .await

@@ -5,10 +5,12 @@
 //!
 //! Four tables, all new, so no existing row changes meaning:
 //!
-//! - `approval_settings` is the instance's one settings row (`id = 1`). No
-//!   row, or `enabled = false`, means approvals are off, which is how every
-//!   existing installation stays after this migration. It is a table of typed
-//!   columns rather than a key in the `settings` JSON document because turning
+//! - `approval_settings` is the instance's one settings row (`id = 1`),
+//!   created here with `enabled = false`: approvals are off, which is how
+//!   every existing installation stays after this migration. The row exists
+//!   from the start so that a change nobody was asked about can lock it until
+//!   it commits, and approvals are not turned on in between. It is a table of
+//!   typed columns rather than a key in the `settings` JSON document because turning
 //!   it off is itself a gated change with its own write path and audit event.
 //! - `approval_requests` holds a change waiting for a second person: who
 //!   asked, which action, the request to run again on approval (its body
@@ -57,6 +59,7 @@ CREATE TABLE IF NOT EXISTS approval_settings (
     CONSTRAINT approval_settings_mfa_min_age CHECK (approver_mfa_min_age_hours BETWEEN 0 AND 8760),
     CONSTRAINT approval_settings_request_ttl CHECK (request_ttl_hours BETWEEN 1 AND 720)
 );
+INSERT INTO approval_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS approval_requests (
     id serial PRIMARY KEY,

@@ -1184,7 +1184,7 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
 #[test]
 fn only_the_gated_creation_handlers_clear_a_creation() {
     let handlers = include_str!("../handlers.rs");
-    assert_eq!(handlers.matches(".cleared_by_approval_gate()").count(), 2);
+    assert_eq!(handlers.matches(".cleared(clearance)").count(), 2);
     for handler in [
         "pub async fn create_project(",
         "pub async fn create_project_from_template(",
@@ -1194,14 +1194,14 @@ fn only_the_gated_creation_handlers_clear_a_creation() {
             .unwrap_or_else(|| panic!("{handler}"));
         let body = &handlers[start..];
         let asked = body.find("approval_gates::create_project").expect(handler);
-        let cleared = body.find(".cleared_by_approval_gate()").expect(handler);
+        let cleared = body.find(".cleared(clearance)").expect(handler);
         assert!(asked < cleared, "{handler} clears before the gate answered");
     }
     for other in [
         include_str!("../../template_creation.rs"),
         include_str!("../../services/project/create.rs"),
     ] {
-        assert!(!other.contains(".cleared_by_approval_gate()"));
+        assert!(!other.contains(".cleared(clearance)"));
     }
 }
 
@@ -1634,7 +1634,7 @@ async fn hold_and_run(
     row: temps_entities::projects::Model,
     then: temps_entities::projects::Model,
     then_branch: Option<&str>,
-) -> Result<(), Problem> {
+) -> Result<temps_core::Clearance, Problem> {
     let auth = AuthContext::new_persisted_session(user(true), Role::Admin, 11);
     let environment = pipeline_environment(true);
     let (gate, recorded) = default_gate(Some(true), 1);

@@ -12,16 +12,20 @@ use crate::services::types::{ProjectError, SlugClaimCaller};
 /// approval gate is refused here, so a path that cannot be held (an import,
 /// an application workspace, a template run) is not a way around the
 /// approval. With approvals off, and for a cleared caller, this changes
-/// nothing; a cleared caller is not even looked up.
+/// nothing; a creation a second person approved is not even looked up.
+///
+/// Asked twice: before anything is created for the project, and in the
+/// transaction that inserts it, where the settings stay as they are read
+/// until it commits.
 pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
     conn: &C,
     project_name: &str,
     caller: &SlugClaimCaller<'_>,
 ) -> Result<(), ProjectError> {
-    if caller.cleared_by_approval_gate {
+    if caller.clearance.not_asked().is_none() {
         return Ok(());
     }
-    let settings = temps_auth::approvals::load_approval_settings(conn)
+    let enabled = temps_entities::approval_settings::enabled_for_write(conn)
         .await
         .map_err(|error| ProjectError::DatabaseError {
             reason: format!(
@@ -29,7 +33,7 @@ pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
                  '{project_name}': {error}"
             ),
         })?;
-    if settings.enabled {
+    if enabled {
         tracing::warn!(
             project_name,
             creator_user_id = ?caller.creator_user_id,
@@ -45,6 +49,7 @@ pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+    use temps_core::{ApprovedChange, Clearance};
     use temps_entities::approval_settings;
 
     use super::*;
@@ -60,6 +65,10 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    fn approved() -> Clearance {
+        Clearance::approved(&ApprovedChange::new(5, "create_project"))
     }
 
     fn mock() -> MockDatabase {
@@ -111,7 +120,7 @@ mod tests {
         require_creation_clearance(
             &db,
             "shop",
-            &SlugClaimCaller::project_writer().cleared_by_approval_gate(),
+            &SlugClaimCaller::project_writer().cleared(approved()),
         )
         .await
         .expect("the gate already decided");
@@ -136,11 +145,33 @@ mod tests {
 
     #[test]
     fn a_caller_is_not_cleared_unless_the_gate_says_so() {
-        assert!(!SlugClaimCaller::project_writer().cleared_by_approval_gate);
-        assert!(
-            SlugClaimCaller::project_writer()
-                .cleared_by_approval_gate()
-                .cleared_by_approval_gate
-        );
+        assert!(SlugClaimCaller::project_writer()
+            .clearance
+            .not_asked()
+            .is_some());
+        assert!(SlugClaimCaller::project_writer()
+            .cleared(approved())
+            .clearance
+            .not_asked()
+            .is_none());
+    }
+
+    /// Approvals were off when the gate looked, so nobody was asked: the
+    /// insert asks the settings again, whatever the gate answered.
+    #[tokio::test]
+    async fn a_creation_nobody_was_asked_about_is_looked_up_again() {
+        let db = mock()
+            .append_query_results([vec![settings(true)]])
+            .into_connection();
+        let caller = SlugClaimCaller::project_writer().cleared(Clearance::NotAsked {
+            action: "create_project",
+        });
+
+        assert!(matches!(
+            require_creation_clearance(&db, "shop", &caller).await,
+            Err(ProjectError::CreationNeedsSecondPerson { .. })
+        ));
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("FOR SHARE"), "held until the insert: {log}");
     }
 }

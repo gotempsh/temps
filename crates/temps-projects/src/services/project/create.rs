@@ -562,7 +562,7 @@ impl ProjectService {
         // concurrent request raced us to the same slug, surface a typed
         // SlugConflict (HTTP 409) instead of a generic 500.
         let project_found_db = match self
-            .persist_named_project(project, true, &super::SourceCheck::NotGated)
+            .persist_named_project(project, super::naming::NamedWrite::Create(caller))
             .await
         {
             Ok(model) => model,
@@ -1526,6 +1526,7 @@ impl ProjectService {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             commits: Vec::new(),
+            clearance: temps_core::QueuedClearance::Settled,
         };
 
         self.queue_service

@@ -313,6 +313,30 @@ pub struct Model {
 }
 
 impl Model {
+    /// Fingerprint of what a deployment of this project is built from: where
+    /// the code is fetched and how it is turned into what runs. An approval
+    /// of a deployment only stands for these (ADR-136), wherever it is
+    /// planned.
+    pub fn built_from(&self) -> String {
+        temps_core::state_fingerprint(&(
+            (
+                &self.source_type,
+                self.git_provider_connection_id,
+                self.git_url.as_deref().filter(|url| !url.is_empty()),
+                self.is_public_repo,
+                &self.repo_owner,
+                &self.repo_name,
+                &self.main_branch,
+            ),
+            (
+                &self.directory,
+                self.pull_only_root_directory,
+                &self.preset,
+                &self.preset_config,
+            ),
+        ))
+    }
+
     /// The project's allowed capabilities as typed values, sorted. A stored
     /// value this build does not know (written by a newer version before a
     /// downgrade) is dropped, never passed on: unknown fails closed.

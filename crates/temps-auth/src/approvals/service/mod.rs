@@ -19,6 +19,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use temps_authz::ApiKeyScope;
 use temps_core::{
     ApprovalDetail, ApprovedChange, AuditContext, AuditLogger, ChangeApprovalError,
     ChangeApprovals, ChangeRequestTicket, ChangeRequesterKind, EncryptionService, IssuedCredential,
@@ -127,13 +128,50 @@ pub enum ApprovalListFilter {
 pub struct ApprovalViewer {
     pub user_id: Option<i32>,
     pub can_decide: bool,
+    /// Set for an API key bound to a project: it sees the requests it made
+    /// itself, never the other requests of its account.
+    pub confined: Option<ConfinedKey>,
+}
+
+/// An API key bound to a project or to one of its environments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfinedKey {
+    pub key_id: i32,
+    pub scope: ApiKeyScope,
+}
+
+impl ConfinedKey {
+    /// The requests this key made within its scope, by a plugin called with
+    /// it too. A credential id means a key only for these requester kinds.
+    fn own_requests(&self) -> Condition {
+        Condition::all()
+            .add(approval_requests::Column::RequesterCredentialId.eq(self.key_id))
+            .add(approval_requests::Column::RequesterKind.is_in([
+                ChangeRequesterKind::ApiKey.as_str(),
+                ChangeRequesterKind::Unattended.as_str(),
+            ]))
+            .add(approval_requests::Column::ProjectId.eq(self.scope.project_id))
+            .add_option(
+                self.scope
+                    .environment_id
+                    .map(|id| approval_requests::Column::EnvironmentId.eq(id)),
+            )
+    }
 }
 
 impl ApprovalViewer {
     pub fn from_auth(auth: &AuthContext) -> Self {
+        let confined = auth.api_key_scope().and_then(|scope| {
+            auth.api_key_info().map(|(_, key_id)| ConfinedKey {
+                key_id,
+                scope: *scope,
+            })
+        });
         Self {
             user_id: auth.user_id_opt(),
-            can_decide: auth.has_permission(&Permission::ApprovalsWrite),
+            can_decide: auth.api_key_scope().is_none()
+                && auth.has_permission(&Permission::ApprovalsWrite),
+            confined,
         }
     }
 
@@ -143,8 +181,11 @@ impl ApprovalViewer {
         if self.can_decide {
             return Some(Condition::all());
         }
-        self.user_id
-            .map(|user_id| Condition::all().add(approval_requests::Column::RequestedBy.eq(user_id)))
+        self.user_id.map(|user_id| {
+            Condition::all()
+                .add(approval_requests::Column::RequestedBy.eq(user_id))
+                .add_option(self.confined.map(|key| key.own_requests()))
+        })
     }
 }
 
@@ -818,13 +859,20 @@ impl ApprovalService {
     }
 
     /// Withdraw a request. Only the account that asked can, with any of its
-    /// credentials.
+    /// credentials but one: an API key bound to a project withdraws only what
+    /// it asked for itself.
     pub async fn cancel(
         &self,
         request_id: i32,
         requester: &AuthContext,
     ) -> Result<ApprovalRequestView, ApprovalError> {
+        let viewer = ApprovalViewer::from_auth(requester);
         let row = approval_requests::Entity::find_by_id(request_id)
+            .filter(
+                viewer
+                    .confined
+                    .map_or_else(Condition::all, |key| key.own_requests()),
+            )
             .one(self.db.as_ref())
             .await?
             .ok_or(ApprovalError::NotFound { request_id })?;
@@ -832,7 +880,7 @@ impl ApprovalService {
             row.requested_by.is_some() && row.requested_by == requester.user_id_opt();
         if !is_requester {
             // Someone who could not see the request learns nothing from this.
-            return Err(if ApprovalViewer::from_auth(requester).can_decide {
+            return Err(if viewer.can_decide {
                 ApprovalError::NotRequester { request_id }
             } else {
                 ApprovalError::NotFound { request_id }

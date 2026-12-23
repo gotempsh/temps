@@ -6,9 +6,12 @@ use sea_orm::{
     sea_query::OnConflict, ActiveValue::Set, EntityTrait, QuerySelect, TransactionTrait,
 };
 use temps_core::problemdetails::Problem;
+use temps_core::{Clearance, ClearanceRefused};
 use temps_entities::{
-    compose_security::ComposeSecurityPolicy, compose_security_legacy_migrations,
-    compose_security_policies, compose_security_policy_changes, projects,
+    approval_settings::{self, ConfirmError},
+    compose_security::ComposeSecurityPolicy,
+    compose_security_legacy_migrations, compose_security_policies, compose_security_policy_changes,
+    projects,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +24,9 @@ pub enum ComposeSecurityError {
     NotCompose { project_id: i32 },
     #[error("Explicit risk acknowledgement is required to disable Compose security checks for project {project_id}")]
     AcknowledgementRequired { project_id: i32 },
+    /// What let the change past its approval gate no longer holds (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] ClearanceRefused),
     #[error("Failed to {operation} Compose security settings for project {project_id}: {source}")]
     Database {
         project_id: i32,
@@ -32,6 +38,7 @@ pub enum ComposeSecurityError {
 impl From<ComposeSecurityError> for Problem {
     fn from(error: ComposeSecurityError) -> Self {
         let status = match &error {
+            ComposeSecurityError::Clearance(refused) => return Problem::from(refused.clone()),
             ComposeSecurityError::Conflict { .. } => StatusCode::CONFLICT,
             ComposeSecurityError::NotFound { .. } => StatusCode::NOT_FOUND,
             ComposeSecurityError::NotCompose { .. }
@@ -90,15 +97,35 @@ pub async fn read(
         .unwrap_or_default())
 }
 
+/// A new policy, and what the person sending it saw and acknowledged.
+#[derive(Debug, Clone)]
+pub struct PolicyChange {
+    pub policy: ComposeSecurityPolicy,
+    /// The risk of the checks it turns off was acknowledged.
+    pub acknowledged: bool,
+    /// The policy it replaces, as it was read; refused when another save
+    /// landed since.
+    pub expected_policy: ComposeSecurityPolicy,
+    pub acknowledge_legacy_migration: bool,
+}
+
+/// Replace a project's policy. `clearance` is what the approval gate
+/// answered, confirmed here once the project row is locked: an approved
+/// policy names the one it replaces, and one nobody was asked about is
+/// refused once approvals are on.
 pub async fn update(
     db: &temps_database::DbConnection,
     project_id: i32,
     actor: i32,
-    policy: ComposeSecurityPolicy,
-    acknowledged: bool,
-    expected_policy: ComposeSecurityPolicy,
-    acknowledge_legacy_migration: bool,
+    change: PolicyChange,
+    clearance: &Clearance,
 ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+    let PolicyChange {
+        policy,
+        acknowledged,
+        expected_policy,
+        acknowledge_legacy_migration,
+    } = change;
     let tx = db
         .begin()
         .await
@@ -133,6 +160,12 @@ pub async fn update(
     {
         return Err(ComposeSecurityError::AcknowledgementRequired { project_id });
     }
+    approval_settings::confirm::<_, ConfirmError>(clearance, &tx, String::new)
+        .await
+        .map_err(|error| match error {
+            ConfirmError::Refused(refused) => ComposeSecurityError::Clearance(refused),
+            ConfirmError::Database(source) => db_error(project_id, "read approvals for", source),
+        })?;
     compose_security_policies::Entity::insert(compose_security_policies::ActiveModel {
         project_id: Set(project_id),
         policy: Set(policy.clone()),
@@ -211,6 +244,20 @@ mod tests {
         }
     }
 
+    fn change(
+        policy: ComposeSecurityPolicy,
+        acknowledged: bool,
+        expected_policy: ComposeSecurityPolicy,
+        acknowledge_legacy_migration: bool,
+    ) -> PolicyChange {
+        PolicyChange {
+            policy,
+            acknowledged,
+            expected_policy,
+            acknowledge_legacy_migration,
+        }
+    }
+
     #[tokio::test]
     async fn missing_policy_defaults_to_all_checks_enabled() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -277,10 +324,8 @@ mod tests {
                 &db,
                 7,
                 1,
-                granted(),
-                false,
-                ComposeSecurityPolicy::default(),
-                false
+                change(granted(), false, ComposeSecurityPolicy::default(), false),
+                &Clearance::Settled
             )
             .await,
             Err(ComposeSecurityError::AcknowledgementRequired { project_id: 7 })
@@ -311,10 +356,8 @@ mod tests {
                 &db,
                 7,
                 1,
-                granted(),
-                true,
-                ComposeSecurityPolicy::default(),
-                false
+                change(granted(), true, ComposeSecurityPolicy::default(), false),
+                &Clearance::Settled
             )
             .await
             .unwrap(),
@@ -342,10 +385,8 @@ mod tests {
                 &db,
                 7,
                 1,
-                granted(),
-                true,
-                ComposeSecurityPolicy::default(),
-                false
+                change(granted(), true, ComposeSecurityPolicy::default(), false),
+                &Clearance::Settled
             )
             .await,
             Err(ComposeSecurityError::Database {
@@ -379,10 +420,8 @@ mod tests {
                 &db,
                 7,
                 1,
-                ComposeSecurityPolicy::default(),
-                false,
-                granted(),
-                false
+                change(ComposeSecurityPolicy::default(), false, granted(), false),
+                &Clearance::Settled
             )
             .await
             .unwrap(),
@@ -403,9 +442,57 @@ mod tests {
             .disabled_checks
             .insert(ComposeSecurityCheck::Extends);
         assert!(matches!(
-            update(&db, 7, 1, proposed, true, stale, false).await,
+            update(
+                &db,
+                7,
+                1,
+                change(proposed, true, stale, false),
+                &Clearance::Settled
+            )
+            .await,
             Err(ComposeSecurityError::Conflict { project_id: 7 })
         ));
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("ROLLBACK"));
+        assert!(!log.contains("INSERT"));
+    }
+    /// ADR-136: approvals were off when the gate looked, and are on by the
+    /// time the policy is written.
+    #[tokio::test]
+    async fn a_policy_nobody_was_asked_about_is_refused_once_approvals_are_on() {
+        let now = chrono::Utc::now();
+        let settings = temps_entities::approval_settings::Model {
+            id: temps_entities::approval_settings::SETTINGS_ROW_ID,
+            enabled: true,
+            approver_mfa_min_age_hours: 24,
+            request_ttl_hours: 24,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([Vec::<compose_security_policies::Model>::new()])
+            .append_query_results([[settings]])
+            .into_connection();
+        let error = update(
+            &db,
+            7,
+            1,
+            change(granted(), true, ComposeSecurityPolicy::default(), false),
+            &Clearance::NotAsked {
+                action: "change_compose_security",
+            },
+        )
+        .await
+        .expect_err("it needs a second person by now");
+        assert!(
+            matches!(
+                error,
+                ComposeSecurityError::Clearance(temps_core::ClearanceRefused::NowRequired { .. })
+            ),
+            "{error:?}"
+        );
         let log = format!("{:?}", db.into_transaction_log());
         assert!(log.contains("ROLLBACK"));
         assert!(!log.contains("INSERT"));

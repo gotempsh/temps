@@ -27,7 +27,7 @@ pub(crate) const NEVER_STARTED_CONTEXT_KEY: &str = "never_started";
 
 /// SQL condition that holds for every deployment except one marked
 /// [`NEVER_STARTED_CONTEXT_KEY`]. NULL-safe like
-/// [`super::job_processor::not_refused_for_instance_admin_sql`].
+/// [`super::job_processor::not_refused_sql`].
 pub(crate) fn not_never_started_sql() -> String {
     format!("COALESCE(deployments.context_vars->>'{NEVER_STARTED_CONTEXT_KEY}', '') <> 'true'")
 }

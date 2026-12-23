@@ -20,6 +20,10 @@ pub type Result<T, E = NotificationError> = std::result::Result<T, E>;
 
 #[derive(Debug, Error)]
 pub enum NotificationError {
+    /// A mail server needs a second person by now (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error("Notification provider with ID {provider_id} not found")]
     ProviderNotFound { provider_id: i32 },
 

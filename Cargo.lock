@@ -14181,6 +14181,7 @@ dependencies = [
  "temps-workload",
  "temps-workload-ingress",
  "thiserror 2.0.21",
+ "tokio",
  "utoipa",
 ]
 

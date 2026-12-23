@@ -12,9 +12,12 @@ use temps_config::deployment_config::DeploymentConfigExt;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
 use temps_core::{
-    EnvironmentCreatedJob, EnvironmentDeletedJob, Job, JobQueue, PublicHostnameStrategy,
+    Clearance, ClearanceRefused, EnvironmentCreatedJob, EnvironmentDeletedJob, Job, JobQueue,
+    PublicHostnameStrategy,
 };
-use temps_entities::{domain_delivery_bindings, environment_domains, environments, projects};
+use temps_entities::{
+    approval_settings, domain_delivery_bindings, environment_domains, environments, projects,
+};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -149,6 +152,11 @@ pub enum EnvironmentError {
         branch: String,
     },
 
+    /// What let the request past its approval gate no longer holds where the
+    /// change is written (ADR-136 D5).
+    #[error(transparent)]
+    Clearance(#[from] ClearanceRefused),
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -160,8 +168,11 @@ pub enum EnvironmentError {
 /// was there before; on another, it hands those secrets to other code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreOnBranch {
-    /// Any: nobody has to agree to it (approvals are off).
+    /// Any: Temps creates the environment itself, with nobody to ask.
     Allowed,
+    /// Any, as long as what let the request through still holds: nobody was
+    /// asked, because approvals were off.
+    Cleared(Clearance),
     /// Only the one in this [`settings_fingerprint`], which was put before a
     /// second person; `None` when there was none to ask about.
     Checked(Option<String>),
@@ -275,6 +286,7 @@ impl From<EnvironmentError> for Problem {
                 .detail(error.to_string())
                 .value("error_code", "ENVIRONMENT_RESTORE_NOT_CHECKED")
                 .build(),
+            EnvironmentError::Clearance(refused) => Problem::from(refused),
             EnvironmentError::NameAlreadyExists { .. } => temps_core::error_builder::conflict()
                 .title("Environment Already Exists")
                 .detail(error.to_string())
@@ -1056,9 +1068,12 @@ impl EnvironmentService {
 
         // Restore the soft-deleted environment found above, if any.
         if let Some(deleted_env) = deleted {
-            if let RestoreOnBranch::Checked(state) = &restore {
-                let same_branch = deleted_env.branch.as_deref() == Some(branch.as_str());
-                if !same_branch && state.as_deref() != Some(&settings_fingerprint(&deleted_env)) {
+            let same_branch = deleted_env.branch.as_deref() == Some(branch.as_str());
+            match &restore {
+                RestoreOnBranch::Checked(state)
+                    if !same_branch
+                        && state.as_deref() != Some(&settings_fingerprint(&deleted_env)) =>
+                {
                     return Err(EnvironmentError::RestoreNotChecked {
                         project_id,
                         environment_id: deleted_env.id,
@@ -1066,6 +1081,15 @@ impl EnvironmentService {
                         branch,
                     });
                 }
+                RestoreOnBranch::Cleared(clearance) if !same_branch => {
+                    approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, || {
+                        settings_fingerprint(&deleted_env)
+                    })
+                    .await?;
+                }
+                RestoreOnBranch::Allowed
+                | RestoreOnBranch::Cleared(_)
+                | RestoreOnBranch::Checked(_) => {}
             }
             info!(
                 "Restoring soft-deleted environment {} ({:?}) in project {}",
@@ -1312,6 +1336,7 @@ impl EnvironmentService {
             settings,
             ceiling_enforcement,
             None,
+            &Clearance::Settled,
         )
         .await
     }
@@ -1323,6 +1348,8 @@ impl EnvironmentService {
     /// longer has those settings once it holds the lock, so a save that
     /// needed no approval against them cannot write over an approved change
     /// that landed in between, nor an approved save over a newer edit.
+    /// `clearance` is what the gate answered: when nobody was asked because
+    /// approvals were off, the save is refused once they are on.
     pub async fn update_environment_settings_checked(
         &self,
         project_id_param: i32,
@@ -1330,6 +1357,7 @@ impl EnvironmentService {
         settings: crate::handlers::UpdateEnvironmentSettingsRequest,
         ceiling_enforcement: temps_config::CeilingEnforcement,
         checked_state: &str,
+        clearance: &Clearance,
     ) -> Result<environments::Model, EnvironmentError> {
         self.save_environment_settings(
             project_id_param,
@@ -1337,6 +1365,7 @@ impl EnvironmentService {
             settings,
             ceiling_enforcement,
             Some(checked_state),
+            clearance,
         )
         .await
     }
@@ -1348,6 +1377,7 @@ impl EnvironmentService {
         settings: crate::handlers::UpdateEnvironmentSettingsRequest,
         ceiling_enforcement: temps_config::CeilingEnforcement,
         checked_state: Option<&str>,
+        clearance: &Clearance,
     ) -> Result<environments::Model, EnvironmentError> {
         // Everything that does not need the environment row happens before
         // the transaction below, so it never holds the placement lock (and
@@ -1424,6 +1454,10 @@ impl EnvironmentService {
                 });
             }
         }
+        approval_settings::confirm::<_, EnvironmentError>(clearance, &txn, || {
+            settings_fingerprint(&environment)
+        })
+        .await?;
 
         // Update the environment with new settings
         let mut active_model: environments::ActiveModel = environment.clone().into();
@@ -3242,6 +3276,7 @@ pub(crate) mod tests {
                 },
                 temps_config::CeilingEnforcement::Bypass,
                 &settings_fingerprint(&checked),
+                &Clearance::Settled,
             )
             .await
             .expect_err("the environment changed since it was checked");
@@ -3265,6 +3300,66 @@ pub(crate) mod tests {
         );
         assert!(log.contains("FOR UPDATE"), "{log}");
         // Read under the lock, and nothing written.
+        assert!(!log.contains(" SET "), "{log}");
+    }
+
+    fn approvals_on() -> approval_settings::Model {
+        let now = chrono::Utc::now();
+        approval_settings::Model {
+            id: approval_settings::SETTINGS_ROW_ID,
+            enabled: true,
+            approver_mfa_min_age_hours: 24,
+            request_ttl_hours: 24,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// ADR-136: the environment is as it was checked, but approvals were off
+    /// then and are on by the time the save holds the row.
+    #[tokio::test]
+    async fn a_save_nobody_was_asked_about_is_refused_once_approvals_are_on() {
+        let current = env_for_ceiling_test();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![current.clone()]])
+                .append_query_results([vec![approvals_on()]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db.clone(), Default::default());
+
+        let error = service
+            .update_environment_settings_checked(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    branch: Some(Some("release".to_string())),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+                &settings_fingerprint(&current),
+                &Clearance::NotAsked {
+                    action: "change_project_source",
+                },
+            )
+            .await
+            .expect_err("it needs a second person by now");
+
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "APPROVAL_NOW_REQUIRED");
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the service held the only other handle")
+                .into_transaction_log()
+        );
         assert!(!log.contains(" SET "), "{log}");
     }
 
@@ -3297,6 +3392,7 @@ pub(crate) mod tests {
                 },
                 temps_config::CeilingEnforcement::Bypass,
                 &settings_fingerprint(&current),
+                &Clearance::Settled,
             )
             .await
             .expect("saved");
@@ -4194,9 +4290,31 @@ pub(crate) mod tests {
             protected: !deleted.protected,
             ..deleted.clone()
         };
-        for restore in [
-            RestoreOnBranch::Checked(None),
-            RestoreOnBranch::Checked(Some(settings_fingerprint(&earlier))),
+        for (restore, code) in [
+            (
+                RestoreOnBranch::Checked(None),
+                "ENVIRONMENT_RESTORE_NOT_CHECKED",
+            ),
+            (
+                RestoreOnBranch::Checked(Some(settings_fingerprint(&earlier))),
+                "ENVIRONMENT_RESTORE_NOT_CHECKED",
+            ),
+            // Approved as it was then.
+            (
+                RestoreOnBranch::Cleared(Clearance::Approved {
+                    request_id: 41,
+                    action: "change_project_source".to_string(),
+                    held_state: Some(settings_fingerprint(&earlier)),
+                }),
+                "APPROVED_CHANGE_STALE",
+            ),
+            // Nobody was asked, because approvals were off when the gate looked.
+            (
+                RestoreOnBranch::Cleared(Clearance::NotAsked {
+                    action: "change_project_source",
+                }),
+                "APPROVAL_NOW_REQUIRED",
+            ),
         ] {
             let db = Arc::new(
                 MockDatabase::new(DatabaseBackend::Postgres)
@@ -4205,6 +4323,7 @@ pub(crate) mod tests {
                     )]])
                     .append_query_results([Vec::<environments::Model>::new()])
                     .append_query_results([vec![deleted.clone()]])
+                    .append_query_results([vec![approvals_on()]])
                     .into_connection(),
             );
             let mut service =
@@ -4220,20 +4339,9 @@ pub(crate) mod tests {
                 )
                 .await
                 .expect_err("nobody was asked about this environment");
-            assert!(
-                matches!(
-                    &error,
-                    EnvironmentError::RestoreNotChecked { project_id: 10, environment_id: 1, branch, .. }
-                        if branch == "attacker"
-                ),
-                "{error:?}"
-            );
             let problem = temps_core::problemdetails::Problem::from(error);
             assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
-            assert_eq!(
-                problem.body["error_code"],
-                "ENVIRONMENT_RESTORE_NOT_CHECKED"
-            );
+            assert_eq!(problem.body["error_code"], code);
             drop(service);
             let log = format!(
                 "{:?}",

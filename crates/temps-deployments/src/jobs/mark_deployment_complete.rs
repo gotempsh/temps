@@ -1861,13 +1861,13 @@ WHERE project.id = $2
                             .add(deployments::Column::Id.gt(deployment.id)),
                     ),
             )
-            // A Git push refused because only an instance administrator may
-            // deploy the project is recorded as a deployment marked refused.
-            // It never ran, so it must not stop the administrator's
-            // deployment from taking the route. Any other newer deployment,
-            // failed or not, still counts.
+            // A Git deployment that was refused, because only an instance
+            // administrator may deploy the project or nobody approved it, is
+            // recorded as a deployment marked refused. It never ran, so it
+            // must not stop one that was allowed from taking the route. Any
+            // other newer deployment, failed or not, still counts.
             .filter(sea_orm::sea_query::Expr::cust(
-                crate::services::job_processor::not_refused_for_instance_admin_sql(),
+                crate::services::job_processor::not_refused_sql(),
             ))
             // Nor does a source upload kept as failed because it could not
             // be planned or queued: it never started either.

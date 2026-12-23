@@ -3042,7 +3042,7 @@ mod tests {
             crate::mfa_guard::test_support::encryption(),
         );
         let (updated, temporary_password) = user_service
-            .admin_reset_password(user.id, None, &crate::approvals::HeldState::default())
+            .admin_reset_password(user.id, None, &temps_core::Clearance::Settled)
             .await
             .unwrap();
 
@@ -3144,7 +3144,7 @@ mod tests {
             db.db.clone(),
             crate::mfa_guard::test_support::encryption(),
         )
-        .admin_reset_password(user.id, None, &crate::approvals::HeldState::default())
+        .admin_reset_password(user.id, None, &temps_core::Clearance::Settled)
         .await
         .unwrap();
 
@@ -5463,7 +5463,7 @@ mod tests {
         );
 
         user_service
-            .restore_user(user.id, &crate::approvals::HeldState::default())
+            .restore_user(user.id, &temps_core::Clearance::Settled)
             .await
             .unwrap();
         let signed_in = login()

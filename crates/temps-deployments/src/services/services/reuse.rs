@@ -40,6 +40,37 @@ fn resolve_reused_health(
     Ok(health)
 }
 
+/// What decides the outcome of running `deployment` again: what it ran, and
+/// where the project's code comes from and how it is built, which a rebuild
+/// takes from the project as it is then. An approval only stands for these:
+/// the gate holds it against them, and [`DeploymentService`] compares them
+/// again on the rows it runs from.
+pub(crate) fn rebuild_state(deployment: &deployments::Model, project: &projects::Model) -> String {
+    temps_core::state_fingerprint(&(
+        (
+            &deployment.image_name,
+            &deployment.branch_ref,
+            &deployment.tag_ref,
+            &deployment.commit_sha,
+        ),
+        (
+            &project.source_type,
+            project.git_provider_connection_id,
+            &project.git_url,
+            project.is_public_repo,
+            &project.repo_owner,
+            &project.repo_name,
+            &project.main_branch,
+        ),
+        (
+            &project.directory,
+            project.pull_only_root_directory,
+            &project.preset,
+            &project.preset_config,
+        ),
+    ))
+}
+
 /// Run a failed mark-complete job's cleanup and describe both outcomes.
 ///
 /// Promotion and rollback drive their jobs by hand instead of through the

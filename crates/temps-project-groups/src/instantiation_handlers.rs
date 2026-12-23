@@ -68,19 +68,21 @@ pub struct InstantiationAppState {
 
 /// Creating services here creates projects as steps of a larger run, which
 /// cannot be held for a second person (ADR-136). While the policy wants one
-/// for creating a project, the run is refused before it starts anything.
+/// for creating a project, the run is refused before it starts anything. The
+/// project service asks again where it inserts each project.
 async fn require_creation_not_held(
     authorizer: &dyn temps_core::SensitiveActionAuthorizer,
     auth: &temps_authz::context::AuthContext,
 ) -> Result<(), Problem> {
-    temps_authz::second_person::require_unheld(
+    let _: temps_core::Clearance = temps_authz::second_person::require_unheld(
         authorizer,
         auth,
         temps_core::SensitiveAction::CreateProject,
         "Create each service on its own with POST /projects or POST /projects/from-template, \
          which wait for the approval.",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 pub fn router(state: Arc<InstantiationAppState>) -> Router {

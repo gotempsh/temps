@@ -1218,7 +1218,8 @@ pub async fn create_project(
         project.expected_slug.as_deref(),
     )
     .await?;
-    super::approval_gates::create_project(call, &project, holds_docker_socket).await?;
+    let clearance =
+        super::approval_gates::create_project(call, &project, holds_docker_socket).await?;
     let owner_user_id = super::approval_gates::creation_owner(&auth, approved.as_deref());
 
     let project_req = crate::services::types::CreateProjectRequest {
@@ -1304,13 +1305,13 @@ pub async fn create_project(
                 .create_project_with_services_as(
                     project_req,
                     managed_services,
-                    // The approval gate above let this creation through.
+                    // What the approval gate above answered.
                     &crate::services::types::SlugClaimCaller::from_request(
                         &auth,
                         authorizer.as_ref(),
                     )
                     .created_by(owner_user_id)
-                    .cleared_by_approval_gate(),
+                    .cleared(clearance),
                 )
                 .await;
             if let Ok((new_project, created_services)) = &created {
@@ -3588,6 +3589,7 @@ fn authorize_pipeline_scope(
         (status = 403, description = "Deployment permission or scope denied, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 200, description = "Pipeline triggered successfully", body = TriggerPipelineResponse),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project changed after the pipeline was held (`error_code` `APPROVED_CHANGE_STALE`); nothing was queued, make the request again"),
         (status = 400, description = "Invalid request"),
         (status = 500, description = "Internal server error")
     ),
@@ -3651,7 +3653,7 @@ pub async fn trigger_project_pipeline(
 
     // ADR-136: deploying to a protected environment waits for a second
     // person while approvals are on, before the audit event and the run.
-    super::approval_gates::deploy_to_protected_environment(
+    let clearance = super::approval_gates::deploy_to_protected_environment(
         super::approval_gates::GateCall {
             gate: &state.approval_gate,
             auth: &auth,
@@ -3713,6 +3715,7 @@ pub async fn trigger_project_pipeline(
                 .has_permission(&Permission::GitRepositoriesRead)
                 .then(|| authority.user_id())
                 .flatten(),
+            &clearance,
         )
         .await
         .map_err(|e| {
@@ -4105,8 +4108,9 @@ pub async fn create_project_from_template(
         None,
     )
     .await?;
-    super::approval_gates::create_project_from_template(call, &request, holds_docker_socket)
-        .await?;
+    let clearance =
+        super::approval_gates::create_project_from_template(call, &request, holds_docker_socket)
+            .await?;
     let owner_user_id = super::approval_gates::creation_owner(&auth, approved.as_deref());
 
     // 1. Get the template
@@ -4188,13 +4192,13 @@ pub async fn create_project_from_template(
     // repository creation below, so it can pre-flight-check authorization
     // and step-up before that irreversible external side effect — and then
     // reused for the authoritative check at creation time.
-    // The approval gate above let this creation through.
+    // What the approval gate above answered, for the insert to confirm.
     let slug_claim_caller = crate::services::types::SlugClaimCaller::from_request(
         &auth,
         state.sensitive_action_authorizer.as_ref(),
     )
     .created_by(owner_user_id)
-    .cleared_by_approval_gate();
+    .cleared(clearance);
     state
         .project_service
         .preflight_guard_reserved_slug(&planned_project_slug, &slug_claim_caller)

@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
     lock_environment_to_deploy, DeploymentGateSlot, DeploymentInsertError, JobProcessorService,
-    SecondPerson, WorkflowExecutionService, WorkflowPlanner,
+    WorkflowExecutionService, WorkflowPlanner, NOBODY_ASKED,
 };
 
 const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
@@ -308,7 +308,7 @@ async fn refuse_protected_environment<C: sea_orm::ConnectionTrait>(
     if !environment.protected {
         return Ok(());
     }
-    let settings = temps_auth::approvals::load_approval_settings(conn)
+    let approvals_on = temps_entities::approval_settings::enabled_for_write(conn)
         .await
         .map_err(|error| SourceDropError::Database {
             reason: format!(
@@ -317,7 +317,7 @@ async fn refuse_protected_environment<C: sea_orm::ConnectionTrait>(
                 environment.id
             ),
         })?;
-    if settings.enabled {
+    if approvals_on {
         tracing::warn!(
             project_id,
             environment_id = environment.id,
@@ -340,7 +340,7 @@ async fn refuse_source_promotion<C: sea_orm::ConnectionTrait>(
     conn: &C,
     project_id: i32,
 ) -> Result<(), SourceDropError> {
-    let settings = temps_auth::approvals::load_approval_settings(conn)
+    let approvals_on = temps_entities::approval_settings::enabled_for_write(conn)
         .await
         .map_err(|error| SourceDropError::Database {
             reason: format!(
@@ -348,7 +348,7 @@ async fn refuse_source_promotion<C: sea_orm::ConnectionTrait>(
                  uploaded source: {error}"
             ),
         })?;
-    if settings.enabled {
+    if approvals_on {
         tracing::warn!(
             project_id,
             "Refused a source drop that would change a manual project's source while approvals are on"
@@ -366,27 +366,22 @@ async fn lock_for_source_drop(
     environment_id: i32,
     promote_manual_source: bool,
 ) -> Result<(), SourceDropError> {
-    lock_environment_to_deploy(
-        transaction,
-        project_id,
-        environment_id,
-        SecondPerson::NotAsked,
-    )
-    .await
-    .map_err(|error| match error {
-        DeploymentInsertError::NeedsSecondPerson {
-            project_id,
-            environment_id,
-            environment_name,
-        } => SourceDropError::ProtectedEnvironment {
-            project_id,
-            environment_id,
-            environment_name,
-        },
-        error @ DeploymentInsertError::Database { .. } => SourceDropError::Database {
-            reason: format!("could not lock deployment generation: {error}"),
-        },
-    })?;
+    lock_environment_to_deploy(transaction, project_id, environment_id, &NOBODY_ASKED)
+        .await
+        .map_err(|error| match error {
+            DeploymentInsertError::NeedsSecondPerson {
+                project_id,
+                environment_id,
+                environment_name,
+            } => SourceDropError::ProtectedEnvironment {
+                project_id,
+                environment_id,
+                environment_name,
+            },
+            error @ DeploymentInsertError::Database { .. } => SourceDropError::Database {
+                reason: format!("could not lock deployment generation: {error}"),
+            },
+        })?;
     if promote_manual_source {
         refuse_source_promotion(transaction, project_id).await?;
     }

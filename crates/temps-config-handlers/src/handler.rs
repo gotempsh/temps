@@ -3912,7 +3912,7 @@ fn take_expected_revision(body: &mut serde_json::Value) -> Result<Option<String>
         (status = 200, description = "Settings updated successfully", body = SettingsUpdateResponse),
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Bad request - invalid settings"),
-        (status = 409, description = "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, or the public ingress hostname is in use; nothing was saved"),
+        (status = 409, description = "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -4124,7 +4124,7 @@ async fn save_settings(
     let stored_external_url =
         sanitize_optional_url("External", stored_settings.external_url.clone())
             .unwrap_or_else(|_| stored_settings.external_url.clone());
-    if settings.external_url != stored_external_url {
+    let clearance = if settings.external_url != stored_external_url {
         temps_auth::second_person::require_unheld(
             app_state.sensitive_action_authorizer.as_ref(),
             auth,
@@ -4133,8 +4133,10 @@ async fn save_settings(
              off with PUT /approvals/settings, which another administrator approves, change the \
              URL, then turn approvals on again. Every other setting can be saved as usual",
         )
-        .await?;
-    }
+        .await?
+    } else {
+        temps_core::Clearance::Settled
+    };
 
     let previous_bulk_guards = BulkActivationGuards::from(&stored_settings.cloud);
     let next_bulk_guards = BulkActivationGuards::from(&settings.cloud);
@@ -4350,6 +4352,7 @@ async fn save_settings(
                 revision_of: settings_revision,
                 merge_base: Some(stored_settings),
             }),
+            &clearance,
         )
         .await
     {
@@ -4610,6 +4613,9 @@ async fn save_settings(
                 message: "Settings updated successfully".to_string(),
                 revision: saved_revision,
             })
+        }
+        Err(temps_config::ConfigServiceError::Clearance(refused)) => {
+            Err(Problem::from(refused).into())
         }
         Err(temps_config::ConfigServiceError::MergeBaseMoved) => {
             Err(SettingsSaveError::MergeBaseMoved)
@@ -8690,6 +8696,7 @@ mod tests {
                     revision_of: settings_revision,
                     merge_base: Some(snapshot.clone()),
                 }),
+                &temps_core::Clearance::Settled,
             )
             .await;
         assert!(

@@ -12,7 +12,7 @@
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
 use temps_core::problemdetails::Problem;
 use temps_core::{
-    ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
+    ApprovalDetail, ApprovedChange, Clearance, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
 
 /// Who is asking, and on which request.
@@ -58,10 +58,10 @@ async fn environment_branch(
     change: BranchChange<'_>,
     target: BranchTarget<'_>,
     wanted: Option<&Option<String>>,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     let changes = wanted.is_some_and(|wanted| wanted != target.current);
     if !changes && change.approved.is_none() {
-        return Ok(());
+        return Ok(Clearance::Settled);
     }
     let wanted = wanted.unwrap_or(target.current);
     change
@@ -92,13 +92,14 @@ async fn environment_branch(
         .await
 }
 
-/// A save of an environment's settings, through the one gate it needs.
+/// A save of an environment's settings, through the one gate it needs. The
+/// save confirms the [`Clearance`] under the environment's lock.
 pub(super) async fn environment_settings(
     change: BranchChange<'_>,
     project: &temps_entities::projects::Model,
     environment: &temps_entities::environments::Model,
     settings: &super::types::UpdateEnvironmentSettingsRequest,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     if removes_protection_gate(environment.protected, settings.protected) {
         environment_protection(
             change,
@@ -155,8 +156,10 @@ pub(super) async fn environment_restore(
     branch: &str,
 ) -> Result<RestoreOnBranch, Problem> {
     let action = SensitiveAction::ChangeProjectSource { project_id };
-    if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
-        return Ok(RestoreOnBranch::Allowed);
+    if call.approved.is_none() {
+        if let Some(clearance) = call.gate.allows(call.auth, &action).await {
+            return Ok(RestoreOnBranch::Cleared(clearance));
+        }
     }
     let restored = environments
         .restored_on_another_branch(project_id, name, branch)
@@ -166,7 +169,8 @@ pub(super) async fn environment_restore(
         return Ok(RestoreOnBranch::Checked(None));
     }
     let project = environments.get_project(project_id).await?;
-    call.gate
+    let clearance = call
+        .gate
         .require(call.auth, call.metadata, call.approved, action, || {
             ApprovalSubmission {
                 project_id: Some(project_id),
@@ -201,7 +205,11 @@ pub(super) async fn environment_restore(
             }
         })
         .await?;
-    Ok(RestoreOnBranch::Checked(state))
+    Ok(match clearance {
+        // Approvals were turned off between the two questions.
+        Clearance::NotAsked { .. } | Clearance::Settled => RestoreOnBranch::Cleared(clearance),
+        Clearance::Approved { .. } => RestoreOnBranch::Checked(state),
+    })
 }
 
 /// Turning an environment's protection off (ADR-136 D8). While approvals
@@ -218,10 +226,10 @@ async fn environment_protection(
     target: ProtectionTarget<'_>,
     wanted: Option<bool>,
     branch: Option<&Option<String>>,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     let removes_protection = target.currently_protected && wanted == Some(false);
     if !removes_protection && change.approved.is_none() {
-        return Ok(());
+        return Ok(Clearance::Settled);
     }
     change
         .gate
@@ -410,7 +418,7 @@ mod tests {
         decision: SensitiveActionDecision,
         current: Option<&str>,
         wanted: Option<&Option<String>>,
-    ) -> (Result<(), Problem>, Vec<NewChangeRequest>) {
+    ) -> (Result<Clearance, Problem>, Vec<NewChangeRequest>) {
         let (gate, recorded) = gate(decision);
         let result = environment_branch(
             BranchChange {
@@ -505,7 +513,7 @@ mod tests {
         let (gate, recorded) = gate(SensitiveActionDecision::RequireApproval);
         let approved = ApprovedChange::new(1, "change_project_source".to_string());
 
-        environment_branch(
+        let clearance = environment_branch(
             BranchChange {
                 gate: &gate,
                 auth: &auth(),
@@ -520,6 +528,7 @@ mod tests {
         .await
         .expect("the approval opens the gate");
 
+        assert_eq!(clearance, temps_core::Clearance::approved(&approved));
         assert!(approved.was_claimed());
         assert!(recorded.0.lock().unwrap().is_empty());
     }
@@ -529,7 +538,7 @@ mod tests {
         currently_protected: bool,
         wanted: Option<bool>,
         branch: Option<&Option<String>>,
-    ) -> (Result<(), Problem>, Vec<NewChangeRequest>) {
+    ) -> (Result<Clearance, Problem>, Vec<NewChangeRequest>) {
         let (gate, recorded) = gate(decision);
         let current_branch = Some("main".to_string());
         let result = environment_protection(
@@ -653,7 +662,7 @@ mod tests {
         approved: &ApprovedChange,
         precondition: &str,
         wanted: Option<&Option<String>>,
-    ) -> Result<(), Problem> {
+    ) -> Result<Clearance, Problem> {
         let (gate, _) = gate(SensitiveActionDecision::RequireApproval);
         environment_branch(
             BranchChange {
@@ -686,9 +695,10 @@ mod tests {
         // Unchanged since: it runs.
         let approved = ApprovedChange::new(2, "change_project_source")
             .with_precondition(Some("v1".to_string()));
-        replay_branch(&approved, "v1", Some(&Some("release".to_string())))
+        let clearance = replay_branch(&approved, "v1", Some(&Some("release".to_string())))
             .await
             .expect("current");
+        assert_eq!(clearance, temps_core::Clearance::approved(&approved));
         assert!(approved.was_claimed());
     }
 
@@ -921,7 +931,12 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(result.expect("approvals are off"), RestoreOnBranch::Allowed);
+        assert_eq!(
+            result.expect("approvals are off"),
+            RestoreOnBranch::Cleared(Clearance::NotAsked {
+                action: "change_project_source"
+            })
+        );
         assert!(recorded.is_empty());
     }
 }

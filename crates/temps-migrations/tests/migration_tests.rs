@@ -15471,9 +15471,8 @@ COMMIT;
     );
     assert_eq!(enrolled_at(9804).await?, None);
 
-    // Off by default, one row at most, bounded values.
-    db.execute_unprepared("INSERT INTO approval_settings (id) VALUES (1)")
-        .await?;
+    // The one row is there from the start, so a write that depends on it can
+    // lock it. Off by default, bounded values.
     let row = db
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,

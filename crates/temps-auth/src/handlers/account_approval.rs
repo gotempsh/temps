@@ -11,7 +11,7 @@ use std::future::Future;
 
 use temps_core::problemdetails::Problem;
 use temps_core::{
-    ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
+    ApprovalDetail, ApprovedChange, Clearance, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
 use temps_entities::types::RoleType;
 use temps_entities::users;
@@ -70,7 +70,7 @@ impl Call<'_> {
         self,
         action: SensitiveAction,
         submission: impl FnOnce(ReplayableRequest) -> ApprovalSubmission,
-    ) -> Result<(), Problem> {
+    ) -> Result<Clearance, Problem> {
         let held = self.held;
         self.gate
             .require(self.auth, self.metadata, self.approved, action, || {
@@ -88,7 +88,7 @@ pub(super) async fn require_second_person(
     user: &users::Model,
     summary: String,
     more: Vec<ApprovalDetail>,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     call.require(action, |held| {
         let mut details = vec![account(user)];
         details.extend(more);
@@ -105,9 +105,11 @@ pub(super) async fn require_if_gated(
     load: impl Future<Output = Result<users::Model, UserServiceError>>,
     summary: impl FnOnce(&users::Model) -> String,
     more: Vec<ApprovalDetail>,
-) -> Result<(), Problem> {
-    if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
-        return Ok(());
+) -> Result<Clearance, Problem> {
+    if call.approved.is_none() {
+        if let Some(clearance) = call.gate.allows(call.auth, &action).await {
+            return Ok(clearance);
+        }
     }
     let user = load.await?;
     let summary = summary(&user);
@@ -121,7 +123,7 @@ pub(super) async fn require_for_role(
     user: &users::Model,
     role: &RoleType,
     replaces_others: bool,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     let mut details = vec![ApprovalDetail::new("Role", role.to_string())];
     if replaces_others {
         details.push(ApprovalDetail::new(
@@ -141,7 +143,7 @@ pub(super) async fn require_for_role(
 
 /// Hold a change of the email address of `user_id`, whom `load` reads, to `email`.
 ///
-/// Answers whether the address is to be written. The console sends the
+/// Answers `None` when the address is not to be written: the console sends the
 /// stored one back with a new name; that changes no address and asks nobody.
 pub(super) async fn require_for_email(
     call: Call<'_>,
@@ -149,20 +151,20 @@ pub(super) async fn require_for_email(
     load: impl Future<Output = Result<users::Model, UserServiceError>>,
     email: &str,
     new_name: Option<&str>,
-) -> Result<bool, Problem> {
+) -> Result<Option<Clearance>, Problem> {
     let action = SensitiveAction::ChangeUserEmail { user_id };
     let user = match call.approved {
         Some(_) => load.await?,
         None => {
             // The account is only read while the change is gated.
-            if call.gate.allows(call.auth, &action).await {
-                return Ok(true);
+            if let Some(clearance) = call.gate.allows(call.auth, &action).await {
+                return Ok(Some(clearance));
             }
             let user = load.await?;
             if normalize_user_email(email).as_deref() == Some(user.email.as_str())
                 || email == user.email
             {
-                return Ok(false);
+                return Ok(None);
             }
             user
         }
@@ -172,8 +174,9 @@ pub(super) async fn require_for_email(
         changes.push(ApprovalDetail::new("New name", name));
     }
     let summary = format!("Change the email address of {}", user.name);
-    require_second_person(call, action, &user, summary, changes).await?;
-    Ok(true)
+    require_second_person(call, action, &user, summary, changes)
+        .await
+        .map(Some)
 }
 
 /// Hold the creation of an account. One that sets a password is refused:
@@ -183,7 +186,7 @@ pub(super) async fn require_for_new_account(
     call: Call<'_>,
     request: &CreateUserRequest,
     roles: &[RoleType],
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     let action = SensitiveAction::CreateUser;
     if request.password.is_some() {
         return call

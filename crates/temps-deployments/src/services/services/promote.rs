@@ -22,21 +22,22 @@ impl DeploymentService {
             source_deployment_id,
             target_environment_id,
             temps_core::docker_socket_grant::DeployCaller::default(),
-            SecondPerson::NotAsked,
+            &NOBODY_ASKED,
         )
         .await
     }
 
     /// [`Self::promote_deployment`] for a caller whose authority is known
-    /// (ADR 045), saying whether a second person approved the request
-    /// (ADR-136).
+    /// (ADR 045), with what the approval gate answered (ADR-136). An
+    /// approval is compared again with the deployment and the project read
+    /// here, which decide what runs.
     pub async fn promote_deployment_as(
         &self,
         project_id: i32,
         source_deployment_id: i32,
         target_environment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
-        second_person: SecondPerson,
+        clearance: &temps_core::Clearance,
     ) -> Result<Deployment, DeploymentError> {
         use temps_entities::deployments::DeploymentMetadata;
 
@@ -94,6 +95,7 @@ impl DeploymentService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DeploymentError::NotFound("Project not found".to_string()))?;
+        clearance.ensure_current(|| rebuild_state(&source, &project))?;
 
         info!(
             "Promoting deployment {} to environment '{}' (project {}, image: {})",
@@ -210,7 +212,7 @@ impl DeploymentService {
             self.db.as_ref(),
             project_id,
             target_environment_id,
-            second_person,
+            clearance,
             new_deployment,
         )
         .await

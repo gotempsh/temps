@@ -44,12 +44,13 @@ pub struct NotificationState {
 /// Refuse to add or change a mail server while second-person approvals are
 /// on (ADR-136): password reset links go out through it, so whoever runs it
 /// can take over any account, an approver's included. With approvals off the
-/// policy allows it and nothing changes.
+/// policy allows it and nothing changes; the service asks again where it
+/// writes the provider.
 async fn require_account_mail_authority(
     state: &NotificationState,
     auth: &temps_authz::context::AuthContext,
 ) -> Result<(), Problem> {
-    temps_authz::second_person::require_unheld(
+    let _: temps_core::Clearance = temps_authz::second_person::require_unheld(
         state.sensitive_action_authorizer.as_ref(),
         auth,
         temps_core::SensitiveAction::ChangeAccountMailServer,
@@ -57,7 +58,8 @@ async fn require_account_mail_authority(
          approvals off with PUT /approvals/settings, which another administrator approves, \
          change the mail server, then turn approvals on again",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 impl NotificationState {
@@ -829,6 +831,8 @@ fn require_notification_reveal_audit(result: temps_core::AuditResult<()>) -> Res
     responses(
         (status = 201, description = "Successfully created provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid request"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"),
+        (status = 409, description = "Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Notification Providers",
@@ -938,6 +942,9 @@ fn invalid_provider_config(error: &NotificationProviderConfigError) -> Problem {
 }
 
 fn notification_provider_write_problem(error: &NotificationError, title: &'static str) -> Problem {
+    if let NotificationError::Clearance(refused) = error {
+        return Problem::from(refused.clone());
+    }
     if let NotificationError::ConfigMerge(validation_error) = error {
         return ErrorBuilder::new(StatusCode::BAD_REQUEST)
             .title("Invalid masked provider configuration")
@@ -975,6 +982,7 @@ fn notification_provider_create_problem(
         NotificationProviderCreateError::InvalidConfig { source, .. } => {
             invalid_provider_config(source)
         }
+        NotificationProviderCreateError::Clearance(refused) => Problem::from(refused.clone()),
         NotificationProviderCreateError::Serialization { .. }
         | NotificationProviderCreateError::Encryption { .. }
         | NotificationProviderCreateError::Database { .. }
@@ -996,7 +1004,9 @@ fn notification_provider_create_problem(
     responses(
         (status = 200, description = "Successfully updated provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or masked provider configuration"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1282,6 +1292,8 @@ async fn create_slack_provider(
     responses(
         (status = 201, description = "Successfully created Email provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid request"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"),
+        (status = 409, description = "Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Notification Providers",
@@ -1434,8 +1446,9 @@ async fn update_slack_provider(
     responses(
         (status = 200, description = "Successfully updated Email provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"),
         (status = 404, description = "Provider not found"),
-        (status = 409, description = "The provider is of another type; nothing was changed"),
+        (status = 409, description = "The provider is of another type, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(

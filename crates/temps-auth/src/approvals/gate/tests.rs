@@ -7,7 +7,7 @@ use axum::extract::{Extension, State};
 use axum::routing::{post, put};
 use axum::Router;
 use serde::Deserialize;
-use temps_core::ChangeRequesterKind;
+use temps_core::{ChangeRequesterKind, Clearance};
 use tower::ServiceExt as _;
 
 use super::*;
@@ -77,7 +77,7 @@ async fn an_allowed_action_passes_and_records_nothing() {
     let harness = harness(SensitiveActionDecision::Allow);
     let auth = session_of(REQUESTER, Role::User);
 
-    harness
+    let clearance = harness
         .gate
         .require(
             &auth,
@@ -89,6 +89,8 @@ async fn an_allowed_action_passes_and_records_nothing() {
         .await
         .expect("allowed");
 
+    // Nobody was asked, and the write asks again whether that still holds.
+    assert_eq!(clearance.not_asked(), Some("create_project"));
     assert!(harness.approvals.recorded().is_empty());
     assert!(harness.audit.events().is_empty());
     assert_eq!(harness.authorizer.asked().len(), 1);
@@ -246,7 +248,7 @@ async fn a_deployment_token_is_refused_rather_than_recorded() {
 
     // Allowed actions are unchanged for it.
     let allowing = harness(SensitiveActionDecision::Allow);
-    allowing
+    let clearance = allowing
         .gate
         .require(
             &deployment_token,
@@ -257,6 +259,7 @@ async fn a_deployment_token_is_refused_rather_than_recorded() {
         )
         .await
         .expect("allowed");
+    assert_eq!(clearance.not_asked(), Some("create_project"));
 }
 
 #[tokio::test]
@@ -265,7 +268,7 @@ async fn an_approved_change_passes_its_gate_once_without_asking_the_policy_again
     let auth = session_of(APPROVER, Role::Admin);
     let approved = ApprovedChange::new(41, "create_project".to_string());
 
-    harness
+    let clearance = harness
         .gate
         .require(
             &auth,
@@ -276,6 +279,7 @@ async fn an_approved_change_passes_its_gate_once_without_asking_the_policy_again
         )
         .await
         .expect("the approval opens the gate");
+    assert_eq!(clearance, Clearance::approved(&approved));
     assert!(approved.was_claimed());
     assert!(harness.authorizer.asked().is_empty());
     assert!(harness.approvals.recorded().is_empty());
@@ -329,7 +333,7 @@ async fn an_approval_held_against_another_state_than_the_current_one_is_refused(
 
     let current = ApprovedChange::new(42, "create_project".to_string())
         .with_precondition(Some("before".to_string()));
-    harness
+    let clearance = harness
         .gate
         .require(
             &auth,
@@ -340,6 +344,9 @@ async fn an_approval_held_against_another_state_than_the_current_one_is_refused(
         )
         .await
         .expect("unchanged since it was held");
+    // The write compares the same state once more, on the row it locks.
+    assert!(clearance.ensure_current(|| "before".to_string()).is_ok());
+    assert!(clearance.ensure_current(|| "after".to_string()).is_err());
     assert!(current.was_claimed());
     assert!(harness.approvals.recorded().is_empty());
 }
@@ -483,7 +490,8 @@ async fn a_path_that_cannot_be_held_is_refused_while_approval_is_required() {
     let auth = session_of(REQUESTER, Role::User);
 
     let off = harness(SensitiveActionDecision::Allow);
-    off.gate
+    let clearance = off
+        .gate
         .require_unheld(
             &auth,
             SensitiveAction::CreateProject,
@@ -491,6 +499,7 @@ async fn a_path_that_cannot_be_held_is_refused_while_approval_is_required() {
         )
         .await
         .expect("allowed while the policy allows it");
+    assert_eq!(clearance.not_asked(), Some("create_project"));
 
     let on = harness(SensitiveActionDecision::RequireApproval);
     let problem = on
@@ -513,16 +522,15 @@ async fn a_path_that_cannot_be_held_is_refused_while_approval_is_required() {
 }
 
 #[tokio::test]
-async fn allows_is_true_only_for_an_outright_allow() {
+async fn allows_clears_only_an_outright_allow() {
     let auth = session_of(REQUESTER, Role::User);
     let action = SensitiveAction::ChangeProjectSource { project_id: 5 };
 
-    assert!(
-        harness(SensitiveActionDecision::Allow)
-            .gate
-            .allows(&auth, &action)
-            .await
-    );
+    assert!(harness(SensitiveActionDecision::Allow)
+        .gate
+        .allows(&auth, &action)
+        .await
+        .is_some());
     for decision in [
         SensitiveActionDecision::RequireApproval,
         SensitiveActionDecision::RequireVerification {
@@ -532,13 +540,17 @@ async fn allows_is_true_only_for_an_outright_allow() {
             reason: "no".to_string(),
         },
     ] {
-        assert!(!harness(decision).gate.allows(&auth, &action).await);
+        assert!(harness(decision)
+            .gate
+            .allows(&auth, &action)
+            .await
+            .is_none());
     }
     let failing = harness_with(
         ScriptedAuthorizer::failing("database unavailable"),
         Arc::new(MemoryApprovals::default()),
     );
-    assert!(!failing.gate.allows(&auth, &action).await);
+    assert!(failing.gate.allows(&auth, &action).await.is_none());
 }
 
 // -- extractors --------------------------------------------------------------
@@ -639,7 +651,7 @@ async fn rename(
     approved: Option<Extension<ApprovedChange>>,
     HeldJson { value, request }: HeldJson<Rename>,
 ) -> Result<StatusCode, Problem> {
-    state
+    let _: Clearance = state
         .gate
         .require(
             &auth,

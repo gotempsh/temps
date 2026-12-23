@@ -1399,6 +1399,24 @@ impl WorkflowPlanner {
         deployment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
     ) -> anyhow::Result<Vec<deployment_jobs::Model>> {
+        self.create_cleared_deployment_jobs(
+            deployment_id,
+            caller,
+            &temps_core::QueuedClearance::Settled,
+        )
+        .await
+    }
+
+    /// [`Self::create_deployment_jobs`] for a deployment that waited in the
+    /// queue with a second person's approval: refused when the project it is
+    /// planned from is no longer the one that was approved (ADR-136). The
+    /// jobs carry what they clone and build, so nothing reads it again.
+    pub async fn create_cleared_deployment_jobs(
+        &self,
+        deployment_id: i32,
+        caller: temps_core::docker_socket_grant::DeployCaller,
+        clearance: &temps_core::QueuedClearance,
+    ) -> anyhow::Result<Vec<deployment_jobs::Model>> {
         // Get deployment, project, and environment info
         let mut deployment = deployments::Entity::find_by_id(deployment_id)
             .one(self.db.as_ref())
@@ -1409,6 +1427,7 @@ impl WorkflowPlanner {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| anyhow::anyhow!("Project not found"))?;
+        clearance.ensure_built_from(|| project.built_from())?;
 
         let environment = environments::Entity::find_by_id(deployment.environment_id)
             .one(self.db.as_ref())
@@ -3601,6 +3620,7 @@ mod tests {
     #[tokio::test]
     async fn dockerfile_planning_persists_startup_settings_across_replanning(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::PaginatorTrait;
         use temps_entities::preset::{ContainerRuntimeOverrides, DockerfileConfig, PresetConfig};
 
         let test_db = match TestDatabase::with_migrations().await {
@@ -3625,6 +3645,7 @@ mod tests {
         );
         let (project, _, deployment) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
         let project_id = project.id;
+        let approved_as = project.built_from();
         let startup = ContainerRuntimeOverrides {
             command: Some(vec!["python".into(), "-m".into(), "worker".into()]),
             entrypoint: Some(vec![]),
@@ -3636,6 +3657,28 @@ mod tests {
         })));
         update.update(db.as_ref()).await?;
         let caller = temps_core::docker_socket_grant::DeployCaller::Platform;
+        // ADR-136: approved as the project was before that edit, it is not
+        // planned at all. The jobs carry what they build, so this is the
+        // last read that can tell.
+        let refused = planner
+            .create_cleared_deployment_jobs(
+                deployment.id,
+                caller,
+                &temps_core::QueuedClearance::Approved {
+                    request_id: 41,
+                    built_from: approved_as,
+                },
+            )
+            .await
+            .expect_err("the project changed since it was approved");
+        assert!(refused.to_string().contains("Approval request 41"));
+        assert_eq!(
+            deployment_jobs::Entity::find()
+                .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .count(db.as_ref())
+                .await?,
+            0
+        );
         planner
             .create_deployment_jobs(deployment.id, caller)
             .await?;

@@ -10,6 +10,10 @@ pub enum ProjectGroupError {
     #[error("Project group {group_id} not found")]
     NotFound { group_id: i32 },
 
+    /// Approvals were turned on after the request was checked (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error("Project group with slug '{slug}' not found")]
     SlugNotFound { slug: String },
 
@@ -257,6 +261,7 @@ impl ProjectGroupError {
 impl From<ProjectGroupError> for Problem {
     fn from(error: ProjectGroupError) -> Self {
         match error {
+            ProjectGroupError::Clearance(refused) => Problem::from(refused),
             ProjectGroupError::NotFound { .. }
             | ProjectGroupError::SlugNotFound { .. }
             | ProjectGroupError::ProjectNotFound { .. }

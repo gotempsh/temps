@@ -430,17 +430,15 @@ mod tests {
         assert!(!disable_approvals(db, &audit).await.unwrap());
         assert!(audit.operations().is_empty(), "nothing changed");
 
-        let now = Utc::now();
+        // The row exists since the migration.
         temps_entities::approval_settings::ActiveModel {
             id: Set(temps_entities::approval_settings::SETTINGS_ROW_ID),
             enabled: Set(true),
             approver_mfa_min_age_hours: Set(48),
             request_ttl_hours: Set(6),
-            updated_by: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
+            ..Default::default()
         }
-        .insert(db)
+        .update(db)
         .await
         .unwrap();
         assert!(disable_approvals(db, &audit).await.unwrap());

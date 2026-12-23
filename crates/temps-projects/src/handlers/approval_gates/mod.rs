@@ -16,7 +16,7 @@
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
 use temps_core::problemdetails::Problem;
 use temps_core::{
-    ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
+    ApprovalDetail, ApprovedChange, Clearance, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
 use temps_entities::compose_security::ComposeSecurityPolicy;
 use temps_entities::source_type::SourceType;
@@ -62,6 +62,7 @@ pub(super) async fn preflight_creation(
             .gate
             .allows(call.auth, &SensitiveAction::CreateProject)
             .await
+            .is_some()
     {
         return Ok(false);
     }
@@ -138,7 +139,7 @@ pub(super) async fn compose_security_policy(
     call: GateCall<'_>,
     project_id: i32,
     policy: &ComposeSecurityPolicy,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     call.gate
         .require(
             call.auth,
@@ -182,7 +183,7 @@ pub(super) async fn create_project(
     call: GateCall<'_>,
     project: &CreateProjectRequest,
     holds_docker_socket: bool,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     call.gate
         .require(
             call.auth,
@@ -271,7 +272,7 @@ pub(super) async fn create_project_from_template(
     call: GateCall<'_>,
     request: &super::templates::CreateProjectFromTemplateRequest,
     holds_docker_socket: bool,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     call.gate
         .require(
             call.auth,
@@ -421,7 +422,7 @@ where
     W: FnOnce(&ProjectSource) -> ProjectSource,
 {
     let action = SensitiveAction::ChangeProjectSource { project_id };
-    if call.approved.is_none() && call.gate.allows(call.auth, &action).await {
+    if call.approved.is_none() && call.gate.allows(call.auth, &action).await.is_some() {
         return Ok(SourceCheck::ApprovalsOff);
     }
     let CurrentProject {
@@ -447,7 +448,8 @@ where
     if call.approved.is_none() && wanted == current && changed_build.is_empty() {
         return Ok(SourceCheck::Against(checked));
     }
-    call.gate
+    let clearance = call
+        .gate
         .require(call.auth, call.metadata, call.approved, action, || {
             let mut details = vec![
                 ApprovalDetail::new(
@@ -524,7 +526,12 @@ where
             }
         })
         .await?;
-    Ok(SourceCheck::Against(checked))
+    Ok(match clearance {
+        Clearance::Approved { .. } => SourceCheck::Against(checked),
+        // Approvals were turned off since the first question: nobody was
+        // asked, so the write asks again.
+        Clearance::NotAsked { .. } | Clearance::Settled => SourceCheck::ApprovalsOff,
+    })
 }
 
 /// Whether `POST /projects/{id}/settings` asks [`change_project_source`],
@@ -609,6 +616,10 @@ pub(super) fn settings_save_source(
 /// (ADR-136 D8). An unprotected environment is never asked about; a request
 /// that comes back approved claims its approval either way.
 ///
+/// The deployment is made later, from a queue. It carries the answer, and is
+/// refused there when the environment is protected by then, or the project
+/// is no longer the one that was approved.
+///
 /// A pipeline without a pinned commit builds the branch as it is when the
 /// approved request runs; the approver is told so.
 pub(super) async fn deploy_to_protected_environment(
@@ -617,9 +628,11 @@ pub(super) async fn deploy_to_protected_environment(
     holds_docker_socket: bool,
     environment: &temps_entities::environments::Model,
     payload: &super::types::TriggerPipelinePayload,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     if !environment.protected && call.approved.is_none() {
-        return Ok(());
+        return Ok(Clearance::NotAsked {
+            action: "deploy_to_protected_environment",
+        });
     }
     let (project_id, project_name) = (project.id, project.name.as_str());
     call.gate
@@ -706,30 +719,9 @@ pub(super) struct CurrentProject {
     pub holds_docker_socket: bool,
 }
 
-/// What turns the ref a pipeline names into what runs: where it is fetched
-/// from, how it is built and the branch the environment follows. An approval
-/// of a deployment only stands for these as they were when it was asked for.
-fn deploy_state(
-    project: &crate::services::types::Project,
-    environment: &temps_entities::environments::Model,
-) -> String {
-    let source = ProjectSource::of(project);
-    temps_core::state_fingerprint(&(
-        source.source_type,
-        source.git_provider_connection_id,
-        &source.git_url,
-        source.is_public_repo,
-        &source.repo_owner,
-        &source.repo_name,
-        &source.branch,
-        crate::services::build_state(project),
-        &environment.branch,
-    ))
-}
-
-pub(super) use crate::services::project::project_state;
 #[cfg(test)]
 pub(super) use crate::services::project::settings_state;
+pub(super) use crate::services::project::{deploy_state, project_state};
 
 /// The project's name, source and settings, for [`change_project_source`].
 ///

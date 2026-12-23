@@ -94,6 +94,7 @@ impl DeploymentService {
         &self,
         target: deployments::Model,
         caller: temps_core::docker_socket_grant::DeployCaller,
+        clearance: temps_core::QueuedClearance,
     ) -> Result<Deployment, DeploymentError> {
         let (project_id, environment_id, deployment_id) =
             (target.project_id, target.environment_id, target.id);
@@ -119,6 +120,7 @@ impl DeploymentService {
                 commit: target.commit_sha.clone(),
                 rollback_from_deployment_id: Some(deployment_id),
                 recovery_of_deployment_id: None,
+                clearance,
             },
         )
         .await?;
@@ -233,20 +235,21 @@ impl DeploymentService {
             project_id,
             deployment_id,
             temps_core::docker_socket_grant::DeployCaller::default(),
-            SecondPerson::NotAsked,
+            &NOBODY_ASKED,
         )
         .await
     }
 
     /// [`Self::rollback_to_deployment`] for a caller whose authority is known
-    /// (ADR 045), saying whether a second person approved the request
-    /// (ADR-136).
+    /// (ADR 045), with what the approval gate answered (ADR-136). An
+    /// approval is compared again with the deployment and the project read
+    /// here, which decide what runs.
     pub async fn rollback_to_deployment_as(
         &self,
         project_id: i32,
         deployment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
-        second_person: SecondPerson,
+        clearance: &temps_core::Clearance,
     ) -> Result<Deployment, DeploymentError> {
         self.guard_granted_project_deploy(project_id, caller)
             .await?;
@@ -291,6 +294,10 @@ impl DeploymentService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DeploymentError::NotFound("Project not found".to_string()))?;
+        clearance.ensure_current(|| rebuild_state(&target_deployment, &project))?;
+        // A rebuild is made from a queue, where the project may have changed
+        // again: it stands for the project compared here.
+        let rebuild = clearance.queued(|| project.built_from());
 
         // An uploaded static bundle may use any static-capable preset (for
         // example Vite). Its retained artifact determines how it is reused,
@@ -355,7 +362,9 @@ impl DeploymentService {
                 target_deployment.commit_sha,
                 deployment_id
             );
-            return self.rollback_by_rebuilding(target_deployment, caller).await;
+            return self
+                .rollback_by_rebuilding(target_deployment, caller, rebuild)
+                .await;
         }
 
         let rollback_asset_origin =
@@ -387,7 +396,9 @@ impl DeploymentService {
                             commit = ?target_deployment.commit_sha,
                             "Rollback: the target's image is no longer on this server; rebuilding its recorded commit"
                         );
-                        return self.rollback_by_rebuilding(target_deployment, caller).await;
+                        return self
+                            .rollback_by_rebuilding(target_deployment, caller, rebuild)
+                            .await;
                     }
                     return Err(DeploymentError::RollbackImageMissing {
                         project_id,
@@ -473,7 +484,7 @@ impl DeploymentService {
             self.db.as_ref(),
             project_id,
             environment_id,
-            second_person,
+            clearance,
             new_deployment,
         )
         .await

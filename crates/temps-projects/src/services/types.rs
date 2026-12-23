@@ -214,12 +214,12 @@ pub struct SlugClaimCaller<'a> {
     /// caller (an application's starter project) still knows who they are.
     /// `None` for importers and internal callers.
     pub creator_user_id: Option<i32>,
-    /// Whether this creation passed the approval gate (ADR-136): the policy
-    /// let it through, or a second person approved it. `false` for every
-    /// path that does not ask the gate (importers, application workspaces,
-    /// template runs), which the project service then refuses while
-    /// second-person approvals are on.
-    pub cleared_by_approval_gate: bool,
+    /// What the approval gate answered for this creation (ADR-136).
+    /// `NotAsked` for every path that does not ask it (importers,
+    /// application workspaces, template runs), like for one it let through
+    /// because approvals were off: the project service refuses both while
+    /// approvals are on, up to the insert itself.
+    pub clearance: temps_core::Clearance,
 }
 
 /// The step-up half of [`SlugClaimCaller`].
@@ -229,6 +229,10 @@ pub struct SlugClaimStepUp<'a> {
 }
 
 impl<'a> SlugClaimCaller<'a> {
+    const NOBODY_ASKED: temps_core::Clearance = temps_core::Clearance::NotAsked {
+        action: "create_project",
+    };
+
     /// The caller behind an HTTP request: their authority, and the authorizer
     /// that can challenge them.
     pub fn from_request(
@@ -239,7 +243,7 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::from_instance_admin(auth.is_instance_admin()),
             step_up: Some(SlugClaimStepUp { authorizer, auth }),
             creator_user_id: auth.user_id_opt(),
-            cleared_by_approval_gate: false,
+            clearance: Self::NOBODY_ASKED,
         }
     }
 
@@ -250,15 +254,14 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::ProjectWriter,
             step_up: None,
             creator_user_id: None,
-            cleared_by_approval_gate: false,
+            clearance: Self::NOBODY_ASKED,
         }
     }
 
-    /// The same caller, for a creation the approval gate let through. Only a
-    /// handler that has just passed `ApprovalGate::require` for
-    /// `SensitiveAction::CreateProject` calls this.
-    pub fn cleared_by_approval_gate(mut self) -> Self {
-        self.cleared_by_approval_gate = true;
+    /// The same caller, with what `ApprovalGate::require` answered for
+    /// `SensitiveAction::CreateProject`. Only a handler that asked it has one.
+    pub fn cleared(mut self, clearance: temps_core::Clearance) -> Self {
+        self.clearance = clearance;
         self
     }
 
@@ -587,6 +590,9 @@ pub enum ProjectError {
          to have it held for approval"
     )]
     SourceNeedsSecondPerson { project_id: i32 },
+    /// What let the request past its approval gate no longer holds (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
 
     /// Another active project already uses this display name. Names are what
     /// the console, CLI and notifications show, so two projects called the

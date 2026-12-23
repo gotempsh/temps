@@ -222,9 +222,10 @@ async fn execute_import(
     // An import creates services first and the project last, so it is
     // refused before it creates anything while creating a project needs a
     // second person: it cannot be held, and the project service would refuse
-    // the project only after the services exist. A dry run creates nothing.
+    // the project only after the services exist. That service asks again where
+    // it inserts the project. A dry run creates nothing.
     if !dry_run {
-        temps_authz::second_person::require_unheld(
+        let _: temps_core::Clearance = temps_authz::second_person::require_unheld(
             state.sensitive_action_authorizer.as_ref(),
             &auth,
             temps_core::SensitiveAction::CreateProject,

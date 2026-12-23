@@ -104,6 +104,10 @@ pub enum DeploymentError {
         environment_name: String,
     },
 
+    /// What was approved is no longer what the deployment would run.
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     /// Bundle path (read from DB and joined to data_dir) resolved outside the
     /// data directory.  `path` is the offending resolved path; `reason`
     /// explains how the check failed.

@@ -52,24 +52,14 @@ impl ProjectService {
         &self,
         project_id: i32,
         actor: i32,
-        policy: temps_entities::compose_security::ComposeSecurityPolicy,
-        acknowledged: bool,
-        expected_policy: temps_entities::compose_security::ComposeSecurityPolicy,
-        acknowledge_legacy_migration: bool,
+        change: super::compose_security::PolicyChange,
+        clearance: &temps_core::Clearance,
     ) -> Result<
         temps_entities::compose_security::ComposeSecurityPolicy,
         super::compose_security::ComposeSecurityError,
     > {
-        super::compose_security::update(
-            self.db.as_ref(),
-            project_id,
-            actor,
-            policy,
-            acknowledged,
-            expected_policy,
-            acknowledge_legacy_migration,
-        )
-        .await
+        super::compose_security::update(self.db.as_ref(), project_id, actor, change, clearance)
+            .await
     }
 
     pub async fn update_project(
@@ -212,7 +202,10 @@ impl ProjectService {
         active_project.updated_at = Set(chrono::Utc::now());
 
         let project_found = self
-            .persist_named_project(active_project, false, checked_source)
+            .persist_named_project(
+                active_project,
+                super::naming::NamedWrite::Update(checked_source),
+            )
             .await?;
 
         // Emit ProjectUpdated before reading anything else. Everything after

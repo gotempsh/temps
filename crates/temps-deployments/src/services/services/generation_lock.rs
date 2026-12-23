@@ -5,7 +5,7 @@
 //! checked under it for a deployment a person starts by hand.
 
 use super::*;
-use temps_core::ApprovedChange;
+use temps_core::Clearance;
 
 /// Lock the environment row that orders deployment generations. All code paths
 /// that insert a deployment must take this lock before assigning `created_at`
@@ -30,29 +30,15 @@ pub(crate) async fn lock_environment_for_deployment_generation(
         })
 }
 
-/// Whether a second person approved the deployment about to be created
-/// (ADR-136).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecondPerson {
-    /// The request runs because someone else approved it.
-    Approved,
-    /// Nobody was asked: the environment was not protected, or approvals were
-    /// off, when the request was checked.
-    NotAsked,
-}
-
-impl From<Option<&ApprovedChange>> for SecondPerson {
-    fn from(approved: Option<&ApprovedChange>) -> Self {
-        match approved {
-            Some(_) => Self::Approved,
-            None => Self::NotAsked,
-        }
-    }
-}
+/// Nobody was asked about a deployment started by hand: the environment was
+/// not protected, or approvals were off, when the request was checked.
+pub(crate) const NOBODY_ASKED: Clearance = Clearance::NotAsked {
+    action: "deploy_to_protected_environment",
+};
 
 /// Why a deployment started by hand was not created.
 #[derive(Debug, Error)]
-pub(crate) enum DeploymentInsertError {
+pub enum DeploymentInsertError {
     #[error(
         "could not create a deployment in environment {environment_id} of project {project_id}: \
          {source}"
@@ -93,7 +79,7 @@ pub(crate) async fn lock_environment_to_deploy(
     transaction: &DatabaseTransaction,
     project_id: i32,
     environment_id: i32,
-    second_person: SecondPerson,
+    clearance: &Clearance,
 ) -> Result<environments::Model, DeploymentInsertError> {
     let database = |source: DbErr| DeploymentInsertError::Database {
         project_id,
@@ -104,13 +90,28 @@ pub(crate) async fn lock_environment_to_deploy(
         lock_environment_for_deployment_generation(transaction, project_id, environment_id)
             .await
             .map_err(database)?;
-    // An unprotected environment never reads the settings.
+    if clearance.not_asked().is_some() {
+        refuse_unasked(transaction, &environment).await?;
+    }
+    Ok(environment)
+}
+
+/// Refuse a deployment nobody was asked about when its locked `environment`
+/// is protected and approvals are on. An unprotected environment never reads
+/// the settings.
+pub(crate) async fn refuse_unasked(
+    transaction: &DatabaseTransaction,
+    environment: &environments::Model,
+) -> Result<(), DeploymentInsertError> {
+    let (project_id, environment_id) = (environment.project_id, environment.id);
     if environment.protected
-        && second_person == SecondPerson::NotAsked
-        && temps_auth::approvals::load_approval_settings(transaction)
+        && temps_entities::approval_settings::enabled_for_write(transaction)
             .await
-            .map_err(database)?
-            .enabled
+            .map_err(|source| DeploymentInsertError::Database {
+                project_id,
+                environment_id,
+                source,
+            })?
     {
         warn!(
             project_id,
@@ -121,10 +122,10 @@ pub(crate) async fn lock_environment_to_deploy(
         return Err(DeploymentInsertError::NeedsSecondPerson {
             project_id,
             environment_id,
-            environment_name: environment.name,
+            environment_name: environment.name.clone(),
         });
     }
-    Ok(environment)
+    Ok(())
 }
 
 /// Insert a deployment a person started by hand, under
@@ -133,7 +134,7 @@ pub(crate) async fn insert_deployment_with_generation_lock(
     db: &temps_database::DbConnection,
     project_id: i32,
     environment_id: i32,
-    second_person: SecondPerson,
+    clearance: &Clearance,
     mut deployment: deployments::ActiveModel,
 ) -> Result<deployments::Model, DeploymentInsertError> {
     let database = |source: DbErr| DeploymentInsertError::Database {
@@ -142,7 +143,7 @@ pub(crate) async fn insert_deployment_with_generation_lock(
         source,
     };
     let transaction = db.begin().await.map_err(database)?;
-    lock_environment_to_deploy(&transaction, project_id, environment_id, second_person).await?;
+    lock_environment_to_deploy(&transaction, project_id, environment_id, clearance).await?;
     let generation_time = chrono::Utc::now();
     deployment.created_at = Set(generation_time);
     deployment.updated_at = Set(generation_time);
@@ -180,12 +181,16 @@ mod tests {
         }
     }
 
+    fn approved() -> temps_core::ApprovedChange {
+        temps_core::ApprovedChange::new(3, "deploy_to_protected_environment")
+    }
+
     async fn lock(
         db: &DatabaseConnection,
-        second_person: SecondPerson,
+        clearance: &Clearance,
     ) -> Result<environments::Model, DeploymentInsertError> {
         let transaction = db.begin().await.unwrap();
-        lock_environment_to_deploy(&transaction, 5, 9, second_person).await
+        lock_environment_to_deploy(&transaction, 5, 9, clearance).await
     }
 
     fn locking(protected: bool) -> MockDatabase {
@@ -198,7 +203,7 @@ mod tests {
         let db = locking(true)
             .append_query_results([vec![settings(true)]])
             .into_connection();
-        let error = lock(&db, SecondPerson::NotAsked)
+        let error = lock(&db, &NOBODY_ASKED)
             .await
             .expect_err("nobody approved it");
         assert!(
@@ -217,9 +222,12 @@ mod tests {
     #[tokio::test]
     async fn what_a_second_person_approved_is_not_asked_about_again() {
         // No settings to read: asking again would fail the call.
-        lock(&locking(true).into_connection(), SecondPerson::Approved)
-            .await
-            .expect("approved");
+        lock(
+            &locking(true).into_connection(),
+            &Clearance::approved(&approved()),
+        )
+        .await
+        .expect("approved");
     }
 
     #[tokio::test]
@@ -228,15 +236,13 @@ mod tests {
             let db = locking(true)
                 .append_query_results([stored.map(settings).into_iter().collect::<Vec<_>>()])
                 .into_connection();
-            lock(&db, SecondPerson::NotAsked)
-                .await
-                .expect("approvals off");
+            lock(&db, &NOBODY_ASKED).await.expect("approvals off");
         }
     }
 
     #[tokio::test]
     async fn an_unprotected_environment_never_reads_the_settings() {
-        lock(&locking(false).into_connection(), SecondPerson::NotAsked)
+        lock(&locking(false).into_connection(), &NOBODY_ASKED)
             .await
             .expect("not protected");
     }
@@ -246,7 +252,7 @@ mod tests {
         let db = locking(true)
             .append_query_errors([DbErr::Custom("connection reset".to_string())])
             .into_connection();
-        let error = lock(&db, SecondPerson::NotAsked)
+        let error = lock(&db, &NOBODY_ASKED)
             .await
             .expect_err("an unreadable setting must not read as off");
         assert!(
@@ -270,7 +276,7 @@ mod tests {
             &db,
             5,
             9,
-            SecondPerson::NotAsked,
+            &NOBODY_ASKED,
             <deployments::ActiveModel as Default>::default(),
         )
         .await
@@ -279,12 +285,5 @@ mod tests {
         assert!(log.contains("FOR UPDATE"), "{log}");
         assert!(!log.contains("INSERT"), "{log}");
         assert!(log.contains("ROLLBACK"), "{log}");
-    }
-
-    #[test]
-    fn only_a_replayed_approval_counts_as_a_second_person() {
-        let approved = ApprovedChange::new(3, "deploy_to_protected_environment");
-        assert_eq!(SecondPerson::from(Some(&approved)), SecondPerson::Approved);
-        assert_eq!(SecondPerson::from(None), SecondPerson::NotAsked);
     }
 }

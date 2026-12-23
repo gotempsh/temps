@@ -1698,7 +1698,7 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
         (status = 401, description = "Missing or invalid authentication"),
         (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch, or the removal of the environment's protection, now waits for a second person's approval and nothing was saved"),
         (status = 404, description = "Project or environment not found"),
-        (status = 409, description = "The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`); nothing was saved"),
+        (status = 409, description = "The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1791,7 +1791,7 @@ pub async fn update_environment_settings(
     // on the environment as read here, so the save below is refused if it
     // changed before the save took its lock.
     let checked_state = super::approval_gates::settings_fingerprint(&environment);
-    super::approval_gates::environment_settings(
+    let clearance = super::approval_gates::environment_settings(
         super::approval_gates::BranchChange {
             gate: &state.approval_gate,
             auth: &auth,
@@ -1821,6 +1821,7 @@ pub async fn update_environment_settings(
                     .has_permission(&temps_auth::Permission::SettingsWrite),
             ),
             &checked_state,
+            &clearance,
         )
         .await?;
 
@@ -2529,7 +2530,7 @@ async fn require_environment_deletion_authorization(
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: a deleted environment with this name would come back, with its variables and secrets, on another branch, and that now waits for a second person's approval"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "An environment with this name already exists in the project, or `APPROVED_CHANGE_STALE` / `ENVIRONMENT_RESTORE_NOT_CHECKED`: the deleted environment it would restore changed meanwhile", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An environment with this name already exists in the project, or `APPROVED_CHANGE_STALE` / `ENVIRONMENT_RESTORE_NOT_CHECKED`: the deleted environment it would restore changed meanwhile, or `APPROVAL_NOW_REQUIRED`: restoring it needs a second person since the request was checked; send it again", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(

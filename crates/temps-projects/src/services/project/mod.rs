@@ -94,7 +94,9 @@ use presets::{
     resolve_preset_selection, validate_preset_config,
 };
 pub use presets::{fold_top_level_build_settings, TopLevelBuildSettings};
-pub use source_check::{build_state, project_state, settings_state, CheckedSource, SourceCheck};
+pub use source_check::{
+    build_state, deploy_state, project_state, settings_state, CheckedSource, SourceCheck,
+};
 use source_directory::{
     normalize_project_directory, normalized_stored_directory, pull_only_root_directory_value,
     SourceDirectoryTarget,

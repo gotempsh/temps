@@ -674,7 +674,7 @@ pub async fn get_deployment(
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the environment is protected and the rollback now waits for a second person's approval"),
         (status = 404, description = "Project or deployment not found"),
-        (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
+        (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -703,9 +703,9 @@ pub async fn rollback_to_deployment(
 
     // ADR-136: held for a second person when the environment is protected.
     let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
-    gate.rollback(project_id, deployment_id, held.without_body())
+    let clearance = gate
+        .rollback(project_id, deployment_id, held.without_body())
         .await?;
-    let second_person = crate::services::SecondPerson::from(approved.as_deref());
 
     // ADR 045: a project that holds host Docker access may only be
     // deployed — in any direction — by an instance admin.
@@ -726,7 +726,7 @@ pub async fn rollback_to_deployment(
     let deployment = run_detached("rollback", project_id, deployment_id, async move {
         let deployment = task_state
             .deployment_service
-            .rollback_to_deployment_as(project_id, deployment_id, caller, second_person)
+            .rollback_to_deployment_as(project_id, deployment_id, caller, &clearance)
             .await
             .map_err(|error| {
                 warn!(
@@ -815,7 +815,7 @@ where
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the target environment is protected and the promotion now waits for a second person's approval"),
         (status = 404, description = "Project, deployment, or target environment not found"),
-        (status = 409, description = "`APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
+        (status = 409, description = "`APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -848,9 +848,9 @@ pub async fn promote_deployment(
     // ADR-136: held for a second person when the target is protected.
     let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
     let target = request.target_environment_id;
-    gate.promote(project_id, deployment_id, target, held)
+    let clearance = gate
+        .promote(project_id, deployment_id, target, held)
         .await?;
-    let second_person = crate::services::SecondPerson::from(approved.as_deref());
 
     info!(
         "Promoting deployment {} to environment {} (project {})",
@@ -878,7 +878,7 @@ pub async fn promote_deployment(
                 deployment_id,
                 target_environment_id,
                 caller,
-                second_person,
+                &clearance,
             )
             .await
             .map_err(|error| {

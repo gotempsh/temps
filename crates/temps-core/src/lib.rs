@@ -91,6 +91,7 @@ pub mod release_images {
     include!(concat!(env!("OUT_DIR"), "/release_images.rs"));
 }
 pub mod change_approval;
+pub mod clearance;
 pub mod docker_handle;
 /// Host-level grant of `/var/run/docker.sock` to named projects (ADR 045).
 pub mod docker_socket_grant;
@@ -175,6 +176,7 @@ pub use change_approval::{
     ChangeRequestTicket, ChangeRequester, ChangeRequesterKind, IssuedCredential, NewChangeRequest,
     NoChangeApprovals, ReplayableRequest, RequesterRights, MAX_HELD_REQUEST_BYTES,
 };
+pub use clearance::{Clearance, ClearanceRefused, QueuedClearance};
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
 pub use client_ip::resolve_client_ip;
 pub use cloud_telemetry_activation::{

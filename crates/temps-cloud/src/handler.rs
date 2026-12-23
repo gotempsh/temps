@@ -201,6 +201,9 @@ impl AuditOperation for CloudLinkAudit {
 }
 
 fn problem(error: CloudServiceError) -> Problem {
+    if let CloudServiceError::Clearance(refused) = error {
+        return Problem::from(refused);
+    }
     let status = match &error {
         CloudServiceError::Client(temps_cloud_client::CloudError::EnrollmentRefused { .. }) => {
             StatusCode::UNPROCESSABLE_ENTITY
@@ -228,7 +231,9 @@ fn problem(error: CloudServiceError) -> Problem {
             | temps_core::ManagedBackupScheduleError::Create { .. }
             | temps_core::ManagedBackupScheduleError::Release { .. },
         ) => StatusCode::CONFLICT,
-        CloudServiceError::ConsoleAccessTurnedOn => StatusCode::CONFLICT,
+        CloudServiceError::ConsoleAccessTurnedOn | CloudServiceError::ConsoleAccessTurnedOff => {
+            StatusCode::CONFLICT
+        }
         CloudServiceError::ManagedBackupAdminRequired
         | CloudServiceError::ManagedBackupSchedule(
             temps_core::ManagedBackupScheduleError::NotAuthorized { .. },
@@ -239,7 +244,8 @@ fn problem(error: CloudServiceError) -> Problem {
             | temps_cloud_client::CloudError::InvalidAcknowledgement { .. }
             | temps_cloud_client::CloudError::InvalidBackupTarget { .. },
         ) => StatusCode::BAD_GATEWAY,
-        CloudServiceError::Configuration(_)
+        CloudServiceError::Clearance(_)
+        | CloudServiceError::Configuration(_)
         | CloudServiceError::InvalidBackend { .. }
         | CloudServiceError::State(_)
         | CloudServiceError::Database(_)
@@ -300,7 +306,8 @@ async fn get_cloud_ai_capability(
 #[utoipa::path(patch, path = "/cloud/features", tag = "Cloud", request_body = CloudFeatureSwitchesRequest, responses(
     (status = 200, body = CloudStatus),
     (status = 401, description = "Not authenticated"),
-    (status = 403, description = "Missing permission, or `APPROVAL_REQUIRED`: turning console access on lets the administrators of the linked Cloud organization sign in here, and now waits for a second person's approval")
+    (status = 403, description = "Missing permission, or `APPROVAL_REQUIRED`: turning console access on lets the administrators of the linked Cloud organization sign in here, and now waits for a second person's approval"),
+    (status = 409, description = "An approved request was held against another link (`error_code` `APPROVED_CHANGE_STALE`), approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), or console access was turned off meanwhile; nothing was changed")
 ), security(("bearer_auth" = [])))]
 async fn update_cloud_features(
     RequireAuth(auth): RequireAuth,
@@ -332,10 +339,10 @@ async fn update_cloud_features(
         false => None,
     };
     let previous = state.service.feature_switches();
-    if approved.is_some()
+    let clearance = if approved.is_some()
         || (request.console_access_enabled == Some(true) && !previous.console_access)
     {
-        state
+        let clearance = state
             .gate
             .require(
                 &auth,
@@ -361,7 +368,11 @@ async fn update_cloud_features(
                 },
             )
             .await?;
-    }
+        Some(clearance)
+    } else {
+        // On already: the service refuses if it is off by the time it saves.
+        None
+    };
     let result = state
         .service
         .patch_feature_switches(
@@ -370,6 +381,7 @@ async fn update_cloud_features(
             request.notifications_enabled,
             request.console_access_enabled,
             temps_core::BackupScheduleAuthority::from_instance_admin(auth.is_instance_admin()),
+            clearance.as_ref(),
         )
         .await
         .map_err(problem)?;
@@ -425,7 +437,7 @@ fn console_access_details(organization: Option<&LinkedOrganization>) -> Vec<Appr
     (status = 400, description = "The enrollment code is empty"),
     (status = 401, description = "Not authenticated"),
     (status = 403, description = "Missing permission, or `APPROVAL_NOT_AVAILABLE`: Cloud console access is on and approvals are on, so linking another organization would let its administrators in without a second person's approval"),
-    (status = 409, description = "Cloud console access was turned on while this installation was being linked; the link was left as it was")
+    (status = 409, description = "Cloud console access was turned on while this installation was being linked, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; the link was left as it was")
 ), security(("bearer_auth" = [])))]
 async fn enroll_cloud(
     RequireAuth(auth): RequireAuth,
@@ -442,9 +454,8 @@ async fn enroll_cloud(
     // Whoever the instance is linked to can sign in while console access is
     // on, so linking it anew decides who those people are. The code works
     // once and expires, so the request cannot wait for an approval.
-    let console_access = state.service.feature_switches().console_access;
-    if console_access {
-        state
+    let console_access = if state.service.feature_switches().console_access {
+        let clearance = state
             .gate
             .require_unheld(
                 &auth,
@@ -453,13 +464,16 @@ async fn enroll_cloud(
                  access on again with PATCH /cloud/features, which can wait for an approval",
             )
             .await?;
-    }
+        Some(clearance)
+    } else {
+        None
+    };
     let (result, backup_outcome, enrollment) = state
         .service
         .enroll(
             &request.enrollment_code,
             enrollment_backup_authority(&auth),
-            console_access,
+            console_access.as_ref(),
         )
         .await
         .map_err(problem)?;

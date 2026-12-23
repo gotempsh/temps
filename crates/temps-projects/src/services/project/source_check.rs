@@ -51,7 +51,7 @@ pub enum SourceCheck {
     /// request changes nothing a second person is asked about.
     #[default]
     NotGated,
-    /// Approvals were off, so the project was not read.
+    /// Approvals were off, so nobody was asked.
     ApprovalsOff,
     /// The gate decided from this.
     Against(CheckedSource),
@@ -114,6 +114,29 @@ pub fn build_state(project: &Project) -> String {
         &project.preset,
         &project.preset_config,
         project.pull_only_root_directory,
+    ))
+}
+
+/// What turns the ref a pipeline names into what runs: where it is fetched
+/// from, how it is built and the branch the environment follows. An approval
+/// of a deployment only stands for these as they were when it was asked for:
+/// the gate compares them, and the pipeline compares them again on the rows
+/// it is queued from.
+pub fn deploy_state(
+    project: &Project,
+    environment: &temps_entities::environments::Model,
+) -> String {
+    let source = CheckedSource::of_project(project);
+    temps_core::state_fingerprint(&(
+        source.source_type,
+        source.git_provider_connection_id,
+        &source.git_url,
+        source.is_public_repo,
+        &source.repo_owner,
+        &source.repo_name,
+        &source.main_branch,
+        build_state(project),
+        &environment.branch,
     ))
 }
 
@@ -242,9 +265,7 @@ pub(super) async fn ensure_nobody_to_ask(
         return Ok(());
     }
     let project_id = before.id;
-    let approvals_on = temps_auth::approvals::load_approval_settings(transaction)
-        .await?
-        .enabled;
+    let approvals_on = temps_entities::approval_settings::enabled_for_write(transaction).await?;
     if !approvals_on
         || (!changes_source
             && !super::build_change::has_protected_environment(transaction, project_id).await?)

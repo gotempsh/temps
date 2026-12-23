@@ -57,7 +57,7 @@ pub async fn get_compose_security(
 
 #[utoipa::path(put, path = "/projects/{id}/compose-security", tag = "Projects",
     params(("id" = i32, Path, description = "Project ID")), request_body = UpdateComposeSecurityRequest,
-    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings or missing acknowledgement"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)"), (status = 404, description = "Project not found")))]
+    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings or missing acknowledgement"), (status = 409, description = "The policy changed; refresh before retrying. Or an approved policy no longer matches the one it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"), (status = 403, description = "Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)"), (status = 404, description = "Project not found")))]
 pub async fn update_compose_security(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
@@ -72,7 +72,7 @@ pub async fn update_compose_security(
     project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
     project_scope_guard!(auth, id);
     require_policy_admin(&auth)?;
-    super::approval_gates::compose_security_policy(
+    let clearance = super::approval_gates::compose_security_policy(
         super::approval_gates::GateCall {
             gate: &state.approval_gate,
             auth: &auth,
@@ -89,10 +89,13 @@ pub async fn update_compose_security(
         .update_compose_security_policy(
             id,
             auth.user_id(),
-            request.policy.clone(),
-            request.acknowledge_risks,
-            request.expected_policy,
-            request.acknowledge_legacy_migration,
+            crate::services::compose_security::PolicyChange {
+                policy: request.policy.clone(),
+                acknowledged: request.acknowledge_risks,
+                expected_policy: request.expected_policy,
+                acknowledge_legacy_migration: request.acknowledge_legacy_migration,
+            },
+            &clearance,
         )
         .await?;
     let event = ComposeSecurityAudit {

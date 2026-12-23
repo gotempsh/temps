@@ -146,13 +146,7 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
                 // Whoever issued a key to someone else could otherwise use it
                 // to point that account's recovery mail at themselves, and
                 // become the second person.
-                if matches!(
-                    principal,
-                    SensitiveActionPrincipal::ApiKey { .. }
-                        | SensitiveActionPrincipal::CliToken { .. }
-                        | SensitiveActionPrincipal::DeploymentToken { .. }
-                ) && self.approvals_on(action).await?
-                {
+                if is_machine_credential(principal) && self.approvals_on(action).await? {
                     return Ok(SensitiveActionDecision::RequireApproval);
                 }
             }
@@ -285,6 +279,29 @@ enum ActionAssurance {
     /// [`StepUp`](Self::StepUp) for the account's own browser session. While
     /// approvals are on, a machine credential is refused.
     StepUpInPerson,
+}
+
+/// Whether the default policy asks a second person about `action` of
+/// `principal` once approvals are on: what a write checks again when nobody
+/// was asked (ADR-136 D5).
+pub(crate) fn may_need_second_person(
+    action: &SensitiveAction,
+    principal: &SensitiveActionPrincipal,
+) -> bool {
+    match action_assurance(action) {
+        ActionAssurance::StepUp => false,
+        ActionAssurance::SecondPerson | ActionAssurance::SecondPersonElseStepUp => true,
+        ActionAssurance::StepUpInPerson => is_machine_credential(principal),
+    }
+}
+
+fn is_machine_credential(principal: &SensitiveActionPrincipal) -> bool {
+    matches!(
+        principal,
+        SensitiveActionPrincipal::ApiKey { .. }
+            | SensitiveActionPrincipal::CliToken { .. }
+            | SensitiveActionPrincipal::DeploymentToken { .. }
+    )
 }
 
 /// The default policy's answer for every action. No wildcard: a new action

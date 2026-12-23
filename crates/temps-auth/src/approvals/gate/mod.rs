@@ -26,8 +26,9 @@ use temps_authz::second_person::{
 use temps_core::problemdetails::Problem;
 use temps_core::{
     ApprovalDetail, ApprovedChange, AuditLogger, ChangeApprovalError, ChangeApprovals,
-    ChangeRequestTicket, ChangeRequester, NewChangeRequest, ReplayableRequest, RequestMetadata,
-    SensitiveAction, SensitiveActionAuthorizer, SensitiveActionDecision, SensitiveActionPrincipal,
+    ChangeRequestTicket, ChangeRequester, Clearance, NewChangeRequest, ReplayableRequest,
+    RequestMetadata, SensitiveAction, SensitiveActionAuthorizer, SensitiveActionDecision,
+    SensitiveActionPrincipal,
 };
 
 use super::audit::ApprovalRequestedAudit;
@@ -100,6 +101,11 @@ impl ApprovalGate {
     /// only when the approvals service is running a stored request. Call this
     /// after the handler's permission checks and before it changes anything;
     /// `submission` is only built when a request has to be recorded.
+    ///
+    /// The answer is a [`Clearance`], not a go-ahead: both what an approver
+    /// read about and whether approvals are off may change before the
+    /// handler writes, so the write confirms it in its own transaction
+    /// (ADR-136 D5).
     pub async fn require<F>(
         &self,
         auth: &AuthContext,
@@ -107,7 +113,7 @@ impl ApprovalGate {
         approved: Option<&ApprovedChange>,
         action: SensitiveAction,
         submission: F,
-    ) -> Result<(), Problem>
+    ) -> Result<Clearance, Problem>
     where
         F: FnOnce() -> ApprovalSubmission,
     {
@@ -117,11 +123,11 @@ impl ApprovalGate {
             if approved.action() == action_name {
                 // Rebuilt only to read the target's state now. A target that
                 // has none any more is not the one that was held.
-                super::HeldState::of(Some(approved))
-                    .ensure(|| submission().precondition.unwrap_or_default())?;
+                Clearance::approved(approved)
+                    .ensure_current(|| submission().precondition.unwrap_or_default())?;
             }
             return if approved.claim(action_name) {
-                Ok(())
+                Ok(Clearance::approved(approved))
             } else {
                 tracing::warn!(
                     request_id = approved.request_id(),
@@ -146,7 +152,7 @@ impl ApprovalGate {
         let attended = auth.sensitive_action_principal().is_some();
         let principal = sensitive_action_principal_or_unattended(auth);
         match self.authorizer.authorize(&action, &principal).await {
-            Ok(SensitiveActionDecision::Allow) => Ok(()),
+            Ok(SensitiveActionDecision::Allow) => Ok(unasked(&action, &principal)),
             Ok(SensitiveActionDecision::RequireVerification { mfa_setup_required }) => {
                 Err(if attended {
                     verification_required_problem(action_name, mfa_setup_required)
@@ -220,17 +226,17 @@ impl ApprovalGate {
         }
     }
 
-    /// Whether the policy lets `action` through as it stands. For a handler
-    /// that has to read something before it can tell whether a request is
-    /// the gated change: when this is true it skips the read and behaves as
-    /// it does without the gate; otherwise it goes on to
+    /// The clearance of `action` when the policy lets it through as it
+    /// stands. For a handler that has to read something before it can tell
+    /// whether a request is the gated change: with a clearance it skips the
+    /// read and behaves as it does without the gate; otherwise it goes on to
     /// [`ApprovalGate::require`], which gives the caller the reason.
-    pub async fn allows(&self, auth: &AuthContext, action: &SensitiveAction) -> bool {
+    pub async fn allows(&self, auth: &AuthContext, action: &SensitiveAction) -> Option<Clearance> {
         let principal = sensitive_action_principal_or_unattended(auth);
-        matches!(
-            self.authorizer.authorize(action, &principal).await,
-            Ok(SensitiveActionDecision::Allow)
-        )
+        match self.authorizer.authorize(action, &principal).await {
+            Ok(SensitiveActionDecision::Allow) => Some(unasked(action, &principal)),
+            Ok(_) | Err(_) => None,
+        }
     }
 
     /// The gate for a path that makes a gated change but cannot be held for
@@ -245,9 +251,33 @@ impl ApprovalGate {
         auth: &AuthContext,
         action: SensitiveAction,
         instead: &str,
-    ) -> Result<(), Problem> {
-        temps_authz::second_person::require_unheld(self.authorizer.as_ref(), auth, action, instead)
-            .await
+    ) -> Result<Clearance, Problem> {
+        let cleared = temps_authz::second_person::require_unheld(
+            self.authorizer.as_ref(),
+            auth,
+            action.clone(),
+            instead,
+        )
+        .await?;
+        Ok(
+            match unasked(&action, &sensitive_action_principal_or_unattended(auth)) {
+                Clearance::Settled => Clearance::Settled,
+                Clearance::NotAsked { .. } | Clearance::Approved { .. } => cleared,
+            },
+        )
+    }
+}
+
+/// The clearance of an `action` the policy let `principal` take without a
+/// second person. Settled when it asks nobody with approvals on either, such
+/// as disabling an identity provider, which must work at once in an incident.
+fn unasked(action: &SensitiveAction, principal: &SensitiveActionPrincipal) -> Clearance {
+    if crate::sensitive_action::may_need_second_person(action, principal) {
+        Clearance::NotAsked {
+            action: action.as_str(),
+        }
+    } else {
+        Clearance::Settled
     }
 }
 

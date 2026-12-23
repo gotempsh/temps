@@ -29,6 +29,7 @@ use temps_core::notifications::{
     NotificationService as CoreNotificationService,
 };
 use temps_core::url_validation::{resolve_and_validate_domain, validate_external_url};
+use temps_entities::approval_settings::ConfirmError;
 use temps_entities::types::RoleType;
 use temps_entities::{
     notification_preferences, notification_providers, notification_route_providers,
@@ -123,6 +124,27 @@ pub enum NotificationProviderCreateError {
         #[source]
         source: NotificationProviderConfigError,
     },
+    /// A mail server needs a second person by now (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+}
+
+/// Refuse to write a mail server once second-person approvals are on: password
+/// reset links go out through it (ADR-136). The handlers refuse it before they
+/// call the service; this asks again in the transaction that writes, so
+/// approvals turned on in between are not passed by. No other kind of
+/// provider is asked about.
+async fn confirm_account_mail_unasked<C: sea_orm::ConnectionTrait>(
+    transaction: &C,
+    provider_type: &str,
+) -> std::result::Result<(), ConfirmError> {
+    if provider_type != "email" {
+        return Ok(());
+    }
+    let unasked = temps_core::Clearance::NotAsked {
+        action: "change_account_mail_server",
+    };
+    temps_entities::approval_settings::confirm(&unasked, transaction, String::new).await
 }
 
 /// A provider configuration that would be stored but could never deliver.
@@ -3183,6 +3205,20 @@ impl NotificationService {
                     source,
                 })?;
 
+        confirm_account_mail_unasked(&transaction, &p_provider_type)
+            .await
+            .map_err(|error| match error {
+                ConfirmError::Refused(refused) => {
+                    NotificationProviderCreateError::Clearance(refused)
+                }
+                ConfirmError::Database(source) => NotificationProviderCreateError::Database {
+                    provider_id: None,
+                    provider_name: p_name.clone(),
+                    operation: "read the approval settings before creating",
+                    source,
+                },
+            })?;
+
         let new_provider = notification_providers::ActiveModel {
             name: Set(p_name.clone()),
             provider_type: Set(p_provider_type),
@@ -3282,6 +3318,8 @@ impl NotificationService {
                 .as_ref()
                 .filter(|new_name| *new_name != &provider.name)
                 .cloned();
+            // Renaming it, or turning it off, sends no mail anywhere new.
+            let sends_mail_elsewhere = update.config.is_some() || update.enabled == Some(true);
             let mut active_model: notification_providers::ActiveModel = provider.into();
 
             // Update fields if provided
@@ -3330,6 +3368,18 @@ impl NotificationService {
                         provider_id,
                         "start the update",
                     ))?;
+
+            if sends_mail_elsewhere {
+                confirm_account_mail_unasked(&transaction, &provider_type)
+                    .await
+                    .map_err(|error| match error {
+                        ConfirmError::Refused(refused) => NotificationError::Clearance(refused),
+                        ConfirmError::Database(source) => NotificationError::provider_database(
+                            provider_id,
+                            "read the approval settings",
+                        )(source),
+                    })?;
+            }
 
             // Update the provider in the database
             let updated_provider = active_model.update(&transaction).await.map_err(
@@ -6953,6 +7003,111 @@ mod tests {
             .expect("stored config should decrypt");
         assert_eq!(config["url"], "https://hooks.example.com/incident");
         assert_eq!(config["headers"]["Authorization"], "Bearer admin-secret");
+    }
+
+    /// ADR-136: password reset links go out through the enabled mail server.
+    /// The handler refuses to add or change one while approvals are on; this
+    /// is the write, for approvals turned on after the handler looked.
+    #[tokio::test]
+    async fn a_mail_server_is_not_written_once_approvals_are_on() {
+        use sea_orm::ConnectionTrait;
+        let test_db = test_database_or_skip!();
+        let db = test_db.connection_arc();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-provider-approval-test",
+        ));
+        let service = Arc::new(NotificationService::new(db.clone(), encryption_service));
+        let mail = |host: &str| {
+            serde_json::json!({
+                "smtp_host": host,
+                "smtp_port": 587,
+                "username": "mailer",
+                "password": "smtp-secret",
+                "from_name": null,
+                "from_address": "alerts@example.com",
+                "to_addresses": ["ops@example.com"],
+                "tls_mode": "Starttls",
+                "starttls_required": true,
+                "accept_invalid_certs": false
+            })
+        };
+        let change =
+            |config: Option<serde_json::Value>, enabled: Option<bool>| UpdateProviderRequest {
+                name: None,
+                config,
+                enabled,
+            };
+        let provider = service
+            .add_provider(
+                "Mail".to_string(),
+                "email".to_string(),
+                mail("smtp.example.com"),
+                true,
+            )
+            .await
+            .expect("approvals are off");
+
+        // Approvals are being turned on while the write is under way: it
+        // waits for that to finish and then sees it.
+        let turning_on = db.begin().await.expect("begin");
+        turning_on
+            .execute_unprepared("UPDATE approval_settings SET enabled = true")
+            .await
+            .expect("turn approvals on");
+        let moving = tokio::spawn({
+            let service = service.clone();
+            let moved = change(Some(mail("smtp.other.example")), None);
+            let id = provider.id;
+            async move { service.update_provider(id, moved).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!moving.is_finished(), "the write did not wait");
+        turning_on.commit().await.expect("commit");
+        let moved = moving.await.expect("join");
+        assert!(
+            matches!(moved, Err(NotificationError::Clearance(_))),
+            "{moved:?}"
+        );
+
+        let added = service
+            .add_provider(
+                "Another".to_string(),
+                "email".to_string(),
+                mail("smtp.other.example"),
+                false,
+            )
+            .await;
+        assert!(
+            matches!(added, Err(NotificationProviderCreateError::Clearance(_))),
+            "{added:?}"
+        );
+        // Turning it off sends nothing anywhere new; turning it on again does.
+        service
+            .update_provider(provider.id, change(None, Some(false)))
+            .await
+            .expect("a mail server can always be turned off");
+        let enabled = service
+            .update_provider(provider.id, change(None, Some(true)))
+            .await;
+        assert!(
+            matches!(enabled, Err(NotificationError::Clearance(_))),
+            "{enabled:?}"
+        );
+        // Not a mail server: nobody is asked.
+        service
+            .add_provider(
+                "Webhook".to_string(),
+                "webhook".to_string(),
+                serde_json::json!({
+                    "url": "https://hooks.example.com/incident",
+                    "method": "POST",
+                    "headers": {},
+                    "timeout_secs": 30
+                }),
+                true,
+            )
+            .await
+            .expect("only mail servers are asked about");
     }
 
     #[tokio::test]

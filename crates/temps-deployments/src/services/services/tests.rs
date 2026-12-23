@@ -3452,6 +3452,53 @@ async fn static_promotion_reuses_assets_without_an_image() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// ADR-136: a promotion or a rollback runs what the deployment and the
+/// project say when it runs. An approval of it stands only for those.
+#[tokio::test]
+async fn an_approved_rollback_or_promotion_is_refused_when_the_project_changed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, source) = setup_test_data(&db).await?;
+    let clearance = temps_core::Clearance::Approved {
+        request_id: 41,
+        action: "deploy_to_protected_environment".to_string(),
+        held_state: Some(rebuild_state(&source, &project)),
+    };
+    let mut changed: projects::ActiveModel = project.clone().into();
+    changed.repo_name = Set("elsewhere".to_string());
+    changed.update(db.as_ref()).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let caller = temps_core::docker_socket_grant::DeployCaller::default();
+
+    for refused in [
+        service
+            .rollback_to_deployment_as(project.id, source.id, caller, &clearance)
+            .await,
+        service
+            .promote_deployment_as(project.id, source.id, environment.id, caller, &clearance)
+            .await,
+    ] {
+        match refused {
+            Err(DeploymentError::Clearance(refused)) => {
+                assert!(refused.to_string().contains("Approval request 41"))
+            }
+            Err(other) => panic!("refused for another reason: {other}"),
+            Ok(_) => panic!("a changed project was deployed on an old approval"),
+        }
+    }
+    assert_eq!(
+        deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(project.id))
+            .count(db.as_ref())
+            .await?,
+        1,
+        "only the deployment that was there"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn static_artifact_promotion_uses_bundle_when_project_preset_changes(
 ) -> Result<(), Box<dyn std::error::Error>> {

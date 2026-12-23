@@ -12,7 +12,6 @@ use temps_core::{ApprovalDetail, ChangeRequester};
 use temps_entities::{approval_settings, user_roles};
 
 use super::*;
-use crate::approvals::HeldState;
 use crate::permissions::Role;
 
 const REQUESTER: i32 = 3;
@@ -1575,6 +1574,7 @@ fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
     let viewer = ApprovalViewer {
         user_id: Some(APPROVER),
         can_decide: true,
+        confined: None,
     };
     let view = |requested_by: Option<i32>, credential: RequestCredential| ApprovalRequestView {
         request: request_row(41, requested_by, ApprovalStatus::Pending),
@@ -2185,6 +2185,7 @@ fn someone_a_change_is_about_may_reject_it_but_not_approve_it() {
         ApprovalViewer {
             user_id: Some(APPROVER),
             can_decide: true,
+            confined: None,
         },
     );
     assert_eq!((response.can_decide, response.can_approve), (true, false));
@@ -2195,6 +2196,7 @@ fn someone_a_change_is_about_may_reject_it_but_not_approve_it() {
 const DECIDER: ApprovalViewer = ApprovalViewer {
     user_id: Some(APPROVER),
     can_decide: true,
+    confined: None,
 };
 
 /// A held deployment whose command was sealed and whose body has a secret.
@@ -2260,6 +2262,7 @@ async fn nobody_else_is_shown_what_a_request_sets() {
         user_id: Some(REQUESTER),
         // Even an administrator: it is their own request.
         can_decide: true,
+        confined: None,
     };
     let mut decided = sealed_request();
     decided.status = ApprovalStatus::Rejected.as_str().to_string();
@@ -2620,6 +2623,62 @@ async fn the_requester_can_withdraw_a_request_with_any_of_their_credentials() {
     assert!(statements(service, db).contains("cancelled"));
 }
 
+/// An API key bound to a project, or to one of its environments.
+fn bound_key(user_id: i32, key_id: i32, environment_id: Option<i32>) -> AuthContext {
+    AuthContext::new_api_key(
+        user(user_id, false),
+        // An administrator's: the binding narrows it all the same.
+        Some(Role::Admin),
+        None,
+        "pipeline".to_string(),
+        key_id,
+    )
+    .with_api_key_scope(ApiKeyScope::from_ids(Some(7001), environment_id).expect("a valid binding"))
+}
+
+#[tokio::test]
+async fn a_key_bound_to_a_project_asks_only_for_the_requests_it_made() {
+    for (environment_id, names_environment) in [(None, false), (Some(9001), true)] {
+        let key = bound_key(REQUESTER, 5, environment_id);
+        let viewer = ApprovalViewer::from_auth(&key);
+        assert!(!viewer.can_decide);
+
+        let db = mock()
+            .append_exec_results([updated(0), updated(0)])
+            .append_query_results([count_row(0)])
+            .append_query_results([none::<approval_requests::Model>()])
+            .append_exec_results([updated(0), updated(0)])
+            .append_query_results([none::<approval_requests::Model>()])
+            .append_query_results([none::<approval_requests::Model>()]);
+        let (service, db) = service_with(db, None);
+        service
+            .list(viewer, ApprovalListFilter::All, None, None, None)
+            .await
+            .expect("listed");
+        assert!(matches!(
+            service.get_undisclosed(41, viewer).await,
+            Err(ApprovalError::NotFound { request_id: 41 })
+        ));
+        assert!(matches!(
+            service.cancel(41, &key).await,
+            Err(ApprovalError::NotFound { request_id: 41 })
+        ));
+
+        // The count, the page, the one request and the one to withdraw.
+        let log = statements(service, db);
+        for column in ["requester_credential_id", "project_id"] {
+            let condition = format!(r#""approval_requests"."{column}" ="#);
+            assert_eq!(log.matches(&condition).count(), 4, "{column}: {log}");
+        }
+        assert_eq!(
+            log.matches(r#""approval_requests"."environment_id" ="#)
+                .count(),
+            if names_environment { 4 } else { 0 },
+            "{log}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn someone_else_cannot_withdraw_a_request() {
     // Someone who can decide requests is told it is not theirs to withdraw.
@@ -2695,6 +2754,7 @@ async fn someone_who_cannot_decide_sees_only_their_own_requests() {
             ApprovalViewer {
                 user_id: Some(REQUESTER),
                 can_decide: false,
+                confined: None,
             },
             ApprovalListFilter::Pending,
             None,
@@ -2732,6 +2792,7 @@ async fn someone_who_can_decide_sees_every_request() {
             ApprovalViewer {
                 user_id: Some(APPROVER),
                 can_decide: true,
+                confined: None,
             },
             ApprovalListFilter::All,
             None,
@@ -2765,6 +2826,7 @@ async fn a_project_filter_narrows_the_list_and_keeps_the_viewer_scope() {
     let own_only = ApprovalViewer {
         user_id: Some(REQUESTER),
         can_decide: false,
+        confined: None,
     };
 
     service
@@ -2798,6 +2860,7 @@ async fn a_viewer_with_no_account_and_no_decision_right_sees_nothing() {
     let viewer = ApprovalViewer {
         user_id: None,
         can_decide: false,
+        confined: None,
     };
 
     let page = service
@@ -2826,6 +2889,7 @@ async fn a_request_outside_the_viewers_scope_reads_as_not_found() {
             ApprovalViewer {
                 user_id: Some(99),
                 can_decide: false,
+                confined: None,
             },
         )
         .await
@@ -2846,6 +2910,7 @@ async fn counts_separate_what_waits_for_me_from_what_i_asked_for() {
         .counts(ApprovalViewer {
             user_id: Some(APPROVER),
             can_decide: true,
+            confined: None,
         })
         .await
         .expect("counted");
@@ -3124,6 +3189,7 @@ async fn the_badge_leaves_out_what_was_asked_with_a_key_the_viewer_issued() {
     let deciding = ApprovalViewer {
         user_id: Some(viewer),
         can_decide: true,
+        confined: None,
     };
 
     service
@@ -3363,7 +3429,7 @@ async fn a_later_reset_does_not_make_someone_shown_the_password_a_second_person_
             approval_request_id,
         };
         accounts
-            .admin_reset_password(account, Some(shown_to), &HeldState::default())
+            .admin_reset_password(account, Some(shown_to), &temps_core::Clearance::Settled)
             .await
             .expect("reset");
     }
@@ -3535,6 +3601,7 @@ async fn ending_the_browser_session_that_asked_withdraws_the_request() {
     let viewer = ApprovalViewer {
         user_id: Some(requester + 1),
         can_decide: true,
+        confined: None,
     };
     let revoked = |view: ApprovalRequestView| view.credential.revoked;
     // Counted by the claim's own condition, as well as shown.
@@ -3564,6 +3631,90 @@ async fn ending_the_browser_session_that_asked_withdraws_the_request() {
 
     assert!(revoked(service.get(ticket.id, viewer).await.expect("read")));
     assert_eq!(claimable().await, 0);
+}
+
+#[tokio::test]
+async fn a_bound_key_follows_its_own_requests_and_no_neighbour() {
+    use sea_orm::ConnectionTrait;
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let requester = real_requester(db.as_ref(), "pipeline-owner@example.test").await;
+    db.execute_unprepared(
+        "INSERT INTO projects(id,name,slug,repo_name,repo_owner,directory,main_branch,preset,\
+         created_at,updated_at) VALUES\
+         (7001,'bound','bound','app','example','.','main','static',now(),now()),\
+         (7003,'other','other','app','example','.','main','static',now(),now())",
+    )
+    .await
+    .expect("insert projects");
+    let service = ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    );
+    let ask = |kind: ChangeRequesterKind, credential_id: i32, project_id: i32, environment: i32| {
+        // Its own body, so no two are the same request.
+        let body = format!(
+            r#"{{"as":"{}{credential_id}{project_id}{environment}"}}"#,
+            kind.as_str()
+        );
+        let mut request = from_requester(requester, body.into_bytes());
+        request.requester.kind = kind;
+        request.requester.credential_id = Some(credential_id);
+        request.project_id = Some(project_id);
+        request.environment_id = Some(environment);
+        let service = &service;
+        async move {
+            service
+                .request_approval(request)
+                .await
+                .expect("recorded")
+                .id
+        }
+    };
+    let own = ask(ChangeRequesterKind::ApiKey, 5, 7001, 9001).await;
+    let own_elsewhere = ask(ChangeRequesterKind::ApiKey, 5, 7001, 9002).await;
+    let neighbours = [
+        // Another key of the same person, the same key on another project,
+        // and a session that happens to carry the same number.
+        ask(ChangeRequesterKind::ApiKey, 6, 7001, 9001).await,
+        ask(ChangeRequesterKind::ApiKey, 5, 7003, 9001).await,
+        ask(ChangeRequesterKind::UserSession, 5, 7001, 9001).await,
+    ];
+
+    for (environment_id, seen) in [(Some(9001), vec![own]), (None, vec![own_elsewhere, own])] {
+        let key = bound_key(requester, 5, environment_id);
+        let page = service
+            .list(
+                ApprovalViewer::from_auth(&key),
+                ApprovalListFilter::Pending,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("listed");
+        let ids: Vec<i32> = page.items.iter().map(|view| view.request.id).collect();
+        assert_eq!(ids, seen);
+        for id in neighbours {
+            assert!(matches!(
+                service.cancel(id, &key).await,
+                Err(ApprovalError::NotFound { .. })
+            ));
+        }
+    }
+    let key = bound_key(requester, 5, Some(9001));
+    assert!(service.cancel(own_elsewhere, &key).await.is_err());
+    let withdrawn = service.cancel(own, &key).await.expect("its own request");
+    assert_eq!(withdrawn.request.status, "cancelled");
+    let waiting = approval_requests::Entity::find()
+        .filter(approval_requests::Column::Status.eq(ApprovalStatus::Pending.as_str()))
+        .count(db.as_ref())
+        .await
+        .expect("count");
+    assert_eq!(waiting, 4, "every other request still waits");
 }
 
 // -- access ended while an approval is being made (real database) --------------

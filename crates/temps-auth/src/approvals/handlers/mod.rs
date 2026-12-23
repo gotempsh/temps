@@ -388,7 +388,9 @@ pub async fn update_approval_settings(
     // precondition refuses a request held against other settings than these
     // (one held while approvals were on would otherwise turn them back on).
     if approved.is_some() || (current.enabled && wanted != current) {
-        state
+        // `update` confirms more than this clearance does: under the settings
+        // lock, that they are still the ones this was decided from.
+        let _: temps_core::Clearance = state
             .gate
             .require(
                 &auth,
@@ -474,7 +476,7 @@ pub async fn update_approval_settings(
 /// List approval requests
 ///
 /// Someone who can decide requests sees all of them; everyone else sees
-/// their own.
+/// their own. An API key bound to a project sees the ones it made itself.
 #[utoipa::path(
     tag = "Approvals",
     get,
@@ -649,6 +651,8 @@ pub async fn reject_approval_request(
 }
 
 /// Withdraw your own request
+///
+/// An API key bound to a project can withdraw only what it asked for itself.
 #[utoipa::path(
     tag = "Approvals",
     post,

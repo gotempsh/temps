@@ -55,14 +55,15 @@ pub struct ProjectGroupsAppState {
 
 /// Changing a project's repository through its group cannot be held for a
 /// second person. While the policy wants one for changing a project's
-/// source, the change is refused for every project it would reach.
+/// source, the change is refused for every project it would reach. The
+/// writes ask again themselves, for a policy that changes before they land.
 async fn require_source_change_not_held(
     authorizer: &dyn temps_core::SensitiveActionAuthorizer,
     auth: &temps_authz::context::AuthContext,
     project_ids: impl IntoIterator<Item = i32>,
 ) -> Result<(), Problem> {
     for project_id in project_ids {
-        temps_authz::second_person::require_unheld(
+        let _: temps_core::Clearance = temps_authz::second_person::require_unheld(
             authorizer,
             auth,
             temps_core::SensitiveAction::ChangeProjectSource { project_id },
@@ -1827,7 +1828,7 @@ pub async fn get_group_repository(
         (status = 400, description = "Connection, repository or branch not usable"),
         (status = 403, description = "Insufficient permissions, or no access to every project in the group"),
         (status = 404, description = "Project group not found"),
-        (status = 409, description = "A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now; nothing was changed. Retry the request"),
+        (status = 409, description = "A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`); nothing was changed. Retry the request"),
         (status = 429, description = "Too many repository changes are being written through at once on this server; nothing was changed. Retry shortly"),
     ),
     security(("bearer_auth" = []))
@@ -1929,7 +1930,7 @@ pub async fn set_group_repository(
         (status = 200, description = "Repository removed; projects keep their current git settings and stop following", body = ProjectGroupResponse),
         (status = 403, description = "Insufficient permissions, or no access to every project in the group"),
         (status = 404, description = "Project group not found"),
-        (status = 409, description = "A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now; nothing was changed. Retry the request"),
+        (status = 409, description = "A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`); nothing was changed. Retry the request"),
     ),
     security(("bearer_auth" = []))
 )]

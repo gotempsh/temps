@@ -100,13 +100,13 @@ pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
 pub use failover_recovery::RecoveryPlacement;
 pub use failover_return::{CapacityRestore, ReturnedReplica};
-pub use generation_lock::SecondPerson;
 pub(crate) use generation_lock::{
     insert_deployment_with_generation_lock, lock_environment_for_deployment_generation,
-    lock_environment_to_deploy, DeploymentInsertError,
+    lock_environment_to_deploy, refuse_unasked, DeploymentInsertError, NOBODY_ASKED,
 };
 pub use queries::{is_uploaded_source, RepoReference, SourceUploadRequestMatch};
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
+pub(crate) use reuse::rebuild_state;
 pub(crate) use route_confirm::wait_for_separate_proxies;
 pub use route_confirm::{PROXY_ROUTE_APPLY_TIMEOUT, ROUTE_REMOVAL_CONFIRM_TIMEOUT};
 
@@ -117,6 +117,8 @@ struct PipelineTriggerOptions {
     commit: Option<String>,
     rollback_from_deployment_id: Option<i32>,
     recovery_of_deployment_id: Option<i32>,
+    /// What the approval gate answered, for the queue's consumer to confirm.
+    clearance: temps_core::QueuedClearance,
 }
 
 /// True only for a Postgres unique-constraint violation (SQLSTATE 23505).

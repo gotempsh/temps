@@ -22,7 +22,7 @@ use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
 use temps_core::docker_socket_grant::process_grant;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{
-    ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
+    ApprovalDetail, ApprovedChange, Clearance, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
 use temps_entities::preset::ImageRuntimeConfig;
 use temps_entities::{deployments, environments, projects};
@@ -32,7 +32,7 @@ use super::remote_deployments::{
     deployment_target_problem, load_deployment_project, DeployFromImageRequest,
 };
 use super::types::AppState;
-use crate::services::DeploymentInsertError;
+use crate::services::{rebuild_state, DeploymentInsertError};
 
 /// What a deployment is checked at when nothing names a path, as in
 /// `DeploymentJobConfig::default`.
@@ -98,7 +98,9 @@ pub(crate) struct ProtectedTarget<'a> {
 }
 
 /// Hold `held` for a second person when `target` is protected and the
-/// policy wants one. An unprotected environment passes without asking.
+/// policy wants one. An unprotected environment passes without asking, which
+/// the [`Clearance`] says: the deployment is refused where it is inserted if
+/// the environment is protected by then.
 ///
 /// A request that comes back approved is let through even if the
 /// environment stopped being protected in between: the approval names this
@@ -108,18 +110,17 @@ pub(crate) async fn require(
     operation: ProtectedOperation,
     target: ProtectedTarget<'_>,
     held: ReplayableRequest,
-) -> Result<(), Problem> {
-    if !target.environment.protected && call.approved.is_none() {
-        return Ok(());
-    }
+) -> Result<Clearance, Problem> {
     let environment_id = target.environment.id;
+    let action = operation.action(target.project_id, environment_id);
+    if !target.environment.protected && call.approved.is_none() {
+        return Ok(Clearance::NotAsked {
+            action: action.as_str(),
+        });
+    }
     call.gate
-        .require(
-            call.auth,
-            call.metadata,
-            call.approved,
-            operation.action(target.project_id, environment_id),
-            || ApprovalSubmission {
+        .require(call.auth, call.metadata, call.approved, action, || {
+            ApprovalSubmission {
                 project_id: Some(target.project_id),
                 environment_id: Some(environment_id),
                 required_permission: Permission::DeploymentsCreate,
@@ -135,8 +136,8 @@ pub(crate) async fn require(
                 // image deploy's saved runtime, or the project's source and
                 // build settings an earlier deployment is rebuilt with.
                 precondition: target.precondition,
-            },
-        )
+            }
+        })
         .await
 }
 
@@ -160,6 +161,9 @@ pub(crate) async fn require_unheld(
         instead,
     )
     .await
+    // Whatever the answer, an upload is inserted as one nobody was asked
+    // about, and refused there if somebody has to be by then.
+    .map(|_| ())
 }
 
 /// What an upload handler receives, which the approval record cannot keep.
@@ -305,7 +309,7 @@ impl HandlerCall<'_> {
         project_id: i32,
         deployment_id: i32,
         held: ReplayableRequest,
-    ) -> Result<(), Problem> {
+    ) -> Result<Clearance, Problem> {
         let service = &self.state.deployment_service;
         let deployment = service
             .deployment_of_project(project_id, deployment_id)
@@ -327,7 +331,7 @@ impl HandlerCall<'_> {
         deployment_id: i32,
         target_environment_id: i32,
         held: ReplayableRequest,
-    ) -> Result<(), Problem> {
+    ) -> Result<Clearance, Problem> {
         let environment = self
             .state
             .remote_deployment_service
@@ -354,7 +358,7 @@ impl HandlerCall<'_> {
         environment: &environments::Model,
         details: Vec<ApprovalDetail>,
         held: ReplayableRequest,
-    ) -> Result<(), Problem> {
+    ) -> Result<Clearance, Problem> {
         let runs = Runs::Named {
             details,
             precondition: None,
@@ -373,7 +377,7 @@ impl HandlerCall<'_> {
         request: &DeployFromImageRequest,
         saved: Option<&ImageRuntimeConfig>,
         held: ReplayableRequest,
-    ) -> Result<(), Problem> {
+    ) -> Result<Clearance, Problem> {
         let runs = Runs::Named {
             details: image_details(request, saved),
             precondition: image_precondition(request, saved),
@@ -388,13 +392,16 @@ impl HandlerCall<'_> {
         environment: &environments::Model,
         runs: Runs<'_>,
         held: ReplayableRequest,
-    ) -> Result<(), Problem> {
+    ) -> Result<Clearance, Problem> {
         // An unprotected environment is not asked about, so its project is
         // not even read.
-        if !environment.protected && self.call.approved.is_none() {
-            return Ok(());
-        }
         let project_id = environment.project_id;
+        if !environment.protected && self.call.approved.is_none() {
+            let action = operation.action(project_id, environment.id);
+            return Ok(Clearance::NotAsked {
+                action: action.as_str(),
+            });
+        }
         let project = load_deployment_project(self.state, project_id).await?;
         // ADR-045: only an administrator deploys a project that holds the
         // host's Docker socket. Asked of the requester, before the request
@@ -502,35 +509,6 @@ fn cloned_repository(project: &projects::Model) -> String {
         }
         Some(_) | None => format!("{}/{}", project.repo_owner, project.repo_name),
     }
-}
-
-/// What decides the outcome of running `deployment` again: what it ran, and
-/// where the project's code comes from and how it is built, which a rebuild
-/// takes from the project as it is then. An approval only stands for these.
-fn rebuild_state(deployment: &deployments::Model, project: &projects::Model) -> String {
-    temps_core::state_fingerprint(&(
-        (
-            &deployment.image_name,
-            &deployment.branch_ref,
-            &deployment.tag_ref,
-            &deployment.commit_sha,
-        ),
-        (
-            &project.source_type,
-            project.git_provider_connection_id,
-            &project.git_url,
-            project.is_public_repo,
-            &project.repo_owner,
-            &project.repo_name,
-            &project.main_branch,
-        ),
-        (
-            &project.directory,
-            project.pull_only_root_directory,
-            &project.preset,
-            &project.preset_config,
-        ),
-    ))
 }
 
 /// What the approver is shown for a deploy from an image: the image and the
@@ -765,7 +743,7 @@ mod tests {
         operation: ProtectedOperation,
         protected: bool,
         approved: Option<&ApprovedChange>,
-    ) -> Result<(), Problem> {
+    ) -> Result<temps_core::Clearance, Problem> {
         let environment = environment(protected);
         require(
             ProtectedCall {

@@ -13,7 +13,7 @@
 use axum::http::StatusCode;
 use temps_core::problemdetails::Problem;
 use temps_core::{
-    SensitiveAction, SensitiveActionAuthorizationError, SensitiveActionAuthorizer,
+    Clearance, SensitiveAction, SensitiveActionAuthorizationError, SensitiveActionAuthorizer,
     SensitiveActionDecision, SensitiveActionPrincipal,
 };
 
@@ -35,17 +35,22 @@ pub fn sensitive_action_principal_or_unattended(auth: &AuthContext) -> Sensitive
 /// Let `action` through when the policy allows it; refuse it when the policy
 /// wants a second person, because running it here would skip the approval.
 /// `instead` tells the caller which request can be held.
+///
+/// Nobody was asked then, so the write confirms the [`Clearance`] in its own
+/// transaction (`temps_entities::approval_settings::confirm`).
 pub async fn require_unheld(
     authorizer: &dyn SensitiveActionAuthorizer,
     auth: &AuthContext,
     action: SensitiveAction,
     instead: &str,
-) -> Result<(), Problem> {
+) -> Result<Clearance, Problem> {
     let action_name = action.as_str();
     let attended = auth.sensitive_action_principal().is_some();
     let principal = sensitive_action_principal_or_unattended(auth);
     match authorizer.authorize(&action, &principal).await {
-        Ok(SensitiveActionDecision::Allow) => Ok(()),
+        Ok(SensitiveActionDecision::Allow) => Ok(Clearance::NotAsked {
+            action: action_name,
+        }),
         Ok(SensitiveActionDecision::RequireVerification { mfa_setup_required }) => {
             Err(if attended {
                 verification_required_problem(action_name, mfa_setup_required)
@@ -206,9 +211,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_allowed_action_passes() {
+    async fn an_allowed_action_passes_for_the_write_to_confirm() {
         let auth = AuthContext::new_persisted_session(user(), Role::Admin, 11);
-        require_unheld(
+        let clearance = require_unheld(
             &Fixed(Ok(SensitiveActionDecision::Allow)),
             &auth,
             SensitiveAction::CreateProject,
@@ -216,6 +221,8 @@ mod tests {
         )
         .await
         .expect("allowed");
+        // Approvals may be turned on before the change is written.
+        assert_eq!(clearance.not_asked(), Some("create_project"));
     }
 
     #[tokio::test]

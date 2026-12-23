@@ -60,6 +60,7 @@ impl From<crate::services::services::DeploymentError> for Problem {
             DeploymentError::EnvironmentNeedsSecondPerson { .. } => {
                 super::protected_environment::became_protected_problem(err.to_string())
             }
+            DeploymentError::Clearance(refused) => Problem::from(refused),
             DeploymentError::MicroVmReplicaCannotBePaused { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Deployment Cannot Be Paused")

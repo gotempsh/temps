@@ -18,8 +18,8 @@
 //! - [`disclosure`]: every field of a held request, for its approver.
 //! - [`grant`]: what a requester was allowed when they asked, compared again
 //!   when their request is approved.
-//! - [`HeldState`]: what an approved change was held against, compared again by
-//!   the write under its own lock.
+//! - [`temps_core::Clearance`]: what the gate leaves for the write to confirm
+//!   in its own transaction.
 //! - [`handlers`]: the `/approvals` API the console uses.
 //! - [`withdraw`]: dropping what an account asked for when its access ends.
 
@@ -30,7 +30,6 @@ pub mod error;
 pub mod gate;
 mod grant;
 pub mod handlers;
-mod held_state;
 mod replay;
 pub mod service;
 pub mod settings;
@@ -44,7 +43,6 @@ pub use disclosure::RequestField;
 pub use error::ApprovalError;
 pub use gate::{approval_required_problem, ApprovalGate, ApprovalSubmission, HeldJson, HeldTarget};
 pub use handlers::{configure_routes, ApprovalsApiDoc};
-pub use held_state::{HeldState, StaleApprovedChange};
 pub use replay::ApprovalReplayHandle;
 pub use service::{ApprovalService, ApprovalViewer, SWEEP_INTERVAL};
 pub use settings::{

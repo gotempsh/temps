@@ -5900,7 +5900,10 @@ async fn legacy_duplicate_names_allow_unrelated_updates_and_unchanged_settings()
     };
     assert_eq!(
         service
-            .persist_named_project(update, false, &super::SourceCheck::NotGated)
+            .persist_named_project(
+                update,
+                super::naming::NamedWrite::Update(&super::SourceCheck::NotGated)
+            )
             .await
             .unwrap()
             .directory,
@@ -5955,8 +5958,14 @@ async fn concurrent_project_renames_keep_names_unique() {
     a.name = Set("Shared".to_string());
     b.name = Set("shared".to_string());
     let (a, b) = tokio::join!(
-        service.persist_named_project(a, false, &super::SourceCheck::NotGated),
-        service.persist_named_project(b, false, &super::SourceCheck::NotGated)
+        service.persist_named_project(
+            a,
+            super::naming::NamedWrite::Update(&super::SourceCheck::NotGated)
+        ),
+        service.persist_named_project(
+            b,
+            super::naming::NamedWrite::Update(&super::SourceCheck::NotGated)
+        )
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(
@@ -10560,12 +10569,12 @@ async fn a_build_change_is_refused_when_an_environment_is_protected_before_it_is
             .create_project(create_request("Protected meanwhile"))
             .await
             .unwrap();
-        temps_entities::approval_settings::Entity::insert(
-            sea_orm::IntoActiveModel::into_active_model(approvals(approvals_on)).reset_all(),
-        )
-        .exec_without_returning(db.as_ref())
-        .await
-        .unwrap();
+        // The row exists since the migration.
+        sea_orm::IntoActiveModel::into_active_model(approvals(approvals_on))
+            .reset_all()
+            .update(db.as_ref())
+            .await
+            .unwrap();
         // The gate read a project with no protected environment.
         let checked = match approvals_on {
             true => SourceCheck::Against(CheckedSource::of_project(&project)),
@@ -10642,4 +10651,82 @@ async fn a_build_change_is_refused_when_an_environment_is_protected_before_it_is
             assert_eq!(stored.directory, "apps/other", "{what}");
         }
     }
+}
+
+/// ADR-136: an approver reads what a pipeline builds. The rows it is queued
+/// from have to be the ones they read, and the job carries which project that
+/// was, for the deployment made from it later.
+#[tokio::test]
+async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let queue = Arc::new(MockJobQueue::new());
+    let service = create_test_services(db.clone(), queue.clone()).await;
+    let project = service
+        .create_project(create_request("Approved pipeline"))
+        .await
+        .unwrap();
+    let environment = temps_entities::environments::Entity::find()
+        .filter(temps_entities::environments::Column::ProjectId.eq(project.id))
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("a new project has an environment");
+    let approved = Clearance::Approved {
+        request_id: 41,
+        action: "deploy_to_protected_environment".to_string(),
+        held_state: Some(deploy_state(&project, &environment)),
+    };
+    let trigger = || {
+        service.trigger_pipeline_as(
+            project.id,
+            environment.id,
+            None,
+            None,
+            None,
+            DeployCaller::default(),
+            None,
+            &approved,
+        )
+    };
+    let queued = || async {
+        queue
+            .get_jobs()
+            .await
+            .into_iter()
+            .filter_map(|job| match job {
+                Job::GitPushEvent(job) => Some(job.clearance),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    trigger().await.expect("nothing changed");
+    let row = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let as_approved = temps_core::QueuedClearance::Approved {
+        request_id: 41,
+        built_from: row.built_from(),
+    };
+    assert_eq!(queued().await, [as_approved.clone()]);
+
+    let mut elsewhere: projects::ActiveModel = row.into();
+    elsewhere.repo_name = Set("elsewhere".to_string());
+    let elsewhere = elsewhere.update(db.as_ref()).await.unwrap();
+    let refused = trigger().await;
+    assert!(
+        matches!(refused, Err(ProjectError::Clearance(_))),
+        "{refused:?}"
+    );
+    assert_eq!(queued().await.len(), 1, "nothing more was queued");
+    // Changed after it was queued: the consumer can tell from the job.
+    assert!(as_approved
+        .ensure_built_from(|| elsewhere.built_from())
+        .is_err());
 }

@@ -158,6 +158,13 @@ impl ApprovalSettingsService {
             });
         }
 
+        // The upsert's foreign key locks the actor's account while it holds
+        // the settings row. A change of that account holds it already when it
+        // reads the settings, so take the two in its order.
+        temps_entities::users::Entity::find_by_id(actor_id)
+            .lock(sea_orm::sea_query::LockType::KeyShare)
+            .one(&txn)
+            .await?;
         let now = Utc::now();
         let row = approval_settings::ActiveModel {
             id: Set(SETTINGS_ROW_ID),

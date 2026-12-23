@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::AuthState;
-use crate::approvals::HeldState;
 use crate::audit::{
     AdminMfaResetAudit, AdminPasswordResetAudit, ConcurrentSessionDetectedAudit,
     EmailVerifiedAudit, LoginAudit, LoginFailedAudit, LogoutAudit, MfaDisabledAudit,
@@ -999,7 +998,7 @@ pub struct VerifyTokenQuery {
     responses(
         (status = 201, description = "User registered successfully, session cookie set", body = AuthResponse),
         (status = 400, description = "Bad request"),
-        (status = 409, description = "Email already registered"),
+        (status = 409, description = "Email already registered, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Users",
@@ -1984,7 +1983,7 @@ fn authorize_role_assignment(
         (status = 400, description = "Invalid role type, or a deprecated body user_id that differs from the path"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Admin role required, self-modification forbidden, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
-        (status = 409, description = "An approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed"),
+        (status = 409, description = "An approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed"),
         (status = 404, description = "User or role not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -2053,7 +2052,7 @@ async fn assign_role(
         .get_user_by_id(target_user_id)
         .await?;
 
-    account_approval::require_for_role(
+    let clearance = account_approval::require_for_role(
         account_approval::Call {
             gate: &app_state.approval_gate,
             auth: &auth,
@@ -2067,18 +2066,17 @@ async fn assign_role(
     )
     .await?;
 
-    let held_state = HeldState::of(approved.as_deref());
     // The grant and the read-back of the user's roles commit together, so
     // the response, the stored roles and the audit record agree.
     let (updated, removed_roles) = if assign_req.replace_other_roles {
         app_state
             .user_service
-            .replace_roles_returning_user(target_user_id, role_type, &held_state)
+            .replace_roles_returning_user(target_user_id, role_type, &clearance)
             .await?
     } else {
         let updated = app_state
             .user_service
-            .assign_role_returning_user(target_user_id, role_type, &held_state)
+            .assign_role_returning_user(target_user_id, role_type, &clearance)
             .await?;
         (updated, Vec::new())
     };
@@ -2161,7 +2159,7 @@ async fn create_user(
     // role can create a different account than the administrator approved.
     let roles = parse_user_roles(&create_req.roles)?;
 
-    account_approval::require_for_new_account(
+    let clearance = account_approval::require_for_new_account(
         account_approval::Call {
             gate: &app_state.approval_gate,
             auth: &auth,
@@ -2182,6 +2180,7 @@ async fn create_user(
             create_req.password.clone(),
             roles.clone(),
             create_req.must_change_password,
+            &clearance,
         )
         .await?;
 
@@ -2392,8 +2391,9 @@ async fn update_self(
     // Email change is security-sensitive: it redirects account recovery and
     // notification email. Require a step-up challenge when the request
     // contains a new email address. Name-only edits are safe without it.
+    let mut clearance = temps_core::Clearance::Settled;
     if update_req.email.is_some() {
-        app_state
+        clearance = app_state
             .approval_gate
             .require_unheld(
                 &auth,
@@ -2409,8 +2409,7 @@ async fn update_self(
             auth.user_id(),
             update_req.email.clone(),
             update_req.name.clone(),
-            // Changing one's own address is never held for approval.
-            &HeldState::default(),
+            &clearance,
         )
         .await?;
 
@@ -2452,7 +2451,7 @@ async fn update_self(
         (status = 403, description = "Forbidden - Non-admin attempt, or a second person must approve a new email address first (`APPROVAL_REQUIRED`)"),
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Invalid input, including an email that is not a valid address"),
-        (status = 409, description = "Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"),
+        (status = 409, description = "Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2505,6 +2504,7 @@ async fn update_user(
 
     // Whoever receives an account's mail can reset its password.
     let mut new_email = update_req.email.clone();
+    let mut clearance = temps_core::Clearance::Settled;
     if let Some(email) = &update_req.email {
         let changes_address = account_approval::require_for_email(
             account_approval::Call {
@@ -2520,7 +2520,9 @@ async fn update_user(
             username.as_deref(),
         )
         .await?;
-        if !changes_address {
+        if let Some(asked) = changes_address {
+            clearance = asked;
+        } else {
             // Let through because it repeats the stored address: write the
             // rest only, so it cannot put that address back over one a
             // second person has approved since.
@@ -2530,12 +2532,7 @@ async fn update_user(
 
     let updated_user = app_state
         .user_service
-        .update_user(
-            user_id,
-            new_email,
-            username.clone(),
-            &HeldState::of(approved.as_deref()),
-        )
+        .update_user(user_id, new_email, username.clone(), &clearance)
         .await?;
     info!("Successfully updated user {}", user_id);
 
@@ -2571,7 +2568,7 @@ async fn update_user(
         (status = 200, description = "User restored successfully", body = RouteUserWithRoles),
         (status = 404, description = "User not found"),
         (status = 400, description = "User is not deleted"),
-        (status = 409, description = "The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"),
+        (status = 409, description = "The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 403, description = "Forbidden - Non-admin attempt, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Internal server error")
@@ -2606,7 +2603,7 @@ async fn restore_user(
 
     info!("Request to restore user {}", user_id);
 
-    account_approval::require_if_gated(
+    let clearance = account_approval::require_if_gated(
         account_approval::Call {
             gate: &app_state.approval_gate,
             auth: &auth,
@@ -2623,7 +2620,7 @@ async fn restore_user(
 
     let restored_user = app_state
         .user_service
-        .restore_user(user_id, &HeldState::of(approved.as_deref()))
+        .restore_user(user_id, &clearance)
         .await?;
     info!("Successfully restored user {}", user_id);
 
@@ -2672,7 +2669,7 @@ async fn restore_user(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted to reset your own password (use POST /users/me/password), or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User not found"),
-        (status = 409, description = "User is deleted, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"),
+        (status = 409, description = "User is deleted, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -2705,7 +2702,7 @@ async fn reset_user_password(
     }
 
     let target = app_state.user_service.get_user_by_id(user_id).await?;
-    account_approval::require_second_person(
+    let clearance = account_approval::require_second_person(
         account_approval::Call {
             gate: &app_state.approval_gate,
             auth: &auth,
@@ -2726,7 +2723,7 @@ async fn reset_user_password(
     let shown_to = PasswordRecipient::of_approved(approved.as_deref(), auth.user_id());
     let (user, temporary_password) = app_state
         .user_service
-        .admin_reset_password(user_id, shown_to, &HeldState::of(approved.as_deref()))
+        .admin_reset_password(user_id, shown_to, &clearance)
         .await?;
 
     info!(
@@ -2791,7 +2788,7 @@ async fn reset_user_password(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa), or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User not found"),
-        (status = 409, description = "User is deleted, or has no MFA enrolled, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"),
+        (status = 409, description = "User is deleted, or has no MFA enrolled, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -2825,7 +2822,7 @@ async fn reset_user_mfa(
     }
 
     let target = app_state.user_service.get_user_by_id(user_id).await?;
-    account_approval::require_second_person(
+    let clearance = account_approval::require_second_person(
         account_approval::Call {
             gate: &app_state.approval_gate,
             auth: &auth,
@@ -2842,7 +2839,7 @@ async fn reset_user_mfa(
 
     let cleared = app_state
         .user_service
-        .admin_reset_mfa(user_id, &HeldState::of(approved.as_deref()))
+        .admin_reset_mfa(user_id, &clearance)
         .await?;
 
     info!(

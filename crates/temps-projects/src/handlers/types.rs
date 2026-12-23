@@ -1514,6 +1514,8 @@ impl From<ProjectError> for Problem {
                     .with_value("error_code", "PROJECT_SOURCE_CHANGED")
             }
 
+            ProjectError::Clearance(refused) => Problem::from(refused),
+
             err @ ProjectError::SourceNeedsSecondPerson { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Change Now Needs Approval")

@@ -25,7 +25,6 @@ use sea_orm::{
 };
 use tokio::sync::Mutex;
 
-use crate::approvals::HeldState;
 use crate::oidc_errors::OidcError;
 
 mod cloud_sessions;
@@ -39,7 +38,7 @@ pub use cloud_sessions::{
     CloudLogoutApplied, CloudLogoutRefusal, CloudSessionCheck, CloudSessionStatus,
     CLOUD_SESSION_CHECK_INTERVAL, CLOUD_SESSION_STALE_AFTER,
 };
-use temps_core::EncryptionService;
+use temps_core::{Clearance, EncryptionService};
 use temps_entities::oidc_login_states;
 use temps_entities::oidc_providers;
 use temps_entities::oidc_role_mappings;
@@ -405,6 +404,7 @@ impl OidcService {
     pub async fn create_provider(
         &self,
         request: CreateOidcProviderRequest,
+        clearance: &Clearance,
     ) -> Result<oidc_providers::Model, OidcError> {
         let name = request.name.trim().to_string();
         if name.is_empty() {
@@ -438,6 +438,10 @@ impl OidcService {
                 reason: format!("failed to encrypt client secret: {e}"),
             })?;
 
+        let txn = self.db.begin().await?;
+        // Creating overwrites nothing an approver read about.
+        temps_entities::approval_settings::confirm::<_, OidcError>(clearance, &txn, String::new)
+            .await?;
         let provider = oidc_providers::ActiveModel {
             name: Set(name),
             issuer_url: Set(issuer_url),
@@ -453,21 +457,24 @@ impl OidcService {
             trust_idp_email: Set(request.trust_idp_email),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
+        .insert(&txn)
         .await?;
+        txn.commit().await?;
 
         self.discovery_cache.lock().await.remove(&provider.id);
         Ok(provider)
     }
 
-    /// Change a provider. `held` is what an approved change was held against:
-    /// it is refused when the provider is not that one any more, so it never
-    /// undoes a change made since, above all a disable.
+    /// Change a provider. `clearance` is what the second-person gate answered,
+    /// confirmed once the provider is locked: an approved change is refused
+    /// when the provider is not the one the approver read about, so it never
+    /// undoes a change made since, above all a disable; one nobody was asked
+    /// about is refused when approvals are on by now.
     pub async fn update_provider(
         &self,
         provider_id: i32,
         request: UpdateOidcProviderRequest,
-        held: &HeldState,
+        clearance: &Clearance,
     ) -> Result<oidc_providers::Model, OidcError> {
         let provider = self.get_provider(provider_id).await?;
         // ADR-045 §4: the Cloud-managed console-access provider's credentials
@@ -547,7 +554,7 @@ impl OidcService {
         // `delete_provider`: an admin disabling a provider in an incident
         // expects the SSO-linked users to lose access right away, not at
         // session-cookie expiry.
-        let locked = Self::lock_provider_as_held(&txn, provider_id, held).await?;
+        let locked = Self::lock_provider_as_cleared(&txn, provider_id, clearance).await?;
         let disabling = request.enabled == Some(false) && locked.enabled;
         let updated = active.update(&txn).await?;
         if disabling {
@@ -559,19 +566,21 @@ impl OidcService {
         Ok(updated)
     }
 
-    /// Lock the provider a write is about to change, and refuse an approved
-    /// change when it is no longer the provider the approver read about.
-    async fn lock_provider_as_held(
+    /// Lock the provider a write is about to change and confirm its clearance.
+    async fn lock_provider_as_cleared(
         txn: &sea_orm::DatabaseTransaction,
         provider_id: i32,
-        held: &HeldState,
+        clearance: &Clearance,
     ) -> Result<oidc_providers::Model, OidcError> {
         let locked = oidc_providers::Entity::find_by_id(provider_id)
             .lock_exclusive()
             .one(txn)
             .await?
             .ok_or(OidcError::ProviderNotFound { provider_id })?;
-        held.ensure(|| provider_fingerprint(&locked))?;
+        temps_entities::approval_settings::confirm::<_, OidcError>(clearance, txn, || {
+            provider_fingerprint(&locked)
+        })
+        .await?;
         Ok(locked)
     }
 
@@ -1082,13 +1091,13 @@ impl OidcService {
         Ok(mappings.iter().map(role_mapping_to_response).collect())
     }
 
-    /// Map a group to a role. `held`: as for [`Self::update_provider`], since
+    /// Map a group to a role. `clearance`: as for [`Self::update_provider`], since
     /// what a mapping grants depends on who the provider lets in.
     pub async fn create_role_mapping(
         &self,
         provider_id: i32,
         request: CreateOidcRoleMappingRequest,
-        held: &HeldState,
+        clearance: &Clearance,
     ) -> Result<OidcRoleMappingResponse, OidcError> {
         let provider = self.get_provider(provider_id).await?;
         // SECURITY: the managed provider's mappings *are* its role gate. An
@@ -1126,7 +1135,7 @@ impl OidcService {
         }
         let role = parse_sso_role(&request.role)?;
         let txn = self.db.begin().await?;
-        Self::lock_provider_as_held(&txn, provider_id, held).await?;
+        Self::lock_provider_as_cleared(&txn, provider_id, clearance).await?;
         let mapping = oidc_role_mappings::ActiveModel {
             provider_id: Set(provider_id),
             priority: Set(request.priority),
@@ -1153,11 +1162,11 @@ impl OidcService {
         Ok((provider, mapping))
     }
 
-    /// Remove a mapping. `held`: as for [`Self::create_role_mapping`].
+    /// Remove a mapping. `clearance`: as for [`Self::create_role_mapping`].
     pub async fn delete_role_mapping(
         &self,
         mapping_id: i32,
-        held: &HeldState,
+        clearance: &Clearance,
     ) -> Result<(), OidcError> {
         // Resolve the owning provider first: deleting the managed provider's
         // `owner -> admin` / `admin -> admin` rows would leave only the
@@ -1169,7 +1178,7 @@ impl OidcService {
         Self::reject_managed_cloud_mapping_change(&provider)?;
 
         let txn = self.db.begin().await?;
-        Self::lock_provider_as_held(&txn, provider.id, held).await?;
+        Self::lock_provider_as_cleared(&txn, provider.id, clearance).await?;
         let deleted = oidc_role_mappings::Entity::delete_by_id(mapping_id)
             .exec(&txn)
             .await?;
@@ -1560,7 +1569,14 @@ impl OidcService {
 
         let created = self
             .user_service
-            .create_user(display_name, email.clone(), None, vec![role.clone()], false)
+            .create_user(
+                display_name,
+                email.clone(),
+                None,
+                vec![role.clone()],
+                false,
+                &Clearance::Settled,
+            )
             .await
             .map_err(|e| OidcError::DiscoveryFailed {
                 issuer: provider.issuer_url.clone(),
@@ -3173,7 +3189,7 @@ mod tests {
                     default_role: None,
                     trust_idp_email: None,
                 },
-                &HeldState::default(),
+                &Clearance::Settled,
             )
             .await
             .expect_err("editing the Cloud-managed provider manually must be refused");
@@ -3221,20 +3237,23 @@ mod tests {
             .expect("upsert must succeed");
 
         let err = service
-            .create_provider(CreateOidcProviderRequest {
-                name: "Shadow Provider".to_string(),
-                issuer_url: "https://cloud.example.com".to_string(),
-                client_id: "shadow-client".to_string(),
-                client_secret: "shadow-secret".into(),
-                scopes: "openid email profile".to_string(),
-                jit_provisioning: true,
-                enabled: true,
-                template: "generic".to_string(),
-                group_claim: "groups".to_string(),
-                role_claim: "roles".to_string(),
-                default_role: "user".to_string(),
-                trust_idp_email: false,
-            })
+            .create_provider(
+                CreateOidcProviderRequest {
+                    name: "Shadow Provider".to_string(),
+                    issuer_url: "https://cloud.example.com".to_string(),
+                    client_id: "shadow-client".to_string(),
+                    client_secret: "shadow-secret".into(),
+                    scopes: "openid email profile".to_string(),
+                    jit_provisioning: true,
+                    enabled: true,
+                    template: "generic".to_string(),
+                    group_claim: "groups".to_string(),
+                    role_claim: "roles".to_string(),
+                    default_role: "user".to_string(),
+                    trust_idp_email: false,
+                },
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect_err(
                 "creating an ordinary provider on the managed provider's issuer must be refused",
@@ -3271,20 +3290,23 @@ mod tests {
             .expect("upsert must succeed");
 
         let ordinary = service
-            .create_provider(CreateOidcProviderRequest {
-                name: "Keycloak".to_string(),
-                issuer_url: "https://keycloak.example.com/realms/temps".to_string(),
-                client_id: "keycloak-client".to_string(),
-                client_secret: "keycloak-secret".into(),
-                scopes: "openid email profile".to_string(),
-                jit_provisioning: true,
-                enabled: true,
-                template: "keycloak".to_string(),
-                group_claim: "groups".to_string(),
-                role_claim: "roles".to_string(),
-                default_role: "user".to_string(),
-                trust_idp_email: false,
-            })
+            .create_provider(
+                CreateOidcProviderRequest {
+                    name: "Keycloak".to_string(),
+                    issuer_url: "https://keycloak.example.com/realms/temps".to_string(),
+                    client_id: "keycloak-client".to_string(),
+                    client_secret: "keycloak-secret".into(),
+                    scopes: "openid email profile".to_string(),
+                    jit_provisioning: true,
+                    enabled: true,
+                    template: "keycloak".to_string(),
+                    group_claim: "groups".to_string(),
+                    role_claim: "roles".to_string(),
+                    default_role: "user".to_string(),
+                    trust_idp_email: false,
+                },
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect("creating the ordinary provider must succeed");
 
@@ -3305,7 +3327,7 @@ mod tests {
                     default_role: None,
                     trust_idp_email: None,
                 },
-                &HeldState::default(),
+                &Clearance::Settled,
             )
             .await
             .expect_err(
@@ -3385,10 +3407,10 @@ mod tests {
             return;
         };
         let ordinary = service
-            .create_provider(ordinary_provider_request(
-                "Pre-existing",
-                "https://cloud.example.com",
-            ))
+            .create_provider(
+                ordinary_provider_request("Pre-existing", "https://cloud.example.com"),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect("the ordinary provider must be creatable before Cloud provisions anything");
 
@@ -3432,10 +3454,10 @@ mod tests {
             return;
         };
         let ordinary = service
-            .create_provider(ordinary_provider_request(
-                "Keycloak",
-                "https://keycloak.example.com/realms/temps",
-            ))
+            .create_provider(
+                ordinary_provider_request("Keycloak", "https://keycloak.example.com/realms/temps"),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect("ordinary provider must be creatable");
 
@@ -3485,7 +3507,7 @@ mod tests {
                     // Ahead of the canonical rows, so it would win.
                     priority: -1,
                 },
-                &HeldState::default(),
+                &Clearance::Settled,
             )
             .await
             .expect_err("adding a role mapping to the managed provider must be refused");
@@ -3512,7 +3534,7 @@ mod tests {
             .find(|m| m.idp_group == "owner")
             .expect("the canonical owner mapping must exist");
         let lockout = service
-            .delete_role_mapping(owner_mapping.id, &HeldState::default())
+            .delete_role_mapping(owner_mapping.id, &Clearance::Settled)
             .await
             .expect_err("deleting a managed provider's role mapping must be refused");
         assert!(matches!(
@@ -3538,10 +3560,10 @@ mod tests {
             return;
         };
         let provider = service
-            .create_provider(ordinary_provider_request(
-                "Keycloak",
-                "https://keycloak.example.com/realms/temps",
-            ))
+            .create_provider(
+                ordinary_provider_request("Keycloak", "https://keycloak.example.com/realms/temps"),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect("ordinary provider must be creatable");
 
@@ -3553,12 +3575,12 @@ mod tests {
                     role: "admin".to_string(),
                     priority: 0,
                 },
-                &HeldState::default(),
+                &Clearance::Settled,
             )
             .await
             .expect("an ordinary provider's mappings must remain editable");
         service
-            .delete_role_mapping(mapping.id, &HeldState::default())
+            .delete_role_mapping(mapping.id, &Clearance::Settled)
             .await
             .expect("an ordinary provider's mappings must remain deletable");
         assert!(service
@@ -3989,7 +4011,7 @@ mod tests {
         enabled.update(&enabling).await.expect("enable");
         let disable = tokio::spawn(async move {
             service
-                .update_provider(provider.id, disable_request(), &HeldState::default())
+                .update_provider(provider.id, disable_request(), &Clearance::Settled)
                 .await
         });
         wait_until_blocked_by(&db.db, &enabling).await;
@@ -4033,7 +4055,7 @@ mod tests {
                             enabled: Some(true),
                             ..disable_request()
                         },
-                        &HeldState::of(Some(&approved)),
+                        &Clearance::approved(&approved),
                     )
                     .await
             }
@@ -4043,7 +4065,10 @@ mod tests {
 
         assert!(matches!(
             change.await.expect("task"),
-            Err(OidcError::ApprovedChangeStale(stale)) if stale.request_id == 41
+            Err(OidcError::Clearance(temps_core::ClearanceRefused::Stale {
+                request_id: 41,
+                ..
+            }))
         ));
         assert!(
             !service
@@ -4092,7 +4117,7 @@ mod tests {
             .await
             .expect("hide the grants table");
         service
-            .update_provider(provider.id, disable_request(), &HeldState::default())
+            .update_provider(provider.id, disable_request(), &Clearance::Settled)
             .await
             .expect_err("grants cannot be revoked");
         db.execute_sql("ALTER TABLE unavailable_grants RENAME TO ingress_login_grants")
@@ -4108,7 +4133,7 @@ mod tests {
         );
 
         let disabled = service
-            .update_provider(provider.id, disable_request(), &HeldState::default())
+            .update_provider(provider.id, disable_request(), &Clearance::Settled)
             .await
             .expect("disable again");
         assert!(!disabled.enabled);
@@ -4197,14 +4222,14 @@ mod tests {
                         idp_group: "*".into(),
                         role: "admin".into()
                     },
-                    &HeldState::default(),
+                    &Clearance::Settled,
                 )
                 .await,
             Err(OidcError::ManagedByCloudRoleMapping { .. })
         ));
         assert!(matches!(
             service
-                .delete_role_mapping(mappings[0].id, &HeldState::default())
+                .delete_role_mapping(mappings[0].id, &Clearance::Settled)
                 .await,
             Err(OidcError::ManagedByCloudRoleMapping { .. })
         ));

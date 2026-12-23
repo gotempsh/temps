@@ -48,6 +48,7 @@ impl DeploymentService {
                 commit,
                 rollback_from_deployment_id: None,
                 recovery_of_deployment_id: None,
+                clearance: temps_core::QueuedClearance::NotAsked,
             },
         )
         .await
@@ -118,6 +119,7 @@ impl DeploymentService {
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: options.recovery_of_deployment_id,
             commits: Vec::new(),
+            clearance: options.clearance,
         };
 
         tracing::debug!(

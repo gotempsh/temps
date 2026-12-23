@@ -260,21 +260,49 @@ before reading the project, and the save compares no source, as before. The
 toggle's own value, like the other fields, is not gated and stays
 last-writer-wins.
 
-An approved change to an account or an identity provider is compared the same
-way: the write locks the account, or the provider (also for one of its role
-mappings), builds the fingerprint again and answers `409
-APPROVED_CHANGE_STALE` on a difference. An approved change that enables a
-provider therefore never undoes a disable that committed just before it.
+#### Every write confirms what its gate answered
 
-That nobody had to be asked can go out of date too. Checking a repository
-takes as long as its host likes, and approvals may be turned on, or an
-environment protected, meanwhile. A project save nobody approved asks again
-in the transaction that writes: when it changes the source while approvals
-are on, or the build while one of the project's environments is also
-protected, it answers `409 APPROVAL_NOW_REQUIRED` and writes nothing; sent
-again, it is held. A save that protects an environment and a project save take
-the same advisory lock first, so one of them always sees the other. A save
-that changes neither reads nothing more.
+Comparing once more is not left to each handler to remember. A gate does not
+answer "go ahead". It returns a `Clearance`, which the write takes as an
+argument and confirms in its own transaction, once it holds the rows it
+changes:
+
+- `Approved`: the write builds the fingerprint again from the locked row, and
+  answers `409 APPROVED_CHANGE_STALE` on a difference. An approved change that
+  enables an identity provider therefore never undoes a disable that committed
+  just before it, and an approved rollback never builds from settings saved
+  while it waited.
+- `NotAsked`: approvals were off when the gate looked. That can go out of date
+  too: checking a repository takes as long as its host likes, and somebody may
+  turn approvals on meanwhile. The write reads the settings row `FOR SHARE` and
+  answers `409 APPROVAL_NOW_REQUIRED` when they are on by now; sent again, the
+  request is held. The lock lasts until the write commits, so approvals are
+  turned on either before the change, which is then refused, or after it. The
+  migration creates that row, because a lock on a row that does not exist
+  holds nobody back.
+- `Settled`: there is nobody to ask, with approvals on or off. Temps acts on
+  its own, an operator acts from the host, or the request does not change what
+  the gate protects. Nothing is read.
+
+The type is `must_use` and has no default a gate could fall back to, so a gate
+whose answer reaches no write is a warning, and the build denies warnings. The
+service asks for itself where a request is refused rather than held: a project
+insert (D8), a project group writing its repository through to its projects, a
+mail server for account mail.
+
+What else decides whether a second person is asked is read under a lock as
+well. A save that protects an environment takes the same advisory lock as a
+save of its project and a deployment to it, so one of them always sees the
+other: a change to the build settings, or a deployment, that nobody approved
+is refused once the environment is protected and approvals are on.
+
+A pipeline is written twice, by the request that asks for it and later by the
+consumer of the queue that creates the deployment. The job carries the
+clearance and, for an approved one, the project state the approver was shown.
+The consumer refuses an approved job when the project no longer matches, also
+on the row the deployment is planned from, and a job nobody was asked about
+when its environment is protected by then and approvals are on. The refusal is
+recorded as a failed deployment that says why.
 
 ### D6. Who can approve
 
@@ -342,6 +370,11 @@ changes may reject it, although it may not approve it.
 `approvals:write` sees only their own. `approvals:write` is the
 administrator's.
 
+An API key bound to a project or to one of its environments, which is what a
+pipeline should hold, can list, read and cancel the requests that same key
+made there, and nothing else under `/approvals`: not the other requests of its
+account, not the settings, and never a decision.
+
 A deployment token cannot ask at all. Temps hands deployment tokens to what
 it runs: every deployment receives one (reusing a non-expiring token a
 person created when one fits), and a workspace's `TEMPS_API_TOKEN` is one.
@@ -373,6 +406,8 @@ Three ways for a handler to ask, all in `ApprovalGate`:
   things at once.
 - `allows`: ask without recording, so a handler skips work it only needs for
   the summary when the answer is `Allow`.
+
+Each returns the `Clearance` the write confirms (D5).
 
 `require_sensitive_action`, the existing helper, answers `RequireApproval`
 with the same refusal.
@@ -513,9 +548,10 @@ The environment is checked again when the deployment is created, under the
 lock a save of its settings takes: an archive streams for as long as its
 sender likes, and protection or approvals may be turned on meanwhile. The
 upload is then refused as above; a request that could have been held answers
-`409 APPROVAL_NOW_REQUIRED` and is held when it is sent again. A pipeline the
-server had already accepted is a deployment under way, and protecting the
-environment does not call those back.
+`409 APPROVAL_NOW_REQUIRED` and is held when it is sent again. A pipeline that
+waits in the queue is checked again when its deployment is created (D5); a
+deployment that exists by then is under way, and protecting the environment
+does not call it back.
 
 Not gated: a deployment the server makes on its own, such as moving one off a
 drained node. It runs the commit that ran before, with the settings that
@@ -553,12 +589,16 @@ one: a policy per action or per environment, groups of approvers, more than
 one approval for a request, and break-glass from the console. `SensitiveActionAuthorizer` is
 the extension point: an authorizer may return `RequireApproval` for any
 action, and the mechanism here holds and replays it wherever the handler
-asks through `ApprovalGate::require`.
+asks through `ApprovalGate::require`. The on/off setting stays the floor: what
+such an authorizer lets through unasked is still refused at the write while
+approvals are on (D5), so it can ask for more than the default one and not for
+less.
 
 ## Consequences
 
-- An installation with approvals off behaves as before, at the cost of one
-  indexed read on the gated endpoints.
+- An installation with approvals off behaves as before, at the cost of two
+  primary-key reads on the gated endpoints: one at the gate and one, share
+  locked, in the write.
 - With approvals on, a single compromised or mistaken administrator account
   cannot, through the gated requests of D8, create a project, repoint one,
   loosen its Compose checks, put code into a protected environment, or obtain
