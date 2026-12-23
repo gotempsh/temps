@@ -342,6 +342,12 @@ impl ExternalServiceManager {
                 ) {
                     return preview.with(outcome, reasons);
                 }
+                if server.templates.contains(&link.database) {
+                    return preview.with(
+                        LoginPreviewOutcome::Blocked,
+                        vec!["The database is marked as a template, which cannot change owner. Clear IS_TEMPLATE on it first".into()],
+                    );
+                }
                 let objects: Result<DatabasePreview, _> = self
                     .read_as_postgres_admin(
                         service.id,
@@ -580,6 +586,7 @@ mod tests {
                 version,
                 managed_hba,
                 owners: Default::default(),
+                templates: Vec::new(),
             })
         };
         assert_eq!(refusal(160_000, true), None);

@@ -25,6 +25,8 @@ pub struct ServerPreview {
     pub managed_hba: bool,
     /// The owner of each requested database that exists.
     pub owners: HashMap<String, String>,
+    /// The requested databases marked as templates, which no transfer takes.
+    pub templates: Vec<String>,
 }
 
 impl ServerPreview {
@@ -42,7 +44,9 @@ pub struct DatabasePreview {
     pub blocked: i64,
     /// Up to [`MAX_LISTED_OBJECTS`] of the blocked objects, as `type name`.
     pub blocked_objects: Vec<String>,
-    /// Installed extensions only the service administrator can update.
+    /// Installed extensions only the service administrator can update: a
+    /// transfer leaves an extension with its owner, and PostgreSQL lets nobody
+    /// else update it, trusted or not.
     pub administrator_extensions: Vec<String>,
 }
 
@@ -68,7 +72,12 @@ pub fn server_preview_sql(databases: &[&str]) -> String {
                 SELECT pg_catalog.jsonb_object_agg(datname, pg_catalog.pg_get_userbyid(datdba))
                 FROM pg_catalog.pg_database
                 WHERE datname = ANY (ARRAY[{names}]::text[])
-            ), '{{}}'::jsonb))"
+            ), '{{}}'::jsonb),
+            'templates', coalesce((
+                SELECT pg_catalog.jsonb_agg(datname ORDER BY datname)
+                FROM pg_catalog.pg_database
+                WHERE datistemplate AND datname = ANY (ARRAY[{names}]::text[])
+            ), '[]'::jsonb))"
     )
 }
 
@@ -82,6 +91,9 @@ pub fn database_preview_sql(owner: &str) -> String {
         .trim_end_matches(';')
         .replace("$1", &literal(owner))
         .replace("$2", "'preview'");
+    // An extension the login installed itself is its own to update, which can
+    // only be in a database it already owns.
+    let previous = literal(owner);
     format!(
         "WITH objects AS ({objects}
         )
@@ -97,10 +109,10 @@ pub fn database_preview_sql(owner: &str) -> String {
             'administrator_extensions', coalesce((
                 SELECT pg_catalog.jsonb_agg(e.extname ORDER BY e.extname)
                 FROM pg_catalog.pg_extension e
-                WHERE e.extname <> 'plpgsql' AND NOT EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_available_extension_versions v
-                    WHERE v.name = e.extname AND v.version = e.extversion AND v.trusted
-                )
+                JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()
+                WHERE e.extname <> 'plpgsql' AND (
+                    e.extowner <> d.datdba
+                    OR pg_catalog.pg_get_userbyid(d.datdba) = {previous})
             ), '[]'::jsonb))"
     )
 }
@@ -131,6 +143,7 @@ mod tests {
             version: 150_010,
             managed_hba: true,
             owners: HashMap::new(),
+            templates: Vec::new(),
         };
         assert!(!server.supports_project_logins());
         server.version = 160_000;

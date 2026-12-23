@@ -1242,6 +1242,20 @@ mod tests {
                 ("beta".to_string(), beta.role().to_string()),
             ])
         );
+        assert!(server_view.templates.is_empty());
+        root.batch_execute("CREATE DATABASE model IS_TEMPLATE true")
+            .await
+            .unwrap();
+        let server_view: ServerPreview =
+            preview(&legacy, server_preview_sql(&["legacy", "model"])).await;
+        assert_eq!(server_view.templates, ["model"]);
+        // DROP DATABASE cannot share a statement batch.
+        for sql in [
+            "ALTER DATABASE model IS_TEMPLATE false",
+            "DROP DATABASE model",
+        ] {
+            root.batch_execute(sql).await.unwrap();
+        }
         let clean: DatabasePreview = preview(&legacy, database_preview_sql("postgres")).await;
         // The schema, the table and the publication. The identity sequence
         // follows its table.
@@ -1249,7 +1263,8 @@ mod tests {
         legacy
             .batch_execute(
                 "CREATE TEXT SEARCH CONFIGURATION application.words (COPY = simple);
-                 CREATE EXTENSION file_fdw;",
+                 CREATE EXTENSION file_fdw;
+                 CREATE EXTENSION pgcrypto;",
             )
             .await
             .unwrap();
@@ -1259,7 +1274,8 @@ mod tests {
             (4, 0),
             "{extended:?}"
         );
-        assert_eq!(extended.administrator_extensions, ["file_fdw"]);
+        // pgcrypto is trusted, and still the administrator's to update.
+        assert_eq!(extended.administrator_extensions, ["file_fdw", "pgcrypto"]);
         assert_eq!(
             root.query_one(super::super::sandbox::DATABASE_OWNER_QUERY, &[&"legacy"])
                 .await
@@ -1295,10 +1311,26 @@ mod tests {
                  INSERT INTO application.existing DEFAULT VALUES;
                  CREATE TABLE application.after_switch (value text);
                  ALTER PUBLICATION application_updates ADD TABLE application.after_switch;
-                 INSERT INTO application.after_switch VALUES ('after switch');",
+                 INSERT INTO application.after_switch VALUES ('after switch');
+                 CREATE EXTENSION hstore;",
             )
             .await
             .unwrap();
+        assert!(scoped
+            .batch_execute("ALTER EXTENSION pgcrypto UPDATE")
+            .await
+            .is_err());
+        scoped
+            .batch_execute("ALTER EXTENSION hstore UPDATE")
+            .await
+            .unwrap();
+        let switched_view: DatabasePreview =
+            preview(&legacy, database_preview_sql("postgres")).await;
+        assert_eq!(
+            switched_view.administrator_extensions,
+            ["file_fdw", "pgcrypto"]
+        );
+        assert_eq!((switched_view.transferable, switched_view.blocked), (0, 0));
         let reporting = connect(port, "reporting", "test-reporting-password", "legacy")
             .await
             .unwrap();

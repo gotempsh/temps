@@ -222,7 +222,7 @@ The check changes nothing. For each database it reports one of these:
 ### What changes for the app
 
 - **Migrations** keep working. The login owns the database, so the app can create, alter and drop its own tables and schemas.
-- **Extensions** that are already installed keep working, and the app can still install the ones PostgreSQL marks as trusted. Installing or updating any other extension needs the administrator login. The check lists the installed ones this applies to.
+- **Extensions** that are already installed keep working, and the app can still install the ones PostgreSQL marks as trusted, and update those it installed. Installing any other extension, or updating one the administrator installed, needs the administrator login. The check lists the installed ones this applies to.
 - **Other logins** that could read the app's tables keep that access. They reach tables the app creates later only if the administrator's default privileges already granted them that.
 - **Server-wide commands**, such as creating a database or a role, stop working.
 
