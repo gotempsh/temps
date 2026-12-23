@@ -81,6 +81,10 @@ ${after}`
  * `identify` has nothing to attach the user to and the SDK skips the call.
  * Its prompt says so instead of handing the
  * agent code that records nothing.
+ *
+ * A persistent project's `identify` is real, so its prompt also carries the
+ * sign-out half: without `reset()` the browser stays the signed-out user's
+ * visitor, and the next person's `identify` relabels that visitor.
  */
 function identifySection(cookieless: boolean): string {
   if (cookieless) {
@@ -108,7 +112,47 @@ function UserProfile({ user }) {
 
   return <div>Profile</div>;
 }
-\`\`\``
+\`\`\`
+
+When the user signs out, call \`reset()\`. Until it runs, this browser is still that user's visitor: what the next person does on it is recorded as theirs, and the next \`identify\` puts the new user's name on that same visitor, earlier activity included.
+
+\`reset()\` rejects when Temps did not confirm it (the device was offline, or the request failed). The tracking cookie Temps set still names the signed-out visitor until a reset reaches it, so try again, and never call \`identify\` for anyone else before a reset has succeeded.
+
+\`\`\`tsx
+'use client';
+import { useTempsAnalytics } from '@temps-sdk/react-analytics';
+
+function SignOutButton({ signOut }) {
+  const { reset } = useTempsAnalytics();
+
+  async function resetAnalytics() {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await reset();
+        return;
+      } catch (error) {
+        // Temps did not confirm: the visitor is still the signed-out user's.
+        if (attempt === 3) throw error;
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+      }
+    }
+  }
+
+  return (
+    <button
+      onClick={async () => {
+        // Before the app's own sign-out, which may leave this page.
+        await resetAnalytics();
+        await signOut();
+      }}
+    >
+      Sign out
+    </button>
+  );
+}
+\`\`\`
+
+If every attempt fails, do not sign the user out as if the browser were clean: show the error and let them try again, or record in the app's own state that a reset is owed and call \`reset()\` on the next page load, before any \`identify\`.`
 }
 
 /**
@@ -165,7 +209,7 @@ ${PROVIDER_OPTIONS}
 | Hook | Purpose |
 |------|---------|
 | \`useTrackEvent\` | Track custom events |
-| \`useTempsAnalytics\` | Access the analytics context, identify users |
+| \`useTempsAnalytics\` | Access the analytics context: identify users, reset at sign-out |
 | \`useScrollVisibility\` | Track element visibility on scroll |
 | \`usePageLeave\` | Track page leave and time on page |
 | \`useEngagementTracking\` | Heartbeat engagement monitoring |

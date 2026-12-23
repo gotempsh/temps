@@ -126,6 +126,23 @@ describe('the analytics hand-off prompt matches the React SDK', () => {
     }
   })
 
+  test('everything it takes from useTempsAnalytics is in the SDK context', () => {
+    const start = sdkSource.indexOf('export interface AnalyticsContextValue')
+    expect(start).toBeGreaterThan(-1)
+    const context = sdkSource.slice(start, sdkSource.indexOf('\n}', start))
+    const taken = [
+      ...prompt(false).matchAll(/const \{([^}]*)\} = useTempsAnalytics\(\)/g),
+    ].flatMap((m) => m[1].split(',').map((name) => name.trim()))
+    expect(taken).toContain('identify')
+    expect(taken).toContain('reset')
+    for (const name of taken) {
+      expect({
+        name,
+        known: new RegExp(`^\\s*${name}\\??:`, 'm').test(context),
+      }).toEqual({ name, known: true })
+    }
+  })
+
   test('every hook in the table is exported by the SDK', () => {
     const table = prompt(false).match(/\| `(use[A-Za-z]+)` \|/g) ?? []
     expect(table.length).toBeGreaterThan(0)
@@ -178,6 +195,35 @@ describe('identifying users and identity mode', () => {
     const section = identifySection(prompt(false))
     expect(section).toContain('identify(user.id, {')
     expect(section).not.toContain('cookieless')
+  })
+
+  // The pinned release's `identify` is real. On a shared browser the
+  // signed-out user stays the visitor until `reset()`, and the next person's
+  // `identify` relabels that visitor.
+  test('a persistent project resets the visitor at sign-out, before the app signs out', () => {
+    const section = identifySection(prompt(false))
+    expect(section).toContain('const { reset } = useTempsAnalytics();')
+    const reset = section.indexOf('await resetAnalytics();')
+    const signOut = section.indexOf('await signOut();')
+    expect(reset).toBeGreaterThan(-1)
+    expect(signOut).toBeGreaterThan(reset)
+  })
+
+  // `reset()` rejects when the server did not confirm it; its cookie still
+  // names the signed-out visitor, so one silent attempt is not enough.
+  test('a persistent project is told to retry a reset Temps did not confirm', () => {
+    const section = identifySection(prompt(false))
+    expect(section).toContain('`reset()` rejects when Temps did not confirm it')
+    expect(section).toMatch(/catch \(error\) \{[\s\S]*throw error;/)
+    expect(section).toContain(
+      'never call `identify` for anyone else before a reset has succeeded'
+    )
+    expect(section).toContain('If every attempt fails')
+  })
+
+  test('a cookieless project gets no sign-out code: it has no visitor to forget', () => {
+    const section = identifySection(prompt(true))
+    expect(section).not.toContain('reset()')
   })
 
   // The release npm tags `latest` accepts `identify` and sends nothing, so
