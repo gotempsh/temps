@@ -3818,7 +3818,14 @@ async fn failures_published(
 #[tokio::test]
 async fn reuse_failure_publishes_deployment_failed_once_without_the_raw_reason(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let test_db = TestDatabase::with_migrations().await?;
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let db = test_db.connection_arc();
     let (_project, environment, deployment) = setup_test_data(&db).await?;
     let service = create_deployment_service_for_test(db.clone());
@@ -3870,7 +3877,14 @@ async fn reuse_failure_publishes_deployment_failed_once_without_the_raw_reason(
 #[tokio::test]
 async fn reuse_failure_of_a_terminal_deployment_publishes_nothing(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let test_db = TestDatabase::with_migrations().await?;
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let db = test_db.connection_arc();
     let (_project, _environment, deployment) = setup_test_data(&db).await?;
     let service = create_deployment_service_for_test(db.clone());
