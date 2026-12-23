@@ -5066,6 +5066,7 @@ mod tests {
             db.as_ref(),
             project_id,
             environment_id,
+            crate::services::SecondPerson::NotAsked,
             generation_model(
                 project_id,
                 environment_id,

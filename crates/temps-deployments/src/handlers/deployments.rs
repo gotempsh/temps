@@ -463,135 +463,6 @@ async fn list_managed_environment_variables(
     Ok(Json(managed_environment_variables(preset)))
 }
 
-impl From<crate::services::services::DeploymentError> for Problem {
-    fn from(err: crate::services::services::DeploymentError) -> Self {
-        use crate::services::services::DeploymentError;
-        match err {
-            DeploymentError::QueueError(msg) => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Queue Error")
-                    .with_detail(msg)
-            }
-            DeploymentError::DatabaseConnectionError(reason) => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Database Connection Error")
-                    .with_detail(reason)
-            }
-            DeploymentError::NotFound(msg) => problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Deployment Not Found")
-                .with_detail(msg),
-            // ADR 045: the caller may deploy this project in general, but not
-            // this one — its containers run as host root. An admin sending the
-            // same request succeeds, so 403, not 400.
-            DeploymentError::DockerSocketDeployRequiresAdmin { .. } => {
-                problemdetails::new(StatusCode::FORBIDDEN)
-                    .with_title("Host Docker Access Deployment Requires An Admin")
-                    .with_detail(err.to_string())
-            }
-            DeploymentError::DatabaseError { reason } => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Database Error")
-                    .with_detail(reason)
-            }
-            DeploymentError::InvalidInput(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
-                .with_title("Invalid Input")
-                .with_detail(msg),
-            DeploymentError::InvalidDeploymentState(msg) => {
-                problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid Deployment State")
-                    .with_detail(msg)
-            }
-            DeploymentError::DeploymentStateConflict { .. } => {
-                problemdetails::new(StatusCode::CONFLICT)
-                    .with_title("Deployment State Conflict")
-                    .with_detail(err.to_string())
-            }
-            // The request is well-formed, but the artifact it would reuse
-            // is gone: the deployment's state does not allow it, not a fault.
-            DeploymentError::RollbackImageMissing { .. } => {
-                problemdetails::new(StatusCode::CONFLICT)
-                    .with_title("Rollback Image Missing")
-                    .with_detail(err.to_string())
-            }
-            DeploymentError::MicroVmReplicaCannotBePaused { .. } => {
-                problemdetails::new(StatusCode::CONFLICT)
-                    .with_title("Deployment Cannot Be Paused")
-                    .with_detail(err.to_string())
-            }
-            DeploymentError::DeploymentPauseIncomplete { .. } => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Deployment Pause Incomplete")
-                    .with_detail(err.to_string())
-            }
-            DeploymentError::PipelineError(msg) => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Pipeline Error")
-                    .with_detail(msg)
-            }
-            DeploymentError::DeploymentError(msg) => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Deployment Error")
-                    .with_detail(msg)
-            }
-            DeploymentError::InvalidBundlePath { path, reason } => {
-                problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid Bundle Path")
-                    .with_detail(format!("Bundle path '{path}' is invalid: {reason}"))
-            }
-            DeploymentError::ContainerOperation {
-                container_id,
-                operation,
-                location,
-                reason,
-            } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Container Operation Failed")
-                .with_detail(format!(
-                    "Container {operation} failed for {container_id} on {location}: {reason}"
-                )),
-            // Never a 500: this host structurally cannot run containers, and
-            // the single shared mapping in `temps_core` carries the remedy.
-            DeploymentError::DockerUnavailable(ref error) => Problem::from(error),
-            DeploymentError::ContainerExecTimeout {
-                container_id,
-                timeout_seconds,
-            } => problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
-                .with_title("Container Exec Timeout")
-                .with_detail(format!(
-                    "Container exec for {container_id} timed out after {timeout_seconds} seconds"
-                )),
-            // Same response the other external-hosting refusals give
-            // (`refuse_external_project`): the request is well-formed, but
-            // the project's state does not allow it.
-            DeploymentError::ProjectHostedExternally { reason, .. } => {
-                problemdetails::new(StatusCode::CONFLICT)
-                    .with_type("https://temps.sh/probs/project-hosted-externally")
-                    .with_title("Project Runs Outside Temps")
-                    .with_detail(reason)
-            }
-            error @ (DeploymentError::AssetOriginNotFound { .. }
-            | DeploymentError::AssetOriginCycle { .. }
-            | DeploymentError::EnvironmentResolution(_)) => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Deployment Configuration Error")
-                    .with_detail(error.to_string())
-            }
-            DeploymentError::ReplicaRetire(ref error) => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Replica Retirement Failed")
-                    .with_detail(error.to_string())
-            }
-            DeploymentError::DeploymentNumberAllocation { .. } => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Deployment Number Allocation Failed")
-                    .with_detail(err.to_string())
-            }
-            DeploymentError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Internal Server Error")
-                .with_detail(msg),
-        }
-    }
-}
-
 /// Get the last deployment for a specific project
 ///
 /// A project that exists but has never been deployed answers 200 with
@@ -803,7 +674,7 @@ pub async fn get_deployment(
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the environment is protected and the rollback now waits for a second person's approval"),
         (status = 404, description = "Project or deployment not found"),
-        (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from"),
+        (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -834,6 +705,7 @@ pub async fn rollback_to_deployment(
     let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
     gate.rollback(project_id, deployment_id, held.without_body())
         .await?;
+    let second_person = crate::services::SecondPerson::from(approved.as_deref());
 
     // ADR 045: a project that holds host Docker access may only be
     // deployed — in any direction — by an instance admin.
@@ -854,7 +726,7 @@ pub async fn rollback_to_deployment(
     let deployment = run_detached("rollback", project_id, deployment_id, async move {
         let deployment = task_state
             .deployment_service
-            .rollback_to_deployment_as(project_id, deployment_id, caller)
+            .rollback_to_deployment_as(project_id, deployment_id, caller, second_person)
             .await
             .map_err(|error| {
                 warn!(
@@ -943,6 +815,7 @@ where
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the target environment is protected and the promotion now waits for a second person's approval"),
         (status = 404, description = "Project, deployment, or target environment not found"),
+        (status = 409, description = "`APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -977,6 +850,7 @@ pub async fn promote_deployment(
     let target = request.target_environment_id;
     gate.promote(project_id, deployment_id, target, held)
         .await?;
+    let second_person = crate::services::SecondPerson::from(approved.as_deref());
 
     info!(
         "Promoting deployment {} to environment {} (project {})",
@@ -999,7 +873,13 @@ pub async fn promote_deployment(
     let deployment = run_detached("promotion", project_id, deployment_id, async move {
         let deployment = task_state
             .deployment_service
-            .promote_deployment_as(project_id, deployment_id, target_environment_id, caller)
+            .promote_deployment_as(
+                project_id,
+                deployment_id,
+                target_environment_id,
+                caller,
+                second_person,
+            )
             .await
             .map_err(|error| {
                 warn!(

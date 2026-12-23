@@ -17,9 +17,10 @@
 //! when the policy wants a second person, and names the request that can be
 //! held instead.
 
+use axum::http::StatusCode;
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
 use temps_core::docker_socket_grant::process_grant;
-use temps_core::problemdetails::Problem;
+use temps_core::problemdetails::{self, Problem};
 use temps_core::{
     ApprovalDetail, ApprovedChange, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
@@ -31,6 +32,7 @@ use super::remote_deployments::{
     deployment_target_problem, load_deployment_project, DeployFromImageRequest,
 };
 use super::types::AppState;
+use crate::services::DeploymentInsertError;
 
 /// What a deployment is checked at when nothing names a path, as in
 /// `DeploymentJobConfig::default`.
@@ -173,6 +175,62 @@ pub(crate) enum Upload {
     LocalImageClaim,
 }
 
+impl Upload {
+    /// The request that can be held instead.
+    fn instead(self, project_id: i32, environment_id: i32) -> String {
+        match self {
+            Self::Source => format!(
+                "Deploy the project's repository with POST /projects/{project_id}/trigger-pipeline, \
+                 or a pushed image with POST /projects/{project_id}/environments/{environment_id}/deploy/image"
+            ),
+            Self::ImageTarball | Self::LocalImageClaim => format!(
+                "Push the image to a registry and deploy it with \
+                 POST /projects/{project_id}/environments/{environment_id}/deploy/image"
+            ),
+        }
+    }
+}
+
+/// The answer when a deployment could not be created. One that needs a second
+/// person by now, though it did not when the request was checked, is refused
+/// like any other `upload`; a request that can be held (`None`) is to be sent
+/// again, and is held then.
+pub(crate) fn insert_problem(error: DeploymentInsertError, upload: Option<Upload>) -> Problem {
+    match (&error, upload) {
+        (
+            &DeploymentInsertError::NeedsSecondPerson {
+                project_id,
+                environment_id,
+                ..
+            },
+            Some(upload),
+        ) => temps_auth::second_person::approval_unheld_problem(
+            ProtectedOperation::Deploy
+                .action(project_id, environment_id)
+                .as_str(),
+            &upload.instead(project_id, environment_id),
+        ),
+        (DeploymentInsertError::NeedsSecondPerson { .. }, None) => became_protected_problem(
+            format!("{error}. Nothing was deployed; send the request again to have it held for approval"),
+        ),
+        (DeploymentInsertError::Database { .. }, _) => {
+            tracing::error!(%error, "Failed to create a deployment");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Deployment Creation Failed")
+                .with_detail(error.to_string())
+        }
+    }
+}
+
+/// 409 for a request that can be held, and did not need to be when it was
+/// checked.
+pub(crate) fn became_protected_problem(detail: String) -> Problem {
+    problemdetails::new(StatusCode::CONFLICT)
+        .with_title("Environment Now Needs Approval")
+        .with_detail(detail)
+        .with_value("error_code", "APPROVAL_NOW_REQUIRED")
+}
+
 /// [`require_unheld`] for an upload handler, naming the request that can be
 /// held instead of `upload`.
 pub(crate) async fn refuse_upload(
@@ -181,17 +239,8 @@ pub(crate) async fn refuse_upload(
     environment: &environments::Model,
     upload: Upload,
 ) -> Result<(), Problem> {
-    let (project_id, environment_id) = (environment.project_id, environment.id);
-    let instead = match upload {
-        Upload::Source => format!(
-            "Deploy the project's repository with POST /projects/{project_id}/trigger-pipeline, \
-             or a pushed image with POST /projects/{project_id}/environments/{environment_id}/deploy/image"
-        ),
-        Upload::ImageTarball | Upload::LocalImageClaim => format!(
-            "Push the image to a registry and deploy it with \
-             POST /projects/{project_id}/environments/{environment_id}/deploy/image"
-        ),
-    };
+    let project_id = environment.project_id;
+    let instead = upload.instead(project_id, environment.id);
     require_unheld(
         &state.approval_gate,
         auth,
@@ -1128,6 +1177,44 @@ mod tests {
         require_unheld(&allowing.gate, &auth(), 5, &environment(true), "x")
             .await
             .expect("approvals off");
+    }
+
+    #[test]
+    fn a_deployment_that_needs_a_second_person_by_now_is_refused_or_sent_again() {
+        let protected = || DeploymentInsertError::NeedsSecondPerson {
+            project_id: 5,
+            environment_id: 9,
+            environment_name: "production".to_string(),
+        };
+        let upload = insert_problem(protected(), Some(Upload::Source));
+        assert_eq!(upload.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(upload.body["error_code"], "APPROVAL_NOT_AVAILABLE");
+        assert_eq!(upload.body["action"], "deploy_to_protected_environment");
+
+        let held = insert_problem(protected(), None);
+        let service = Problem::from(
+            crate::services::DeploymentError::EnvironmentNeedsSecondPerson {
+                project_id: 5,
+                environment_id: 9,
+                environment_name: "production".to_string(),
+            },
+        );
+        for problem in [held, service] {
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            assert_eq!(problem.body["error_code"], "APPROVAL_NOW_REQUIRED");
+            let detail = problem.body["detail"].as_str().unwrap();
+            assert!(detail.contains("send the request again"), "{detail}");
+        }
+
+        let failed = insert_problem(
+            DeploymentInsertError::Database {
+                project_id: 5,
+                environment_id: 9,
+                source: sea_orm::DbErr::Custom("connection reset".to_string()),
+            },
+            Some(Upload::Source),
+        );
+        assert_eq!(failed.status_code, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// The handlers need a database and a container runtime to run, so

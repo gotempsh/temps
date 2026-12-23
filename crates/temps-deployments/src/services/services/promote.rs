@@ -22,18 +22,21 @@ impl DeploymentService {
             source_deployment_id,
             target_environment_id,
             temps_core::docker_socket_grant::DeployCaller::default(),
+            SecondPerson::NotAsked,
         )
         .await
     }
 
     /// [`Self::promote_deployment`] for a caller whose authority is known
-    /// (ADR 045).
+    /// (ADR 045), saying whether a second person approved the request
+    /// (ADR-136).
     pub async fn promote_deployment_as(
         &self,
         project_id: i32,
         source_deployment_id: i32,
         target_environment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
+        second_person: SecondPerson,
     ) -> Result<Deployment, DeploymentError> {
         use temps_entities::deployments::DeploymentMetadata;
 
@@ -207,12 +210,11 @@ impl DeploymentService {
             self.db.as_ref(),
             project_id,
             target_environment_id,
+            second_person,
             new_deployment,
         )
         .await
-        .map_err(|e| {
-            DeploymentError::Other(format!("Failed to create promoted deployment: {}", e))
-        })?;
+        .map_err(|error| DeploymentError::not_inserted("promoted", error))?;
 
         let promoted_id = promoted_deployment.id;
         info!(

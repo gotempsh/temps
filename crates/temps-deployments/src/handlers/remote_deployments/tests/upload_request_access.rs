@@ -439,14 +439,19 @@ fn source_archive() -> Vec<u8> {
     buffer
 }
 
-/// A source upload of [`source_archive`] under `upload_request_id`.
-fn source_upload(api: &Api, upload_request_id: &str) -> Request<Body> {
+/// The multipart body of [`source_archive`].
+fn source_upload_body() -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(
         b"--upload-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"source.zip\"\r\nContent-Type: application/zip\r\n\r\n",
     );
     body.extend_from_slice(&source_archive());
     body.extend_from_slice(b"\r\n--upload-boundary--\r\n");
+    body
+}
+
+/// A source upload of `body` under `upload_request_id`.
+fn source_upload_of(api: &Api, upload_request_id: &str, body: Body) -> Request<Body> {
     Request::post(format!(
         "/projects/{}/environments/{}/deploy/source?upload_request_id={upload_request_id}",
         api.project_id, api.environment_id
@@ -455,8 +460,106 @@ fn source_upload(api: &Api, upload_request_id: &str) -> Request<Body> {
         header::CONTENT_TYPE,
         "multipart/form-data; boundary=upload-boundary",
     )
-    .body(Body::from(body))
+    .body(body)
     .expect("request")
+}
+
+/// A source upload of [`source_archive`] under `upload_request_id`.
+fn source_upload(api: &Api, upload_request_id: &str) -> Request<Body> {
+    source_upload_of(api, upload_request_id, Body::from(source_upload_body()))
+}
+
+/// Greptile on #2609: the environment is checked before the archive is read,
+/// and the archive takes as long as the client likes. Whatever makes the
+/// deployment wait for a second person while it streams is seen before the
+/// deployment is created; with approvals off protection changes nothing.
+#[tokio::test]
+async fn an_upload_is_refused_when_it_needs_a_second_person_by_the_time_it_is_read() {
+    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+    const PROTECT: &str = "UPDATE environments SET protected = true";
+    const APPROVALS_ON: &str = "INSERT INTO approval_settings (id, enabled) VALUES (1, true) \
+                                ON CONFLICT (id) DO UPDATE SET enabled = true";
+    for (what, before, meanwhile, refused) in [
+        ("protected while it streams", APPROVALS_ON, PROTECT, true),
+        ("approvals on while it streams", PROTECT, APPROVALS_ON, true),
+        ("approvals off", "SELECT 1", PROTECT, false),
+    ] {
+        let Some(api) = Api::start().await else {
+            return;
+        };
+        let db = api.state.db.clone();
+        db.execute_unprepared(before).await.expect("set up");
+        let staging = api.state.data_dir.join("source-bundles");
+        let staged = || std::fs::read_dir(&staging).map_or(0, |entries| entries.count());
+
+        // Another test may briefly hold every upload permit: retry on its 429.
+        let mut upload = None;
+        for _ in 0..50 {
+            let (send, receive) =
+                tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
+            let body =
+                Body::from_stream(futures::stream::unfold(receive, |mut receive| async move {
+                    receive.recv().await.map(|chunk| (chunk, receive))
+                }));
+            let mut whole = source_upload_body();
+            let rest = whole.split_off(whole.len() / 2);
+            send.send(Ok(whole.into()))
+                .await
+                .expect("send the first half");
+            let router = api.router(Some(member(READING_MEMBER)));
+            let handle =
+                tokio::spawn(router.oneshot(source_upload_of(&api, "checked-early", body)));
+            // The archive is staged only once the environment was checked.
+            for _ in 0..300 {
+                if handle.is_finished() || staged() > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if !handle.is_finished() {
+                assert!(staged() > 0, "{what}: the upload never started reading");
+                upload = Some((send, rest, handle));
+                break;
+            }
+            let response = handle.await.expect("the request task").expect("route");
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let (send, rest, handle) = upload.expect("an upload permit");
+
+        db.execute_unprepared(meanwhile)
+            .await
+            .expect("changed while it streams");
+        send.send(Ok(rest.into())).await.expect("send the rest");
+        drop(send);
+        let response = handle.await.expect("the request task").expect("route");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("read the body");
+        let body = String::from_utf8_lossy(&body).into_owned();
+
+        let created = deployments::Entity::find()
+            .filter(deployments::Column::UploadRequestId.eq("checked-early"))
+            .count(db.as_ref())
+            .await
+            .expect("count deployments");
+        if refused {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+            assert!(body.contains("APPROVAL_NOT_AVAILABLE"), "{what}: {body}");
+            assert_eq!(created, 0, "{what}");
+            assert_eq!(staged(), 0, "{what}: the archive was left behind");
+            let bundles = temps_entities::source_bundles::Entity::find()
+                .count(db.as_ref())
+                .await
+                .expect("count bundles");
+            assert_eq!(bundles, 0, "{what}");
+        } else {
+            assert_ne!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+            assert_eq!(created, 1, "{what}: {status} {body}");
+        }
+    }
 }
 
 /// Astra on #2572: a client that disconnects after its upload's deployment

@@ -233,17 +233,20 @@ impl DeploymentService {
             project_id,
             deployment_id,
             temps_core::docker_socket_grant::DeployCaller::default(),
+            SecondPerson::NotAsked,
         )
         .await
     }
 
     /// [`Self::rollback_to_deployment`] for a caller whose authority is known
-    /// (ADR 045).
+    /// (ADR 045), saying whether a second person approved the request
+    /// (ADR-136).
     pub async fn rollback_to_deployment_as(
         &self,
         project_id: i32,
         deployment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
+        second_person: SecondPerson,
     ) -> Result<Deployment, DeploymentError> {
         self.guard_granted_project_deploy(project_id, caller)
             .await?;
@@ -470,12 +473,11 @@ impl DeploymentService {
             self.db.as_ref(),
             project_id,
             environment_id,
+            second_person,
             new_deployment,
         )
         .await
-        .map_err(|e| {
-            DeploymentError::Other(format!("Failed to create rollback deployment: {}", e))
-        })?;
+        .map_err(|error| DeploymentError::not_inserted("rollback", error))?;
 
         let rollback_deployment_id = rollback_deployment.id;
         info!(

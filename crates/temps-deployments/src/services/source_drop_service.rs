@@ -21,8 +21,8 @@ use temps_entities::{deployments, environments, projects, source_bundles};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    lock_environment_for_deployment_generation, DeploymentGateSlot, JobProcessorService,
-    WorkflowExecutionService, WorkflowPlanner,
+    lock_environment_to_deploy, DeploymentGateSlot, DeploymentInsertError, JobProcessorService,
+    SecondPerson, WorkflowExecutionService, WorkflowPlanner,
 };
 
 const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
@@ -358,6 +358,41 @@ async fn refuse_source_promotion<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+/// Lock the environment and ask again what was asked before the archive was
+/// copied: protection or approvals may have been turned on since.
+async fn lock_for_source_drop(
+    transaction: &sea_orm::DatabaseTransaction,
+    project_id: i32,
+    environment_id: i32,
+    promote_manual_source: bool,
+) -> Result<(), SourceDropError> {
+    lock_environment_to_deploy(
+        transaction,
+        project_id,
+        environment_id,
+        SecondPerson::NotAsked,
+    )
+    .await
+    .map_err(|error| match error {
+        DeploymentInsertError::NeedsSecondPerson {
+            project_id,
+            environment_id,
+            environment_name,
+        } => SourceDropError::ProtectedEnvironment {
+            project_id,
+            environment_id,
+            environment_name,
+        },
+        error @ DeploymentInsertError::Database { .. } => SourceDropError::Database {
+            reason: format!("could not lock deployment generation: {error}"),
+        },
+    })?;
+    if promote_manual_source {
+        refuse_source_promotion(transaction, project_id).await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl SourceDropDeployer for SourceDropService {
     async fn deploy_source_drop(
@@ -433,14 +468,15 @@ impl SourceDropDeployer for SourceDropService {
             .map_err(|error| SourceDropError::Database {
                 reason: error.to_string(),
             })?;
-        if let Err(error) =
-            lock_environment_for_deployment_generation(&transaction, project.id, environment.id)
-                .await
+        if let Err(original) = lock_for_source_drop(
+            &transaction,
+            project.id,
+            environment.id,
+            promote_manual_source,
+        )
+        .await
         {
             let _ = transaction.rollback().await;
-            let original = SourceDropError::Database {
-                reason: format!("could not lock deployment generation: {error}"),
-            };
             return Err(self
                 .compensate(original, None, None, None, &absolute_path)
                 .await);
@@ -1098,6 +1134,101 @@ mod tests {
         assert_eq!(planner.calls.load(Ordering::SeqCst), 1);
         assert_eq!(queue.calls.load(Ordering::SeqCst), 1);
         assert_source_drop_rolled_back(db.as_ref(), project.id, data_dir.path()).await?;
+        Ok(())
+    }
+
+    /// Protection, or approvals alone, turned on after the drop was checked
+    /// and before its deployment is created: the change holds the
+    /// environment's lock until the drop, its archive copied, waits for it.
+    #[tokio::test]
+    async fn a_source_drop_is_refused_when_it_needs_a_second_person_by_the_time_it_is_copied(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        for protect in [true, false] {
+            let Some(test_db) = source_drop_test_database().await? else {
+                return Ok(());
+            };
+            let db = test_db.connection_arc();
+            let (project, environment) = source_drop_fixture(db.as_ref(), "drop-late").await?;
+            let data_dir = tempfile::tempdir()?;
+            let source_dir = tempfile::tempdir()?;
+            let planner = Arc::new(RecordingPlanner {
+                calls: AtomicUsize::new(0),
+                fail: false,
+            });
+            let queue = Arc::new(RecordingQueue {
+                calls: AtomicUsize::new(0),
+                fail: false,
+            });
+            let service = SourceDropService::for_test(
+                db.clone(),
+                data_dir.path().to_path_buf(),
+                planner.clone(),
+                queue.clone(),
+            );
+
+            let change = db.as_ref().begin().await?;
+            change
+                .execute_unprepared(
+                    "INSERT INTO approval_settings (id, enabled) VALUES (1, true) \
+                     ON CONFLICT (id) DO UPDATE SET enabled = true",
+                )
+                .await?;
+            change
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE environments SET protected = $1 WHERE id = $2",
+                    [protect.into(), environment.id.into()],
+                ))
+                .await?;
+            let request = SourceDropRequest {
+                project_id: project.id,
+                environment_id: Some(environment.id),
+                archive_path: valid_source_archive(source_dir.path()),
+                original_filename: "source.zip".to_string(),
+                promote_manual_source: true,
+            };
+            let drop = tokio::spawn(async move { service.deploy_source_drop(request).await });
+            let mut waiting = 0;
+            for _ in 0..300 {
+                assert!(!drop.is_finished(), "the drop did not wait for the lock");
+                waiting = db
+                    .query_one(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*) AS waiting FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                         AND query LIKE '%environments%FOR UPDATE%'",
+                    ))
+                    .await?
+                    .expect("one row")
+                    .try_get::<i64>("", "waiting")?;
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(waiting > 0, "the drop never reached the environment's lock");
+            change.commit().await?;
+
+            let error = drop.await?.expect_err("nobody approved it");
+            if protect {
+                assert!(
+                    matches!(&error, SourceDropError::ProtectedEnvironment { environment_id, .. }
+                        if *environment_id == environment.id),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&error, SourceDropError::SourcePromotionNeedsApproval { project_id }
+                        if *project_id == project.id),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(planner.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(queue.calls.load(Ordering::SeqCst), 0);
+            assert_source_drop_rolled_back(db.as_ref(), project.id, data_dir.path()).await?;
+        }
         Ok(())
     }
 

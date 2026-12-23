@@ -19,6 +19,7 @@ use super::protected_environment::{self, Upload};
 use super::types::AppState;
 use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
 use crate::services::uploaded_source::rollback_uploaded_source;
+use crate::services::SecondPerson;
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -522,18 +523,22 @@ pub async fn deploy_from_uploaded_source(
             .with_title("Source Registration Failed")
             .with_detail(error.to_string())
     })?;
-    if let Err(error) = crate::services::lock_environment_for_deployment_generation(
+    // Asked before the archive was read, which took as long as the client
+    // liked: the environment may need a second person by now.
+    if let Err(error) = crate::services::lock_environment_to_deploy(
         &transaction,
         project_id,
         environment_id,
+        SecondPerson::NotAsked,
     )
     .await
     {
         let _ = transaction.rollback().await;
         rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Creation Failed")
-            .with_detail(error.to_string()));
+        return Err(protected_environment::insert_problem(
+            error,
+            Some(Upload::Source),
+        ));
     }
     let now = Utc::now();
     let bundle = match (source_bundles::ActiveModel {
@@ -1376,7 +1381,7 @@ pub struct PaginatedStaticBundlesResponse {
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 404, description = "Project or environment not found"),
-        (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of"),
+        (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1422,8 +1427,8 @@ pub async fn deploy_from_image(
 
     // ADR-136: held for a second person when the environment is protected.
     // A local claim is refused instead: only the plugin's own call may make it.
-    if req.claim_local {
-        let claim = Upload::LocalImageClaim;
+    let claim = req.claim_local.then_some(Upload::LocalImageClaim);
+    if let Some(claim) = claim {
         protected_environment::refuse_upload(&state, &auth, &environment, claim).await?;
     }
     let saved_runtime = persisted_project_image_runtime(project.preset_config.as_ref());
@@ -1544,15 +1549,11 @@ pub async fn deploy_from_image(
         state.db.as_ref(),
         project_id,
         environment_id,
+        SecondPerson::from(approved.as_deref()),
         new_deployment,
     )
     .await
-    .map_err(|e| {
-        error!("Failed to create deployment: {}", e);
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Creation Failed")
-            .with_detail(e.to_string())
-    })?;
+    .map_err(|error| protected_environment::insert_problem(error, claim))?;
 
     info!(
         "Created deployment {} for Docker image deployment",
@@ -1668,7 +1669,7 @@ pub async fn deploy_from_image(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 404, description = "Project, environment, or bundle not found"),
-        (status = 409, description = "Deployment method unavailable in stateless mode"),
+        (status = 409, description = "Deployment method unavailable in stateless mode, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1794,15 +1795,11 @@ pub async fn deploy_from_static(
         state.db.as_ref(),
         project_id,
         environment_id,
+        SecondPerson::from(approved.as_deref()),
         new_deployment,
     )
     .await
-    .map_err(|e| {
-        error!("Failed to create deployment: {}", e);
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Creation Failed")
-            .with_detail(e.to_string())
-    })?;
+    .map_err(|error| protected_environment::insert_problem(error, None))?;
 
     info!(
         "Created deployment {} for static bundle deployment",
@@ -2157,6 +2154,7 @@ pub async fn deploy_from_image_upload(
         state.db.as_ref(),
         project_id,
         environment_id,
+        SecondPerson::NotAsked,
         new_deployment,
     )
     .await
@@ -2167,7 +2165,7 @@ pub async fn deploy_from_image_upload(
         // rejects this insert instead of creating a duplicate deployment.
         // Look up and return the winner's row rather than surfacing an
         // error for an upload that in fact succeeded.
-        Err(e) if query.upload_request_id.is_some() && crate::services::is_unique_violation(&e) => {
+        Err(e) if query.upload_request_id.is_some() && e.is_unique_violation() => {
             let upload_request_id = query.upload_request_id.as_deref().unwrap_or_default();
             let winner = state
                 .deployment_service
@@ -2211,11 +2209,11 @@ pub async fn deploy_from_image_upload(
                 }),
             ));
         }
-        Err(e) => {
-            error!("Failed to create deployment: {}", e);
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Deployment Creation Failed")
-                .with_detail(e.to_string()));
+        Err(error) => {
+            return Err(protected_environment::insert_problem(
+                error,
+                Some(Upload::ImageTarball),
+            ));
         }
     };
 

@@ -90,6 +90,20 @@ pub enum DeploymentError {
     )]
     DockerSocketDeployRequiresAdmin { slug: String },
 
+    /// The environment was protected, or second-person approvals turned on,
+    /// after the request was checked (ADR-136), so nobody approved the
+    /// deployment. Mapped to 409: sent again, the request is held for approval.
+    #[error(
+        "Environment '{environment_name}' ({environment_id}) of project {project_id} is protected \
+         and second-person approvals are on, which was not so when this request was checked. \
+         Nothing was deployed; send the request again to have it held for approval"
+    )]
+    EnvironmentNeedsSecondPerson {
+        project_id: i32,
+        environment_id: i32,
+        environment_name: String,
+    },
+
     /// Bundle path (read from DB and joined to data_dir) resolved outside the
     /// data directory.  `path` is the offending resolved path; `reason`
     /// explains how the check failed.
@@ -192,6 +206,27 @@ impl From<sea_orm::DbErr> for DeploymentError {
             _ => DeploymentError::DatabaseError {
                 reason: error.to_string(),
             },
+        }
+    }
+}
+
+impl DeploymentError {
+    /// Why the new `kind` of deployment ("promoted", "rollback") was not
+    /// created.
+    pub(super) fn not_inserted(kind: &'static str, error: DeploymentInsertError) -> Self {
+        match error {
+            DeploymentInsertError::NeedsSecondPerson {
+                project_id,
+                environment_id,
+                environment_name,
+            } => Self::EnvironmentNeedsSecondPerson {
+                project_id,
+                environment_id,
+                environment_name,
+            },
+            error @ DeploymentInsertError::Database { .. } => {
+                Self::Other(format!("Failed to create {kind} deployment: {error}"))
+            }
         }
     }
 }
