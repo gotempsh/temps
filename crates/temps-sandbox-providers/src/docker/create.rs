@@ -399,6 +399,9 @@ impl DockerSandboxProvider {
             "sh.temps.sandbox.run_id".to_string(),
             config.run_id.to_string(),
         );
+        // The control plane knows a sandbox by its container name. Its image
+        // is the user's choice and must not claim another identity.
+        temps_workload::labels::pin_identity(&mut labels);
 
         bollard::models::ContainerCreateBody {
             image: Some(image.to_string()),
@@ -1288,6 +1291,11 @@ mod tests {
             labels.get("sh.temps.sandbox.run_id").map(String::as_str),
             Some("7112")
         );
+        // Set on every sandbox, so a custom image's own labels cannot say
+        // whose container this is.
+        for key in temps_workload::labels::IDENTITY {
+            assert!(labels.contains_key(key), "{key} is not pinned");
+        }
 
         let plain = provider.sandbox_container_body(
             &cfg,
