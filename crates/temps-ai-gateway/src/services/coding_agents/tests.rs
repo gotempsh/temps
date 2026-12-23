@@ -90,7 +90,10 @@ impl AiService for FakeWorkspaces {
         _refresh: bool,
     ) -> Result<HarnessUpdateStatus, AiError> {
         *self.status_checks.lock().unwrap() += 1;
-        if self.goes_private.swap(false, Ordering::SeqCst) {
+        if self
+            .goes_private
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
             // The guard the test holds restores the setting.
             std::mem::forget(temps_core::outbound::testing::private_server(true));
         }

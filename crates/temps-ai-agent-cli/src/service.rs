@@ -11066,6 +11066,7 @@ mod tests {
                 checked_at: Some(started),
                 discarded_at: None,
                 updating: true,
+                latest_not_asked: false,
             },
         );
         // Refused as busy before anything ran in the workspace.
@@ -11100,6 +11101,7 @@ mod tests {
                 checked_at: Some(Instant::now()),
                 discarded_at: None,
                 updating: true,
+                latest_not_asked: false,
             },
         );
 
