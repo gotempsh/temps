@@ -2759,6 +2759,67 @@ async fn rotation_reads_the_key_under_its_row_lock() {
     assert!(!transaction.contains("settings"), "{transaction}");
 }
 
+/// The key Temps gives a managed service never expires and ends with the
+/// service. The limits do not cover it, so the list must not point it out
+/// either: the report leaves it out, and the two would disagree.
+#[tokio::test]
+async fn the_list_does_not_point_out_a_managed_services_key() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let long_ago = Utc::now() - chrono::Duration::days(400);
+    let key = |id: i32, service_id: Option<i32>| api_keys::Model {
+        id,
+        name: format!("key-{id}"),
+        key_hash: format!("hash-{id}"),
+        key_prefix: "tk_examp".to_string(),
+        user_id: 3,
+        created_by_user_id: None,
+        role_type: "reader".to_string(),
+        permissions: None,
+        is_active: true,
+        expires_at: None,
+        rotated_at: None,
+        last_used_at: None,
+        created_at: long_ago,
+        updated_at: long_ago,
+        service_id,
+        project_id: None,
+        environment_id: None,
+        bundle_id: None,
+    };
+    let limits = temps_entities::settings::Model {
+        id: 1,
+        data: serde_json::json!({"credential_policy": {
+            "max_lifetime_days": null, "require_expiry": true, "unused_warning_days": 90
+        }}),
+        created_at: long_ago,
+        updated_at: long_ago,
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // The page of keys, the limits, then the counts (none needed here).
+        .append_query_results([vec![key(1, None), key(2, Some(5))]])
+        .append_query_results([vec![limits]])
+        .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
+        .into_connection();
+
+    let listed = ApiKeyService::new(Arc::new(db))
+        .list_api_keys(3, 1, 20)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let marks = |id: i32| {
+        let key = listed
+            .api_keys
+            .iter()
+            .find(|key| key.id == id)
+            .expect("the key is listed");
+        (key.outside_policy, key.unused)
+    };
+    // Made by someone, never expiring, never used: both marks.
+    assert_eq!(marks(1), (true, true));
+    // The service's key is the same in every column but its owner.
+    assert_eq!(marks(2), (false, false));
+}
+
 /// The report covers every user's keys and the project tokens people made,
 /// and leaves out what Temps itself gives an app, a sandbox or a service.
 #[tokio::test]

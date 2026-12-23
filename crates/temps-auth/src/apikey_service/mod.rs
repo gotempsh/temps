@@ -917,7 +917,16 @@ impl ApiKeyService {
             .into_iter()
             .map(|model| {
                 let rotated_at = model.rotated_at;
-                ApiKeyResponse::from_model_at(model, now).judged_by(&policy, rotated_at, now)
+                // The key Temps gives a managed service ends with the
+                // service and is not held to the limits, here as in the
+                // report: pointing it out would ask for a fix nobody owes.
+                let covered = model.service_id.is_none();
+                let key = ApiKeyResponse::from_model_at(model, now);
+                if covered {
+                    key.judged_by(&policy, rotated_at, now)
+                } else {
+                    key
+                }
             })
             .collect();
 
