@@ -796,6 +796,23 @@ async fn git_settings_saves_replace_the_github_webhook_only_on_a_repository_chan
     assert!(stored.github_webhook_signing_token.is_some());
 }
 
+/// A migrated database, or `None` when nothing here can run one: no external
+/// test database and no container runtime. Anything else that goes wrong, a
+/// migration included, fails the test.
+pub(super) async fn migrated_test_database() -> Option<TestDatabase> {
+    match TestDatabase::with_migrations().await {
+        Ok(database) => Some(database),
+        Err(error)
+            if !temps_test_utils::external_database_configured()
+                && temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+        {
+            eprintln!("skipping: no container runtime for a test database: {error}");
+            None
+        }
+        Err(error) => panic!("the test database is set up: {error:#}"),
+    }
+}
+
 /// A save refused at the last check, because the project moved meanwhile or
 /// the connection was taken back, must not have touched the webhook of the
 /// repository the project keeps, or pushes would stop deploying.
@@ -803,7 +820,9 @@ async fn git_settings_saves_replace_the_github_webhook_only_on_a_repository_chan
 async fn a_refused_git_save_leaves_the_webhook_alone() {
     use temps_git::{ConnectionAccess, ConnectionCaller};
 
-    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let Some(test_db) = migrated_test_database().await else {
+        return;
+    };
     let db = test_db.db.clone();
     let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
     let mut server = mockito::Server::new_async().await;
@@ -904,7 +923,9 @@ async fn a_refused_git_save_leaves_the_webhook_alone() {
 /// taken off again, since nothing would know its ID.
 #[tokio::test]
 async fn a_webhook_installed_for_a_repository_the_project_has_left_is_removed() {
-    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let Some(test_db) = migrated_test_database().await else {
+        return;
+    };
     let db = test_db.db.clone();
     let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
     let mut server = mockito::Server::new_async().await;

@@ -164,13 +164,12 @@ impl ProjectService {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{create_test_services, MockJobQueue};
+    use super::super::tests::{create_test_services, migrated_test_database, MockJobQueue};
     use super::*;
     use crate::services::types::{SlugClaimCaller, UpdateProjectSettingsParams};
     use sea_orm::{ActiveModelTrait, Set};
     use temps_entities::git_provider_connections::GitConnectionScope;
     use temps_git::ConnectionAccessError;
-    use temps_test_utils::TestDatabase;
 
     const OWNER: &str = "connection-owner";
 
@@ -270,12 +269,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_project_cannot_use_someone_elses_personal_token() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(test_db) => test_db,
-            Err(error) => {
-                eprintln!("skipping: no test database available: {error}");
-                return;
-            }
+        let Some(test_db) = migrated_test_database().await else {
+            return;
         };
         let db = test_db.db.clone();
         let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
@@ -306,12 +301,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_project_may_use_a_connection_shared_with_the_team() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(test_db) => test_db,
-            Err(error) => {
-                eprintln!("skipping: no test database available: {error}");
-                return;
-            }
+        let Some(test_db) = migrated_test_database().await else {
+            return;
         };
         let db = test_db.db.clone();
         let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
@@ -327,12 +318,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_already_on_someone_elses_token_keeps_it_but_cannot_switch_to_one() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(test_db) => test_db,
-            Err(error) => {
-                eprintln!("skipping: no test database available: {error}");
-                return;
-            }
+        let Some(test_db) = migrated_test_database().await else {
+            return;
         };
         let db = test_db.db.clone();
         let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
@@ -372,12 +359,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_on_someone_elses_token_cannot_be_pointed_at_another_repository() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(test_db) => test_db,
-            Err(error) => {
-                eprintln!("skipping: no test database available: {error}");
-                return;
-            }
+        let Some(test_db) = migrated_test_database().await else {
+            return;
         };
         let db = test_db.db.clone();
         let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
@@ -449,12 +432,8 @@ mod tests {
     /// token on a repository nobody was allowed to read with it.
     #[tokio::test]
     async fn an_overlapping_save_cannot_reattach_a_token_to_another_repository() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(test_db) => test_db,
-            Err(error) => {
-                eprintln!("skipping: no test database available: {error}");
-                return;
-            }
+        let Some(test_db) = migrated_test_database().await else {
+            return;
         };
         let db = test_db.db.clone();
         let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
@@ -531,17 +510,105 @@ mod tests {
         )
     }
 
+    /// One request changes the connection and the repository, and the
+    /// connection is taken back before it is written. Neither may stick: the
+    /// project would otherwise be left on a connection the caller was refused.
+    #[tokio::test]
+    async fn a_refused_connection_and_repository_change_leaves_both() {
+        let Some(test_db) = migrated_test_database().await else {
+            return;
+        };
+        let db = test_db.db.clone();
+        let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+        let owner = insert_user(db.as_ref(), OWNER).await;
+        let teammate = insert_user(db.as_ref(), TEAMMATE).await;
+        let own = insert_connection(db.as_ref(), teammate, GitConnectionScope::Personal).await;
+        let shared = insert_connection(db.as_ref(), owner, GitConnectionScope::Team).await;
+        let project = insert_project(db.as_ref(), "both-change", own).await;
+        let caller = SlugClaimCaller::project_writer();
+        let settings = |connection_id, repo_name: &str| UpdateProjectSettingsParams {
+            git_provider_connection_id: Some(connection_id),
+            repo_name: Some(repo_name.to_string()),
+            ..Default::default()
+        };
+        let stored = || async {
+            let row = projects::Entity::find_by_id(project)
+                .one(db.as_ref())
+                .await
+                .expect("project reads")
+                .expect("project exists");
+            (row.git_provider_connection_id, row.repo_name)
+        };
+
+        service
+            .update_project_settings_as(
+                project,
+                settings(shared, "first-repository"),
+                &caller,
+                GitSourceGrant::reader(reader(teammate)),
+            )
+            .await
+            .expect("both change together while it is shared");
+        assert_eq!(
+            stored().await,
+            (Some(shared), "first-repository".to_string())
+        );
+
+        // The project is allowed to keep `shared` with the repository it has,
+        // so the connection alone would pass: only the two together do not.
+        set_scope(db.as_ref(), shared, GitConnectionScope::Personal).await;
+        let refused = service
+            .update_project_settings_as(
+                project,
+                settings(shared, "second-repository"),
+                &caller,
+                GitSourceGrant::reader(reader(teammate)),
+            )
+            .await;
+        assert!(not_shared(refused));
+        service
+            .update_project_settings_as(
+                project,
+                settings(own, "example-repository"),
+                &caller,
+                GitSourceGrant::reader(reader(teammate)),
+            )
+            .await
+            .expect("back to their own connection");
+
+        // The caller may use `own` but not `shared`; and an unusable
+        // connection is found out before anything is written.
+        temps_entities::git_provider_connections::ActiveModel {
+            id: Set(shared),
+            scope: Set(GitConnectionScope::Team),
+            is_active: Set(false),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .expect("deactivated");
+        let refused = service
+            .update_project_settings_as(
+                project,
+                settings(shared, "second-repository"),
+                &caller,
+                GitSourceGrant::trusted(),
+            )
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(
+            stored().await,
+            (Some(own), "example-repository".to_string())
+        );
+    }
+
     /// The owner takes a shared connection back after a teammate's request
     /// was allowed and before it is written. The write waits for the owner's
     /// change and then sees it.
     #[tokio::test]
     async fn a_connection_taken_back_before_the_write_is_not_attached() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(test_db) => test_db,
-            Err(error) => {
-                eprintln!("skipping: no test database available: {error}");
-                return;
-            }
+        let Some(test_db) = migrated_test_database().await else {
+            return;
         };
         let db = test_db.db.clone();
         let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
@@ -609,12 +676,8 @@ mod tests {
 
     #[tokio::test]
     async fn attaching_needs_the_repository_read_permission() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(test_db) => test_db,
-            Err(error) => {
-                eprintln!("skipping: no test database available: {error}");
-                return;
-            }
+        let Some(test_db) = migrated_test_database().await else {
+            return;
         };
         let db = test_db.db.clone();
         let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
