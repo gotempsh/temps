@@ -1724,7 +1724,9 @@ impl LoadBalancer {
     }
 
     fn traffic_classification(path: &str, user_agent: &str) -> (&'static str, bool) {
-        if user_agent.starts_with("Temps-Status-Monitor/") {
+        if user_agent.starts_with("Temps-Status-Monitor/")
+            || user_agent.starts_with("Temps-Reachability/")
+        {
             ("temps_monitor", true)
         } else if path.starts_with(ROUTE_PREFIX_TEMPS) {
             ("proxy", true)

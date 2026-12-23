@@ -601,7 +601,11 @@ impl NodeRuntime {
                     env: env.env,
                     secret_files: env.secret_files,
                 };
-                if let Err(error) = self.secrets.save(&handle.name, &kept) {
+                if let Err(error) = self.secrets.save(
+                    &handle.name,
+                    &kept,
+                    instance.template.read_only_root.is_some(),
+                ) {
                     tracing::warn!(
                         node_id = self.node_id,
                         instance = %handle.name,
@@ -1105,6 +1109,7 @@ mod tests {
                 attachments: Attachments::default(),
                 long_running: false,
                 capabilities: Vec::new(),
+                read_only_root: None,
             },
         }
     }
@@ -1271,6 +1276,27 @@ mod tests {
             docker.secret_files.lock().expect("lock").is_empty(),
             "the vanished container's secret files are still on the host"
         );
+    }
+
+    #[tokio::test]
+    async fn an_environment_kept_for_a_read_only_root_is_marked_and_still_usable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut protected = instance(11, 1, "pending");
+        protected.template.read_only_root = Some(Default::default());
+        let (first, docker, _) = runtime(dir.path(), true);
+        first
+            .apply(full("100", vec![protected]))
+            .await
+            .expect("applied");
+        first.reconcile().await;
+        docker.containers.lock().expect("lock").clear();
+        let kept = std::fs::read(dir.path().join("secrets/temps-job-3-a1.env")).expect("kept");
+        assert!(kept.starts_with(br#"{"read_only_root":"#));
+
+        let (restarted, _, _) = runtime(dir.path(), false);
+        restarted.state.lock().await.observed.clear();
+        let outcome = restarted.reconcile().await;
+        assert_eq!(outcome.created, 1, "{outcome:?}");
     }
 
     #[tokio::test]

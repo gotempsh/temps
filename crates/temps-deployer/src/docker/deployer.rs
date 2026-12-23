@@ -835,6 +835,7 @@ impl ContainerDeployer for DockerRuntime {
             // The project's allow-listed opt-in, added after `cap_drop: ALL`.
             // Empty (the default) keeps the request unchanged.
             capabilities: request.allowed_capabilities.clone(),
+            read_only_root: request.read_only_root.clone(),
         };
         let attachments = temps_workload::Attachments {
             network: temps_workload::NetworkAttachment {
