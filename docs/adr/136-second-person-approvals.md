@@ -300,8 +300,13 @@ and not against the session's cached copy:
    narrowed to, because a handler can ask for more than the permission a
    request names, and the replay runs as the approver, who has all of it); and
    the browser session or API key that asked is still active and unexpired.
-   This is checked at approval and again once the request is claimed, just
-   before it runs. A requester who may do less than when they asked is refused
+   This is checked at approval and again right before the request is claimed.
+   The claim repeats in its own statement what can end meanwhile: the
+   credential, both accounts, the administrator role of each and the
+   approver's verified session. Nothing that waits stands between the claim
+   and the run, so access that ended before the claim stops the request, and
+   a withdrawal and a claim settle on the row: whichever comes first holds. A
+   requester who may do less than when they asked is refused
    (`409 APPROVAL_REQUESTER_LOST_PERMISSION`), also when what they lost has
    nothing to do with the change; they ask again. Ending the credential
    withdraws what it asked for, as signing out does. Ending every session of
@@ -487,6 +492,14 @@ not that call. The
 source-drop service, which deploys an AI application workspace or a
 sandbox's files, refuses a protected environment itself while approvals are
 on, so a path written later cannot go round the gate either.
+
+The environment is checked again when the deployment is created, under the
+lock a save of its settings takes: an archive streams for as long as its
+sender likes, and protection or approvals may be turned on meanwhile. The
+upload is then refused as above; a request that could have been held answers
+`409 APPROVAL_NOW_REQUIRED` and is held when it is sent again. A pipeline the
+server had already accepted is a deployment under way, and protecting the
+environment does not call those back.
 
 Not gated: a deployment the server makes on its own, such as moving one off a
 drained node. It runs the commit that ran before, with the settings that
