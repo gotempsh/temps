@@ -171,7 +171,10 @@ pub struct UpdateOidcProviderRequest {
     /// Accept that this change unlinks every user of the provider: they are
     /// signed out and link again at their next sign-in. Without it, a change
     /// that would do that while users are linked is refused (409) with their
-    /// number in `linked_users`, and nothing is saved.
+    /// number in `linked_users`, and nothing is saved. `held_admins` of them
+    /// are administrators of a provider that confirms admin access, who link
+    /// again only once they or another administrator allow it. A change after
+    /// which no administrator could sign in is refused in any case.
     pub unlink_users: Option<bool>,
 }
 

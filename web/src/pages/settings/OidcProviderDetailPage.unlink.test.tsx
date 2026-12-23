@@ -42,7 +42,11 @@ const PROVIDER = {
  * Opens the editor; each PATCH that does not accept the unlink is refused,
  * with `hold` only once `answer` is called.
  */
-async function openEditor(appWideError = () => {}, hold = false) {
+async function openEditor(
+  appWideError = () => {},
+  hold = false,
+  heldAdmins = 0
+) {
   const bodies: Record<string, unknown>[] = []
   let answer = () => {}
   const held = hold
@@ -65,6 +69,7 @@ async function openEditor(appWideError = () => {}, hold = false) {
               status: 409,
               detail: 'Nothing was saved.',
               linked_users: 3,
+              held_admins: heldAdmins,
             },
             409
           )
@@ -166,4 +171,17 @@ test('a save refused after leaving the page is announced', async () => {
   } finally {
     error.mockRestore()
   }
+})
+
+test('the question says which administrators will not link again by themselves', async () => {
+  const { view } = await openEditor(undefined, false, 2)
+  const dialog = await view.findByRole('alertdialog')
+  expect(dialog.textContent).toContain('2 of them are administrators')
+  expect(dialog.textContent).toContain('resets their SSO link')
+})
+
+test('without such administrators the question does not mention them', async () => {
+  const { view } = await openEditor()
+  const dialog = await view.findByRole('alertdialog')
+  expect(dialog.textContent).not.toContain('administrator')
 })

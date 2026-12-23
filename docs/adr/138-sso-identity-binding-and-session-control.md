@@ -90,6 +90,18 @@ The same goes for the rules it was judged by (JIT, email trust, claims, default
 role, confirmation): if one changed, the person starts again under the new
 ones. A first sign-in creates the account, binds it and gives it its role in
 that one transaction.
+
+An administrator unlinked this way keeps the role, so on a provider that
+confirms privileged access they do not link again by themselves (D2). The
+refusal counts them (`held_admins`) and says what they need: their own
+decision from another way in, or another administrator's reset. Permits are
+not opened for them, which would let the new issuer into admin accounts by
+email. When no administrator would be left who can sign in without the
+provider (by password, with a second factor if `require_mfa_for_admins` is
+on, or at another enabled provider), the edit is refused even with
+`unlink_users`; turning confirmation off in the same edit is the explicit way
+to let the new issuer link them.
+
 Temps Cloud moving console access to another issuer unlinks the same way,
 without the question: nobody is editing it here.
 

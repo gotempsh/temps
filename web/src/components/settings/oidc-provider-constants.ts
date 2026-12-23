@@ -212,19 +212,37 @@ export type OidcProviderUpdateBody = {
   unlink_users?: boolean
 }
 
+/** Who a save would unlink. */
+export type UsersToUnlink = {
+  users: number
+  /** Administrators among them the provider will not link again by itself. */
+  heldAdmins: number
+}
+
 /**
- * How many linked users a refused save would unlink, when that is why the
- * server refused it. The server decides which changes do: it compares the
- * issuers, and nothing was saved yet.
+ * Who a refused save would unlink, when that is why the server refused it.
+ * The server decides which changes do: it compares the issuers, and nothing
+ * was saved yet.
  */
-export function usersToUnlink(error: unknown): number | undefined {
+export function usersToUnlink(error: unknown): UsersToUnlink | undefined {
   if (!error || typeof error !== 'object') return undefined
-  const problem = error as { type?: unknown; linked_users?: unknown }
-  return problem.type ===
-    'https://temps.sh/probs/oidc-provider-change-unlinks-users' &&
-    typeof problem.linked_users === 'number'
-    ? problem.linked_users
-    : undefined
+  const problem = error as {
+    type?: unknown
+    linked_users?: unknown
+    held_admins?: unknown
+  }
+  if (
+    problem.type !==
+      'https://temps.sh/probs/oidc-provider-change-unlinks-users' ||
+    typeof problem.linked_users !== 'number'
+  ) {
+    return undefined
+  }
+  return {
+    users: problem.linked_users,
+    heldAdmins:
+      typeof problem.held_admins === 'number' ? problem.held_admins : 0,
+  }
 }
 
 /**

@@ -685,7 +685,8 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
         // Answers to an administrator's request, never to a sign-in.
         OidcError::RoleElevationReplaced { .. }
         | OidcError::RoleElevationProviderDisabled { .. } => "role_request_unavailable",
-        OidcError::ProviderEditUnlinksUsers { .. } => "provider_conflict",
+        OidcError::ProviderEditUnlinksUsers { .. }
+        | OidcError::ProviderEditLocksOutAdmins { .. } => "provider_conflict",
         OidcError::ProviderEditNeedsUsersManage { .. } => "insufficient_role",
         OidcError::Database(_) => "internal_error",
     }

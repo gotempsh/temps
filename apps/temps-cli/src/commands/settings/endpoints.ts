@@ -98,7 +98,7 @@ export function registerSettingsEndpoints(program: Command): void {
       template: 'string',
       confirm_privileged_roles: 'bool',
       trust_idp_email: 'bool',
-      unlink_users: { kind: 'bool', help: "Accept that this change unlinks and signs out every linked user, who link again at their next sign-in" },
+      unlink_users: { kind: 'bool', help: "Accept that this change unlinks and signs out every linked user, who link again at their next sign-in. Administrators of a provider that confirms admin access link again only once they or another administrator allow it" },
     },
   })
 

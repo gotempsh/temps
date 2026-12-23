@@ -359,7 +359,7 @@ async fn another_issuer_unlinks_the_providers_users() {
         .await;
     assert!(matches!(
         refused,
-        Err(OidcError::ProviderEditUnlinksUsers { provider_id, linked_users: 2 })
+        Err(OidcError::ProviderEditUnlinksUsers { provider_id, linked_users: 2, held_admins: 0 })
             if provider_id == provider.id
     ));
     assert_eq!(
@@ -437,6 +437,150 @@ async fn another_issuer_unlinks_the_providers_users() {
         .unwrap();
     assert_eq!(relinked.user.id, person);
     assert_eq!(relinked.resolution, LINKED);
+}
+
+/// An administrator unlinked at a provider that confirms admin access does not
+/// link again by themselves. The refusal says how many there are, and when
+/// nobody would be left to allow a link the edit is not saved at all.
+#[tokio::test]
+async fn an_issuer_change_never_leaves_the_instance_without_an_administrator() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let db = fx.db.db.clone();
+    let provider = fx.confirming_provider("directory").await;
+    let other = fx.confirming_provider("other-directory").await;
+    let member = fx
+        .member(&provider, "subject-m", "member@example.test")
+        .await;
+    let admin = fx.user("admin@example.test", RoleType::Admin).await.id;
+    bind_identity(db.as_ref(), admin, provider.id, "subject-a")
+        .await
+        .unwrap();
+    fx.session(admin, Some(&format!("oidc:{}", provider.id)))
+        .await;
+    let attempt = |edit: UpdateOidcProviderRequest| {
+        fx.service
+            .update_provider(provider.id, edit, ProviderEditAuthority::SignInRules)
+    };
+    let new_issuer = || issuer("https://new-idp.example.test");
+    let locked_out = |outcome: Result<crate::oidc_service::ProviderUpdate, OidcError>| {
+        matches!(
+            outcome,
+            Err(OidcError::ProviderEditLocksOutAdmins { provider_id }) if provider_id == provider.id
+        )
+    };
+    // Asks first and names the administrator, so somebody can still sign in.
+    let asks = |outcome: Result<crate::oidc_service::ProviderUpdate, OidcError>| {
+        matches!(
+            outcome,
+            Err(OidcError::ProviderEditUnlinksUsers {
+                linked_users: 2,
+                held_admins: 1,
+                ..
+            })
+        )
+    };
+    let unasked = || UpdateOidcProviderRequest {
+        unlink_users: None,
+        ..new_issuer()
+    };
+    let set_account = |password: bool, mfa: bool| {
+        let db = db.clone();
+        async move {
+            users::ActiveModel {
+                id: Set(admin),
+                password_hash: Set(password.then(|| "hash".to_string())),
+                mfa_enabled: Set(mfa),
+                ..Default::default()
+            }
+            .update(db.as_ref())
+            .await
+            .unwrap();
+        }
+    };
+
+    // The only administrator signs in only here: refused even when accepted.
+    assert!(locked_out(attempt(new_issuer()).await));
+    assert_eq!(
+        fx.service
+            .get_provider(provider.id)
+            .await
+            .unwrap()
+            .issuer_url,
+        provider.issuer_url
+    );
+    assert_eq!(fx.identities(admin).await.len(), 1);
+    assert_eq!(fx.identities(member).await.len(), 1);
+    assert_eq!(fx.session_count(admin).await, 1);
+
+    // An identity at another provider is a way in while that one is enabled.
+    bind_identity(db.as_ref(), admin, other.id, "subject-a")
+        .await
+        .unwrap();
+    assert!(asks(attempt(unasked()).await));
+    fx.edit(other.id, enabled(false)).await;
+    assert!(locked_out(attempt(unasked()).await));
+
+    // So is a password, with a second factor when administrators need one.
+    set_account(true, false).await;
+    assert!(asks(attempt(unasked()).await));
+    temps_entities::settings::Entity::delete_many()
+        .exec(db.as_ref())
+        .await
+        .unwrap();
+    temps_entities::settings::ActiveModel {
+        id: Set(1),
+        data: Set(serde_json::json!({ "require_mfa_for_admins": true })),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    assert!(locked_out(attempt(unasked()).await));
+    set_account(true, true).await;
+    assert!(asks(attempt(unasked()).await));
+
+    // Turning confirmation off in the same change is the other way out: the
+    // administrator then links again like everybody else.
+    set_account(false, false).await;
+    assert!(matches!(
+        attempt(UpdateOidcProviderRequest {
+            confirm_privileged_roles: Some(false),
+            ..unasked()
+        })
+        .await,
+        Err(OidcError::ProviderEditUnlinksUsers {
+            linked_users: 2,
+            held_admins: 0,
+            ..
+        })
+    ));
+
+    // What the question says is what happens.
+    set_account(true, true).await;
+    assert_eq!(
+        attempt(new_issuer())
+            .await
+            .unwrap()
+            .ended
+            .identities_unlinked,
+        2
+    );
+    let refused = fx
+        .service
+        .resolve_user(
+            provider.id,
+            &claims("subject-a", "admin@example.test"),
+            &no_groups(),
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(OidcError::PrivilegedLinkNotAllowed { user_id, .. }) if user_id == admin
+    ));
+    assert_eq!(fx.role_names(admin).await, vec!["admin".to_string()]);
 }
 
 /// The same issuer written another way, and every other setting, leave the

@@ -46,16 +46,20 @@ use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
 };
+use temps_entities::types::RoleType;
 use temps_entities::{
-    oidc_providers, sso_role_elevations, user_oidc_identities, user_sso_link_permits, users,
+    oidc_providers, roles, sso_role_elevations, user_oidc_identities, user_roles,
+    user_sso_link_permits, users,
 };
 
 use super::{
     normalize_claim_name, normalize_issuer_url, normalize_scopes, normalize_template,
     parse_sso_role, OidcService,
 };
+use crate::auth_service::get_settings_on;
 use crate::oidc_errors::OidcError;
 use crate::oidc_types::UpdateOidcProviderRequest;
+use crate::user_service::{lock_admin_removals, PRIVILEGED_ROLE_NAMES};
 
 /// What the caller of [`OidcService::update_provider`] may change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +248,65 @@ fn linked_user_ids(provider_id: i32) -> sea_orm::sea_query::SelectStatement {
         .into_query()
 }
 
+/// The users holding any of `role_names`.
+fn holders_of(role_names: &[&str]) -> sea_orm::sea_query::SelectStatement {
+    let role_ids = roles::Entity::find()
+        .select_only()
+        .column(roles::Column::Id)
+        .filter(roles::Column::Name.is_in(role_names.iter().copied()))
+        .into_query();
+    user_roles::Entity::find()
+        .select_only()
+        .column(user_roles::Column::UserId)
+        .filter(user_roles::Column::RoleId.in_subquery(role_ids))
+        .into_query()
+}
+
+/// Whether an active administrator has a way to sign in that does not go
+/// through `provider_id`: a password the sign-in rules accept, or an identity
+/// at another enabled provider. With none, an edit that unbinds everybody at
+/// a provider that holds admin accounts for confirmation leaves nobody to
+/// allow a link: every way to do that needs an administrator signed in.
+///
+/// Takes [`lock_admin_removals`] first, so the administrator found stays one
+/// until the transaction ends.
+async fn an_admin_signs_in_without<C: ConnectionTrait>(
+    txn: &C,
+    provider_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    lock_admin_removals(txn).await?;
+    let other_providers = || {
+        oidc_providers::Entity::find()
+            .select_only()
+            .column(oidc_providers::Column::Id)
+            .filter(oidc_providers::Column::Id.ne(provider_id))
+            .filter(oidc_providers::Column::Enabled.eq(true))
+            .into_query()
+    };
+    let bound_elsewhere = user_oidc_identities::Entity::find()
+        .select_only()
+        .column(user_oidc_identities::Column::UserId)
+        .filter(user_oidc_identities::Column::ProviderId.in_subquery(other_providers()))
+        .into_query();
+    let mut password = Condition::all().add(users::Column::PasswordHash.is_not_null());
+    if get_settings_on(txn).await?.require_mfa_for_admins {
+        // Without a factor the password alone is refused.
+        password = password.add(users::Column::MfaEnabled.eq(true));
+    }
+    let admins = users::Entity::find()
+        .filter(users::Column::DeletedAt.is_null())
+        .filter(users::Column::Id.in_subquery(holders_of(&[RoleType::Admin.as_str()])))
+        .filter(
+            Condition::any()
+                .add(password)
+                .add(users::Column::Id.in_subquery(bound_elsewhere))
+                .add(users::Column::OidcProviderId.in_subquery(other_providers())),
+        )
+        .count(txn)
+        .await?;
+    Ok(admins > 0)
+}
+
 /// End everything `provider_id` is responsible for: sign-ins in progress,
 /// sessions and challenges, ingress login grants, and role requests waiting
 /// for an administrator. Bound identities stay. The caller holds the provider
@@ -347,15 +410,28 @@ impl OidcService {
 
         let ended = if !vouches_for_same_people(&before, &after) {
             // Counted under the exclusive lock, which every sign-in that
-            // links an identity takes shared: nobody links in between.
-            let linked_users = users::Entity::find()
-                .filter(provider_users(provider_id))
-                .count(&txn)
-                .await?;
+            // links an identity takes shared: nobody links in between. The
+            // users' own locks come before the one on the admin role, the
+            // order every path that takes an administrator away uses.
+            let linked_users = lock_provider_users(&txn, provider_id).await?.len() as u64;
+            let held_admins = if after.confirm_privileged_roles {
+                users::Entity::find()
+                    .filter(provider_users(provider_id))
+                    .filter(users::Column::DeletedAt.is_null())
+                    .filter(users::Column::Id.in_subquery(holders_of(&PRIVILEGED_ROLE_NAMES)))
+                    .count(&txn)
+                    .await?
+            } else {
+                0
+            };
+            if held_admins > 0 && !an_admin_signs_in_without(&txn, provider_id).await? {
+                return Err(OidcError::ProviderEditLocksOutAdmins { provider_id });
+            }
             if linked_users > 0 && !unlink_accepted {
                 return Err(OidcError::ProviderEditUnlinksUsers {
                     provider_id,
                     linked_users,
+                    held_admins,
                 });
             }
             unlink_provider(&txn, provider_id).await?

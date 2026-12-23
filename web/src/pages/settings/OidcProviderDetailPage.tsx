@@ -23,6 +23,7 @@ import {
   type OidcProviderUpdateBody,
   problemMessage,
   providerToFormValues,
+  type UsersToUnlink,
   usersToUnlink,
 } from '@/components/settings/oidc-provider-constants'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -113,7 +114,7 @@ export function OidcProviderDetailPage() {
     providerId: number
     body: OidcProviderUpdateBody
     onSaved: () => void
-    users: number
+    unlinks: UsersToUnlink
   } | null>(null)
 
   const providersQuery = useQuery(listOidcProvidersOptions())
@@ -174,12 +175,12 @@ export function OidcProviderDetailPage() {
     updateProvider.mutate,
     handleSensitiveActionError,
     (error, { path, body }, onSaved) => {
-      const users = usersToUnlink(error)
-      if (users === undefined) {
+      const unlinks = usersToUnlink(error)
+      if (!unlinks) {
         toast.error(problemMessage(error, 'Failed to update SSO provider'))
         return
       }
-      setUnlinkingSave({ providerId: path.provider_id, body, onSaved, users })
+      setUnlinkingSave({ providerId: path.provider_id, body, onSaved, unlinks })
     }
   )
   const acceptUnlink = () => {
@@ -288,9 +289,9 @@ export function OidcProviderDetailPage() {
     <div className="space-y-6">
       {verificationDialog}
       <UnlinkUsersDialog
-        users={
+        unlinks={
           unlinkingSave?.providerId === provider.id
-            ? unlinkingSave.users
+            ? unlinkingSave.unlinks
             : undefined
         }
         onCancel={() => setUnlinkingSave(null)}
@@ -518,20 +519,22 @@ function ProviderEditor({
  * on. `users` is undefined while there is nothing to ask.
  */
 function UnlinkUsersDialog({
-  users,
+  unlinks,
   onCancel,
   onAccept,
 }: {
-  users: number | undefined
+  unlinks: UsersToUnlink | undefined
   onCancel: () => void
   onAccept: () => void
 }) {
   // Kept while the dialog closes, so its text does not change on the way out.
-  const [shown, setShown] = useState(users ?? 0)
-  if (users !== undefined && users !== shown) setShown(users)
+  const [shown, setShown] = useState(unlinks)
+  if (unlinks && unlinks !== shown) setShown(unlinks)
+  const users = shown?.users ?? 0
+  const heldAdmins = shown?.heldAdmins ?? 0
   return (
     <AlertDialog
-      open={users !== undefined}
+      open={unlinks !== undefined}
       onOpenChange={(open) => {
         if (!open) onCancel()
       }}
@@ -539,12 +542,28 @@ function UnlinkUsersDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            {shown === 1 ? 'Unlink 1 user?' : `Unlink ${shown} users?`}
+            {users === 1 ? 'Unlink 1 user?' : `Unlink ${users} users?`}
           </AlertDialogTitle>
-          <AlertDialogDescription>
-            The provider would sign in other people after this change. Everyone
-            linked to it is signed out, which can include you, and links again
-            at their next sign-in. Pending role requests are withdrawn.
+          <AlertDialogDescription asChild>
+            <div className="space-y-2">
+              <p>
+                The provider would sign in other people after this change.
+                Everyone linked to it is signed out, which can include you, and
+                links again at their next sign-in. Pending role requests are
+                withdrawn.
+              </p>
+              {heldAdmins > 0 && (
+                <p className="font-medium text-foreground">
+                  {heldAdmins === 1
+                    ? '1 of them is an administrator'
+                    : `${heldAdmins} of them are administrators`}
+                  , and this provider confirms admin access. SSO is refused for
+                  them until they sign in another way and allow the next link on
+                  their Account page, or another administrator resets their SSO
+                  link.
+                </p>
+              )}
+            </div>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

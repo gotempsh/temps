@@ -221,13 +221,43 @@ pub enum OidcError {
     #[error(
         "OIDC provider {provider_id} would sign in other people after this change, so its \
          {linked_users} linked user(s) would be unlinked and signed out, and link again at their \
-         next sign-in. Nothing was saved. To accept that, set unlink_users (--unlink-users in \
-         the CLI)."
+         next sign-in.{admins} Nothing was saved. To accept that, set unlink_users \
+         (--unlink-users in the CLI).",
+        admins = held_admins_note(*.held_admins)
     )]
-    ProviderEditUnlinksUsers { provider_id: i32, linked_users: u64 },
+    ProviderEditUnlinksUsers {
+        provider_id: i32,
+        linked_users: u64,
+        /// Those of them who hold a privileged role on a provider that
+        /// confirms privileged access: they do not link again by themselves.
+        held_admins: u64,
+    },
+
+    #[error(
+        "OIDC provider {provider_id} would sign in other people after this change, and no \
+         administrator could sign in to Temps any more: the ones there are sign in only through \
+         it, and it confirms admin access, so it would not link to their accounts by itself. \
+         Nothing was saved. First give an administrator another way in (a password, with a \
+         second factor if administrators must have one, or single sign-on through another \
+         provider), or turn off confirm_privileged_roles in the same change."
+    )]
+    ProviderEditLocksOutAdmins { provider_id: i32 },
 
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
+}
+
+/// What an accepted unlink means for the `held_admins` administrators among
+/// the linked users.
+fn held_admins_note(held_admins: u64) -> String {
+    if held_admins == 0 {
+        return String::new();
+    }
+    format!(
+        " {held_admins} of them hold an administrator role, and this provider confirms admin \
+         access: they are refused there until they sign in another way and allow the next link, or \
+         another administrator resets their single sign-on link after the change."
+    )
 }
 
 /// Problem type of [`OidcError::ProviderEditUnlinksUsers`], which clients
@@ -404,13 +434,19 @@ impl From<OidcError> for Problem {
                         Some(required),
                     )
             }
-            OidcError::ProviderEditUnlinksUsers { linked_users, .. } => {
-                problem_new(StatusCode::CONFLICT)
-                    .with_type(PROVIDER_EDIT_UNLINKS_USERS)
-                    .with_title("Users Would Be Unlinked")
-                    .with_detail(err.to_string())
-                    .with_value("linked_users", linked_users)
-            }
+            OidcError::ProviderEditUnlinksUsers {
+                linked_users,
+                held_admins,
+                ..
+            } => problem_new(StatusCode::CONFLICT)
+                .with_type(PROVIDER_EDIT_UNLINKS_USERS)
+                .with_title("Users Would Be Unlinked")
+                .with_detail(err.to_string())
+                .with_value("linked_users", linked_users)
+                .with_value("held_admins", held_admins),
+            OidcError::ProviderEditLocksOutAdmins { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("No Administrator Could Sign In")
+                .with_detail(err.to_string()),
             OidcError::UserDeleted { .. } => problem_new(StatusCode::CONFLICT)
                 .with_title("User Deleted")
                 .with_detail(err.to_string()),
@@ -480,6 +516,37 @@ mod tests {
         let body = serde_json::to_string(&problem.body).unwrap_or_default();
         assert!(!body.contains("404"), "{body}");
         assert!(!body.contains("Not Found"), "{body}");
+    }
+
+    #[test]
+    fn an_unlink_is_announced_with_the_administrators_it_holds_back() {
+        let refusal = |held_admins| OidcError::ProviderEditUnlinksUsers {
+            provider_id: 3,
+            linked_users: 5,
+            held_admins,
+        };
+        let without = refusal(0).to_string();
+        assert!(without.contains("5 linked user(s)"), "{without}");
+        assert!(!without.contains("administrator"), "{without}");
+        let with = refusal(2).to_string();
+        assert!(
+            with.contains("2 of them hold an administrator role"),
+            "{with}"
+        );
+        assert!(with.contains("--unlink-users"), "{with}");
+
+        let problem: Problem = refusal(2).into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body.get("linked_users"), Some(&5.into()));
+        assert_eq!(problem.body.get("held_admins"), Some(&2.into()));
+
+        let lockout: Problem = OidcError::ProviderEditLocksOutAdmins { provider_id: 3 }.into();
+        assert_eq!(lockout.status_code, StatusCode::CONFLICT);
+        assert_ne!(
+            lockout.body.get("type"),
+            Some(&PROVIDER_EDIT_UNLINKS_USERS.into()),
+            "accepting the unlink does not get past this one"
+        );
     }
 
     /// The subjects identify people at the provider: they belong in the audit

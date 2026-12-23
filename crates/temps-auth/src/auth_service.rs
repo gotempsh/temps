@@ -1929,7 +1929,7 @@ async fn admin_needs_second_factor_on<C: sea_orm::ConnectionTrait>(
 }
 
 /// The application settings, read through `conn`.
-async fn get_settings_on<C: sea_orm::ConnectionTrait>(
+pub(crate) async fn get_settings_on<C: sea_orm::ConnectionTrait>(
     conn: &C,
 ) -> Result<temps_config::AppSettings, sea_orm::DbErr> {
     let record = temps_entities::settings::Entity::find_by_id(1)
