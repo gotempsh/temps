@@ -561,6 +561,30 @@ impl DeSecProvider {
             .unwrap_or(minimum_ttl)
     }
 
+    /// TTL for a write to an RRset that holds other values: the one it has.
+    /// The TTL belongs to the whole RRset, so the requested one would change
+    /// every other value there. It is raised only to a zone minimum that has
+    /// grown past it, which deSEC would otherwise refuse.
+    fn kept_ttl(zone: &DeSecDomain, rrset: &DeSecRrset) -> u32 {
+        zone.minimum_ttl
+            .map_or(rrset.ttl, |minimum| rrset.ttl.max(minimum))
+    }
+
+    /// TTL for an RRset this write creates, or whose only value it replaces:
+    /// the requested one, raised to the zone minimum.
+    fn requested_ttl(zone: &DeSecDomain, requested: Option<u32>, existing: Option<u32>) -> u32 {
+        let minimum_ttl = zone.minimum_ttl.unwrap_or(DEFAULT_TTL);
+        if let Some(requested_ttl) = requested.filter(|ttl| *ttl < minimum_ttl) {
+            warn!(
+                zone = %zone.name,
+                requested_ttl,
+                minimum_ttl,
+                "deSEC zone minimum TTL exceeds the requested DNS record TTL; using the zone minimum"
+            );
+        }
+        Self::effective_ttl(zone.minimum_ttl, requested, existing, DEFAULT_TTL)
+    }
+
     fn fqdn(subname: &str, zone: &str) -> String {
         if subname.is_empty() {
             zone.trim_end_matches('.').to_string()
@@ -814,21 +838,10 @@ impl DeSecProvider {
             return Err(already_present());
         }
         records.push(value.clone());
-        let minimum_ttl = zone.minimum_ttl.unwrap_or(DEFAULT_TTL);
-        if let Some(requested_ttl) = request.ttl.filter(|ttl| *ttl < minimum_ttl) {
-            warn!(
-                zone = %zone.name,
-                requested_ttl,
-                minimum_ttl,
-                "deSEC zone minimum TTL exceeds the requested DNS record TTL; using the zone minimum"
-            );
-        }
-        let mut ttl = Self::effective_ttl(
-            Some(minimum_ttl),
-            request.ttl,
-            existing.as_ref().map(|rrset| rrset.ttl),
-            DEFAULT_TTL,
-        );
+        let mut ttl = match existing.as_ref() {
+            Some(rrset) => Self::kept_ttl(zone, rrset),
+            None => Self::requested_ttl(zone, request.ttl, None),
+        };
         let outcome = self
             .write_rrset(
                 &zone.name,
@@ -849,12 +862,12 @@ impl DeSecProvider {
                         zone.name
                     ))
                 })?;
+            ttl = Self::kept_ttl(zone, &rrset);
             let mut merged_records = rrset.records;
             if holds_value(&merged_records) {
                 return Err(already_present());
             }
             merged_records.push(value);
-            ttl = Self::effective_ttl(Some(minimum_ttl), request.ttl, Some(rrset.ttl), DEFAULT_TTL);
             self.write_rrset(&zone.name, &subname, &type_name, &merged_records, ttl, true)
                 .await?;
         }
@@ -1068,18 +1081,11 @@ impl DnsProvider for DeSecProvider {
             });
         }
         records[old_index] = new_value.clone();
-        if let Some(requested_ttl) = request
-            .ttl
-            .filter(|ttl| zone.minimum_ttl.is_some_and(|minimum| *ttl < minimum))
-        {
-            warn!(
-                zone = %zone.name,
-                requested_ttl,
-                minimum_ttl = zone.minimum_ttl.unwrap_or_default(),
-                "deSEC zone minimum TTL exceeds the requested DNS record TTL; using the zone minimum"
-            );
-        }
-        let ttl = Self::effective_ttl(zone.minimum_ttl, request.ttl, Some(rrset.ttl), DEFAULT_TTL);
+        let ttl = if records.len() == 1 {
+            Self::requested_ttl(&zone, request.ttl, Some(rrset.ttl))
+        } else {
+            Self::kept_ttl(&zone, &rrset)
+        };
         self.write_rrset(&zone.name, &old_subname, &old_type, &records, ttl, true)
             .await?;
         Ok(DnsRecord {
@@ -1409,6 +1415,126 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// The TTL is a property of the whole RRset, so a value added next to
+    /// others must not change theirs.
+    #[tokio::test]
+    async fn create_next_to_other_values_keeps_the_rrset_ttl() {
+        let server = MockServer::start().await;
+        let rrset_path = "/domains/example.com/rrsets/_acme-challenge/TXT/";
+        Mock::given(method("GET"))
+            .and(path("/domains/"))
+            .and(query_param("owns_qname", "example.com"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(rrset_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "domain": "example.com",
+                "subname": "_acme-challenge",
+                "type": "TXT",
+                "records": ["\"another-clients-challenge\""],
+                "ttl": 3600
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(rrset_path))
+            .and(body_json(json!({
+                "subname": "_acme-challenge",
+                "type": "TXT",
+                "records": ["\"another-clients-challenge\"", "\"new-challenge\""],
+                "ttl": 3600
+            })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let record = provider(&server)
+            .create_record(
+                "example.com",
+                DnsRecordRequest {
+                    name: "_acme-challenge".into(),
+                    content: DnsRecordContent::TXT {
+                        content: "new-challenge".into(),
+                    },
+                    ttl: Some(120),
+                    proxied: false,
+                },
+            )
+            .await
+            .expect("the value is added at the TTL the RRset already has");
+
+        assert_eq!(record.ttl, 3600);
+    }
+
+    #[tokio::test]
+    async fn update_keeps_the_ttl_of_an_rrset_with_other_values_and_sets_it_on_a_lone_value() {
+        for (records, updated, expected_ttl) in [
+            (
+                json!(["192.0.2.1", "192.0.2.3"]),
+                json!(["192.0.2.9", "192.0.2.3"]),
+                3600,
+            ),
+            (json!(["192.0.2.1"]), json!(["192.0.2.9"]), 120),
+        ] {
+            let server = MockServer::start().await;
+            let rrset_path = "/domains/example.com/rrsets/app/A/";
+            Mock::given(method("GET"))
+                .and(path("/domains/"))
+                .and(query_param("owns_qname", "example.com"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(rrset_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "domain": "example.com",
+                    "subname": "app",
+                    "type": "A",
+                    "records": records,
+                    "ttl": 3600
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("PATCH"))
+                .and(path(rrset_path))
+                .and(body_json(json!({
+                    "subname": "app",
+                    "type": "A",
+                    "records": updated,
+                    "ttl": expected_ttl
+                })))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let record = provider(&server)
+                .update_record(
+                    "example.com",
+                    &DeSecProvider::record_id("app", "A", "192.0.2.1"),
+                    DnsRecordRequest {
+                        name: "app".into(),
+                        content: DnsRecordContent::A {
+                            address: "192.0.2.9".into(),
+                        },
+                        ttl: Some(120),
+                        proxied: false,
+                    },
+                )
+                .await
+                .expect("update");
+
+            assert_eq!(record.ttl, expected_ttl);
+        }
     }
 
     #[tokio::test]
