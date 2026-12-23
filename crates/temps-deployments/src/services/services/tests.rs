@@ -4049,6 +4049,91 @@ async fn a_reuse_its_completion_job_rejected_publishes_deployment_failed_once(
     Ok(())
 }
 
+/// A static promotion or rollback runs its completion job through
+/// `complete_static_reuse`, not through the image branches. When that job
+/// rejects the deployment (here a worker gate that cannot be evaluated, after
+/// the route was confirmed) it marks it failed and restores the previous
+/// route itself; the reconciliation and the outer handler then find nothing
+/// left to do, and used to publish nothing. The failure is published once.
+#[tokio::test]
+async fn a_static_reuse_its_completion_job_rejected_publishes_deployment_failed_once(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, previous) = setup_test_data(&db).await?;
+    let mut active_environment: environments::ActiveModel = environment.clone().into();
+    active_environment.current_deployment_id = Set(Some(previous.id));
+    let environment = active_environment.update(db.as_ref()).await?;
+    let now = Utc::now();
+    let candidate = deployments::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(environment.id),
+        slug: Set("rejected-static-reuse".to_string()),
+        state: Set("running".to_string()),
+        metadata: Set(Some(
+            temps_entities::deployments::DeploymentMetadata::default(),
+        )),
+        static_dir_location: Set(Some("cas/static/rejected".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    // No route generation to compare the workers with: the gate after the
+    // route confirmation fails at once, and the job rejects the deployment.
+    db.execute_unprepared("DELETE FROM route_generation WHERE id = 1")
+        .await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+    let Err(error) = service
+        .complete_static_reuse(&project, &environment, &candidate, now)
+        .await
+    else {
+        return Err("the rejected static deployment was reported as completed".into());
+    };
+    // The outer handler of a static promotion.
+    service
+        .fail_reuse_deployment(candidate.id, "Failed to activate static promotion", error)
+        .await;
+
+    let failed = failures_published(&mut events).await;
+    let [event] = failed.as_slice() else {
+        panic!("one DeploymentFailed: {failed:?}");
+    };
+    assert_eq!(event.deployment_id, candidate.id);
+    assert_eq!(event.project_id, project.id);
+    assert_eq!(event.environment_id, environment.id);
+    assert_eq!(event.environment_name, environment.name);
+    let persisted = deployments::Entity::find_by_id(candidate.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("rejected static deployment disappeared")?;
+    assert_eq!(persisted.state, "failed");
+    assert!(
+        persisted
+            .cancelled_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("propagation did not complete")),
+        "{:?}",
+        persisted.cancelled_reason
+    );
+    let restored = environments::Entity::find_by_id(environment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("environment disappeared")?;
+    assert_eq!(restored.current_deployment_id, Some(previous.id));
+    Ok(())
+}
+
 /// A deployment cancelled while its completion job waited keeps that state
 /// when the job rejects it: the job did not mark it failed, so its failed
 /// completion publishes no failure.

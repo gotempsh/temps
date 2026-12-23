@@ -843,6 +843,16 @@ impl DeploymentService {
         match job.execute(context).await {
             Ok(_) => Ok(()),
             Err(error) => {
+                // A job that rejected the deployment already marked it
+                // failed and restored the previous route. The
+                // reconciliation below then finds another deployment
+                // selected, and the caller's `fail_reuse_deployment`
+                // nothing left to mark, so the failure is published here,
+                // as `end_failed_completion` does for a reused image.
+                if job.marked_deployment_failed() {
+                    self.publish_reuse_failure(deployment.id, &error.to_string())
+                        .await;
+                }
                 self.reconcile_static_completion_error(
                     environment.id,
                     deployment.id,
