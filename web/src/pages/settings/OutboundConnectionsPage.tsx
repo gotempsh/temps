@@ -143,44 +143,47 @@ function PrivateServerSection({
             })
           })}
         >
-          <FormField
-            control={form.control}
-            name="enabled"
-            render={({ field }) => (
-              <FormItem className="flex items-center justify-between gap-4 rounded-lg border p-3">
-                <FormLabel>Private server</FormLabel>
-                <FormControl>
-                  <Switch
-                    checked={field.value}
-                    onCheckedChange={field.onChange}
-                  />
-                </FormControl>
-              </FormItem>
-            )}
-          />
-          <FormField
-            control={form.control}
-            name="publicAddress"
-            render={({ field }) => (
-              <FormItem>
-                <FormLabel>Public address</FormLabel>
-                <FormControl>
-                  <Input
-                    {...field}
-                    placeholder={
-                      enabled ? '203.0.113.7' : 'Looked up when needed'
-                    }
-                  />
-                </FormControl>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-          {enabled && !publicAddress.trim() ? (
-            <Callout tone="info" title="No public address">
-              DNS checks cannot tell where this server is until you enter one.
-            </Callout>
-          ) : null}
+          {/* Not editable while saving: the answer replaces what is shown. */}
+          <fieldset disabled={update.isPending} className="space-y-4">
+            <FormField
+              control={form.control}
+              name="enabled"
+              render={({ field }) => (
+                <FormItem className="flex items-center justify-between gap-4 rounded-lg border p-3">
+                  <FormLabel>Private server</FormLabel>
+                  <FormControl>
+                    <Switch
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  </FormControl>
+                </FormItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name="publicAddress"
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>Public address</FormLabel>
+                  <FormControl>
+                    <Input
+                      {...field}
+                      placeholder={
+                        enabled ? '203.0.113.7' : 'Looked up when needed'
+                      }
+                    />
+                  </FormControl>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+            {enabled && !publicAddress.trim() ? (
+              <Callout tone="info" title="No public address">
+                DNS checks cannot tell where this server is until you enter one.
+              </Callout>
+            ) : null}
+          </fieldset>
           <Button type="submit" disabled={!isDirty || update.isPending}>
             {update.isPending ? 'Saving…' : 'Save'}
           </Button>

@@ -503,7 +503,16 @@ impl CodingAgentService {
                     principal_id, "Workspace busy; automatic update deferred"
                 );
             }
-            Err(_) if became_private() => {}
+            // Refused before the installer started: not an attempt, whatever
+            // the setting says by now.
+            Err(temps_ai::AiError::Provider { purpose, .. })
+                if purpose == temps_ai::HARNESS_UPDATE_PRIVATE_SERVER =>
+            {
+                debug!(
+                    provider_id,
+                    principal_id, "This server is private; automatic update deferred"
+                );
+            }
             Err(error) => {
                 self.record_attempt(provider_id, principal_id, now);
                 outcome.failed += 1;

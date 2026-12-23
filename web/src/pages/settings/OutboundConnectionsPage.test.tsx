@@ -160,6 +160,28 @@ test('saving an address leaves a mode somebody else changed meanwhile alone', as
   await waitFor(() => expect(save.disabled).toBe(true))
 })
 
+test('nothing can be edited while a save is running, so its answer loses no edit', async () => {
+  let answer: (response: Response) => void = () => {}
+  mockApi({
+    'GET /settings/outbound-connections': () => jsonResponse(open),
+    'PATCH /settings/private-server': () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve
+      }),
+  })
+  const page = mount()
+  await page.findByText('Update check')
+  const fields = page.getByLabelText('Public address').closest('fieldset')
+  const editable = () =>
+    fields?.contains(page.getByRole('switch')) && !fields.disabled
+  expect(editable()).toBe(true)
+  fireEvent.click(page.getByRole('switch'))
+  fireEvent.click(page.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(editable()).toBe(false))
+  answer(jsonResponse({ ...open, private_server: true }))
+  await waitFor(() => expect(editable()).toBe(true))
+})
+
 test('the ports are shown next to the hosts on a narrow screen too', async () => {
   mockApi({
     'GET /settings/outbound-connections': () => jsonResponse(open),

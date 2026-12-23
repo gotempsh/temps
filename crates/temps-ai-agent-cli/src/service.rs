@@ -2208,7 +2208,7 @@ impl AgentCliAiService {
         if trigger == temps_ai::HarnessUpdateTrigger::Automatic {
             temps_core::outbound::permit(temps_core::outbound::OutboundCall::CodingAgentVersions)
                 .map_err(|blocked| AiError::Provider {
-                purpose: "provider.harness.update.private_server".to_string(),
+                purpose: temps_ai::HARNESS_UPDATE_PRIVATE_SERVER.to_string(),
                 reason: blocked.to_string(),
             })?;
         }

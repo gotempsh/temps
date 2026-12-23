@@ -128,8 +128,10 @@ impl AiService for FakeWorkspaces {
     ) -> Result<HarnessUpdateStatus, AiError> {
         assert_eq!(trigger, HarnessUpdateTrigger::Automatic);
         if temps_core::outbound::permit(OutboundCall::CodingAgentVersions).is_err() {
+            // Switched off again before the pass sees the refusal.
+            std::mem::forget(temps_core::outbound::testing::private_server(false));
             return Err(AiError::Provider {
-                purpose: "provider.harness.update.private_server".into(),
+                purpose: temps_ai::HARNESS_UPDATE_PRIVATE_SERVER.into(),
                 reason: "this server is private".into(),
             });
         }
@@ -494,7 +496,6 @@ async fn a_server_that_becomes_private_during_the_check_installs_nothing() {
     assert_eq!((pass.checked, pass.updated, pass.failed), (1, 0, 0));
     assert!(ai.updates.lock().unwrap().is_empty());
 
-    let _open_again = temps_core::outbound::testing::private_server(false);
     assert_eq!(service.run_auto_update_pass().await.unwrap().updated, 1);
 }
 

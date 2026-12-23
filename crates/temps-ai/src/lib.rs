@@ -32,7 +32,7 @@ pub mod typed;
 
 pub use preflight::{
     HarnessCheck, HarnessCheckMode, HarnessCheckOverall, HarnessCheckReport, HarnessCheckStatus,
-    HarnessUpdateStatus, HarnessUpdateTrigger,
+    HarnessUpdateStatus, HarnessUpdateTrigger, HARNESS_UPDATE_PRIVATE_SERVER,
 };
 pub use provider::{
     ModelCapability, ModelCatalogSource, ProviderAuthSource, ProviderCapabilities,
