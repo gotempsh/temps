@@ -5341,9 +5341,10 @@ mod tests {
     async fn an_approved_creation_links_only_what_its_requester_may_use() {
         let mut approver = custom_api_key(vec![Permission::ExternalServicesWrite]);
         approver.effective_role = temps_auth::Role::Admin;
+        // How membership reads for somebody who is on no team of project 7.
         let nobody_on_the_team = StorageAccessChecker {
-            permissions: BTreeMap::new(),
-            coarse_access: BTreeMap::new(),
+            permissions: BTreeMap::from([(7, None)]),
+            coarse_access: BTreeMap::from([(7, false)]),
         };
         let on_the_team = StorageAccessChecker {
             permissions: BTreeMap::from([(

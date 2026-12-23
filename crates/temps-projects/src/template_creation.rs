@@ -15,7 +15,7 @@ use temps_presets::stored_preset::StoredPresetConfigExt;
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
-use temps_auth::permissions::{Permission, Role};
+use temps_auth::permissions::Permission;
 use temps_auth::{permission_guard, AuthContext, RequestAuthority};
 use temps_core::problemdetails::{self, Problem};
 use tracing::error;
