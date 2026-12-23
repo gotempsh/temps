@@ -40084,8 +40084,7 @@ export type ScanResponse = {
     id: number;
     /**
      * When the index of Java libraries the scan used was published. Present
-     * when that index is the database that could not be refreshed and its
-     * date is known.
+     * when that index could not be refreshed and its date is known.
      */
     java_database_updated_at?: string | null;
     low_count: number;
@@ -43905,9 +43904,10 @@ export type SpoolStatus = {
 };
 
 /**
- * A database a scanner keeps and refreshes on its own schedule.
+ * What a scanner could not refresh of the databases it keeps, each on its own
+ * schedule.
  */
-export type StaleDatabase = 'vulnerability' | 'java';
+export type StaleDatabase = 'vulnerability' | 'java' | 'both';
 
 export type StaleSlot = {
     active: boolean;

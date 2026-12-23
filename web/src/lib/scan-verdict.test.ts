@@ -132,6 +132,24 @@ describe('staleDatabaseLine', () => {
     expect(undated).not.toContain(fmtDateTime(PUBLISHED))
   })
 
+  test('names and dates both when neither could be refreshed', () => {
+    const stale = scan({
+      database_updated_at: PUBLISHED,
+      java_database_updated_at: INDEX_PUBLISHED,
+      database_refresh_error: `${REASON}; ${JAVA_REASON}`,
+      stale_database: 'both',
+    })
+    expect(staleDatabaseLine(stale)).toBe(
+      `Scanned with the vulnerability database published ${fmtDateTime(PUBLISHED)} and the Java index published ${fmtDateTime(INDEX_PUBLISHED)}. Neither could be refreshed, so newer advisories are missing and newer Java libraries may not be recognised.`
+    )
+    expect(staleDatabaseTitle(stale)).toBe('Outdated databases')
+    expect(
+      staleDatabaseLine({ ...stale, java_database_updated_at: null })
+    ).toContain(
+      `the vulnerability database published ${fmtDateTime(PUBLISHED)} and an older Java index`
+    )
+  })
+
   test('gives no date when the scan does not say which database is old', () => {
     const stale = scan({
       database_updated_at: PUBLISHED,
@@ -154,18 +172,18 @@ describe('scanDatabaseFacts', () => {
     )
   })
 
-  test('gives the date of the Java index beside it when the scan has one', () => {
-    expect(
-      scanDatabaseFacts(
-        scan({
-          database_updated_at: PUBLISHED,
-          java_database_updated_at: INDEX_PUBLISHED,
-        })
-      )
-    ).toEqual([
+  // The detail page has five facts of its own, and its grid holds six.
+  test('stays one fact for a scan that also dates its Java index', () => {
+    const stale = scan({
+      database_updated_at: PUBLISHED,
+      java_database_updated_at: INDEX_PUBLISHED,
+      database_refresh_error: REASON,
+      stale_database: 'java',
+    })
+    expect(scanDatabaseFacts(stale)).toEqual([
       { label: 'Database', value: fmtDateTime(PUBLISHED) },
-      { label: 'Java index', value: fmtDateTime(INDEX_PUBLISHED) },
     ])
+    expect(staleDatabaseLine(stale)).toContain(fmtDateTime(INDEX_PUBLISHED))
   })
 
   test('gives nothing for a scan that does not know', () => {

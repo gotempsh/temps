@@ -86,6 +86,35 @@ function getScanStatusBadge(scan: ScanResponse | undefined) {
 }
 
 /** A settled scan's verdict, as the badge beside its environment's name. */
+/**
+ * The tab of one environment: its name and the state of its latest scan. A
+ * tab is never wider than the list, and a name too long for one line breaks,
+ * so the badge beside it stays on the screen of a phone.
+ */
+export function EnvironmentScanTab({
+  value,
+  name,
+  badge,
+}: {
+  value: string
+  name: string
+  badge: ReactNode
+}) {
+  return (
+    <TabsTrigger
+      value={value}
+      className="max-w-full shrink whitespace-normal rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-3"
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <span className="min-w-0 text-left [overflow-wrap:anywhere]">
+          {name}
+        </span>
+        {badge ? <span className="shrink-0">{badge}</span> : null}
+      </span>
+    </TabsTrigger>
+  )
+}
+
 export function ScanSeverityBadge({ scan }: { scan: ScanResponse }) {
   const total = scanFindingsTotal(scan)
   const staleDatabase = staleDatabaseReason(scan)
@@ -285,16 +314,12 @@ export function SecurityOverview({ project }: SecurityOverviewProps) {
               statusBadge || !scan ? null : <ScanSeverityBadge scan={scan} />
 
             return (
-              <TabsTrigger
+              <EnvironmentScanTab
                 key={env.id}
                 value={env.id.toString()}
-                className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-3"
-              >
-                <span className="flex items-center gap-2">
-                  {env.name}
-                  {statusBadge || severityBadge}
-                </span>
-              </TabsTrigger>
+                name={env.name}
+                badge={statusBadge || severityBadge}
+              />
             )
           })}
         </TabsList>

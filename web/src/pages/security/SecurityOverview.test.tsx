@@ -5,7 +5,12 @@ import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ProjectResponse, ScanResponse } from '@/api/client'
-import { ScanSeverityBadge, SecurityScansHeader } from './SecurityOverview'
+import { Tabs, TabsList } from '@/components/ui/tabs'
+import {
+  EnvironmentScanTab,
+  ScanSeverityBadge,
+  SecurityScansHeader,
+} from './SecurityOverview'
 
 function render(enabled: boolean) {
   const project = {
@@ -32,6 +37,31 @@ describe('SecurityScansHeader', () => {
 
   test('reflects the project setting when scanning is on', () => {
     expect(render(true)).toContain('aria-checked="true"')
+  })
+})
+
+describe('EnvironmentScanTab', () => {
+  // The list wraps whole tabs. One tab wider than a phone would push the
+  // badge beside its name off the screen, where nothing scrolls to it.
+  test('fits the list and breaks a name too long for one line', () => {
+    const name = 'preview-update-application-environment-configuration'
+    const html = renderToStaticMarkup(
+      <Tabs defaultValue="1">
+        <TabsList>
+          <EnvironmentScanTab value="1" name={name} badge={<b>Outdated</b>} />
+        </TabsList>
+      </Tabs>
+    )
+    const tab = /<button[^>]*class="([^"]*)"/.exec(html)?.[1].split(' ') ?? []
+    expect(tab).toContain('max-w-full')
+    expect(tab).toContain('shrink')
+    expect(tab).toContain('whitespace-normal')
+    expect(tab).not.toContain('shrink-0')
+    expect(tab).not.toContain('whitespace-nowrap')
+    expect(html).toContain(
+      `<span class="min-w-0 text-left [overflow-wrap:anywhere]">${name}</span>`
+    )
+    expect(html).toContain('<span class="shrink-0"><b>Outdated</b></span>')
   })
 })
 

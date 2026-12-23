@@ -12,7 +12,7 @@ export interface ScanSummary {
   unknown_count: number
   database_updated_at?: string | null
   database_refresh_error?: string | null
-  stale_database?: 'vulnerability' | 'java' | null
+  stale_database?: 'vulnerability' | 'java' | 'both' | null
   java_database_updated_at?: string | null
 }
 
@@ -51,19 +51,23 @@ export function staleDatabaseReason(scan: ScanSummary): string | undefined {
 /**
  * The one line shown for a scan that ran with a database it could not
  * refresh. The scanner keeps two, each with its own date: the date given is
- * that of the one that is old, and none when the scan does not say which.
+ * that of the one that is old, both when neither could be refreshed, and none
+ * when the scan does not say which.
  */
 export function staleDatabaseLine(scan: ScanSummary): string {
+  const index = scan.java_database_updated_at
+    ? `the Java index published ${fmtDateTime(scan.java_database_updated_at)}`
+    : 'an older Java index'
+  const database = scan.database_updated_at
+    ? `the vulnerability database published ${fmtDateTime(scan.database_updated_at)}`
+    : 'an older vulnerability database'
+  if (scan.stale_database === 'both') {
+    return `Scanned with ${database} and ${index}. Neither could be refreshed, so newer advisories are missing and newer Java libraries may not be recognised.`
+  }
   if (scan.stale_database === 'java') {
-    const index = scan.java_database_updated_at
-      ? `the Java index published ${fmtDateTime(scan.java_database_updated_at)}`
-      : 'an older Java index'
     return `Scanned with ${index}. It could not be refreshed, so newer Java libraries may not be recognised.`
   }
   if (scan.stale_database === 'vulnerability') {
-    const database = scan.database_updated_at
-      ? `the vulnerability database published ${fmtDateTime(scan.database_updated_at)}`
-      : 'an older vulnerability database'
     return `Scanned with ${database}. It could not be refreshed, so newer advisories are missing.`
   }
   return 'Scanned with a database that could not be refreshed, so what was added to it since is missing.'
@@ -71,6 +75,7 @@ export function staleDatabaseLine(scan: ScanSummary): string {
 
 /** What the notice of such a scan is headed with when it has findings. */
 export function staleDatabaseTitle(scan: ScanSummary): string {
+  if (scan.stale_database === 'both') return 'Outdated databases'
   if (scan.stale_database === 'java') return 'Outdated Java index'
   if (scan.stale_database === 'vulnerability') {
     return 'Outdated vulnerability database'
@@ -79,26 +84,16 @@ export function staleDatabaseTitle(scan: ScanSummary): string {
 }
 
 /**
- * The scan detail's facts about the databases the scan used: when each was
- * published. Nothing for what the scan does not know.
+ * The scan detail's fact about the database the scan used: when it was
+ * published, and nothing when the scan does not know. One fact at most, for a
+ * grid that holds six. The date of the Java index is known only for a scan
+ * that could not refresh it, and the notice of such a scan gives it.
  */
 export function scanDatabaseFacts(
   scan: ScanSummary
 ): { label: string; value: string }[] {
-  const facts: { label: string; value: string }[] = []
-  if (scan.database_updated_at) {
-    facts.push({
-      label: 'Database',
-      value: fmtDateTime(scan.database_updated_at),
-    })
-  }
-  if (scan.java_database_updated_at) {
-    facts.push({
-      label: 'Java index',
-      value: fmtDateTime(scan.java_database_updated_at),
-    })
-  }
-  return facts
+  if (!scan.database_updated_at) return []
+  return [{ label: 'Database', value: fmtDateTime(scan.database_updated_at) }]
 }
 
 /** The badge wording for a completed scan with no findings and an old database. */
