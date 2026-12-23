@@ -58,9 +58,11 @@ impl DatabaseAddress {
             return None;
         }
         let url_host = url.host_str().unwrap_or_default();
-        let mut socket = percent_encoding::percent_decode_str(url_host)
-            .decode_utf8_lossy()
-            .starts_with('/');
+        // A socket directory in the authority is percent-encoded, so it
+        // starts with an encoded `/`.
+        let mut socket = url_host
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("%2F"));
         let mut host = if socket {
             String::new()
         } else {
@@ -128,6 +130,8 @@ mod tests {
             // The socket directory percent-encoded in the authority, as SQLx
             // writes it.
             "postgres://temps@%2Fvar%2Frun%2Fpostgresql/temps",
+            // The escape is read in either case.
+            "postgres://temps@%2fvar%2frun%2fpostgresql/temps",
             // The last `host` or `hostaddr` is the one the driver connects to.
             "postgres://temps:secret@db.internal.example/temps?hostaddr=127.0.0.1",
             "postgres://temps:secret@10.0.0.5/temps?host=10.0.0.5&hostaddr=127.0.0.1",
@@ -159,6 +163,10 @@ mod tests {
             "postgres://temps:secret@localhost/temps?host=localhost&hostaddr=10.0.0.5",
             // The driver does not split a host list; it names no local host.
             "postgres://temps:secret@localhost/temps?host=localhost,127.0.0.1",
+            // An encoded character other than `/` does not start a socket
+            // directory, and neither does a host shorter than an escape.
+            "postgres://temps:secret@%64b.internal.example/temps",
+            "postgres://temps:secret@db/temps",
         ] {
             assert_eq!(
                 DatabaseAddress::from_database_url(url),
