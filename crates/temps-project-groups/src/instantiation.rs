@@ -2155,6 +2155,20 @@ impl InstantiationEngine {
                     // the creation resolves it, so a request that named none resumes too.
                     let existing = self.find_created_fork(&fork, model).await?;
                     let repo = if let Some(recorded) = existing {
+                        // Creating it would have required this. The row does
+                        // not say who made the repository, only that it
+                        // appeared since this instantiation began, and the
+                        // connection may not be the caller's to use any more.
+                        self.git
+                            .authorize(
+                                &temps_git::ConnectionCaller::from_auth(auth),
+                                fork.git_provider_connection_id,
+                                temps_git::ConnectionAccess::Write,
+                            )
+                            .await
+                            .map_err(|error| {
+                                InstantiationError::from_problem(Problem::from(error))
+                            })?;
                         info!(
                             instantiation_id = model.id,
                             repo = %recorded.full_name,
@@ -2235,6 +2249,25 @@ impl InstantiationEngine {
                     (None, false) => None,
                 };
                 if let Some(source) = source {
+                    // Creating the repository may have been an earlier run's,
+                    // retried after the connection was taken back. Creating it
+                    // needed write access rather than the permission to read,
+                    // so only the sharing is checked here.
+                    let reader = temps_git::ConnectionCaller::with_checked_permission(
+                        auth.user_id(),
+                        temps_git::ConnectionAccess::Read,
+                    );
+                    if let RepositorySource::Connection(connection_id) = &source {
+                        self.repository
+                            .authorize_repository_change(
+                                &reader,
+                                &group.group,
+                                *connection_id,
+                                &target.repo_owner,
+                                &target.repo_name,
+                            )
+                            .await?;
+                    }
                     self.repository
                         .set_repository(
                             group_id,
@@ -2251,9 +2284,7 @@ impl InstantiationEngine {
                             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                                 auth.is_instance_admin(),
                             ),
-                            // This run created the repository through its
-                            // connection, or it needs none.
-                            None,
+                            &reader,
                         )
                         .await?;
                     plan.follow_repository = true;
@@ -4551,7 +4582,7 @@ services:
                 panic!("the existing fork must be adopted, not created again: {error}")
             });
 
-        let target = plan.repository.expect("the repository is recorded");
+        let target = plan.repository.clone().expect("the repository is recorded");
         assert_eq!(target.repo_owner, "starter-account");
         assert_eq!(target.repo_name, "starter-copy");
         assert_eq!(target.branch, "trunk");
@@ -4561,6 +4592,60 @@ services:
         );
         assert_eq!(target.git_provider_connection_id, Some(connection.id));
         assert!(!target.is_public, "the fork is private");
+
+        // Someone else's run finds the same row through the connection, which
+        // was shared when it was planned and has been taken back since: it
+        // neither adopts the repository nor puts its project on it.
+        let teammate = temps_entities::users::ActiveModel {
+            name: Set("Teammate".to_string()),
+            email: Set("fork-teammate@example.com".to_string()),
+            ..Default::default()
+        }
+        .insert(conn.as_ref())
+        .await
+        .expect("the teammate is inserted");
+        let teammate = AuthContext::new_session(teammate, temps_authz::Role::Admin);
+        let group = engine
+            .groups
+            .create_group(CreateProjectGroupRequest {
+                name: "Taken back".to_string(),
+                slug: Some("taken-back".to_string()),
+                description: None,
+                project_ids: Vec::new(),
+            })
+            .await
+            .expect("group");
+        plan.group_id = Some(group.group.id);
+        for recorded in [None, Some(target)] {
+            plan.repository = recorded.clone();
+            let error = engine
+                .step_repository(
+                    &mut plan,
+                    &PlanSecrets::default(),
+                    &model,
+                    &teammate,
+                    &RequestOrigin::default(),
+                )
+                .await
+                .expect_err("the connection is the owner's alone");
+            assert!(error.to_string().contains("is not shared"), "{error}");
+            assert_eq!(plan.repository.is_some(), recorded.is_some());
+        }
+        let stored = engine
+            .groups
+            .get_group(group.group.id)
+            .await
+            .expect("group");
+        assert_eq!(stored.group.git_provider_connection_id, None);
+
+        // A retry asks for the connection again only while a service that may
+        // be attached to it is still to be created.
+        use crate::instantiation_handlers::connection_left_to_attach;
+        assert_eq!(connection_left_to_attach(&plan), Some(connection.id));
+        for service in &mut plan.services {
+            service.project_id = Some(1);
+        }
+        assert_eq!(connection_left_to_attach(&plan), None);
     }
 
     fn group_repository(

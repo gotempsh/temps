@@ -1077,6 +1077,22 @@ pub async fn retry_instantiation(
             )
             .await
             .map_err(Problem::from)?;
+    } else if let Some(connection_id) = connection_left_to_attach(&plan) {
+        // Its owner may have taken the connection back since the repository
+        // was created through it.
+        state
+            .engine
+            .git
+            .authorize(
+                &temps_git::ConnectionCaller::with_checked_permission(
+                    auth.user_id(),
+                    temps_git::ConnectionAccess::Read,
+                ),
+                connection_id,
+                temps_git::ConnectionAccess::Read,
+            )
+            .await
+            .map_err(Problem::from)?;
     }
     let retry_origin = origin(&metadata);
     {
@@ -1107,6 +1123,17 @@ pub async fn retry_instantiation(
     response.status = InstantiationStatus::Running;
     response.error = None;
     Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+/// The connection of the repository `plan` created earlier, if a service that
+/// has yet to be created may be attached to it.
+pub(crate) fn connection_left_to_attach(plan: &InstantiationPlan) -> Option<i32> {
+    plan.fork.as_ref()?;
+    plan.services
+        .iter()
+        .any(|service| service.project_id.is_none())
+        .then(|| plan.repository.as_ref()?.git_provider_connection_id)
+        .flatten()
 }
 
 #[cfg(test)]

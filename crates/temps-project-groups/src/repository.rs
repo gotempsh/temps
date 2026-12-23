@@ -695,21 +695,25 @@ impl GroupRepositoryService {
     /// group row is written, unless the group already uses that connection
     /// and repository: its repository may have been changed, or the
     /// connection taken back, since [`Self::authorize_repository_change`].
-    /// `None` when the source needs no check, such as a repository the same
-    /// request just created through its connection.
     pub async fn set_repository(
         &self,
         group_id: i32,
         input: GroupRepositoryInput,
         authorized_follower_ids: &HashSet<i32>,
         caller: DeployCaller,
-        reader: Option<&temps_git::ConnectionCaller>,
+        reader: &temps_git::ConnectionCaller,
     ) -> Result<(project_groups::Model, Vec<MemberSyncResult>), ProjectGroupError> {
         // A missing group fails before the provider round trip.
         self.find_group(group_id).await?;
         let repo = self.validate(input).await?;
-        self.apply_repository(group_id, &repo, authorized_follower_ids, caller, reader)
-            .await
+        self.apply_repository(
+            group_id,
+            &repo,
+            authorized_follower_ids,
+            caller,
+            Some(reader),
+        )
+        .await
     }
 
     /// Stores `repo` on the group and writes it through, once the followers
