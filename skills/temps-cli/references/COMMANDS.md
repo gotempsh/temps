@@ -123,6 +123,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`mcp`](#mcp) - Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)
 - [`secrets`](#secrets-alias-secret) - Manage agent secrets. env-type: reference as ${TEMPS_SECRET:name} in MCP config. file-type: written to --mount-path in sandbox; reference that path.
 - [`sandbox`](#sandbox) - Manage standalone sandboxes (/v1/sandbox API)
+- [`run`](#run) - Run a coding agent (claude, codex, …) in this directory's sandbox as if it were local
 - [`workflow`](#workflow-alias-wf) - Trigger and inspect agent/workflow runs
 - [`workflows`](#workflows) - Durable application workflows
 - [`revenue`](#revenue) - Manage revenue integrations and import historical data
@@ -329,6 +330,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `update-compose-security` - Update compose security
 - `update-automatic-deploy` - Update automatic deployment setting for a project
 - `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
+- `preview-postgres-login` - Show what using the project PostgreSQL login would change, without changing it
 - `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
@@ -821,6 +823,17 @@ Update automatic deployment setting for a project
 ### `projects get-postgres-login`
 
 Show which PostgreSQL login the project will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects preview-postgres-login`
+
+Show what using the project PostgreSQL login would change, without changing it
 
 **Options:**
 
@@ -1964,7 +1977,8 @@ Remove a domain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-d, --domain <domain>` | Domain name | - | Yes |
+| `-d, --domain <domain>` | Domain name | - | No |
+| `--id <id>` | Domain ID: removes that domain only, including a duplicate of another domain with the same name | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
 
@@ -2810,7 +2824,7 @@ Reachability commands
 - `get-run` - One run, with the progress of each step and what it created
 - `decide-conflict` - Answer a conflict: a DNS record someone else changed while the run was setting it, or after it did (ADR..
 - `resume-run` - Carry on a waiting or interrupted run from its first step not done
-- `undo-run` - Remove exactly what a run created, newest first
+- `undo-run` - Remove what a run created, newest first; its DNS account and zones stay
 - `get-preview-domain-status` - Whether the preview domain can be reached
 
 #### `environments reachability get-certificate-methods`
@@ -2995,7 +3009,7 @@ Carry on a waiting or interrupted run from its first step not done
 
 #### `environments reachability undo-run`
 
-Remove exactly what a run created, newest first
+Remove what a run created, newest first; its DNS account and zones stay
 
 **Usage:** `environments reachability undo-run <environment-id> <run-id> [options]`
 
@@ -21797,6 +21811,7 @@ Manage standalone sandboxes (/v1/sandbox API)
 - `outbound` - List the outbound connections a recording sandbox made, newest first
 - `attach-project` - Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
 - `public-access` - Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
+- `pull` - Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout
 - `fs` - Filesystem operations inside a sandbox
 - `snapshots` - Manage sandbox snapshots (ADR-037)
 - `snapshot` - Take a snapshot of a sandbox
@@ -22218,6 +22233,17 @@ Show or set which ports and paths of the previews anyone may open without signin
 | `--remove <n>` | Remove this port's rule; its paths follow preview access again | - | No |
 | `--clear` | Remove every rule; every path follows preview access again | - | No |
 | `--json` | Output as JSON | - | No |
+
+### `sandbox pull`
+
+Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--sandbox <id>` | Pull from this sandbox instead of the one linked to this directory | - | No |
+| `--mark-synced` | Apply nothing; record the sandbox's current state as synced (after resolving a conflict by hand). After a sync that stopped while applying, record only that sync; later sandbox changes still pull | - | No |
 
 ### `sandbox fs`
 
@@ -23010,6 +23036,30 @@ Kill a running command ('@vercel/sandbox'-compatible)
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
+
+## `run`
+
+Run a coding agent (claude, codex, …) in this directory's sandbox as if it were local
+
+**Usage:** `run <agent> [args...] [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--sandbox <id>` | Use this sandbox instead of the one linked to this directory | - | No |
+| `--new` | Create a fresh sandbox for this directory | - | No |
+| `--no-upload` | Do not upload the working tree when creating the sandbox | - | No |
+| `--no-bypass` | Keep the agent's own approval prompts (also kept when its arguments choose an approval mode) | - | No |
+| `--no-pull` | Do not apply the sandbox's changes locally when the agent exits | - | No |
+| `-e, --env <NAME[=VALUE]>` | Extra variable for the agent (repeatable) | - | No |
+| `--image <image>` | Image for a new sandbox | - | No |
+| `--backend <backend>` | Backend for a new sandbox | - | No |
+| `--tab <tab>` | Terminal tab id (reattaches if it is still running) | - | No |
+| `--workspace <dir>` | Local directory to run in (default: the current directory) | - | No |
+| `--sync-every <seconds>` | Also apply the sandbox's changes locally every N seconds while the agent runs | - | No |
+| `--no-path-map` | In piped mode, do not translate between local and sandbox paths | - | No |
+| `--allow-plaintext` | Send the agent's credentials even over a plain http:// API URL to another host | - | No |
 
 ## `workflow` (alias: `wf`)
 
