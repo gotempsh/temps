@@ -61,6 +61,31 @@ fn validate_storage_aliases(request: &CreateProjectRequest) -> Result<(), Projec
     Ok(())
 }
 
+/// What a creation adds to its request: everything the caller of
+/// [`ProjectService::create_project_with_identity`] decides rather than the
+/// person asking for the project.
+struct ProjectCreation {
+    service_template: Option<temps_presets::templates::ServiceTemplateInstance>,
+    defer_initial_deployment: bool,
+    instantiation_token: Option<String>,
+    managed_services: NewManagedServices,
+    git_source: GitSourceGrant,
+}
+
+impl ProjectCreation {
+    /// A plain creation, deployed at once, on a git source `git_source`
+    /// covers.
+    fn on(git_source: GitSourceGrant) -> Self {
+        Self {
+            service_template: None,
+            defer_initial_deployment: false,
+            instantiation_token: None,
+            managed_services: NewManagedServices::default(),
+            git_source,
+        }
+    }
+}
+
 impl ProjectService {
     pub async fn create_project(
         &self,
@@ -114,12 +139,11 @@ impl ProjectService {
     ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
         self.create_project_with_identity(
             request,
-            None,
             caller,
-            false,
-            None,
-            managed_services,
-            git_source,
+            ProjectCreation {
+                managed_services,
+                ..ProjectCreation::on(git_source)
+            },
         )
         .await
     }
@@ -145,15 +169,16 @@ impl ProjectService {
         }
         self.create_project_with_identity(
             request,
-            None,
             &SlugClaimCaller::project_writer(),
-            !start,
-            None,
-            NewManagedServices::default(),
-            GitSourceGrant::reader(temps_git::ConnectionCaller::with_checked_permission(
-                user_id,
-                temps_git::ConnectionAccess::Read,
-            )),
+            ProjectCreation {
+                defer_initial_deployment: !start,
+                ..ProjectCreation::on(GitSourceGrant::reader(
+                    temps_git::ConnectionCaller::with_checked_permission(
+                        user_id,
+                        temps_git::ConnectionAccess::Read,
+                    ),
+                ))
+            },
         )
         .await
         .map(|(project, _)| project)
@@ -186,12 +211,11 @@ impl ProjectService {
         Self::check_service_release(&request, &service_template)?;
         self.create_project_with_identity(
             request,
-            Some(service_template),
             caller,
-            false,
-            None,
-            NewManagedServices::default(),
-            GitSourceGrant::trusted(),
+            ProjectCreation {
+                service_template: Some(service_template),
+                ..ProjectCreation::on(GitSourceGrant::trusted())
+            },
         )
         .await
         .map(|(project, _)| project)
@@ -226,14 +250,15 @@ impl ProjectService {
         }
         self.create_project_with_identity(
             request,
-            release,
             caller,
-            defer_initial_deployment,
-            instantiation_token,
-            NewManagedServices::default(),
-            // The repository was created through its connection by this same
-            // request, or is the one the project group already uses.
-            GitSourceGrant::trusted(),
+            ProjectCreation {
+                service_template: release,
+                defer_initial_deployment,
+                instantiation_token,
+                // The repository was created through its connection by this
+                // same request, or is the one the project group already uses.
+                ..ProjectCreation::on(GitSourceGrant::trusted())
+            },
         )
         .await
         .map(|(project, _)| project)
@@ -283,13 +308,16 @@ impl ProjectService {
     async fn create_project_with_identity(
         &self,
         request: CreateProjectRequest,
-        service_template: Option<temps_presets::templates::ServiceTemplateInstance>,
         caller: &SlugClaimCaller<'_>,
-        defer_initial_deployment: bool,
-        instantiation_token: Option<String>,
-        managed_services: NewManagedServices,
-        git_source: GitSourceGrant,
+        creation: ProjectCreation,
     ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
+        let ProjectCreation {
+            service_template,
+            defer_initial_deployment,
+            instantiation_token,
+            managed_services,
+            git_source,
+        } = creation;
         validate_storage_aliases(&request)?;
         let mut request = request;
         if request.source_type == temps_entities::source_type::SourceType::External {
