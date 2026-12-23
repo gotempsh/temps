@@ -204,7 +204,9 @@ export function ApprovalSettingsPage() {
               Turning approvals on needs another administrator who has had both
               the role and two-factor authentication in Temps for{' '}
               {stored.approver_mfa_min_age_hours} hours, the age set below, or
-              the first request could never be approved.{' '}
+              the first request could never be approved. An administrator who
+              was shown your password by an approved reset, or you theirs, does
+              not count.{' '}
               <Link
                 to="/settings/users"
                 className="font-medium text-foreground underline"

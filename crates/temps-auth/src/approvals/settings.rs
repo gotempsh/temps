@@ -109,7 +109,8 @@ impl ApprovalSettingsService {
 
     /// How many administrators other than `user_id` could approve that
     /// user's requests now, under `settings`: their second factor and their
-    /// administrator role are both at least as old as those ask.
+    /// administrator role are both at least as old as those ask, and neither
+    /// was shown the other's password by an approved reset.
     pub async fn other_eligible_approvers(
         &self,
         user_id: i32,
@@ -240,13 +241,27 @@ async fn count_other_eligible_approvers<C: ConnectionTrait>(
     user_id: i32,
     settings: ApprovalSettings,
 ) -> Result<u64, ApprovalError> {
-    use temps_entities::{roles, user_mfa_enrollments, user_roles, users};
+    use temps_entities::{
+        roles, user_mfa_enrollments, user_password_recipients, user_roles, users,
+    };
 
     let old_enough = Utc::now() - Duration::hours(i64::from(settings.approver_mfa_min_age_hours));
     let enrolled = sea_orm::sea_query::Query::select()
         .column(user_mfa_enrollments::Column::UserId)
         .from(user_mfa_enrollments::Entity)
         .and_where(user_mfa_enrollments::Column::EnrolledAt.lte(old_enough))
+        .to_owned();
+    // Neither of two people may approve for the other once one was shown the
+    // other's password (`ensure_not_in_control_of_requester`).
+    let shown_theirs = sea_orm::sea_query::Query::select()
+        .column(user_password_recipients::Column::RecipientId)
+        .from(user_password_recipients::Entity)
+        .and_where(user_password_recipients::Column::UserId.eq(user_id))
+        .to_owned();
+    let they_were_shown = sea_orm::sea_query::Query::select()
+        .column(user_password_recipients::Column::UserId)
+        .from(user_password_recipients::Entity)
+        .and_where(user_password_recipients::Column::RecipientId.eq(user_id))
         .to_owned();
     Ok(users::Entity::find()
         .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
@@ -256,6 +271,8 @@ async fn count_other_eligible_approvers<C: ConnectionTrait>(
         .filter(users::Column::DeletedAt.is_null())
         .filter(users::Column::MfaEnabled.eq(true))
         .filter(users::Column::Id.in_subquery(enrolled))
+        .filter(users::Column::Id.not_in_subquery(shown_theirs))
+        .filter(users::Column::Id.not_in_subquery(they_were_shown))
         .filter(user_roles::Column::CreatedAt.lte(old_enough))
         .select_only()
         .column(users::Column::Id)

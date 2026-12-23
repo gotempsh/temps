@@ -346,7 +346,8 @@ pub async fn get_approval_settings(
 ///
 /// A save that leaves approvals on needs another administrator who could
 /// approve under it: their second factor and their administrator role are at
-/// least `approver_mfa_min_age_hours` old. While approvals are on, any change
+/// least `approver_mfa_min_age_hours` old, and neither was shown the other's
+/// password by an approved reset. While approvals are on, any change
 /// here, turning them off included, is itself held for a second person's
 /// approval.
 #[utoipa::path(
@@ -359,7 +360,7 @@ pub async fn get_approval_settings(
         (status = 400, description = "A value is out of range"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: approvals are on, so the change was recorded and waits for a second person"),
-        (status = 409, description = "Approvals cannot be on under these settings: no other administrator has a second factor and the administrator role for as long as they ask (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"),
+        (status = 409, description = "Approvals cannot be on under these settings: no other administrator could approve for you, by the age of their second factor and role or because one of you was shown the other's password (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))

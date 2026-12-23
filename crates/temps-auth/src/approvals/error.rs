@@ -163,9 +163,10 @@ pub enum ApprovalError {
     InvalidSettings { field: &'static str, reason: String },
 
     #[error(
-        "These approval settings were not saved: no other administrator has had both a second \
-         factor and the administrator role for {min_age_hours} hours, so nobody could approve a \
-         request from user {user_id}"
+        "These approval settings were not saved: nobody could approve a request from user \
+         {user_id}. It takes another administrator who has had both a second factor and the \
+         administrator role for {min_age_hours} hours, and neither of the two may have been shown \
+         the other's password by an approved reset"
     )]
     NoEligibleApprover { user_id: i32, min_age_hours: i32 },
 

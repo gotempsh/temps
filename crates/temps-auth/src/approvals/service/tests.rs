@@ -3008,6 +3008,58 @@ async fn approvals_stay_on_only_under_settings_somebody_else_meets() {
 }
 
 #[tokio::test]
+async fn an_administrator_who_holds_the_others_password_does_not_count_as_an_approver() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let actor = real_administrator(db.as_ref(), "actor@example.test", 900, 900).await;
+    let other = real_administrator(db.as_ref(), "other@example.test", 900, 900).await;
+    // Someone else's reset says nothing about these two.
+    let bystander = real_requester(db.as_ref(), "bystander@example.test").await;
+    let settings = crate::approvals::ApprovalSettingsService::new(db.clone());
+    let off = settings.get().await.expect("read settings");
+    let on = crate::approvals::ApprovalSettings {
+        enabled: true,
+        ..off
+    };
+    let record = |reset: user_password_recipients::Model| {
+        user_password_recipients::Entity::insert(reset.into_active_model())
+    };
+    record(password_reset(29, bystander, other))
+        .exec_without_returning(db.as_ref())
+        .await
+        .expect("record the unrelated reset");
+    let count = || settings.other_eligible_approvers(actor, on);
+    assert_eq!(count().await.expect("count"), 1);
+
+    // In either direction, `approve` refuses one of them for the other.
+    for (target, approver) in [(actor, other), (other, actor)] {
+        record(password_reset(30, target, approver))
+            .exec_without_returning(db.as_ref())
+            .await
+            .expect("record the reset");
+        assert_eq!(count().await.expect("count"), 0);
+        let refused = settings
+            .update(actor, actor, off, on)
+            .await
+            .expect_err("nobody could approve for them");
+        assert!(
+            matches!(refused, ApprovalError::NoEligibleApprover { user_id, .. } if user_id == actor),
+            "{refused:?}"
+        );
+        user_password_recipients::Entity::delete_by_id(target)
+            .exec(db.as_ref())
+            .await
+            .expect("forget the reset");
+    }
+    settings
+        .update(actor, actor, off, on)
+        .await
+        .expect("neither holds the other's password");
+}
+
+#[tokio::test]
 async fn the_reset_that_wrote_last_decides_who_holds_the_password_not_the_one_approved_last() {
     let Some(database) = real_database().await else {
         return;
