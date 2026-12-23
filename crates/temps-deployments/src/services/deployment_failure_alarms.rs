@@ -19,7 +19,11 @@
 //! classified in: a failed build or dependency install is a build error,
 //! anything else a deployment failure. A preference that is off raises
 //! nothing; a minimum severity above warning stores the alarm without
-//! notifying.
+//! notifying. The "Email notifications" and "Slack notifications" switches
+//! decide whether the email and Slack providers the routes select get the
+//! notification; providers of another kind are not theirs to turn off. The
+//! recovery notification of a closed alarm follows the preferences as they
+//! are when it closes, and an alarm nobody was told about closes unannounced.
 //!
 //! A failover recovery redeploy is left to [`super::FailoverRecoveryAlarms`],
 //! which raises its own critical alarm for it. A later successful deployment
@@ -32,7 +36,8 @@
 //! recovered.
 //!
 //! Event-driven, like the failover listener: two lookups and one preference
-//! read per failed deployment. Database failures are retried a few times with
+//! read per failed deployment, and one preference read per success that has
+//! alarms to close. Database failures are retried a few times with
 //! backoff; an event missed while the listener lags is logged, and the
 //! deployment itself still shows as failed.
 
@@ -47,7 +52,7 @@ use temps_core::retry::RetryConfig;
 use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
 use temps_entities::{alarms, deployments, projects};
 use temps_monitoring::alarm_service::{
-    AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
+    stored_silently, AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
 };
 use temps_notifications::types::NotificationSeverity;
 use temps_notifications::{
@@ -89,6 +94,19 @@ pub enum DeploymentFailureAlarmError {
         source: NotificationPreferencesError,
     },
 
+    #[error(
+        "Failed to read the notification preferences to close the failed-deployment alarms of \
+         environment {environment_id} (project {project_id}) after deployment {deployment_id} \
+         succeeded: {source}"
+    )]
+    RecoveryPreferences {
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+        #[source]
+        source: NotificationPreferencesError,
+    },
+
     #[error("Failed to raise the alarm for failed deployment {deployment_id}: {source}")]
     Fire {
         deployment_id: i32,
@@ -115,7 +133,7 @@ impl DeploymentFailureAlarmError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Database { .. } => true,
-            Self::Preferences { source, .. } => {
+            Self::Preferences { source, .. } | Self::RecoveryPreferences { source, .. } => {
                 matches!(source, NotificationPreferencesError::Database { .. })
             }
             Self::Fire { source, .. } | Self::Resolve { source, .. } => {
@@ -197,6 +215,20 @@ impl FailureKind {
         Self::of(failure.map_or(DeploymentFailureStage::Unknown, |failure| failure.stage))
     }
 
+    /// The kind [`failed_deployment_alarm`] recorded on `alarm`.
+    fn of_alarm(alarm: &alarms::Model) -> Self {
+        let kind = alarm
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("failure_kind"))
+            .and_then(serde_json::Value::as_str);
+        if kind == Some(Self::Build.as_str()) {
+            Self::Build
+        } else {
+            Self::Deployment
+        }
+    }
+
     fn enabled_in(self, preferences: &NotificationPreferences) -> bool {
         match self {
             Self::Build => preferences.build_errors_enabled,
@@ -216,6 +248,20 @@ const COMPOSE_BUILD_FAILED: &str = "docker compose build failed";
 fn notifies_at(severity: NotificationSeverity, preferences: &NotificationPreferences) -> bool {
     NotificationSeverity::from_str(&preferences.minimum_severity)
         .is_none_or(|minimum| severity >= minimum)
+}
+
+/// The kinds of notification provider the operator's channel switches keep
+/// a failed deployment's notifications away from: the email providers while
+/// "Email notifications" is off, the Slack providers while "Slack
+/// notifications" is. Providers of every other kind follow their routes.
+fn channels_turned_off(preferences: &NotificationPreferences) -> Vec<&'static str> {
+    [
+        ("email", preferences.email_enabled),
+        ("slack", preferences.slack_enabled),
+    ]
+    .into_iter()
+    .filter_map(|(kind, enabled)| (!enabled).then_some(kind))
+    .collect()
 }
 
 /// The alarm for an ordinary failed deployment. It names the classified
@@ -275,20 +321,6 @@ pub(crate) fn failed_deployment_alarm(
 /// resumed one. A promoted deployment is still `running` until the proxy
 /// confirms its routes.
 const SUCCEEDED_STATES: [&str; 2] = ["completed", "deployed"];
-
-/// Metadata key marking an alarm stored without a notification, so its
-/// resolution sends none either.
-const SILENT_KEY: &str = "stored_silently";
-
-/// Whether `alarm` was stored without a notification.
-fn stored_silently(alarm: &alarms::Model) -> bool {
-    alarm
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get(SILENT_KEY))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-}
 
 /// SQL for an alarm [`failed_deployment_alarm`] raised: it names the kind of
 /// failure, which a failover recovery's alarm does not.
@@ -510,24 +542,18 @@ impl DeploymentFailureAlarms {
             .map_err(database("the project"))?
             .map(|project| project.slug)
             .unwrap_or_else(|| format!("project-{}", deployment.project_id));
-        let mut request =
+        let request =
             failed_deployment_alarm(&deployment, &project_slug, &event.environment_name, reason);
         let notify = notifies_at(NotificationSeverity::Warning, &preferences);
-        if !notify {
-            // Only on an alarm nobody is told about: notification channels
-            // render every metadata key.
-            if let Some(fields) = request
-                .metadata
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                fields.insert(SILENT_KEY.into(), true.into());
-            }
-        }
+        let channels_off = channels_turned_off(&preferences);
         let fired = if notify {
-            self.alarm_service.fire_alarm(request).await
+            self.alarm_service
+                .fire_alarm_excluding(request, &channels_off)
+                .await
         } else {
-            self.alarm_service.fire_alarm_silent(request).await
+            // Marked as stored silently, so that resolving it, here or in
+            // the console, sends no recovery notification either.
+            self.alarm_service.fire_alarm_unannounced(request).await
         };
         fired.map_err(|source| DeploymentFailureAlarmError::Fire {
             deployment_id,
@@ -539,6 +565,7 @@ impl DeploymentFailureAlarms {
             environment_id = deployment.environment_id,
             failure_kind = kind.as_str(),
             notify,
+            channels_turned_off = %channels_off.join(","),
             "Deployment failed; alarm raised"
         );
         Ok(if notify {
@@ -555,6 +582,12 @@ impl DeploymentFailureAlarms {
     /// [`super::FailoverRecoveryAlarms`], which handles the events in its own
     /// order: this success may precede a recovery that failed after it.
     /// Returns how many it closed.
+    ///
+    /// The recovery notification follows the preferences as they are now,
+    /// not as they were when the alarm opened: it goes out only while this
+    /// kind of failure still notifies at warning severity, and not to a
+    /// channel that is turned off. An alarm stored without a notification
+    /// closes without one whatever the preferences say now.
     pub async fn on_deployment_succeeded(
         &self,
         event: &DeploymentSucceededJob,
@@ -567,6 +600,8 @@ impl DeploymentFailureAlarms {
         };
         let mut closed = 0;
         let mut after_id = 0;
+        // Read once, and only when there is an alarm to close.
+        let mut preferences: Option<NotificationPreferences> = None;
         loop {
             let owned = Condition::all()
                 .add(raised_by_failure_alarms())
@@ -577,18 +612,40 @@ impl DeploymentFailureAlarms {
             let Some(last) = open.last() else { break };
             after_id = last.id;
             let last_batch = (open.len() as u64) < RESOLVE_BATCH;
+            let current = match preferences.take() {
+                Some(current) => current,
+                None => self.preferences.get_preferences().await.map_err(|source| {
+                    DeploymentFailureAlarmError::RecoveryPreferences {
+                        project_id: event.project_id,
+                        environment_id: event.environment_id,
+                        deployment_id: event.deployment_id,
+                        source,
+                    }
+                })?,
+            };
+            let preferences: &NotificationPreferences = preferences.insert(current);
+            let warnings_notify = notifies_at(NotificationSeverity::Warning, preferences);
             // An alarm nobody was told about closes without a recovery
-            // notification either.
-            let (silent, notified): (Vec<_>, Vec<_>) = open.into_iter().partition(stored_silently);
+            // notification, and so does one whose kind of failure no longer
+            // notifies.
+            let (announced, quiet): (Vec<_>, Vec<_>) = open.into_iter().partition(|alarm| {
+                warnings_notify
+                    && !stored_silently(alarm)
+                    && FailureKind::of_alarm(alarm).enabled_in(preferences)
+            });
             closed += self
                 .alarm_service
-                .resolve_open_alarms(notified, AlarmType::DeploymentFailed)
+                .resolve_open_alarms_excluding(
+                    announced,
+                    AlarmType::DeploymentFailed,
+                    &channels_turned_off(preferences),
+                )
                 .await
                 .map_err(resolve_error)?
                 .len();
             closed += self
                 .alarm_service
-                .resolve_open_alarms_silent(silent, AlarmType::DeploymentFailed)
+                .resolve_open_alarms_silent(quiet, AlarmType::DeploymentFailed)
                 .await
                 .map_err(resolve_error)?
                 .len();

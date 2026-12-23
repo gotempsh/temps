@@ -24,7 +24,7 @@ use temps_core::problemdetails::{self, Problem};
 use temps_core::{Job, JobQueue};
 use temps_entities::alarms;
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 mod auto_resolve;
 mod summary;
@@ -598,7 +598,42 @@ impl AlarmService {
     /// (e.g. when a caller sends one combined digest instead), use
     /// [`Self::fire_alarm_silent`].
     pub async fn fire_alarm(&self, request: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
-        self.fire_alarm_internal(request, true).await
+        self.fire_alarm_internal(request, Recipients::ROUTED).await
+    }
+
+    /// [`Self::fire_alarm`], leaving the notification providers of the
+    /// kinds in `excluded_provider_kinds` (a provider's type, such as
+    /// `"email"` or `"slack"`) out of the alarm's notification: channels the
+    /// operator turned off for this kind of alarm. Close it with
+    /// [`Self::resolve_open_alarms_excluding`] to leave them out of the
+    /// recovery too.
+    pub async fn fire_alarm_excluding(
+        &self,
+        request: FireAlarmRequest,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<Option<i32>, AlarmError> {
+        self.fire_alarm_internal(request, Recipients::RoutedExcept(excluded_provider_kinds))
+            .await
+    }
+
+    /// Store an alarm nobody is to be told about, now or when it resolves:
+    /// the operator's settings keep it off the notification channels. Unlike
+    /// [`Self::fire_alarm_silent`], whose caller announces the alarm another
+    /// way, the stored alarm is marked ([`STORED_SILENTLY_KEY`]) so that
+    /// whoever resolves it, a recovery, a sweep or an operator in the
+    /// console, sends no recovery notification either. `Job::AlarmFired` and
+    /// `Job::AlarmResolved` are still emitted.
+    pub async fn fire_alarm_unannounced(
+        &self,
+        mut request: FireAlarmRequest,
+    ) -> Result<Option<i32>, AlarmError> {
+        let mut metadata = match request.metadata.take() {
+            Some(serde_json::Value::Object(fields)) => fields,
+            _ => serde_json::Map::new(),
+        };
+        metadata.insert(STORED_SILENTLY_KEY.to_string(), true.into());
+        request.metadata = Some(serde_json::Value::Object(metadata));
+        self.fire_alarm_internal(request, Recipients::Nobody).await
     }
 
     /// Fire a new alarm WITHOUT sending its individual notification, but otherwise
@@ -611,17 +646,17 @@ impl AlarmService {
         &self,
         request: FireAlarmRequest,
     ) -> Result<Option<i32>, AlarmError> {
-        self.fire_alarm_internal(request, false).await
+        self.fire_alarm_internal(request, Recipients::Nobody).await
     }
 
-    /// Shared fire path for [`Self::fire_alarm`] (`notify = true`) and
-    /// [`Self::fire_alarm_silent`] (`notify = false`). `notify` gates ONLY the
-    /// human-facing individual notification; the cooldown check, alarm-row insert,
-    /// and `Job::AlarmFired` emission happen identically in both cases.
+    /// Shared fire path for [`Self::fire_alarm`] and its variants.
+    /// `recipients` gates ONLY the human-facing individual notification; the
+    /// cooldown check, alarm-row insert, and `Job::AlarmFired` emission happen
+    /// identically whoever is told.
     async fn fire_alarm_internal(
         &self,
         request: FireAlarmRequest,
-        notify: bool,
+        recipients: Recipients<'_>,
     ) -> Result<Option<i32>, AlarmError> {
         // Check cooldown: is there a recent firing alarm of the same type for the same deployment+container?
         if self.is_in_cooldown(&request).await? {
@@ -678,8 +713,9 @@ impl AlarmService {
 
         // Send the individual notification via the existing notification system,
         // unless the caller suppressed it (e.g. to send one combined digest).
-        if notify {
-            self.send_alarm_notification(&request, alarm_id).await;
+        if let Recipients::RoutedExcept(excluded_provider_kinds) = recipients {
+            self.send_alarm_notification(&request, alarm_id, excluded_provider_kinds)
+                .await;
         }
 
         // Emit job to queue so webhooks, dashboard, etc. can react
@@ -727,7 +763,7 @@ impl AlarmService {
         };
         let alarm_id: i32 = row.try_get("", "id")?;
         info!(alarm_id,assignment_id=%assignment_id,alarm_type=request.alarm_type.as_str(),"Runtime health alarm fired");
-        self.send_alarm_notification(&request, alarm_id).await;
+        self.send_alarm_notification(&request, alarm_id, &[]).await;
         if let Err(error) = self
             .job_queue
             .send(Job::AlarmFired(AlarmFiredJob {
@@ -1488,15 +1524,33 @@ impl AlarmService {
     }
 
     /// [`Self::resolve_open_alarms`] without the recovery notification, for
-    /// alarms fired with [`Self::fire_alarm_silent`] whose opening nobody
-    /// was told about. `Job::AlarmResolved` is still emitted.
+    /// alarms whose recovery the operator's settings keep off the
+    /// notification channels. `Job::AlarmResolved` is still emitted.
     pub async fn resolve_open_alarms_silent(
         &self,
         alarms: Vec<alarms::Model>,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
-        self.close_firing_alarms(alarms, alarm_type, None, false)
+        self.close_firing_alarms(alarms, alarm_type, None, Recipients::Nobody)
             .await
+    }
+
+    /// [`Self::resolve_open_alarms`], leaving the notification providers of
+    /// the kinds in `excluded_provider_kinds` out of the recovery
+    /// notifications, as [`Self::fire_alarm_excluding`] does for the alarm.
+    pub async fn resolve_open_alarms_excluding(
+        &self,
+        alarms: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<Vec<i32>, AlarmError> {
+        self.close_firing_alarms(
+            alarms,
+            alarm_type,
+            None,
+            Recipients::RoutedExcept(excluded_provider_kinds),
+        )
+        .await
     }
 
     /// Whether a firing or acknowledged alarm of `alarm_type` is open for
@@ -1560,19 +1614,20 @@ impl AlarmService {
         alarm_type: AlarmType,
         condition: Option<AlarmCondition>,
     ) -> Result<Vec<i32>, AlarmError> {
-        self.close_firing_alarms(firing_alarms, alarm_type, condition, true)
+        self.close_firing_alarms(firing_alarms, alarm_type, condition, Recipients::ROUTED)
             .await
     }
 
     /// Close `firing_alarms` (those also matching `condition`), emitting
-    /// `Job::AlarmResolved` for each one closed and, when `notify`, its
-    /// recovery notification.
+    /// `Job::AlarmResolved` for each one closed and sending its recovery
+    /// notification to `recipients`. An alarm stored without telling anybody
+    /// ([`stored_silently`]) sends none.
     async fn close_firing_alarms(
         &self,
         firing_alarms: Vec<alarms::Model>,
         alarm_type: AlarmType,
         condition: Option<AlarmCondition>,
-        notify: bool,
+        recipients: Recipients<'_>,
     ) -> Result<Vec<i32>, AlarmError> {
         if firing_alarms.is_empty() {
             return Ok(Vec::new());
@@ -1628,6 +1683,9 @@ impl AlarmService {
             alarm_type.as_str(),
         );
 
+        // A batch is usually one environment's alarms: its project and
+        // environment are looked up once, not once per alarm.
+        let mut scope_names = ScopeNames::default();
         for alarm in &resolved {
             let job = Job::AlarmResolved(AlarmResolvedJob {
                 alarm_id: alarm.id,
@@ -1645,8 +1703,14 @@ impl AlarmService {
                 );
             }
 
-            if notify {
-                self.send_resolved_notification(alarm, None).await;
+            if let Recipients::RoutedExcept(excluded_provider_kinds) = recipients {
+                self.send_recovery_notification(
+                    alarm,
+                    None,
+                    &mut scope_names,
+                    excluded_provider_kinds,
+                )
+                .await;
             }
         }
 
@@ -2221,8 +2285,14 @@ impl AlarmService {
         metadata
     }
 
-    /// Send notification for a fired alarm (failure is logged, not propagated)
-    async fn send_alarm_notification(&self, request: &FireAlarmRequest, alarm_id: i32) {
+    /// Send notification for a fired alarm (failure is logged, not propagated),
+    /// leaving out the providers of the kinds in `excluded_provider_kinds`.
+    async fn send_alarm_notification(
+        &self,
+        request: &FireAlarmRequest,
+        alarm_id: i32,
+        excluded_provider_kinds: &[&str],
+    ) {
         let mut metadata = self
             .build_notification_metadata(
                 request.project_id,
@@ -2255,16 +2325,30 @@ impl AlarmService {
             bypass_throttling: request.severity == AlarmSeverity::Critical,
         };
 
-        if let Err(e) = self
-            .notification_service
-            .send_notification(notification)
-            .await
-        {
+        if let Err(e) = self.send_to(notification, excluded_provider_kinds).await {
             error!(
                 "Failed to send alarm notification for alarm {}: {}",
                 alarm_id, e
             );
         }
+    }
+
+    /// Send `notification` to the providers its routes select, without the
+    /// kinds in `excluded_provider_kinds`.
+    async fn send_to(
+        &self,
+        notification: NotificationData,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        if excluded_provider_kinds.is_empty() {
+            return self
+                .notification_service
+                .send_notification(notification)
+                .await;
+        }
+        self.notification_service
+            .send_notification_excluding(notification, excluded_provider_kinds)
+            .await
     }
 
     /// Send one ad-hoc digest notification not tied to a single alarm row.
@@ -2326,9 +2410,41 @@ impl AlarmService {
     /// Send recovery notification when an alarm resolves (failure is logged, not propagated)
     /// `detail`, when given, says why it resolved (an automatic recovery).
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
-        let mut metadata = self
-            .build_notification_metadata(alarm.project_id, alarm.service_id, alarm.environment_id)
+        self.send_recovery_notification(alarm, detail, &mut ScopeNames::default(), &[])
             .await;
+    }
+
+    /// [`Self::send_resolved_notification`] for one alarm of a batch:
+    /// `scope_names` keeps the names already looked up for the batch, and
+    /// the providers of the kinds in `excluded_provider_kinds` are left out.
+    /// Every recovery notification is sent here, so that an alarm stored
+    /// without telling anybody ([`stored_silently`]) resolves as quietly
+    /// whichever way it is resolved.
+    async fn send_recovery_notification(
+        &self,
+        alarm: &alarms::Model,
+        detail: Option<&str>,
+        scope_names: &mut ScopeNames,
+        excluded_provider_kinds: &[&str],
+    ) {
+        if stored_silently(alarm) {
+            debug!(
+                alarm_id = alarm.id,
+                "Alarm was stored without a notification; its resolution sends none either"
+            );
+            return;
+        }
+        let scope = (alarm.project_id, alarm.service_id, alarm.environment_id);
+        let mut metadata = match scope_names.0.get(&scope) {
+            Some(names) => names.clone(),
+            None => {
+                let names = self
+                    .build_notification_metadata(scope.0, scope.1, scope.2)
+                    .await;
+                scope_names.0.insert(scope, names.clone());
+                names
+            }
+        };
         metadata.insert("status".to_string(), "resolved".to_string());
 
         let reason = detail
@@ -2349,11 +2465,7 @@ impl AlarmService {
             bypass_throttling: false,
         };
 
-        if let Err(e) = self
-            .notification_service
-            .send_notification(notification)
-            .await
-        {
+        if let Err(e) = self.send_to(notification, excluded_provider_kinds).await {
             error!(
                 "Failed to send resolved notification for alarm {}: {}",
                 alarm.id, e
@@ -2361,6 +2473,47 @@ impl AlarmService {
         }
     }
 }
+
+/// Metadata key of an alarm stored with
+/// [`AlarmService::fire_alarm_unannounced`].
+pub const STORED_SILENTLY_KEY: &str = "stored_silently";
+
+/// Whether `alarm` was stored without telling anybody
+/// ([`AlarmService::fire_alarm_unannounced`]): its resolution is not
+/// announced either.
+pub fn stored_silently(alarm: &alarms::Model) -> bool {
+    alarm
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(STORED_SILENTLY_KEY))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Who is told about an alarm firing or resolving, besides the job each of
+/// them emits.
+#[derive(Debug, Clone, Copy)]
+enum Recipients<'a> {
+    /// The notification providers the routes select, without the kinds
+    /// named: channels the operator turned off for this alarm.
+    RoutedExcept(&'a [&'a str]),
+    /// Nobody.
+    Nobody,
+}
+
+impl Recipients<'static> {
+    /// Every notification provider the routes select.
+    const ROUTED: Self = Self::RoutedExcept(&[]);
+}
+
+/// The names a notification shows for an alarm's project, service and
+/// environment ([`AlarmService::build_notification_metadata`]), kept per
+/// scope while a batch of alarms is announced.
+#[derive(Default)]
+struct ScopeNames(HashMap<AlarmScope, HashMap<String, String>>);
+
+/// An alarm's project, service and environment.
+type AlarmScope = (Option<i32>, Option<i32>, Option<i32>);
 
 /// Filters for listing alarms
 #[derive(Debug, Default)]
@@ -2469,6 +2622,8 @@ mod tests {
     struct TrackingNotificationService {
         send_count: AtomicU32,
         last_notification: std::sync::Mutex<Option<NotificationData>>,
+        /// Every notification sent, with the provider kinds it left out.
+        sent: std::sync::Mutex<Vec<(NotificationData, Vec<String>)>>,
     }
 
     impl TrackingNotificationService {
@@ -2476,7 +2631,15 @@ mod tests {
             Self {
                 send_count: AtomicU32::new(0),
                 last_notification: std::sync::Mutex::new(None),
+                sent: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn sent(&self) -> Vec<(NotificationData, Vec<String>)> {
+            self.sent
+                .lock()
+                .expect("notification mutex poisoned")
+                .clone()
         }
 
         fn send_count(&self) -> u32 {
@@ -2499,7 +2662,24 @@ mod tests {
             &self,
             notification: NotificationData,
         ) -> Result<(), NotificationError> {
+            self.send_notification_excluding(notification, &[]).await
+        }
+        async fn send_notification_excluding(
+            &self,
+            notification: NotificationData,
+            excluded_provider_kinds: &[&str],
+        ) -> Result<(), NotificationError> {
             self.send_count.fetch_add(1, Ordering::SeqCst);
+            self.sent
+                .lock()
+                .expect("notification mutex poisoned")
+                .push((
+                    notification.clone(),
+                    excluded_provider_kinds
+                        .iter()
+                        .map(|kind| kind.to_string())
+                        .collect(),
+                ));
             *self
                 .last_notification
                 .lock()
@@ -3079,6 +3259,186 @@ mod tests {
         // Should send resolved notification + AlarmResolved job
         assert_eq!(notification_service.send_count(), 1);
         assert_eq!(job_queue.send_count(), 1);
+    }
+
+    /// An alarm stored without telling anybody resolves as quietly when an
+    /// operator resolves it in the console: nobody heard that it fired.
+    #[tokio::test]
+    async fn resolving_an_alarm_stored_silently_sends_no_recovery_notification() {
+        let mut alarm = sample_alarm(1, "deployment_failed", "warning", "firing");
+        alarm.metadata = Some(serde_json::json!({ STORED_SILENTLY_KEY: true }));
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![alarm.clone()]])
+            .append_query_results(vec![vec![alarm]])
+            .into_connection();
+        let notification_service = Arc::new(TrackingNotificationService::new());
+        let job_queue = Arc::new(TrackingJobQueue::new());
+        let service = AlarmService::new(
+            Arc::new(db),
+            notification_service.clone(),
+            job_queue.clone(),
+        );
+
+        service
+            .resolve_alarm(1, Some(1))
+            .await
+            .expect("the alarm resolves");
+
+        assert_eq!(
+            notification_service.send_count(),
+            0,
+            "nobody was told it fired, so nobody is told it resolved"
+        );
+        assert_eq!(job_queue.send_count(), 1, "AlarmResolved is still emitted");
+    }
+
+    /// `fire_alarm_unannounced` stores the marker every resolution path
+    /// reads, and tells nobody.
+    #[tokio::test]
+    async fn an_unannounced_alarm_is_stored_with_its_marker_and_notifies_nobody() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(0)),
+                }]])
+                .append_query_results(vec![vec![sample_alarm(
+                    1,
+                    "container_restart",
+                    "warning",
+                    "firing",
+                )]])
+                .into_connection(),
+        );
+        let notification_service = Arc::new(TrackingNotificationService::new());
+        let job_queue = Arc::new(TrackingJobQueue::new());
+        let service =
+            AlarmService::new(db.clone(), notification_service.clone(), job_queue.clone());
+
+        let fired = service.fire_alarm_unannounced(sample_fire_request()).await;
+        assert_eq!(fired.expect("the alarm is stored"), Some(1));
+        assert_eq!(notification_service.send_count(), 0);
+        assert_eq!(job_queue.send_count(), 1, "AlarmFired is still emitted");
+
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("INSERT INTO"), "{sql}");
+        assert!(
+            sql.contains(STORED_SILENTLY_KEY) && sql.contains("restart_count"),
+            "the marker joins the caller's metadata: {sql}"
+        );
+    }
+
+    /// The providers of a kind the operator turned off are left out of the
+    /// alarm's notification and of its recovery.
+    #[tokio::test]
+    async fn excluded_provider_kinds_are_left_out_of_an_alarm_and_its_recovery() {
+        let alarm = sample_alarm(1, "container_restart", "warning", "firing");
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // Fire: cooldown, insert, then the project and environment names.
+            .append_query_results([[maplit::btreemap! {
+                "num_items" => sea_orm::Value::BigInt(Some(0)),
+            }]])
+            .append_query_results(vec![vec![alarm.clone()]])
+            .append_query_results(vec![Vec::<temps_entities::projects::Model>::new()])
+            .append_query_results(vec![Vec::<temps_entities::environments::Model>::new()])
+            // Resolve: the batch update, then the names again.
+            .append_query_results([[maplit::btreemap! {
+                "id" => sea_orm::Value::Int(Some(1)),
+            }]])
+            .append_query_results(vec![Vec::<temps_entities::projects::Model>::new()])
+            .append_query_results(vec![Vec::<temps_entities::environments::Model>::new()])
+            .into_connection();
+        let notification_service = Arc::new(TrackingNotificationService::new());
+        let service = AlarmService::new(
+            Arc::new(db),
+            notification_service.clone(),
+            Arc::new(TrackingJobQueue::new()),
+        );
+
+        service
+            .fire_alarm_excluding(sample_fire_request(), &["slack"])
+            .await
+            .expect("the alarm fires");
+        let closed = service
+            .resolve_open_alarms_excluding(vec![alarm], AlarmType::ContainerRestart, &["slack"])
+            .await
+            .expect("the alarm resolves");
+        assert_eq!(closed, [1]);
+
+        let sent = notification_service.sent();
+        let titles: Vec<&str> = sent
+            .iter()
+            .map(|(notification, _)| notification.title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            ["Container restarted", "Resolved: Test alarm 1"],
+            "the alarm and its recovery"
+        );
+        for (notification, excluded) in &sent {
+            assert_eq!(excluded, &["slack"], "{}", notification.title);
+        }
+    }
+
+    /// A batch of recoveries in one scope reads the scope's names once, and
+    /// every recovery notification still carries them.
+    #[tokio::test]
+    async fn a_batch_of_recoveries_looks_up_its_scope_once() {
+        let alarms: Vec<alarms::Model> = (1..=3)
+            .map(|id| {
+                let mut alarm = sample_alarm(id, "external_service_down", "critical", "firing");
+                alarm.project_id = None;
+                alarm.environment_id = None;
+                alarm.deployment_id = None;
+                alarm.container_id = None;
+                alarm.service_id = Some(7);
+                alarm
+            })
+            .collect();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([(1..=3)
+                    .map(|id| {
+                        maplit::btreemap! { "id" => sea_orm::Value::Int(Some(id)) }
+                    })
+                    .collect::<Vec<_>>()])
+                // The one lookup of the service the three alarms share: a
+                // second one would find nothing staged, and lose the name.
+                .append_query_results(vec![vec![sample_service(7, "cache", "redis")]])
+                .into_connection(),
+        );
+        let notification_service = Arc::new(TrackingNotificationService::new());
+        let service = AlarmService::new(
+            db.clone(),
+            notification_service.clone(),
+            Arc::new(TrackingJobQueue::new()),
+        );
+
+        let closed = service
+            .resolve_open_alarms(alarms, AlarmType::ExternalServiceDown)
+            .await
+            .expect("the alarms resolve");
+        assert_eq!(closed, [1, 2, 3]);
+
+        let sent = notification_service.sent();
+        assert_eq!(sent.len(), 3, "one recovery notification per alarm");
+        for (notification, _) in &sent {
+            assert_eq!(
+                notification.metadata.get("service").map(String::as_str),
+                Some("cache (redis)"),
+                "{}",
+                notification.title
+            );
+        }
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "the update and one service lookup: {log:?}");
     }
 
     #[tokio::test]

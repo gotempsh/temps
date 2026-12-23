@@ -9,10 +9,19 @@ use temps_core::notifications::{
     EmailMessage, NotificationData, NotificationError, NotificationService,
 };
 use temps_entities::{alarms, notification_preferences};
+use temps_monitoring::alarm_service::STORED_SILENTLY_KEY;
 
-/// Records every notification the alarm service sends.
+/// Records every notification the alarm service sends and, next to it, the
+/// kinds of provider it was to leave out.
 #[derive(Default)]
-struct RecordingNotifications(Mutex<Vec<NotificationData>>);
+struct RecordingNotifications(Mutex<Vec<NotificationData>>, Mutex<Vec<Vec<String>>>);
+
+impl RecordingNotifications {
+    /// The provider kinds each notification left out, in the order sent.
+    fn left_out(&self) -> Vec<Vec<String>> {
+        self.1.lock().expect("exclusions lock").clone()
+    }
+}
 
 #[async_trait::async_trait]
 impl NotificationService for RecordingNotifications {
@@ -20,10 +29,23 @@ impl NotificationService for RecordingNotifications {
         &self,
         notification: NotificationData,
     ) -> Result<(), NotificationError> {
+        self.send_notification_excluding(notification, &[]).await
+    }
+    async fn send_notification_excluding(
+        &self,
+        notification: NotificationData,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<(), NotificationError> {
         self.0
             .lock()
             .expect("notifications lock")
             .push(notification);
+        self.1.lock().expect("exclusions lock").push(
+            excluded_provider_kinds
+                .iter()
+                .map(|kind| kind.to_string())
+                .collect(),
+        );
         Ok(())
     }
     async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
@@ -131,6 +153,8 @@ struct Handled {
     sql: String,
     jobs: Vec<Job>,
     notifications: Vec<NotificationData>,
+    /// The provider kinds each notification left out.
+    left_out: Vec<Vec<String>>,
 }
 
 fn listener(
@@ -161,12 +185,14 @@ async fn handle(mock: MockDatabase, event: DeploymentFailedJob) -> Handled {
         .unwrap_or_else(|_| panic!("db still has owners"))
         .into_transaction_log();
     let jobs = std::mem::take(&mut *queue.0.lock().expect("queue lock"));
+    let left_out = notifications.left_out();
     let notifications = std::mem::take(&mut *notifications.0.lock().expect("lock"));
     Handled {
         outcome,
         sql: format!("{log:?}"),
         jobs,
         notifications,
+        left_out,
     }
 }
 
@@ -575,6 +601,217 @@ fn a_failed_compose_build_is_a_build_error_whatever_its_cause() {
     );
 }
 
+/// The "Email notifications" and "Slack notifications" switches decide
+/// whether the email and Slack providers get a failed deployment's
+/// notification. Slack is off until the operator turns it on.
+#[tokio::test]
+async fn a_channel_that_is_turned_off_is_left_out_of_the_failure_notification() {
+    let both_on = NotificationPreferences {
+        slack_enabled: true,
+        ..Default::default()
+    };
+    let email_off = NotificationPreferences {
+        email_enabled: false,
+        slack_enabled: true,
+        ..Default::default()
+    };
+    let both_off = NotificationPreferences {
+        email_enabled: false,
+        ..Default::default()
+    };
+    let cases: [(NotificationPreferences, &[&str]); 4] = [
+        (NotificationPreferences::default(), &["slack"]),
+        (both_on, &[]),
+        (email_off, &["email"]),
+        (both_off, &["email", "slack"]),
+    ];
+    for (preferences, left_out) in cases {
+        let handled = handle(
+            raising(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![deployment(42, None, Some(BUILD_FAILURE))]])
+                    .append_query_results([vec![stored_preferences(&preferences)]]),
+            ),
+            failed_event(42),
+        )
+        .await;
+        assert_eq!(handled.outcome, DeploymentFailureAlarmOutcome::Raised);
+        assert_eq!(handled.notifications.len(), 1, "{left_out:?}");
+        assert_eq!(handled.left_out, [left_out], "the provider kinds left out");
+    }
+}
+
+fn succeeded_event(deployment_id: i32) -> DeploymentSucceededJob {
+    DeploymentSucceededJob {
+        deployment_id,
+        project_id: 3,
+        environment_id: 7,
+        environment_name: "production".to_string(),
+        commit_sha: None,
+        url: None,
+        health_check_path: None,
+    }
+}
+
+/// An open alarm of a failed build (`"build"`) or of another failure
+/// (`"deployment"`), as this listener stores it when it notifies.
+fn open_alarm(id: i32, kind: &str) -> alarms::Model {
+    let mut alarm = inserted_alarm(id);
+    alarm.title = format!("failure {id}");
+    alarm.metadata = Some(serde_json::json!({ "failure_kind": kind }));
+    alarm
+}
+
+/// Closes `open` with a success under `preferences` and returns the titles
+/// of the recovery notifications sent, with the provider kinds each left
+/// out.
+async fn recoveries_under(
+    preferences: &NotificationPreferences,
+    open: Vec<alarms::Model>,
+    announced: &[i32],
+) -> Vec<(String, Vec<String>)> {
+    let closed_rows = |ids: Vec<i32>| {
+        ids.into_iter()
+            .map(|id| BTreeMap::from([("id", sea_orm::Value::from(id))]))
+            .collect::<Vec<_>>()
+    };
+    let quiet: Vec<i32> = open
+        .iter()
+        .map(|alarm| alarm.id)
+        .filter(|id| !announced.contains(id))
+        .collect();
+    let total = open.len();
+    let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([open])
+        .append_query_results([vec![stored_preferences(preferences)]]);
+    if !announced.is_empty() {
+        // The announced alarms close, then the project and environment
+        // their recovery notifications name are read once.
+        mock = mock
+            .append_query_results([closed_rows(announced.to_vec())])
+            .append_query_results([vec![project()]])
+            .append_query_results([Vec::<temps_entities::environments::Model>::new()]);
+    }
+    if !quiet.is_empty() {
+        mock = mock.append_query_results([closed_rows(quiet)]);
+    }
+    let notifications = Arc::new(RecordingNotifications::default());
+    let listener = listener(
+        Arc::new(mock.into_connection()),
+        notifications.clone(),
+        Arc::new(RecordingQueue::default()),
+    );
+    let closed = listener
+        .on_deployment_succeeded(&succeeded_event(43))
+        .await
+        .expect("resolved");
+    assert_eq!(closed, total, "every open alarm closes, announced or not");
+    let titles: Vec<String> = notifications
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|notification| notification.title.clone())
+        .collect();
+    titles.into_iter().zip(notifications.left_out()).collect()
+}
+
+/// The recovery of an alarm that opened with a notification follows the
+/// preferences as they are when it closes: raising the minimum severity
+/// above warning, or turning its kind of failure off, after the failure
+/// keeps the recovery off the notification channels too. The alarm still
+/// closes.
+#[tokio::test]
+async fn a_recovery_follows_the_preferences_as_they_are_when_it_closes() {
+    let open = || vec![open_alarm(11, "build"), open_alarm(12, "deployment")];
+    let slack_left_out = vec!["slack".to_string()];
+
+    let unchanged = recoveries_under(&NotificationPreferences::default(), open(), &[11, 12]).await;
+    assert_eq!(
+        unchanged,
+        [
+            ("Resolved: failure 11".to_string(), slack_left_out.clone()),
+            ("Resolved: failure 12".to_string(), slack_left_out.clone()),
+        ]
+    );
+
+    let critical_only = NotificationPreferences {
+        minimum_severity: "critical".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(recoveries_under(&critical_only, open(), &[]).await, []);
+
+    let builds_off = NotificationPreferences {
+        build_errors_enabled: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        recoveries_under(&builds_off, open(), &[12]).await,
+        [("Resolved: failure 12".to_string(), slack_left_out)]
+    );
+}
+
+/// A channel turned off when the alarm closes is left out of the recovery
+/// notification, as it is of the failure's.
+#[tokio::test]
+async fn a_channel_that_is_turned_off_is_left_out_of_the_recovery_notification() {
+    let email_off = NotificationPreferences {
+        email_enabled: false,
+        slack_enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        recoveries_under(&email_off, vec![open_alarm(11, "deployment")], &[11]).await,
+        [(
+            "Resolved: failure 11".to_string(),
+            vec!["email".to_string()]
+        )]
+    );
+    let both_on = NotificationPreferences {
+        slack_enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        recoveries_under(&both_on, vec![open_alarm(11, "deployment")], &[11]).await,
+        [("Resolved: failure 11".to_string(), Vec::new())]
+    );
+}
+
+/// The preferences a success needs are read before anything is closed: a
+/// failed read leaves the alarms open for the retry, and names the
+/// environment.
+#[tokio::test]
+async fn a_recovery_preferences_read_error_is_retried_with_the_alarms_still_open() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![open_alarm(11, "deployment")]])
+            .append_query_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection(),
+    );
+    let listener = listener(
+        db.clone(),
+        Arc::new(RecordingNotifications::default()),
+        Arc::new(RecordingQueue::default()),
+    );
+    let error = listener
+        .on_deployment_succeeded(&succeeded_event(43))
+        .await
+        .expect_err("the preferences could not be read");
+    assert!(error.is_transient(), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("environment 7")
+            && message.contains("project 3")
+            && message.contains("deployment 43"),
+        "{message}"
+    );
+    drop(listener);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    assert!(!format!("{log:?}").contains("UPDATE"), "{log:?}");
+}
+
 /// "Critical only" keeps a warning off the notification channels; the
 /// failure is still listed with the project's alarms.
 #[tokio::test]
@@ -913,7 +1150,7 @@ async fn a_success_closes_many_alarms_in_batches() {
         let mut alarm = inserted_alarm(id);
         alarm.metadata = Some(serde_json::json!({
             "failure_kind": "deployment",
-            (SILENT_KEY): true,
+            (STORED_SILENTLY_KEY): true,
         }));
         alarm
     };
@@ -924,6 +1161,8 @@ async fn a_success_closes_many_alarms_in_batches() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([first.iter().copied().map(silent).collect::<Vec<_>>()])
+            // The preferences, read once for every batch.
+            .append_query_results([Vec::<notification_preferences::Model>::new()])
             .append_query_results([first.iter().copied().map(closed_row).collect::<Vec<_>>()])
             .append_query_results([vec![silent(last)]])
             .append_query_results([vec![closed_row(last)]])
@@ -952,7 +1191,12 @@ async fn a_success_closes_many_alarms_in_batches() {
         .unwrap_or_else(|_| panic!("db still has owners"))
         .into_transaction_log();
     let sql = format!("{log:?}");
-    assert_eq!(sql.matches(" LIMIT ").count(), 2, "{sql}");
+    assert_eq!(sql.matches(" ASC LIMIT ").count(), 2, "two pages: {sql}");
+    assert_eq!(
+        sql.matches(" LIMIT ").count(),
+        3,
+        "and the preferences, read once rather than once per page: {sql}"
+    );
     assert!(
         sql.contains(&format!("Int(Some({}))", 1000 + batch)),
         "the second batch starts after the first one's last alarm: {sql}"
@@ -989,7 +1233,7 @@ async fn alarms_a_success_must_leave_open_never_hide_those_it_closes() {
         updated_at: Set(now),
         ..Default::default()
     };
-    let ordinary = serde_json::json!({ "failure_kind": "deployment", (SILENT_KEY): true });
+    let ordinary = serde_json::json!({ "failure_kind": "deployment", (STORED_SILENTLY_KEY): true });
     let recovery = serde_json::json!({ "trigger": "failover_recovery" });
     for (deployment_id, metadata, count) in [
         (newer.id, &ordinary, RESOLVE_BATCH + 1),
