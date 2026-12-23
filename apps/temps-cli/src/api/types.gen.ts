@@ -992,6 +992,11 @@ export type AdminGateResponse = {
      */
     editable: boolean;
     /**
+     * True when neither list restricts anything: anyone who reaches this
+     * server gets the console's sign-in page.
+     */
+    open: boolean;
+    /**
      * Where the active config came from.
      */
     source: AdminGateSource;
@@ -123640,6 +123645,10 @@ export type TerminalData = {
          * Initial rows (default 24)
          */
         rows?: number;
+        /**
+         * Wait for a first text frame {"type":"env","vars":{...}} and pass those variables to the program the tab starts (never logged or stored)
+         */
+        session_env?: boolean;
     };
     url: '/v1/sandboxes/{id}/terminal';
 };
