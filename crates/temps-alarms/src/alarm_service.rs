@@ -1544,6 +1544,25 @@ impl AlarmService {
             .await
     }
 
+    /// [`Self::resolve_open_alarms_silent`], closing only the alarms whose
+    /// environment is gone ([`environment_gone_condition`]) when they are
+    /// updated: for alarms about a deleted environment, where nothing
+    /// recovered and there is no recovery to announce. A deletion handled
+    /// late, after the environment was restored, closes nothing.
+    pub async fn resolve_open_alarms_of_gone_environments_silent(
+        &self,
+        alarms: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        self.close_firing_alarms(
+            alarms,
+            alarm_type,
+            Some(environment_gone_condition()),
+            Recipients::Nobody,
+        )
+        .await
+    }
+
     /// [`Self::resolve_open_alarms`], leaving the notification providers of
     /// the kinds in `excluded_provider_kinds` out of the recovery
     /// notifications, as [`Self::fire_alarm_excluding`] does for the alarm.

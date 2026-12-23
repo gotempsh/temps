@@ -196,11 +196,19 @@ async fn handle(mock: MockDatabase, event: DeploymentFailedJob) -> Handled {
     }
 }
 
-/// The queries a raised alarm runs after the preferences: the project,
-/// the cooldown check, the insert, then the project and environment the
-/// notification names.
+/// What the check that a failed deployment's environment still exists reads
+/// for one that does.
+fn live_environment(id: i32) -> BTreeMap<&'static str, sea_orm::Value> {
+    BTreeMap::from([("id", sea_orm::Value::from(id))])
+}
+
+/// The queries a raised alarm runs after the preferences: no newer completed
+/// deployment, the environment (it still exists), the project, the cooldown
+/// check, the insert, then the project and environment the notification
+/// names.
 fn raising(mock: MockDatabase) -> MockDatabase {
     mock.append_query_results([Vec::<deployments::Model>::new()])
+        .append_query_results([vec![live_environment(7)]])
         .append_query_results([vec![project()]])
         .append_query_results([Vec::<alarms::Model>::new()])
         .append_query_results([vec![inserted_alarm(5)]])
@@ -1722,4 +1730,240 @@ async fn a_success_leaves_a_failover_recovery_alarm_to_its_own_listener() {
         statuses.contains(&(None, "firing".to_string())),
         "the failover alarm stays open: {statuses:?}"
     );
+}
+
+/// A failed row outlives its environment. A failure handled after the
+/// environment was deleted (a preview whose branch is gone) raises nothing:
+/// no deployment of that environment could ever close the alarm.
+#[tokio::test]
+async fn a_failure_in_an_environment_that_is_gone_raises_nothing() {
+    let handled = handle(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![deployment(42, None, Some(IMAGE_PULL_FAILURE))]])
+            .append_query_results([Vec::<notification_preferences::Model>::new()])
+            .append_query_results([Vec::<deployments::Model>::new()])
+            // Soft-deleted, or deleted with its project.
+            .append_query_results([Vec::<BTreeMap<&'static str, sea_orm::Value>>::new()]),
+        failed_event(42),
+    )
+    .await;
+    assert_eq!(
+        handled.outcome,
+        DeploymentFailureAlarmOutcome::EnvironmentGone
+    );
+    assert!(!handled.sql.contains("INSERT INTO"), "{}", handled.sql);
+    assert!(handled.jobs.is_empty());
+    assert!(handled.notifications.is_empty());
+}
+
+/// Another failed deployment of `environment`, failed pulling its image.
+async fn another_failed_deployment(
+    db: &Arc<DatabaseConnection>,
+    environment: &temps_entities::environments::Model,
+    slug: &str,
+) -> deployments::Model {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let now = chrono::Utc::now();
+    deployments::ActiveModel {
+        project_id: Set(environment.project_id),
+        environment_id: Set(environment.id),
+        slug: Set(slug.to_string()),
+        state: Set("failed".to_string()),
+        metadata: Set(Some(deployments::DeploymentMetadata::default())),
+        cancelled_reason: Set(Some(IMAGE_PULL_FAILURE.to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("deployment")
+}
+
+fn failed_event_of(
+    deployment: &deployments::Model,
+    environment: &temps_entities::environments::Model,
+) -> DeploymentFailedJob {
+    DeploymentFailedJob {
+        deployment_id: deployment.id,
+        project_id: deployment.project_id,
+        environment_id: environment.id,
+        environment_name: environment.name.clone(),
+        error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+    }
+}
+
+/// Against the real schema: deleting an environment closes the alarms this
+/// listener raised for it, and nothing else. The neighbours
+/// survive: another environment's alarm, an alarm of another type about the
+/// deleted environment, and the failover listener's alarm about it. A
+/// deletion event for an environment that still exists closes nothing, and
+/// a failure handled after the deletion raises nothing.
+#[tokio::test]
+async fn deleting_an_environment_closes_only_the_alarms_raised_here_for_it() {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+    use temps_entities::{environments, upstream_config::UpstreamList};
+
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (project, preview, failed_preview) = failed_deployment_in(&db).await;
+    let now = chrono::Utc::now();
+    let staging = environments::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("staging".to_string()),
+        slug: Set("staging".to_string()),
+        host: Set(String::new()),
+        subdomain: Set("shop-staging".to_string()),
+        upstreams: Set(UpstreamList::default()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("staging environment");
+    let failed_staging = another_failed_deployment(&db, &staging, "shop-staging-failed").await;
+
+    let notifications = Arc::new(RecordingNotifications::default());
+    let queue = Arc::new(RecordingQueue::default());
+    let alarm_service = Arc::new(AlarmService::new(
+        db.clone(),
+        notifications.clone(),
+        queue.clone(),
+    ));
+    let listener = DeploymentFailureAlarms::new(
+        db.clone(),
+        alarm_service.clone(),
+        Arc::new(NotificationPreferencesService::new(db.clone())),
+    );
+    for (deployment, environment) in [(&failed_preview, &preview), (&failed_staging, &staging)] {
+        let outcome = listener
+            .on_deployment_failed(&failed_event_of(deployment, environment))
+            .await
+            .expect("handled");
+        assert_eq!(outcome, DeploymentFailureAlarmOutcome::Raised);
+    }
+    // Two alarms about the environment that are not this listener's.
+    let about_preview = |alarm_type, title: &str, metadata| FireAlarmRequest {
+        project_id: Some(project.id),
+        environment_id: Some(preview.id),
+        deployment_id: None,
+        container_id: None,
+        service_id: None,
+        alarm_type,
+        severity: AlarmSeverity::Critical,
+        title: title.to_string(),
+        message: "Not raised by the failed-deployment listener.".to_string(),
+        metadata,
+    };
+    for request in [
+        about_preview(AlarmType::Outage, "Outage of shop/production", None),
+        about_preview(
+            AlarmType::DeploymentFailed,
+            "Failover recovery of shop/production failed",
+            Some(serde_json::json!({ "trigger": "failover_recovery" })),
+        ),
+    ] {
+        alarm_service
+            .fire_alarm(request)
+            .await
+            .expect("neighbour alarm");
+    }
+    let statuses = || async {
+        let mut statuses: Vec<(Option<i32>, String, Option<i32>, String)> = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("alarm query")
+            .into_iter()
+            .map(|alarm| {
+                (
+                    alarm.environment_id,
+                    alarm.alarm_type,
+                    alarm.deployment_id,
+                    alarm.status,
+                )
+            })
+            .collect();
+        statuses.sort();
+        statuses
+    };
+    let firing = |environment: i32, alarm_type: &str, deployment: Option<i32>| {
+        (
+            Some(environment),
+            alarm_type.to_string(),
+            deployment,
+            "firing".to_string(),
+        )
+    };
+    let everything_open = {
+        let mut open = vec![
+            firing(preview.id, "deployment_failed", None),
+            firing(preview.id, "deployment_failed", Some(failed_preview.id)),
+            firing(preview.id, "outage", None),
+            firing(staging.id, "deployment_failed", Some(failed_staging.id)),
+        ];
+        open.sort();
+        open
+    };
+    assert_eq!(statuses().await, everything_open);
+    let deleted = EnvironmentDeletedJob {
+        environment_id: preview.id,
+        environment_name: preview.name.clone(),
+        project_id: project.id,
+    };
+
+    // The environment still exists (the deletion failed, or it was
+    // restored before the event was handled): nothing is closed.
+    let closed = listener
+        .on_environment_deleted(&deleted)
+        .await
+        .expect("handled");
+    assert_eq!(closed, 0);
+    assert_eq!(statuses().await, everything_open);
+
+    let mut gone: environments::ActiveModel = preview.clone().into();
+    gone.deleted_at = Set(Some(chrono::Utc::now()));
+    gone.update(db.as_ref()).await.expect("soft delete");
+    let sent_before = notifications.0.lock().expect("lock").len();
+    listener.on_job(&Job::EnvironmentDeleted(deleted)).await;
+
+    let mut expected = vec![
+        firing(preview.id, "deployment_failed", None),
+        (
+            Some(preview.id),
+            "deployment_failed".to_string(),
+            Some(failed_preview.id),
+            "resolved".to_string(),
+        ),
+        firing(preview.id, "outage", None),
+        firing(staging.id, "deployment_failed", Some(failed_staging.id)),
+    ];
+    expected.sort();
+    assert_eq!(statuses().await, expected);
+    assert_eq!(
+        notifications.0.lock().expect("lock").len(),
+        sent_before,
+        "nothing recovered, so no recovery notification"
+    );
+    let resolved_jobs = queue
+        .0
+        .lock()
+        .expect("queue lock")
+        .iter()
+        .filter(|job| matches!(job, Job::AlarmResolved(_)))
+        .count();
+    assert_eq!(resolved_jobs, 1, "webhooks still hear that it closed");
+
+    // A failure of the deleted environment handled only now raises nothing.
+    let late = another_failed_deployment(&db, &preview, "shop-late-failure").await;
+    let outcome = listener
+        .on_deployment_failed(&failed_event_of(&late, &preview))
+        .await
+        .expect("handled");
+    assert_eq!(outcome, DeploymentFailureAlarmOutcome::EnvironmentGone);
+    assert_eq!(statuses().await, expected);
 }
