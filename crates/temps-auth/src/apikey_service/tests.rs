@@ -1254,6 +1254,7 @@ async fn failed_last_used_write_is_retried_on_the_next_request() {
         permissions: None,
         is_active: true,
         expires_at: None,
+        rotated_at: None,
         last_used_at: Some(now),
         created_at: now,
         updated_at: now,
@@ -2319,6 +2320,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         permissions: None,
         is_active: true,
         expires_at: Some(now - Duration::days(3)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -2569,6 +2571,191 @@ async fn a_key_nobody_used_for_a_long_time_is_pointed_out() {
         .unwrap();
     let listed = service.list_api_keys(user.id, 1, 20).await.unwrap();
     assert!(unused(listed).is_empty());
+}
+
+/// Whether the key list and the server-wide report call key `id` unused.
+async fn called_unused(service: &ApiKeyService, user_id: i32, id: i32) -> (bool, bool) {
+    let listed = service.list_api_keys(user_id, 1, 20).await.unwrap();
+    let in_list = listed
+        .api_keys
+        .iter()
+        .find(|key| key.id == id)
+        .expect("the key is listed")
+        .unused;
+    let report = service
+        .credential_policy_report(&listed.policy, 1, 100)
+        .await
+        .unwrap();
+    let in_report = report
+        .credentials
+        .iter()
+        .any(|row| row.kind == CredentialKind::ApiKey && row.id == id && row.unused);
+    (in_list, in_report)
+}
+
+/// Renaming a key, or any other edit, moves `updated_at`. A key nobody ever
+/// used must stay pointed out all the same, or one edit would hide it for
+/// another whole warning period.
+#[tokio::test]
+async fn renaming_a_key_nobody_uses_does_not_hide_it() {
+    let (db, service, user) = setup_test_env().await;
+    let idle = service
+        .create_api_key(user.id, key_expiring("idle", None))
+        .await
+        .unwrap();
+    age_key(&db, idle.id, 100).await;
+    assert_eq!(
+        called_unused(&service, user.id, idle.id).await,
+        (true, true)
+    );
+
+    service
+        .update_api_key(
+            user.id,
+            idle.id,
+            UpdateApiKeyRequest {
+                name: Some("idle, renamed".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    service.deactivate_api_key(user.id, idle.id).await.unwrap();
+    service.activate_api_key(user.id, idle.id).await.unwrap();
+
+    assert_eq!(
+        called_unused(&service, user.id, idle.id).await,
+        (true, true)
+    );
+}
+
+/// A rotated secret was not used yet, by nobody's neglect: the key counts as
+/// unused from the rotation, and is pointed out again when that is long ago.
+#[tokio::test]
+async fn a_rotated_key_counts_as_unused_from_its_rotation() {
+    let (db, service, user) = setup_test_env().await;
+    let key = service
+        .create_api_key(user.id, key_expiring("rotated", None))
+        .await
+        .unwrap();
+    age_key(&db, key.id, 100).await;
+    assert_eq!(called_unused(&service, user.id, key.id).await, (true, true));
+
+    service.rotate_api_key(user.id, key.id).await.unwrap();
+    assert_eq!(
+        called_unused(&service, user.id, key.id).await,
+        (false, false)
+    );
+
+    ApiKeyEntity::update_many()
+        .col_expr(
+            api_keys::Column::RotatedAt,
+            Expr::value(Some(days_from_now(-100))),
+        )
+        .filter(api_keys::Column::Id.eq(key.id))
+        .exec(db.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(called_unused(&service, user.id, key.id).await, (true, true));
+}
+
+/// "Every key must expire" without a longest lifetime says no lifetime, so
+/// a key that never expired used to be rotated into another that never does.
+/// Rotation is not refused: the new secret gets a year.
+#[tokio::test]
+async fn rotating_where_an_expiry_is_required_gives_the_new_secret_one() {
+    let (db, service, user) = setup_test_env().await;
+    let key = service
+        .create_api_key(user.id, key_expiring("legacy", None))
+        .await
+        .unwrap();
+    // A key from before keys always expired.
+    ApiKeyEntity::update_many()
+        .col_expr(
+            api_keys::Column::ExpiresAt,
+            Expr::value(Option::<UtcDateTime>::None),
+        )
+        .filter(api_keys::Column::Id.eq(key.id))
+        .exec(db.db.as_ref())
+        .await
+        .unwrap();
+    // With no limit, rotation leaves it as it is.
+    let rotated = service.rotate_api_key(user.id, key.id).await.unwrap();
+    assert_eq!(rotated.expires_at, None);
+
+    service
+        .set_credential_policy(CredentialPolicy {
+            require_expiry: true,
+            ..CredentialPolicy::default()
+        })
+        .await
+        .unwrap();
+    let before = Utc::now();
+    let rotated = service.rotate_api_key(user.id, key.id).await.unwrap();
+    let expires_at = rotated.expires_at.expect("the new secret expires");
+    assert!(expires_at >= before + Duration::days(365));
+    assert!(expires_at <= Utc::now() + Duration::days(365));
+    assert!(service.validate_api_key(&rotated.api_key).await.is_ok());
+}
+
+/// Rotation works the new expiry out from the row it read. It reads it under
+/// the row lock, in the transaction that writes it, so an expiry another
+/// request shortens in between is not written over. The key of a managed
+/// service is not covered by the policy, which is then not even read.
+#[tokio::test]
+async fn rotation_reads_the_key_under_its_row_lock() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let now = Utc::now();
+    let stored = api_keys::Model {
+        id: 7,
+        name: "ci".to_string(),
+        key_hash: "hash".to_string(),
+        key_prefix: "tk_examp".to_string(),
+        user_id: 3,
+        created_by_user_id: None,
+        role_type: "reader".to_string(),
+        permissions: None,
+        is_active: true,
+        expires_at: None,
+        rotated_at: None,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+        service_id: Some(5),
+        project_id: None,
+        environment_id: None,
+        bundle_id: None,
+    };
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            // The locked read, then the row the UPDATE returns. A read of the
+            // settings row in between would take the second result and fail.
+            .append_query_results([vec![stored.clone()], vec![stored.clone()]])
+            .into_connection(),
+    );
+    let service = ApiKeyService::new(db.clone());
+    let rotated = service
+        .rotate_api_key(3, 7)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rotated.expires_at, None);
+    drop(service);
+
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("the service was dropped"))
+        .into_transaction_log();
+    let transaction = log
+        .iter()
+        .map(|t| format!("{t:?}"))
+        .find(|t| t.contains("UPDATE \"api_keys\""))
+        .expect("the key is updated");
+    assert!(
+        transaction.contains("FOR UPDATE"),
+        "the read is not locked in the writing transaction: {transaction}"
+    );
+    assert!(transaction.contains("rotated_at"), "{transaction}");
+    assert!(!transaction.contains("settings"), "{transaction}");
 }
 
 /// The report covers every user's keys and the project tokens people made,

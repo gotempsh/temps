@@ -83,9 +83,17 @@ temps apikeys policy report
 |-------|---------|--------------|
 | Longest lifetime | No limit | A new key or token cannot expire later than this many days after it was made. Extending one does not get past it |
 | Every key and token must expire | Off | A project token without an expiry is refused. A longest lifetime turns this on by itself |
-| Warn when unused for | 90 days | Marks keys and tokens nobody used for that long. It stops nothing |
+| Warn when unused for | 90 days | Marks keys and tokens nobody used for that long. One never used counts from when its secret was made (its creation or last rotation), not from its last edit. It stops nothing |
 
-Setting a limit never ends a key that exists. Those outside it keep working and are listed in the report until someone shortens, rotates or deletes them. Rotating one gives the new secret at most the longest lifetime.
+Setting a limit never ends a key that exists. Those outside it keep working and are listed in the report while they are outside it: one that never expires until someone gives it an expiry, rotates or deletes it, and one that expires too late until what is left of its life fits the limit. Rotating one gives the new secret at most the longest lifetime. Where every key must expire, rotating one that never did gives the new secret the longest lifetime or, without one, 365 days.
+
+A change is made from the limits that were read. When another admin stored other limits in between, the console and `temps apikeys policy set` save nothing and say so, instead of putting the old ones back over theirs: look at the limits again and repeat the change. With the API, send the limits you read as `replaces` in the `PUT` to get the same check (`409` when they changed); without it the request replaces whatever is stored.
+
+Limits that were written around the API and cannot be read stop new keys and tokens until an instance admin saves them again, in the console or by naming all three:
+
+```bash
+temps apikeys policy set --max-lifetime 90 --require-expiry --unused-after 90
+```
 
 The limits cover:
 

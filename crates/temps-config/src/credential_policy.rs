@@ -29,6 +29,11 @@ pub const CREDENTIAL_POLICY_MAX_DAYS: u32 = 3650;
 /// Days without use after which a credential is pointed out, unless changed.
 pub const DEFAULT_UNUSED_WARNING_DAYS: u32 = 90;
 
+/// The life a rotated secret gets when an expiry is required, the credential
+/// had none, and no longest lifetime says how long: what an API key gets
+/// when it is created without one.
+pub const ROTATED_WITHOUT_EXPIRY_DAYS: u32 = 365;
+
 /// How far past the limit a requested expiry may fall: the client computes
 /// "90 days from now" with its own clock.
 const CLOCK_TOLERANCE_MINUTES: i64 = 10;
@@ -39,11 +44,13 @@ const CLOCK_TOLERANCE_MINUTES: i64 = 10;
 pub struct CredentialPolicy {
     /// The most days a credential may live, counted from its creation.
     /// `null` for no limit. Implies `require_expiry`.
+    #[schema(minimum = 1, maximum = 3650)]
     pub max_lifetime_days: Option<u32>,
     /// Refuse a credential that would never expire.
     pub require_expiry: bool,
     /// Point out credentials that were not used for this many days. `null`
     /// to not point any out. It stops nothing.
+    #[schema(minimum = 1, maximum = 3650)]
     pub unused_warning_days: Option<u32>,
 }
 
@@ -69,9 +76,33 @@ pub enum CredentialPolicyError {
     /// administrator set, so nothing is issued until it is saved again.
     #[error(
         "the stored credential policy cannot be read ({reason}); save it again in the API key \
-         settings or with `temps apikeys policy set`"
+         settings, or with `temps apikeys policy set` naming all three limits"
     )]
     Malformed { reason: String },
+
+    /// Other limits were stored after the caller read the ones it changed.
+    /// Writing would put back what someone else just replaced.
+    #[error(
+        "the credential policy changed since it was read: it is now ({stored}), not \
+         ({expected}); read it again and repeat the change"
+    )]
+    Changed {
+        expected: Box<CredentialPolicy>,
+        stored: Box<CredentialPolicy>,
+    },
+}
+
+impl std::fmt::Display for CredentialPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let days = |days: Option<u32>| days.map_or_else(|| "none".to_string(), |d| d.to_string());
+        write!(
+            f,
+            "max_lifetime_days {}, require_expiry {}, unused_warning_days {}",
+            days(self.max_lifetime_days),
+            self.require_expiry,
+            days(self.unused_warning_days)
+        )
+    }
 }
 
 impl CredentialPolicy {
@@ -111,12 +142,28 @@ impl CredentialPolicy {
         }
     }
 
-    /// Store `self`, rewriting only its own key under the row lock. Returns
-    /// what was stored before (`None` when that could not be read) and what
-    /// is stored now.
+    /// Store `self` over whatever is stored, readable or not. See
+    /// [`CredentialPolicy::store_replacing`].
     pub async fn store<C: ConnectionTrait + TransactionTrait>(
         self,
         db: &C,
+    ) -> Result<(Option<Self>, Self), CredentialPolicyError> {
+        self.store_replacing(db, None).await
+    }
+
+    /// Store `self`, rewriting only its own key under the row lock. Returns
+    /// what was stored before (`None` when that could not be read) and what
+    /// is stored now.
+    ///
+    /// `replaces` is the policy the caller read and worked this one out
+    /// from. When the stored one is no longer that, nothing is written:
+    /// a change made from an old read would undo the limits someone else
+    /// stored in between. `None` replaces whatever is there, which is also
+    /// how limits that cannot be read are repaired.
+    pub async fn store_replacing<C: ConnectionTrait + TransactionTrait>(
+        self,
+        db: &C,
+        replaces: Option<&Self>,
     ) -> Result<(Option<Self>, Self), CredentialPolicyError> {
         let after = self.validated()?;
         let malformed = |reason: String| CredentialPolicyError::Malformed { reason };
@@ -131,7 +178,19 @@ impl CredentialPolicy {
             .as_ref()
             .map(|model| model.data.clone())
             .unwrap_or_else(|| AppSettings::default().to_json());
-        let before = Self::from_document(&document).ok();
+        let before = match replaces {
+            Some(expected) => {
+                let stored = Self::from_document(&document)?;
+                if stored != *expected {
+                    return Err(CredentialPolicyError::Changed {
+                        expected: Box::new(expected.clone()),
+                        stored: Box::new(stored),
+                    });
+                }
+                Some(stored)
+            }
+            None => Self::from_document(&document).ok(),
+        };
         document
             .as_object_mut()
             .ok_or_else(|| malformed("the settings row is not a JSON object".to_string()))?
@@ -190,6 +249,27 @@ impl CredentialPolicy {
             .map_or(expires_at, |latest| latest.min(expires_at))
     }
 
+    /// The expiry of a secret rotated at `now` on a credential the policy
+    /// covers, which expired at `current`: no later than a credential made
+    /// now could. One that never expired gets an expiry when one is required,
+    /// the longest lifetime or, without one, [`ROTATED_WITHOUT_EXPIRY_DAYS`]:
+    /// rotation is not refused, and the old secret stops working either way.
+    pub fn rotated_expiry(
+        &self,
+        now: DateTime<Utc>,
+        current: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        match current {
+            Some(expires_at) => Some(self.clamp(now, expires_at)),
+            None if self.expiry_required() => {
+                Some(self.latest_expiry(now).unwrap_or_else(|| {
+                    now + Duration::days(i64::from(ROTATED_WITHOUT_EXPIRY_DAYS))
+                }))
+            }
+            None => None,
+        }
+    }
+
     /// Whether a live credential is outside the policy at `now`: it never
     /// expires although it has to, or it still has longer to live than one
     /// made now could.
@@ -200,8 +280,10 @@ impl CredentialPolicy {
         }
     }
 
-    /// Whether a credential last used (or, unused, last changed) at `since`
-    /// counts as unused at `now`.
+    /// Whether a credential counts as unused at `now`. `since` is the last
+    /// use of its secret or, for one never used, when that secret was made:
+    /// the last rotation, else the creation. Not the last edit, or renaming
+    /// a key nobody uses would hide it for another warning period.
     pub fn is_unused_at(&self, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
         self.unused_since(now).is_some_and(|cutoff| since < cutoff)
     }
@@ -223,6 +305,21 @@ mod tests {
         CredentialPolicy {
             max_lifetime_days: Some(days),
             ..CredentialPolicy::default()
+        }
+    }
+
+    #[test]
+    fn the_schema_states_the_days_the_server_accepts() {
+        let schema =
+            serde_json::to_value(<CredentialPolicy as utoipa::PartialSchema>::schema()).unwrap();
+        for field in ["max_lifetime_days", "unused_warning_days"] {
+            let days = &schema["properties"][field];
+            assert_eq!(days["minimum"].as_f64(), Some(1.0), "{field}: {days}");
+            assert_eq!(
+                days["maximum"].as_f64(),
+                Some(f64::from(CREDENTIAL_POLICY_MAX_DAYS)),
+                "{field}: {days}"
+            );
         }
     }
 
@@ -263,6 +360,33 @@ mod tests {
         };
         assert!(required.is_exceeded_at(None, now));
         assert!(!required.is_exceeded_at(Some(now + Duration::days(9000)), now));
+    }
+
+    #[test]
+    fn a_rotated_secret_expires_when_an_expiry_is_required() {
+        let now = Utc::now();
+        let required = CredentialPolicy {
+            require_expiry: true,
+            ..CredentialPolicy::default()
+        };
+        // No longest lifetime says how long, so it gets what a new key does.
+        assert_eq!(
+            required.rotated_expiry(now, None),
+            Some(now + Duration::days(i64::from(ROTATED_WITHOUT_EXPIRY_DAYS)))
+        );
+        // An expiry it already has is kept, however far away.
+        let far = now + Duration::days(9000);
+        assert_eq!(required.rotated_expiry(now, Some(far)), Some(far));
+        // A longest lifetime bounds both.
+        let latest = now + Duration::days(30);
+        assert_eq!(capped(30).rotated_expiry(now, None), Some(latest));
+        assert_eq!(capped(30).rotated_expiry(now, Some(far)), Some(latest));
+        let sooner = now + Duration::days(3);
+        assert_eq!(capped(30).rotated_expiry(now, Some(sooner)), Some(sooner));
+        // Without a limit nothing changes.
+        let open = CredentialPolicy::default();
+        assert_eq!(open.rotated_expiry(now, None), None);
+        assert_eq!(open.rotated_expiry(now, Some(far)), Some(far));
     }
 
     #[test]
@@ -358,5 +482,77 @@ mod tests {
         assert!(log.contains("unknown"), "{log}");
         assert!(log.contains("max_lifetime_days"), "{log}");
         assert!(log.contains("FOR UPDATE"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_change_made_from_an_old_read_is_not_written() {
+        // Another administrator stored 30 days after this caller read "no
+        // limit" and changed only the warning.
+        let stored = row(json!({"credential_policy": capped(30)}));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored]])
+            .into_connection();
+        let read = CredentialPolicy::default();
+        let change = CredentialPolicy {
+            unused_warning_days: Some(30),
+            ..read.clone()
+        };
+
+        let error = change.store_replacing(&db, Some(&read)).await.unwrap_err();
+
+        match &error {
+            CredentialPolicyError::Changed { expected, stored } => {
+                assert_eq!(**expected, read);
+                assert_eq!(**stored, capped(30));
+            }
+            other => panic!("expected Changed, got {other}"),
+        }
+        assert!(
+            error.to_string().contains("max_lifetime_days 30"),
+            "{error}"
+        );
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("FOR UPDATE"), "{log}");
+        assert!(!log.contains("UPDATE \"settings\""), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_change_made_from_the_stored_policy_is_written() {
+        let stored = row(json!({"credential_policy": capped(30)}));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored.clone()], vec![stored]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            }])
+            .into_connection();
+
+        let (before, after) = capped(90)
+            .store_replacing(&db, Some(&capped(30)))
+            .await
+            .unwrap();
+
+        assert_eq!(before, Some(capped(30)));
+        assert_eq!(after, capped(90));
+    }
+
+    #[tokio::test]
+    async fn a_change_that_names_a_read_does_not_replace_an_unreadable_policy() {
+        let stored = row(json!({"credential_policy": {"max_lifetime_days": "ninety"}}));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored]])
+            .into_connection();
+
+        let error = capped(90)
+            .store_replacing(&db, Some(&CredentialPolicy::default()))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, CredentialPolicyError::Malformed { .. }),
+            "{error}"
+        );
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(!log.contains("UPDATE \"settings\""), "{log}");
     }
 }

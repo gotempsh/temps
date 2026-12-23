@@ -2127,6 +2127,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         permissions: None,
         is_active: true,
         expires_at: Some(now - Duration::days(3)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,
@@ -2169,6 +2170,8 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         .map(|t| format!("{t:?}"))
         .find(|t| t.contains("UPDATE"))
         .expect("the token is updated");
+    // The transaction also holds the locking read; look at the UPDATE alone.
+    let update = &update[update.find("UPDATE \"deployment_tokens\"").unwrap_or(0)..];
     let set = update.split(" WHERE ").next().unwrap_or_default();
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");
@@ -2703,6 +2706,254 @@ async fn the_limit_leaves_the_tokens_temps_gives_an_app_alone() {
         )
         .await
         .unwrap();
+}
+
+/// "Every token must expire" without a longest lifetime says no lifetime, so
+/// a token that never expired used to be rotated into another that never
+/// does. Rotation is not refused: the new secret gets a year.
+#[tokio::test]
+async fn rotating_where_an_expiry_is_required_gives_the_new_secret_one() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let user = Some(a_user(&db).await);
+    let old = service
+        .create_token(project.id, user, token_request("old", None))
+        .await
+        .unwrap();
+    // With no limit, rotation leaves a token without an expiry as it is.
+    let rotated = service.rotate_token(project.id, old.id).await.unwrap();
+    assert_eq!(rotated.expires_at, None);
+
+    CredentialPolicy {
+        require_expiry: true,
+        ..CredentialPolicy::default()
+    }
+    .store(db.db.as_ref())
+    .await
+    .unwrap();
+    let before = Utc::now();
+    let rotated = service.rotate_token(project.id, old.id).await.unwrap();
+    let expires_at = rotated.expires_at.expect("the new secret expires");
+    assert!(expires_at >= before + Duration::days(365));
+    assert!(expires_at <= Utc::now() + Duration::days(365));
+    assert!(service.validate_token(&rotated.token).await.is_ok());
+
+    // An expiry it already has is kept: there is no longest lifetime.
+    let far = Utc::now() + Duration::days(2000);
+    let long = service
+        .create_token(project.id, user, token_request("long", Some(far)))
+        .await
+        .unwrap();
+    let rotated = service.rotate_token(project.id, long.id).await.unwrap();
+    assert_eq!(rotated.expires_at, long.expires_at);
+}
+
+/// A workspace sandbox's token names the user who started the sandbox, but
+/// it is Temps that makes it and it ends with the sandbox: a limit must not
+/// give it an expiry on rotation, nor refuse to remove one.
+#[tokio::test]
+async fn the_limit_leaves_a_sandbox_token_alone() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let sandbox = workspace_sandbox(&db, project.id).await;
+    let mut scope = sandbox_scope(&sandbox, project.id, None);
+    scope.created_by = Some(a_user(&db).await);
+    let issued = service.issue_for_sandbox(&scope).await.unwrap();
+    let row = DeploymentTokenEntity::find_by_id(issued.token_id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.created_by, row.sandbox_id, row.expires_at),
+        (scope.created_by, Some(sandbox.id), None)
+    );
+    limit_lifetime(&db, 30).await;
+
+    let rotated = service.rotate_token(project.id, row.id).await.unwrap();
+    assert_eq!(rotated.expires_at, None);
+
+    // An expiry someone gives it can be taken away again.
+    for expires_at in [Some(Utc::now() + Duration::days(300)), None] {
+        let updated = service
+            .update_token(
+                project.id,
+                row.id,
+                UpdateDeploymentTokenRequest {
+                    expires_at: Some(expires_at),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{expires_at:?}: {error}"));
+        assert_eq!(updated.expires_at.is_some(), expires_at.is_some());
+    }
+}
+
+/// The same for an app's own token, which has no creator: once it was given
+/// an expiry, removing it was refused as if the token had to expire.
+#[tokio::test]
+async fn an_app_token_can_lose_an_expiry_it_was_given() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    limit_lifetime(&db, 1).await;
+    service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap()
+        .into_token()
+        .expect("the app is given a token");
+    let row = DeploymentTokenEntity::find()
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    for expires_at in [Some(Utc::now() + Duration::days(10)), None] {
+        let updated = service
+            .update_token(
+                project.id,
+                row.id,
+                UpdateDeploymentTokenRequest {
+                    expires_at: Some(expires_at),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{expires_at:?}: {error}"));
+        assert_eq!(updated.expires_at.is_some(), expires_at.is_some());
+    }
+}
+
+/// Rotation records when the secret changed, and clears the last use of the
+/// old one: the token counts as unused from the rotation, not from an edit.
+#[tokio::test]
+async fn rotation_records_when_the_secret_changed() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let user = Some(a_user(&db).await);
+    let token = service
+        .create_token(project.id, user, token_request("ci", None))
+        .await
+        .unwrap();
+    let row = |id: i32| {
+        let db = db.db.clone();
+        async move {
+            DeploymentTokenEntity::find_by_id(id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    assert_eq!(row(token.id).await.rotated_at, None);
+    // An edit is not a rotation.
+    service
+        .update_token(
+            project.id,
+            token.id,
+            UpdateDeploymentTokenRequest {
+                name: Some("ci renamed".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(row(token.id).await.rotated_at, None);
+
+    let before = Utc::now() - Duration::seconds(1);
+    service.rotate_token(project.id, token.id).await.unwrap();
+    let rotated = row(token.id).await;
+    assert!(rotated.rotated_at.expect("rotation is recorded") >= before);
+    assert_eq!(rotated.last_used_at, None);
+}
+
+/// Rotation and an update both work an expiry out from the row they read.
+/// Each reads it under the row lock, in the transaction that writes it, so
+/// neither writes over what the other stored in between.
+#[tokio::test]
+async fn rotation_and_update_read_the_token_under_its_row_lock() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let now = Utc::now();
+    let stored = temps_entities::deployment_tokens::Model {
+        id: 7,
+        project_id: 3,
+        environment_id: None,
+        deployment_id: None,
+        name: "ci".to_string(),
+        token_hash: "hash".to_string(),
+        token_prefix: "dt_examp".to_string(),
+        encrypted_token: None,
+        permissions: None,
+        is_active: true,
+        expires_at: Some(now + Duration::days(300)),
+        rotated_at: None,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+        created_by: None,
+        sandbox_id: None,
+        auto_injected: false,
+    };
+    let locked_statements = |db: Arc<DbConnection>| -> String {
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the service was dropped"))
+            .into_transaction_log();
+        let transaction = log
+            .iter()
+            .map(|t| format!("{t:?}"))
+            .find(|t| t.contains("UPDATE \"deployment_tokens\""))
+            .expect("the token is updated");
+        assert!(
+            transaction.contains("FOR UPDATE"),
+            "the read is not locked in the writing transaction: {transaction}"
+        );
+        transaction
+    };
+
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored.clone()], vec![stored.clone()]])
+            .into_connection(),
+    );
+    let service = DeploymentTokenService::new(
+        db.clone(),
+        Arc::new(EncryptionService::new(TEST_ENCRYPTION_KEY).unwrap()),
+    );
+    service
+        .rotate_token(3, 7)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(service);
+    let rotation = locked_statements(db);
+    assert!(rotation.contains("rotated_at"), "{rotation}");
+
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored.clone()], vec![stored.clone()]])
+            .into_connection(),
+    );
+    let service = DeploymentTokenService::new(
+        db.clone(),
+        Arc::new(EncryptionService::new(TEST_ENCRYPTION_KEY).unwrap()),
+    );
+    service
+        .update_token(
+            3,
+            7,
+            UpdateDeploymentTokenRequest {
+                expires_at: Some(Some(now + Duration::days(10))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(service);
+    locked_statements(db);
 }
 
 /// A legacy injected token (stored without its value) that two deployments

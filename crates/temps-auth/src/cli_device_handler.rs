@@ -1172,6 +1172,7 @@ mod tests {
             permissions: None,
             is_active: true,
             expires_at: Some(now + Duration::days(90)),
+            rotated_at: None,
             last_used_at: None,
             created_at: now,
             updated_at: now,

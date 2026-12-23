@@ -245,6 +245,7 @@ fn api_key_row() -> temps_entities::api_keys::Model {
         permissions: None,
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,

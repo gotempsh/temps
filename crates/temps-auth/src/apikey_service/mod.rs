@@ -141,16 +141,20 @@ pub struct ApiKeyResponse {
 }
 
 impl ApiKeyResponse {
-    /// Marks what `policy` points out about an active key.
+    /// Marks what `policy` points out about an active key. `rotated_at` is
+    /// when its secret was last rotated: a key not used since counts from
+    /// then, and one never rotated from its creation. Not from its last
+    /// edit, or renaming a key nobody uses would hide it again.
     fn judged_by(
         mut self,
         policy: &CredentialPolicy,
-        updated_at: UtcDateTime,
+        rotated_at: Option<UtcDateTime>,
         now: UtcDateTime,
     ) -> Self {
         if self.status == ApiKeyStatus::Active {
             self.outside_policy = policy.is_exceeded_at(self.expires_at, now);
-            self.unused = policy.is_unused_at(self.last_used_at.unwrap_or(updated_at), now);
+            let since = self.last_used_at.or(rotated_at).unwrap_or(self.created_at);
+            self.unused = policy.is_unused_at(since, now);
         }
         self
     }
@@ -591,6 +595,11 @@ pub fn credential_policy_problem(error: &CredentialPolicyError) -> Problem {
             "credential-policy-unreadable",
             "Credential Policy Unreadable",
         ),
+        CredentialPolicyError::Changed { .. } => (
+            StatusCode::CONFLICT,
+            "credential-policy-changed",
+            "Credential Policy Changed",
+        ),
         CredentialPolicyError::Database(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "database-error",
@@ -907,8 +916,8 @@ impl ApiKeyService {
         let api_keys = api_keys_models
             .into_iter()
             .map(|model| {
-                let updated_at = model.updated_at;
-                ApiKeyResponse::from_model_at(model, now).judged_by(&policy, updated_at, now)
+                let rotated_at = model.rotated_at;
+                ApiKeyResponse::from_model_at(model, now).judged_by(&policy, rotated_at, now)
             })
             .collect();
 
@@ -1434,9 +1443,14 @@ impl ApiKeyService {
         user_id: i32,
         api_key_id: i32,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        // Locked like `update_api_key`: the expiry written below is worked
+        // out from the row, so an expiry another request shortens meanwhile
+        // must not be overwritten with the one read before it.
+        let txn = self.db.begin().await?;
         let api_key = ApiKeyEntity::find_by_id(api_key_id)
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 ApiKeyServiceError::NotFound(format!("API key {} not found", api_key_id))
@@ -1454,13 +1468,17 @@ impl ApiKeyService {
         let key_hash = self.hash_api_key(&new_secret);
         let key_prefix = new_secret.chars().take(8).collect::<String>();
 
-        // The new secret gets no longer life than a new key could have. The
-        // old one stops working either way, so this ends nothing in use.
+        // The new secret gets no longer life than a new key could have, and
+        // an expiry where one is required. The old one stops working either
+        // way, so this ends nothing in use. The key Temps gives a managed
+        // service is not covered: it ends with the service.
         let now = Utc::now();
-        let policy = CredentialPolicy::load(self.db.as_ref()).await?;
-        let expires_at = match api_key.expires_at {
-            Some(expires_at) => Some(policy.clamp(now, expires_at)),
-            None => policy.latest_expiry(now),
+        let expires_at = if api_key.service_id.is_none() {
+            CredentialPolicy::load(&txn)
+                .await?
+                .rotated_expiry(now, api_key.expires_at)
+        } else {
+            api_key.expires_at
         };
         let shortened = expires_at != api_key.expires_at;
 
@@ -1471,11 +1489,14 @@ impl ApiKeyService {
         api_key_active.key_hash = Set(key_hash);
         api_key_active.key_prefix = Set(key_prefix.clone());
         // The old secret is gone, so any "last used" timestamp recorded
-        // against it no longer means anything for the new secret.
+        // against it no longer means anything for the new secret. Until the
+        // new one is used, the key counts as unused from this rotation.
         api_key_active.last_used_at = Set(None);
+        api_key_active.rotated_at = Set(Some(now));
         api_key_active.updated_at = Set(now);
 
-        let updated = api_key_active.update(self.db.as_ref()).await?;
+        let updated = api_key_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(CreateApiKeyResponse {
             id: updated.id,

@@ -89,20 +89,22 @@ struct ReportCounts {
 
 /// The live credentials with what the policy says about each. `$1` is now,
 /// `$2` whether an expiry is required, `$3` the latest expiry one made now
-/// could have, `$4` the instant before which a last use is too long ago.
+/// could have, `$4` the instant before which a last use is too long ago. One
+/// never used counts from when its secret was made: its last rotation, else
+/// its creation. Never from `updated_at`, which a rename moves too.
 ///
 /// Left out: keys Temps gives a managed service and tokens it gives an app or
 /// a sandbox. They end with what they were made for.
 const REPORTED: &str = r#"
 WITH live AS (
     SELECT TRUE AS is_api_key, k.id, k.name, k.key_prefix AS prefix, k.user_id,
-           k.project_id, k.expires_at, k.last_used_at, k.created_at, k.updated_at
+           k.project_id, k.expires_at, k.last_used_at, k.created_at, k.rotated_at
     FROM api_keys k
     WHERE k.is_active AND (k.expires_at IS NULL OR k.expires_at > $1)
       AND k.service_id IS NULL
     UNION ALL
     SELECT FALSE, t.id, t.name, t.token_prefix, t.created_by,
-           t.project_id, t.expires_at, t.last_used_at, t.created_at, t.updated_at
+           t.project_id, t.expires_at, t.last_used_at, t.created_at, t.rotated_at
     FROM deployment_tokens t
     WHERE t.is_active AND (t.expires_at IS NULL OR t.expires_at > $1)
       AND t.created_by IS NOT NULL AND t.sandbox_id IS NULL
@@ -110,7 +112,7 @@ WITH live AS (
     SELECT live.*,
            (($2::boolean AND expires_at IS NULL)
              OR COALESCE(expires_at > $3::timestamptz, FALSE)) AS outside_policy,
-           COALESCE(COALESCE(last_used_at, updated_at) < $4::timestamptz, FALSE) AS unused
+           COALESCE(COALESCE(last_used_at, rotated_at, created_at) < $4::timestamptz, FALSE) AS unused
     FROM live
 ), reported AS (
     SELECT * FROM judged WHERE outside_policy OR unused
@@ -129,7 +131,18 @@ impl ApiKeyService {
         &self,
         policy: CredentialPolicy,
     ) -> Result<(Option<CredentialPolicy>, CredentialPolicy), ApiKeyServiceError> {
-        Ok(policy.store(self.db.as_ref()).await?)
+        self.replace_credential_policy(policy, None).await
+    }
+
+    /// Store the policy when the stored one is still `replaces`, the one the
+    /// caller read and changed; otherwise nothing is written and the error
+    /// names both. `None` replaces whatever is stored.
+    pub async fn replace_credential_policy(
+        &self,
+        policy: CredentialPolicy,
+        replaces: Option<&CredentialPolicy>,
+    ) -> Result<(Option<CredentialPolicy>, CredentialPolicy), ApiKeyServiceError> {
+        Ok(policy.store_replacing(self.db.as_ref(), replaces).await?)
     }
 
     /// The live credentials of the whole server that `policy` points out.

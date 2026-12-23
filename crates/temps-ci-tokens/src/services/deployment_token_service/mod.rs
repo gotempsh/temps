@@ -443,6 +443,14 @@ fn require_allowed_expiry(
     }
 }
 
+/// Whether the server's credential policy covers a token: only one someone
+/// made by hand. The token of an app has no creator, and the token of a
+/// workspace sandbox names the user who started the sandbox but lives and
+/// ends with it; neither is given an expiry or held to one.
+fn policy_covers(token: &temps_entities::deployment_tokens::Model) -> bool {
+    token.created_by.is_some() && token.sandbox_id.is_none()
+}
+
 /// Refuses an expiry that has already passed: the token could never work.
 fn require_future_expiry(expires_at: UtcDateTime) -> Result<(), DeploymentTokenServiceError> {
     if expires_at <= Utc::now() {
@@ -819,9 +827,13 @@ impl DeploymentTokenService {
         token_id: i32,
         request: UpdateDeploymentTokenRequest,
     ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
+        // Locked, with rotation: both work an expiry out from the row, and
+        // neither may write over what the other stored in between.
+        let txn = self.db.begin().await?;
         let token = DeploymentTokenEntity::find_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
@@ -849,14 +861,16 @@ impl DeploymentTokenService {
         }
         // Only a longer life is checked, counted from the token's creation:
         // one already over the limit may be renamed, narrowed or shortened.
+        // And only for a token someone made: an app's or a sandbox's token
+        // may have its expiry removed again.
         if let Some(expires_at) = request.expires_at {
             let extends = match (token.expires_at, expires_at) {
                 (None, _) => false,
                 (Some(_), None) => true,
                 (Some(stored), Some(requested)) => requested > stored,
             };
-            if extends {
-                let policy = CredentialPolicy::load(self.db.as_ref()).await?;
+            if extends && policy_covers(&token) {
+                let policy = CredentialPolicy::load(&txn).await?;
                 require_allowed_expiry(
                     &policy,
                     project_id,
@@ -877,7 +891,7 @@ impl DeploymentTokenService {
                     .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
                     .filter(temps_entities::deployment_tokens::Column::Name.eq(new_name))
                     .filter(temps_entities::deployment_tokens::Column::Id.ne(token_id))
-                    .one(self.db.as_ref())
+                    .one(&txn)
                     .await?;
 
                 if existing.is_some() {
@@ -924,7 +938,8 @@ impl DeploymentTokenService {
         }
         token_active.updated_at = Set(Utc::now());
 
-        let updated_token = token_active.update(self.db.as_ref()).await?;
+        let updated_token = token_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(DeploymentTokenResponse::from(updated_token))
     }
@@ -962,9 +977,14 @@ impl DeploymentTokenService {
         project_id: i32,
         token_id: i32,
     ) -> Result<CreateDeploymentTokenResponse, DeploymentTokenServiceError> {
+        // Locked, with `update_token`: the expiry written below is worked
+        // out from the row, so one another request shortens meanwhile must
+        // not be overwritten with the one read before it.
+        let txn = self.db.begin().await?;
         let token = DeploymentTokenEntity::find_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound(format!(
@@ -988,16 +1008,15 @@ impl DeploymentTokenService {
             })?;
 
         // The new secret of a token someone made gets no longer life than a
-        // new token could have. The old one stops working either way. An
-        // app's own token has no creator and keeps its life: the running app
-        // is not given another one when it ends.
+        // new token could have, and an expiry where one is required. The old
+        // one stops working either way. An app's own token and a sandbox's
+        // keep their life: the running app is not given another token when
+        // its one ends, and a sandbox's ends with the sandbox.
         let now = Utc::now();
-        let expires_at = if token.created_by.is_some() {
-            let policy = CredentialPolicy::load(self.db.as_ref()).await?;
-            match token.expires_at {
-                Some(expires_at) => Some(policy.clamp(now, expires_at)),
-                None => policy.latest_expiry(now),
-            }
+        let expires_at = if policy_covers(&token) {
+            CredentialPolicy::load(&txn)
+                .await?
+                .rotated_expiry(now, token.expires_at)
         } else {
             token.expires_at
         };
@@ -1012,10 +1031,14 @@ impl DeploymentTokenService {
         token_active.encrypted_token = Set(Some(encrypted_token));
         // The old secret is gone, so any "last used" timestamp recorded
         // against it no longer means anything for the new secret.
+        // Until the new one is used, the token counts as unused from this
+        // rotation.
         token_active.last_used_at = Set(None);
+        token_active.rotated_at = Set(Some(now));
         token_active.updated_at = Set(now);
 
-        let updated = token_active.update(self.db.as_ref()).await?;
+        let updated = token_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(CreateDeploymentTokenResponse {
             id: updated.id,
