@@ -220,6 +220,9 @@ pub enum RefreshOutcome {
     /// surfaced by `/api/geo/status`, `temps doctor` and the settings page) so
     /// "nothing is refreshing" always comes with the reason and the fix.
     SkippedNoLicenseKey,
+    /// The private server setting stops the download. Recorded with that
+    /// reason, for the same purpose.
+    SkippedPrivateServer,
 }
 
 /// Resolved path of the city database for this process.
@@ -854,6 +857,10 @@ pub async fn run_refresh_cycle(
     http: &reqwest::Client,
     path: &Path,
 ) -> Result<RefreshOutcome, GeoIpError> {
+    // Before the license key: adding one changes nothing on a private server.
+    if let Err(blocked) = temps_core::outbound::permit(OutboundCall::GeoDatabase) {
+        return skip_on_private_server(settings, &blocked).await;
+    }
     let Some(license_key) = license_key.filter(|key| !key.is_empty()) else {
         info!(
             path = %path.display(),
@@ -879,10 +886,10 @@ pub async fn run_refresh_cycle(
                     source,
                     build_epoch,
                 } => (*source, *build_epoch, false),
-                // `attempt_refresh` never returns this; the skip is handled
+                // `attempt_refresh` never returns these; the skips are handled
                 // above, before any network call.
-                RefreshOutcome::SkippedNoLicenseKey => {
-                    return Ok(RefreshOutcome::SkippedNoLicenseKey)
+                RefreshOutcome::SkippedNoLicenseKey | RefreshOutcome::SkippedPrivateServer => {
+                    return Ok(outcome)
                 }
             };
             settings
@@ -890,6 +897,8 @@ pub async fn run_refresh_cycle(
                 .await?;
             Ok(outcome)
         }
+        // Switched on after the check above.
+        Err(GeoIpError::PrivateServer(blocked)) => skip_on_private_server(settings, &blocked).await,
         Err(error) => {
             let reason = redact_license_key(error.to_string(), license_key);
             if let Err(persist_error) = settings.record_check_failure(&reason).await {
@@ -901,6 +910,15 @@ pub async fn run_refresh_cycle(
             Err(error)
         }
     }
+}
+
+async fn skip_on_private_server(
+    settings: &GeoSettingsService,
+    blocked: &temps_core::outbound::OutboundBlocked,
+) -> Result<RefreshOutcome, GeoIpError> {
+    debug!("{blocked}; lookups keep using the geolocation database on disk");
+    settings.record_check_skipped_private_server().await?;
+    Ok(RefreshOutcome::SkippedPrivateServer)
 }
 
 /// Start the periodic refresh loop, at most once per process.
@@ -1029,7 +1047,7 @@ pub fn spawn_refresh_job(
                 ),
                 // Already logged with the reason and the fix inside
                 // `run_refresh_cycle`, and recorded in the settings row.
-                Ok(RefreshOutcome::SkippedNoLicenseKey) => {}
+                Ok(RefreshOutcome::SkippedNoLicenseKey | RefreshOutcome::SkippedPrivateServer) => {}
                 Err(error) => warn!(
                     error = %redact_license_key(error.to_string(), license_key.as_deref()),
                     interval_hours,
@@ -1728,6 +1746,23 @@ mod tests {
             assert!(matches!(error, GeoIpError::PrivateServer(_)), "{error}");
         }
         assert!(!path.exists());
+    }
+
+    /// A paused download is a skip with its own reason, never a failure,
+    /// with or without a license key.
+    #[tokio::test]
+    async fn a_scheduled_cycle_on_a_private_server_is_skipped_not_failed() {
+        let service = GeoIpService::Mock(crate::MockGeoIpService::new());
+        let _private = temps_core::outbound::testing::private_server(true);
+        for key in [None, Some("license")] {
+            let (settings, http, dir) = skip_test_fixture();
+            let path = dir.path().join(CITY_DB_FILENAME);
+            let outcome = run_refresh_cycle(&service, &settings, key, &http, &path)
+                .await
+                .expect("a stopped download is not a failure");
+            assert_eq!(outcome, RefreshOutcome::SkippedPrivateServer);
+            assert!(!path.exists());
+        }
     }
 
     #[tokio::test]

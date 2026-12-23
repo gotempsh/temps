@@ -2318,30 +2318,36 @@ impl AgentCliAiService {
         let installed_version = (installed.0 == 0)
             .then(|| hu::parse_version(&installed.1))
             .flatten();
-        let latest = self
-            .run_in_workspace(
-                principal_id,
-                hu::latest_version_command(package),
-                hu::LATEST_COMMAND_TIMEOUT,
-                false,
-            )
-            .await;
-        let (latest_version, latest_detail) = match latest {
-            Ok((0, stdout, _)) => (hu::parse_version(&stdout), None),
-            Ok((code, _, stderr)) => (
-                None,
-                Some(format!(
-                    "the latest version could not be looked up (exit {code}): {}",
-                    scrub_and_bound(&stderr)
-                )),
-            ),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "the latest version could not be looked up: {error}"
-                )),
-            ),
-        };
+        let (latest_version, latest_detail) =
+            match temps_core::outbound::permit(OutboundCall::CodingAgentVersions) {
+                Err(blocked) => (None, Some(blocked.to_string())),
+                Ok(()) => {
+                    let latest = self
+                        .run_in_workspace(
+                            principal_id,
+                            hu::latest_version_command(package),
+                            hu::LATEST_COMMAND_TIMEOUT,
+                            false,
+                        )
+                        .await;
+                    match latest {
+                        Ok((0, stdout, _)) => (hu::parse_version(&stdout), None),
+                        Ok((code, _, stderr)) => (
+                            None,
+                            Some(format!(
+                                "the latest version could not be looked up (exit {code}): {}",
+                                scrub_and_bound(&stderr)
+                            )),
+                        ),
+                        Err(error) => (
+                            None,
+                            Some(format!(
+                                "the latest version could not be looked up: {error}"
+                            )),
+                        ),
+                    }
+                }
+            };
         let detail = match (&installed_version, &latest_version) {
             (None, _) => {
                 Some("the installed version could not be read from the workspace".to_string())
@@ -8329,6 +8335,30 @@ mod tests {
                 keep_checked_status: false,
             });
         }));
+    }
+
+    /// A private server reads the installed version and asks nobody for the
+    /// latest one, and says so.
+    #[tokio::test]
+    async fn a_private_server_does_not_look_up_the_latest_version() {
+        let harness = harness_update_service(0, false);
+        let looked_up = Arc::new(AtomicUsize::new(0));
+        let seen = looked_up.clone();
+        *harness.on_latest_lookup.lock().expect("hook lock") = Some(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let _private = temps_core::outbound::testing::private_server(true);
+        let status = harness
+            .service
+            .workspace_harness_update_status("claude_cli", 42, true)
+            .await
+            .expect("the workspace is read");
+        assert_eq!(status.installed_version.as_deref(), Some("2.1.296"));
+        assert_eq!(status.latest_version, None);
+        assert!(!status.update_available);
+        let detail = status.detail.expect("says why");
+        assert!(detail.contains("Outgoing connections"), "{detail}");
+        assert_eq!(looked_up.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

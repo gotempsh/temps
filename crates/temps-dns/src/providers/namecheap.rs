@@ -77,13 +77,16 @@ impl NamecheapProvider {
             return Ok(ip.clone());
         }
 
-        if let Some(address) = temps_core::outbound::public_address() {
+        // Namecheap takes an IPv4 address only.
+        if let Some(address) =
+            temps_core::outbound::public_address().filter(std::net::IpAddr::is_ipv4)
+        {
             return Ok(address.to_string());
         }
         temps_core::outbound::permit(OutboundCall::PublicIpLookup).map_err(|blocked| {
             DnsError::ApiError(format!(
-                "Namecheap needs this server's public IP: {blocked}. Enter the public address \
-                 there, or a client IP on the provider"
+                "Namecheap needs this server's public IPv4 address: {blocked}. Enter it there, \
+                 or a client IP on the provider"
             ))
         })?;
 
@@ -1564,5 +1567,11 @@ mod integration_tests {
         let _address =
             temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
         assert_eq!(provider.get_client_ip().await.unwrap(), "203.0.113.7");
+
+        // Namecheap refuses an IPv6 client address, so it is not sent one.
+        let _address =
+            temps_core::outbound::testing::public_address("2001:db8::7".parse().unwrap());
+        let error = provider.get_client_ip().await.unwrap_err().to_string();
+        assert!(error.contains("IPv4"), "{error}");
     }
 }

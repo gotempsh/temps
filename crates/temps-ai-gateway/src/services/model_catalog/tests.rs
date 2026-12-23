@@ -476,16 +476,27 @@ async fn a_fetch_is_bounded_by_size_and_reports_http_failures() {
     let client = ProviderHttpClient::unrestricted_for_tests();
     let url = |path: &str| url::Url::parse(&format!("{}{path}", server.uri())).unwrap();
 
-    let body = source::fetch_catalog(&client, &url("/ok.json"))
+    let body = source::fetch_catalog(&client, &url("/ok.json"), false)
         .await
         .unwrap();
     assert_eq!(body, SAMPLE.as_bytes());
+    {
+        // The setting can change after the refresh started.
+        let _private = temps_core::outbound::testing::private_server(true);
+        assert!(matches!(
+            source::fetch_catalog(&client, &url("/ok.json"), true).await,
+            Err(ModelCatalogError::PrivateServer(_))
+        ));
+        assert!(source::fetch_catalog(&client, &url("/ok.json"), false)
+            .await
+            .is_ok());
+    }
     assert!(matches!(
-        source::fetch_catalog(&client, &url("/big.json")).await,
+        source::fetch_catalog(&client, &url("/big.json"), false).await,
         Err(ModelCatalogError::TooLarge { limit_bytes, .. }) if limit_bytes == MAX_CATALOG_BYTES
     ));
     assert!(matches!(
-        source::fetch_catalog(&client, &url("/missing.json")).await,
+        source::fetch_catalog(&client, &url("/missing.json"), false).await,
         Err(ModelCatalogError::HttpStatus { status: 404, .. })
     ));
 }

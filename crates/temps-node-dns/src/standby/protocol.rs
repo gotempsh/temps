@@ -40,8 +40,9 @@ pub struct StandbyConfig {
     /// Those of `upstream_resolvers` that Temps added itself.
     #[serde(default)]
     pub added_public_resolvers: Vec<SocketAddr>,
-    /// The agent's private server setting when it armed the standby, which
-    /// has no control plane to hear it from.
+    /// The agent's private server setting, which the standby has no control
+    /// plane to hear from. The link fills in the current value and arms the
+    /// standby again when it changes.
     #[serde(default)]
     pub private_server: bool,
 }

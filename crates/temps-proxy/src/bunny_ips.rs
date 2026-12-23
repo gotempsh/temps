@@ -229,7 +229,7 @@ async fn refresh_loop(ips: Arc<ArcSwap<HashSet<IpAddr>>>) {
             tokio::time::sleep(RETRY_INTERVAL).await;
             continue;
         }
-        let delay = match refresh_once(&client, &ips).await {
+        let delay = match refresh_once(&client, &ips, BUNNY_IPV4_URL, BUNNY_IPV6_URL).await {
             Ok(count) => {
                 debug!("Bunny edge IPs refreshed: {count} addresses");
                 REFRESH_INTERVAL
@@ -266,9 +266,11 @@ fn check_families_complete(v4: &[IpAddr], v6: &[IpAddr]) -> Result<(), String> {
 async fn refresh_once(
     client: &reqwest::Client,
     ips: &ArcSwap<HashSet<IpAddr>>,
+    ipv4_url: &str,
+    ipv6_url: &str,
 ) -> Result<usize, String> {
-    let v4 = fetch_ip_list(client, BUNNY_IPV4_URL).await?;
-    let v6 = fetch_ip_list(client, BUNNY_IPV6_URL).await?;
+    let v4 = fetch_ip_list(client, ipv4_url).await?;
+    let v6 = fetch_ip_list(client, ipv6_url).await?;
 
     check_families_complete(&v4, &v6)?;
 
@@ -287,6 +289,8 @@ async fn refresh_once(
 /// not treated as an error here; callers decide what to do with a zero-length
 /// family.
 async fn fetch_ip_list(client: &reqwest::Client, url: &str) -> Result<Vec<IpAddr>, String> {
+    // Before every request: the server can become private between the two.
+    temps_core::outbound::permit(OutboundCall::BunnyRanges).map_err(|e| e.to_string())?;
     let response = client
         .get(url)
         .send()
@@ -404,6 +408,38 @@ mod tests {
     fn trust_with(ips: &[&str]) -> BunnyIpTrust {
         let set: HashSet<IpAddr> = ips.iter().map(|s| ip(s)).collect();
         BunnyIpTrust::with_ips(set)
+    }
+
+    /// The setting applies to a refresh that is already running: the second
+    /// list is not requested, and the known addresses stay.
+    #[tokio::test]
+    async fn a_refresh_stops_when_the_server_becomes_private_meanwhile() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _open = temps_core::outbound::testing::private_server(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]).await;
+                // On this test's thread, for the rest of it.
+                std::mem::forget(temps_core::outbound::testing::private_server(true));
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\n203.0.113.9",
+                    )
+                    .await;
+            }
+        });
+        let known = ArcSwap::from_pointee(HashSet::from([ip("198.51.100.1")]));
+        let error = refresh_once(&reqwest::Client::new(), &known, &url, &url)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Outgoing connections"), "{error}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(known.load().contains(&ip("198.51.100.1")));
     }
 
     /// Every vendored IP in the builtin list must parse — a typo would silently

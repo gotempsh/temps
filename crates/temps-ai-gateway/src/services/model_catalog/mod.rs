@@ -782,8 +782,10 @@ impl ModelCatalogService {
             .map_err(|_| ModelCatalogError::RefreshInProgress)?;
         let started = Instant::now();
         let row = Self::ensure_settings_row(self.db.as_ref()).await?;
+        // An operator's own source is not stopped.
+        let public_catalog = row.source_url.is_none();
         // Before the attempt is recorded, so nothing looks like a failure.
-        if row.source_url.is_none() {
+        if public_catalog {
             temps_core::outbound::permit(OutboundCall::ModelCatalog)?;
         }
         let url = row
@@ -797,7 +799,7 @@ impl ModelCatalogService {
 
         let fetched = async {
             let parsed_url = source::validate_source_url(&url)?;
-            let body = source::fetch_catalog(&self.client, &parsed_url).await?;
+            let body = source::fetch_catalog(&self.client, &parsed_url, public_catalog).await?;
             source::parse_catalog(&url, &body)
         }
         .await;

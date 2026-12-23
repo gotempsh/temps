@@ -252,6 +252,14 @@ export function describeGeoRefreshState(status: GeoStatusSnapshot): {
 } {
   const cadence = `every ${status.refresh_interval_hours} hours`
 
+  if (status.last_check_status === 'skipped_private_server') {
+    return {
+      level: 'ok',
+      headline: 'Automatic refreshes are stopped',
+      detail:
+        'This server is private, so nothing is downloaded. Lookups keep using the database already on disk. See: temps settings outbound',
+    }
+  }
   if (status.last_check_status === 'skipped_no_license_key') {
     return {
       level: 'warn',
@@ -545,6 +553,8 @@ async function showSettings(options: { json?: boolean }): Promise<void> {
       'Last Check',
       colors.warning(`Failed: ${geo.last_error ?? 'no reason recorded'}`),
     )
+  } else if (geo?.last_check_status === 'skipped_private_server') {
+    keyValue('Last Check', colors.muted('Stopped — this server is private'))
   } else if (geo?.last_check_status === 'skipped_no_license_key') {
     // Never blank: without a key the scheduled job downloads nothing, and that
     // is a configuration state with a fix, not a failure to hide.

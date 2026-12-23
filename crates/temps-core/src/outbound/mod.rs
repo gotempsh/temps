@@ -226,7 +226,7 @@ pub enum OutboundTrigger {
 }
 
 /// One declared destination.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutboundDestination {
     /// Stable name. For a call the private server setting stops, the
@@ -235,8 +235,8 @@ pub struct OutboundDestination {
     /// What Temps does there.
     pub title: String,
     pub trigger: OutboundTrigger,
-    /// Hostnames (or addresses) contacted, as a firewall needs them. A leading
-    /// `*.` stands for any one label.
+    /// Hostnames (or addresses) contacted, as a firewall needs them. A `*`
+    /// stands for any one label.
     pub hosts: Vec<String>,
     /// Ports and protocol, e.g. `443/tcp`.
     pub ports: Vec<String>,
@@ -251,7 +251,6 @@ pub struct OutboundDestination {
     /// Crates allowed to name these hosts. Checked by
     /// `scripts/outbound_addresses.py`; not part of the API.
     #[serde(default, skip_serializing)]
-    #[schema(ignore)]
     pub crates: Vec<String>,
 }
 

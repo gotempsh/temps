@@ -123,7 +123,9 @@ function StatusSection({
             {toggle.disabledReason ??
               (status.source === 'environment'
                 ? 'Saved for when the host opt-out is removed. Nothing is sent while the override is set.'
-                : 'Takes effect immediately. Every change is recorded in the audit log.')}
+                : status.source === 'private_server'
+                  ? 'Saved for when the server is no longer private. Nothing is sent until then.'
+                  : 'Takes effect immediately. Every change is recorded in the audit log.')}
           </p>
         </div>
         <Switch

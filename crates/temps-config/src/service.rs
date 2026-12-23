@@ -3448,8 +3448,18 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             .insert(&transaction)
             .await?;
         }
-        transaction.commit().await?;
-        after.publish();
+        {
+            // Commit and publish under the settings-cache guard, so a load
+            // that read the row before this change cannot publish the old
+            // value afterwards, and two saves publish in the order they
+            // commit. Nothing takes the row lock while holding the guard, so
+            // waiting for it here cannot deadlock.
+            let mut cache = self.settings_cache.write().await;
+            transaction.commit().await?;
+            cache.generation = cache.generation.wrapping_add(1);
+            self.settings_snapshot.store(None);
+            after.publish();
+        }
         self.invalidate_settings_cache().await;
         Ok((before, after))
     }
@@ -5298,6 +5308,55 @@ mod tests {
             .iter()
             .flat_map(|transaction| transaction.statements())
             .all(|statement| !statement.to_string().starts_with("UPDATE ")));
+    }
+
+    /// The setting is committed and published in one step that a settings
+    /// load cannot interleave with: while one holds the cache, nothing is
+    /// committed yet, so it cannot publish the old value over the new one.
+    /// Stores an address only: publishing `enabled` would reach other tests.
+    #[tokio::test]
+    async fn the_private_server_setting_commits_under_the_settings_cache_guard() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping private server test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("private server test database failed: {error}"),
+        };
+        let service = Arc::new(ConfigService::new(test_config(), database.db.clone()));
+        service
+            .update_settings(service.get_settings().await.expect("settings"))
+            .await
+            .expect("a settings row");
+        let stored = || async {
+            let row = settings::Entity::find_by_id(1)
+                .one(database.db.as_ref())
+                .await
+                .expect("read the row")
+                .expect("a settings row");
+            PrivateServerSettings::from_document(&row.data).public_address
+        };
+
+        let loading = service.settings_cache.read().await;
+        let saving = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .set_private_server(PrivateServerSettings {
+                        enabled: false,
+                        public_address: Some("203.0.113.7".to_string()),
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(stored().await, None, "committed while a load was running");
+        drop(loading);
+        saving.await.expect("task").expect("save");
+        assert_eq!(stored().await.as_deref(), Some("203.0.113.7"));
     }
 
     #[tokio::test]

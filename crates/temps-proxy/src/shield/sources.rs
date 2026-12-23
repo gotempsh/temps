@@ -102,6 +102,8 @@ pub enum SourceError {
     Snapshot(#[from] SnapshotError),
     #[error("could not read the platform Shield settings: {0}")]
     Settings(String),
+    #[error(transparent)]
+    PrivateServer(#[from] temps_core::outbound::OutboundBlocked),
 }
 
 /// What one fetch found.
@@ -228,6 +230,34 @@ impl ShieldSources {
         let Some(claim) = self.claim(feed).await? else {
             return Ok(Fetched::NotDue);
         };
+        match self.fetch_claimed(feed, claim).await {
+            // Became private while it ran: hand the claim back, so the first
+            // pass after the setting is switched off fetches the feed.
+            Err(SourceError::PrivateServer(blocked)) => {
+                debug!(source = feed.name, "{blocked}");
+                self.release_claim(feed).await?;
+                Ok(Fetched::NotDue)
+            }
+            fetched => fetched,
+        }
+    }
+
+    async fn release_claim(&self, feed: &Feed) -> Result<(), DbErr> {
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE shield_sources SET last_attempt_at = NULL WHERE name = $1",
+                [feed.name.into()],
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn fetch_claimed(
+        &self,
+        feed: &'static Feed,
+        claim: Claim,
+    ) -> Result<Fetched, SourceError> {
         let now = Utc::now();
         let mut documents: BTreeMap<&str, Document> = BTreeMap::new();
         for url in feed.urls {
@@ -350,6 +380,7 @@ impl ShieldSources {
         if let Some(etag) = etag {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
+        temps_core::outbound::permit(OutboundCall::ShieldFeeds)?;
         let mut response = request.send().await.map_err(http)?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
@@ -1132,6 +1163,52 @@ mod tests {
             Err(error) if is_container_runtime_unavailable(&error.to_string()) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The setting applies to a fetch that is already running: the feed's
+    /// next document is not requested, nothing is recorded as an error, and
+    /// the feed is due again at once when the setting is switched off.
+    #[tokio::test]
+    async fn a_fetch_stops_when_the_server_becomes_private_meanwhile() -> anyhow::Result<()> {
+        let Some(database) = database().await? else {
+            eprintln!("Skipping shield sources integration: Docker runtime unavailable");
+            return Ok(());
+        };
+        let _open = temps_core::outbound::testing::private_server(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]).await;
+                // On this test's thread, for the rest of it.
+                std::mem::forget(temps_core::outbound::testing::private_server(true));
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\n198.18.0.0/15\n",
+                    )
+                    .await;
+            }
+        });
+        let urls: &'static [&'static str] = Box::leak(Box::new([
+            &*format!("http://{address}/a.txt").leak(),
+            &*format!("http://{address}/b.txt").leak(),
+        ]));
+        let feeds: &'static [Feed] = Box::leak(Box::new([Feed {
+            urls,
+            ..feed("two", String::new(), ListVerdict::Block)
+        }]));
+        let sources = ShieldSources::with_feeds(database.connection_arc().clone(), feeds)?;
+        sources.ensure_sources().await?;
+        assert_eq!(sources.fetch(&feeds[0]).await?, Fetched::NotDue);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let _open = temps_core::outbound::testing::private_server(false);
+        assert_eq!(sources.fetch(&feeds[0]).await?, Fetched::NotDue);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "the feed was due again");
+        Ok(())
     }
 
     /// The whole path: fetch, claim, 304, compile, the daily recompile, and

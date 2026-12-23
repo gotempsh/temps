@@ -829,7 +829,9 @@ pub struct GeoSettingsMasked {
     pub source: Option<String>,
     /// When a refresh was last attempted, successful or not (ISO 8601, UTC).
     pub last_check_at: Option<String>,
-    /// `ok` or `error` for the most recent refresh attempt.
+    /// The most recent refresh attempt: `ok`, `error`, or why it downloaded
+    /// nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+    /// when none has run yet
     pub last_check_status: Option<String>,
     /// Redacted reason the last refresh failed. Never contains the key.
     pub last_error: Option<String>,

@@ -2356,6 +2356,10 @@ pub const GEO_CHECK_STATUS_ERROR: &str = "error";
 /// being refreshed by design, and the status endpoint, `temps doctor` and the
 /// settings UI all render this as "add a license key to enable refreshes".
 pub const GEO_CHECK_STATUS_SKIPPED_NO_LICENSE_KEY: &str = "skipped_no_license_key";
+/// `GeoSettings::last_check_status` when the scheduled job downloaded nothing
+/// because the private server setting stops it. Not a failure: the database
+/// on disk stays in use, and downloads resume when the setting is off.
+pub const GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER: &str = "skipped_private_server";
 
 /// Whether a settings write intended to change the stored MaxMind license key.
 ///

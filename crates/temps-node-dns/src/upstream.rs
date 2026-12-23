@@ -328,6 +328,16 @@ mod tests {
         assert!(upstream.is_some());
     }
 
+    /// Without `sync` there is no settings source: nothing is left out.
+    #[cfg(not(feature = "sync"))]
+    #[test]
+    fn without_a_settings_source_every_server_is_asked() {
+        let public: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let only_public = UpstreamResolver::new(&[public], &[public]).unwrap();
+        assert!(only_public.current().is_some());
+    }
+
+    #[cfg(feature = "sync")]
     #[test]
     fn a_private_server_asks_only_the_hosts_own_servers() {
         let host: SocketAddr = "192.0.2.53:53".parse().unwrap();

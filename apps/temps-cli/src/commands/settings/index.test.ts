@@ -205,6 +205,18 @@ describe('describeGeoRefreshState', () => {
     expect(state.detail).toContain('every 24 hours')
   })
 
+  test('does not call a private server broken or ask it for a license key', () => {
+    const state = describeGeoRefreshState({
+      ...base,
+      license_key_configured: false,
+      last_check_at: '2026-09-17T03:14:00Z',
+      last_check_status: 'skipped_private_server',
+    })
+    expect(state.level).toBe('ok')
+    expect(state.detail).toContain('This server is private')
+    expect(state.detail).not.toContain('MaxMind')
+  })
+
   test('surfaces the recorded reason a check failed', () => {
     const state = describeGeoRefreshState({
       ...base,

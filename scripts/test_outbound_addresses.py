@@ -65,6 +65,8 @@ class Scan(unittest.TestCase):
                 'const A: &str = "https://api.vendor.io";\n'
                 "fn go() { let _ = temps_core::outbound::permit(\n"
                 "    temps_core::outbound::OutboundCall::Lookup); }\n"
+                "// permit(OutboundCall::Commented)\n"
+                'const LOG: &str = "permit(OutboundCall::Quoted)";\n'
                 "#[cfg(test)]\nmod tests {\n"
                 '    const B: &str = "https://fixture.vendor.io";\n'
                 "    fn t() { let _ = permit(OutboundCall::OnlyTested); }\n}\n"

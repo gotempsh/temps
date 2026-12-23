@@ -4,6 +4,8 @@
 import {
   getOutboundConnectionsOptions,
   getOutboundConnectionsQueryKey,
+  getPublicIpQueryKey,
+  getTelemetrySettingsQueryKey,
   updatePrivateServerMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import type {
@@ -81,8 +83,19 @@ function PrivateServerSection({
   })
   const update = useMutation({
     ...updatePrivateServerMutation(),
-    onSuccess: (saved) => {
-      queryClient.setQueryData(getOutboundConnectionsQueryKey(), saved)
+    onSuccess: async (saved) => {
+      // A read that started before the save must not replace its answer.
+      const queryKey = getOutboundConnectionsQueryKey()
+      await queryClient.cancelQueries({ queryKey })
+      queryClient.setQueryData(queryKey, saved)
+      // What other pages show of this setting.
+      for (const key of [
+        ['platform-settings'],
+        getTelemetrySettingsQueryKey(),
+        getPublicIpQueryKey(),
+      ]) {
+        void queryClient.invalidateQueries({ queryKey: key })
+      }
       toast.success(
         saved.private_server
           ? 'Temps no longer makes calls on its own'
@@ -183,6 +196,9 @@ function DestinationRow({ destination }: { destination: OutboundConnection }) {
           {destination.hosts.map((host) => (
             <li key={host}>{host}</li>
           ))}
+          <li className="text-muted-foreground">
+            {destination.ports.join(', ')}
+          </li>
         </ul>
         <p className="mt-1 text-xs text-muted-foreground">
           {destination.when}.
@@ -213,9 +229,15 @@ function DestinationTables({
   return (
     <section className="space-y-4" aria-labelledby="outbound-addresses">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="outbound-addresses" className="text-base font-medium">
-          Addresses
-        </h2>
+        <div>
+          <h2 id="outbound-addresses" className="text-base font-medium">
+            Addresses
+          </h2>
+          <p className="text-xs text-muted-foreground">
+            For a firewall, add the addresses you entered yourself, such as an
+            S3 endpoint or an SMTP server.
+          </p>
+        </div>
         <CopyButton
           value={firewallAllowlist(status.destinations)}
           variant="outline"

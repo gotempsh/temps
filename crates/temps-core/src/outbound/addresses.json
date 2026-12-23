@@ -31,7 +31,7 @@
         "443/tcp"
       ],
       "purpose": "Fills in the address DNS records should point at. Without it, enter the address by hand.",
-      "when": "When a console page or a DNS check needs the address (kept for ten minutes), and when `temps setup` or a join through a relay is not given one",
+      "when": "When a console page or a DNS check needs the address (kept for ten minutes), and when `temps setup` is not given one",
       "stopped_by": "Settings > Outgoing connections > Private server, or entering the public address there",
       "stopped_by_private_server": true,
       "crates": [
@@ -404,7 +404,7 @@
         "443/tcp",
         "22/tcp"
       ],
-      "purpose": "Clones repositories, sets statuses and comments on merge requests. A self-hosted GitLab is contacted at its own address instead.",
+      "purpose": "Clones repositories, sets statuses and comments on merge requests. A self-hosted GitLab is contacted at its own address instead, which is not in this list.",
       "when": "Only for repositories and connections on GitLab",
       "stopped_by": "Removing the Git connection",
       "stopped_by_private_server": false,
@@ -501,12 +501,13 @@
         "api.cloudflare.com",
         "api.telegram.org",
         "hooks.slack.com",
-        "ses.amazonaws.com"
+        "ses.amazonaws.com",
+        "email.*.amazonaws.com"
       ],
       "ports": [
         "443/tcp"
       ],
-      "purpose": "Delivers mail and alerts. Amazon SES is contacted at its regional address (email.<region>.amazonaws.com), an SMTP server or a webhook at the address given.",
+      "purpose": "Delivers mail and alerts. An SMTP server or a webhook is contacted at the address you entered, which is not in this list.",
       "when": "Only for a provider that is set up",
       "stopped_by": "Removing the provider",
       "stopped_by_private_server": false,
@@ -520,12 +521,14 @@
       "title": "Object storage for backups and archives",
       "trigger": "configured",
       "hosts": [
-        "s3.amazonaws.com"
+        "s3.amazonaws.com",
+        "s3.*.amazonaws.com",
+        "*.s3.*.amazonaws.com"
       ],
       "ports": [
         "443/tcp"
       ],
-      "purpose": "Stores backups and archives. Any other S3 storage is contacted at its own address.",
+      "purpose": "Stores backups and archives. Any other S3 storage is contacted at the address you entered, which is not in this list.",
       "when": "On the backup schedule",
       "stopped_by": "Removing the storage",
       "stopped_by_private_server": false,
@@ -620,12 +623,13 @@
         "tuf-repo-cdn.sigstore.dev",
         "temps.sh",
         "s3.amazonaws.com",
-        "registry-1.docker.io"
+        "registry-1.docker.io",
+        "api.ipify.org"
       ],
       "ports": [
         "443/tcp"
       ],
-      "purpose": "`temps upgrade` (also when started from the console, and to check a release's signature), `temps setup`, `temps doctor`, the Firecracker installer and installing Temps on a new node over SSH.",
+      "purpose": "`temps upgrade` (also when started from the console, and to check a release's signature), `temps setup`, `temps doctor`, `temps join` through a relay (looks up the node's public address when it is not given one), the Firecracker installer and installing Temps on a new node over SSH.",
       "when": "While one of those commands runs",
       "stopped_by": "Not running the command",
       "stopped_by_private_server": false,

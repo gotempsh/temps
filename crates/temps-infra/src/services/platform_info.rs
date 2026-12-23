@@ -14,6 +14,13 @@ use crate::types::{
     ServerMode,
 };
 
+/// Who is asked for this server's public address, in this order.
+const PUBLIC_IP_SERVICES: [&str; 3] = [
+    "https://api.ipify.org?format=json",
+    "https://ipinfo.io/json",
+    "https://api.myip.com",
+];
+
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
@@ -196,16 +203,11 @@ impl PlatformInfoService {
             }
         }
 
-        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::PublicIpLookup) {
-            return PublicIpInfo {
-                ip: None,
-                source: None,
-                error: Some(format!("{blocked}. Enter the public address there")),
-            };
-        }
+        self.look_up_public_ip(&PUBLIC_IP_SERVICES).await
+    }
 
-        info!("Fetching public IP address from external service");
-
+    /// Ask `services` in turn for this server's public address.
+    async fn look_up_public_ip(&self, services: &[&str]) -> PublicIpInfo {
         // Create HTTP client with timeout to prevent hanging
         let client = match temps_core::http_client::client_builder()
             .connect_timeout(Duration::from_secs(5))
@@ -223,14 +225,20 @@ impl PlatformInfoService {
             }
         };
 
-        // Try multiple services to get the public IP
-        let services = vec![
-            "https://api.ipify.org?format=json",
-            "https://ipinfo.io/json",
-            "https://api.myip.com",
-        ];
-
-        for service in services {
+        for service in services.iter().copied() {
+            // Before every request: one can wait ten seconds, long enough for
+            // an administrator to make the server private meanwhile.
+            if let Err(blocked) = temps_core::outbound::permit(OutboundCall::PublicIpLookup) {
+                return PublicIpInfo {
+                    ip: None,
+                    source: None,
+                    error: Some(format!("{blocked}. Enter the public address there")),
+                };
+            }
+            debug!(
+                service,
+                "Asking an external service for the public IP address"
+            );
             match client.get(service).send().await {
                 Ok(response) => {
                     if let Ok(json) = response.json::<serde_json::Value>().await {
@@ -493,6 +501,12 @@ impl PlatformInfoService {
 
     /// Get public IP with automatic cache refresh if needed
     pub async fn get_public_ip_with_fallback(&self) -> Option<String> {
+        // The entered address wins here too, or DNS records would keep the
+        // one looked up before it was entered.
+        if let Some(address) = temps_core::outbound::public_address() {
+            return Some(address.to_string());
+        }
+
         // Try cache first
         if let Some(ip) = self.get_cached_public_ip() {
             return Some(ip);
@@ -752,5 +766,44 @@ mod tests {
         let entered = service.get_public_ip().await;
         assert_eq!(entered.ip.as_deref(), Some("203.0.113.7"));
         assert_eq!(entered.source.as_deref(), Some("setting"));
+        // Also for what creates DNS records.
+        assert_eq!(
+            service.get_public_ip_with_fallback().await.as_deref(),
+            Some("203.0.113.7")
+        );
+    }
+
+    /// The setting applies to a lookup that is already running: the next
+    /// service is not asked.
+    #[tokio::test]
+    async fn a_lookup_stops_when_the_server_becomes_private_meanwhile() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let service = PlatformInfoService::with_handle(Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )));
+        let _open = temps_core::outbound::testing::private_server(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]).await;
+                // On this test's thread, for the rest of it.
+                std::mem::forget(temps_core::outbound::testing::private_server(true));
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 503 Busy\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let answer = service.look_up_public_ip(&[&url, &url]).await;
+        assert_eq!(answer.ip, None);
+        let error = answer.error.expect("says why");
+        assert!(error.contains("Outgoing connections"), "{error}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

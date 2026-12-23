@@ -226,7 +226,10 @@ impl TelemetrySettingsService {
     fn status_for(&self, preference: Option<bool>) -> TelemetryStatus {
         let (enabled, source) =
             match resolve_status(self.reporter.is_some(), self.env_opted_out, preference) {
-                (true, _) if temps_core::outbound::is_private_server() => {
+                // Over an "off" too: switching it on would not send anything.
+                (_, TelemetryStatusSource::AdminSetting | TelemetryStatusSource::Default)
+                    if temps_core::outbound::is_private_server() =>
+                {
                     (false, TelemetryStatusSource::PrivateServer)
                 }
                 resolved => resolved,
@@ -410,6 +413,22 @@ pub(crate) mod tests {
         let status = service.status().await.unwrap();
         assert_eq!(status.source, TelemetryStatusSource::AdminSetting);
         assert!(status.enabled && reporter.is_enabled());
+
+        // Also when the preference is off or was never set: the page must not
+        // say that switching it on takes effect.
+        for preference in [Some(false), None] {
+            let service = TelemetrySettingsService::new(
+                Some(reporter.clone()),
+                Arc::new(MemoryStore {
+                    value: Mutex::new(preference),
+                    fail_writes: false,
+                }),
+            );
+            let _private = temps_core::outbound::testing::private_server(true);
+            let status = service.status().await.unwrap();
+            assert_eq!(status.source, TelemetryStatusSource::PrivateServer);
+            assert!(!status.enabled);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

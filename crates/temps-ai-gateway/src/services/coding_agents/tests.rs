@@ -389,6 +389,35 @@ async fn nothing_is_updated_while_auto_update_is_off() {
     assert_eq!(*ai.status_checks.lock().unwrap(), 0);
 }
 
+/// Automatic updates ask npm from inside the workspaces, which a private
+/// server does not do either. They resume when it is switched off.
+#[tokio::test]
+async fn a_private_server_checks_and_updates_no_workspace() {
+    let Some(db) = test_db().await else { return };
+    let ai = Arc::new(FakeWorkspaces {
+        recent: HashMap::from([("claude_cli", vec![1])]),
+        behind: vec![1],
+        ..Default::default()
+    });
+    let service = service(
+        db.connection_arc(),
+        ai.clone(),
+        Arc::new(RecordingAudit::default()),
+        "https://registry.invalid/",
+    );
+    enable_auto_update(&service).await;
+    {
+        let _private = temps_core::outbound::testing::private_server(true);
+        assert_eq!(
+            service.run_auto_update_pass().await.unwrap(),
+            AutoUpdatePass::default()
+        );
+        assert_eq!(*ai.status_checks.lock().unwrap(), 0);
+    }
+    let _open = temps_core::outbound::testing::private_server(false);
+    assert_eq!(service.run_auto_update_pass().await.unwrap().updated, 1);
+}
+
 #[tokio::test]
 async fn only_workspaces_behind_are_updated_audited_and_not_retried_soon() {
     let Some(db) = test_db().await else { return };

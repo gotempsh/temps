@@ -93,6 +93,8 @@ async function outboundAction(options: OutboundOptions): Promise<void> {
   }
   if (options.allowlist) {
     for (const line of allowlistLines(state.destinations)) console.log(line)
+    // Not on stdout, which goes into a firewall.
+    console.error('Not listed: addresses you entered yourself, such as an S3 endpoint, an SMTP server or a self-hosted Git server.')
     return
   }
   if (changed) success(state.private_server ? 'This server is private: Temps makes no calls on its own' : 'Temps may make its own calls')

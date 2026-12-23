@@ -5,6 +5,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
+import { getOutboundConnectionsQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import type { OutboundConnectionsResponse } from '@/api/client/types.gen'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { installBrowserWindow } from '@/test/dom'
@@ -33,10 +34,9 @@ const open: OutboundConnectionsResponse = {
   ],
 }
 
-function mount() {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
+function mount(
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -80,6 +80,55 @@ test('lists the addresses, and saves the setting with the address entered', asyn
 
   await page.findByText('Stopped')
   expect(bodies).toEqual([{ enabled: true, public_address: '203.0.113.7' }])
+})
+
+test('a read that started before the save does not bring the old setting back', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  let reads = 0
+  let answerOldRead: (response: Response) => void = () => {}
+  mockApi({
+    'GET /settings/outbound-connections': () =>
+      ++reads === 1
+        ? jsonResponse(open)
+        : new Promise<Response>((resolve) => {
+            answerOldRead = resolve
+          }),
+    'PUT /settings/private-server': () =>
+      jsonResponse({
+        ...open,
+        private_server: true,
+        destinations: open.destinations.map((entry) => ({
+          ...entry,
+          stopped: true,
+        })),
+      }),
+  })
+  // What the settings page shows is cached and mentions the setting too.
+  client.setQueryData(['platform-settings'], { stale: false })
+  const page = mount(client)
+  await page.findByText('Update check')
+
+  void client.refetchQueries({ queryKey: getOutboundConnectionsQueryKey() })
+  await waitFor(() => expect(reads).toBe(2))
+  fireEvent.click(page.getByRole('switch'))
+  fireEvent.click(page.getByRole('button', { name: 'Save' }))
+  await page.findByText('Stopped')
+  answerOldRead(jsonResponse(open))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(page.queryByText('Stopped')).not.toBeNull()
+  expect(client.getQueryState(['platform-settings'])?.isInvalidated).toBe(true)
+})
+
+test('the ports are shown next to the hosts on a narrow screen too', async () => {
+  mockApi({
+    'GET /settings/outbound-connections': () => jsonResponse(open),
+  })
+  const page = mount()
+  await page.findByText('Update check')
+  const name = page.getByText('Update check').closest('td')
+  expect(name?.textContent).toContain('443/tcp')
 })
 
 test('an address that is not one is refused before it is sent', async () => {

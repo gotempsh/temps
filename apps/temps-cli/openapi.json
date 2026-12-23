@@ -42976,7 +42976,7 @@
             ]
           },
           "last_check_status": {
-            "description": "`ok` or `error` for the most recent refresh attempt; `null` when none\nhas run yet",
+            "description": "The most recent refresh attempt: `ok`, `error`, or why it downloaded\nnothing (`skipped_no_license_key`, `skipped_private_server`). `null`\nwhen none has run yet",
             "example": "ok",
             "type": [
               "string",
@@ -43246,7 +43246,7 @@
             ]
           },
           "last_check_status": {
-            "description": "`ok` or `error` for the most recent refresh attempt.",
+            "description": "The most recent refresh attempt: `ok`, `error`, or why it downloaded\nnothing (`skipped_no_license_key`, `skipped_private_server`). `null`\nwhen none has run yet",
             "type": [
               "string",
               "null"
@@ -63492,66 +63492,17 @@
         "type": "object"
       },
       "OutboundConnection": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/OutboundDestination"
-          },
-          {
-            "properties": {
-              "stopped": {
-                "description": "The private server setting is on and stops this one.",
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "stopped"
-            ],
-            "type": "object"
-          }
-        ],
-        "description": "One declared destination and whether it can be contacted now."
-      },
-      "OutboundConnectionsResponse": {
-        "description": "Every address Temps contacts, and whether this server is private.",
-        "properties": {
-          "destinations": {
-            "description": "What Temps contacts, most automatic first.",
-            "items": {
-              "$ref": "#/components/schemas/OutboundConnection"
-            },
-            "type": "array"
-          },
-          "private_server": {
-            "description": "Temps stops the calls marked `stopped_by_private_server`.",
-            "type": "boolean"
-          },
-          "public_address": {
-            "description": "The address entered for this server, when one is.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "private_server",
-          "destinations"
-        ],
-        "type": "object"
-      },
-      "OutboundDestination": {
-        "additionalProperties": false,
-        "description": "One declared destination.",
+        "description": "One declared destination and whether it can be contacted now.",
         "properties": {
           "hosts": {
-            "description": "Hostnames (or addresses) contacted, as a firewall needs them. A leading\n`*.` stands for any one label.",
+            "description": "Hostnames contacted. A `*` stands for any one label.",
             "items": {
               "type": "string"
             },
             "type": "array"
           },
           "id": {
-            "description": "Stable name. For a call the private server setting stops, the\n[`OutboundCall`]'s name.",
+            "description": "Stable name.",
             "type": "string"
           },
           "ports": {
@@ -63564,6 +63515,10 @@
           "purpose": {
             "description": "Why, and what is lost without it.",
             "type": "string"
+          },
+          "stopped": {
+            "description": "The private server setting is on and stops this one.",
+            "type": "boolean"
           },
           "stopped_by": {
             "description": "What stops it.",
@@ -63594,7 +63549,36 @@
           "purpose",
           "when",
           "stopped_by",
-          "stopped_by_private_server"
+          "stopped_by_private_server",
+          "stopped"
+        ],
+        "type": "object"
+      },
+      "OutboundConnectionsResponse": {
+        "description": "Every address Temps contacts, and whether this server is private.",
+        "properties": {
+          "destinations": {
+            "description": "What Temps contacts, most automatic first.",
+            "items": {
+              "$ref": "#/components/schemas/OutboundConnection"
+            },
+            "type": "array"
+          },
+          "private_server": {
+            "description": "Temps stops the calls marked `stopped_by_private_server`.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "description": "The address entered for this server, when one is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "private_server",
+          "destinations"
         ],
         "type": "object"
       },
@@ -216030,6 +216014,7 @@
     },
     "/settings/outbound-connections": {
       "get": {
+        "description": "The starting point of a firewall allow-list: add the addresses you entered\nyourself (a self-hosted Git server, an S3 endpoint, an SMTP server,\nwebhooks), which are not listed.",
         "operationId": "get_outbound_connections",
         "responses": {
           "200": {
@@ -216057,7 +216042,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Every address Temps contacts by itself or for something connected to it:\nwhat for, when, and what stops it. Usable as a firewall allow-list.",
+        "summary": "Every address Temps contacts by itself or for something connected to it:\nwhat for, when, and what stops it.",
         "tags": [
           "Settings"
         ]
@@ -216211,7 +216196,7 @@
     },
     "/settings/private-server": {
       "put": {
-        "description": "While it is on, Temps does not check for updates, send usage statistics,\ndownload lists and databases, or ask a third party for its own address.\nIt applies at once in every control-plane process, and on a worker with\nits next heartbeat. What an operator connected keeps working.",
+        "description": "While it is on, Temps does not check for updates, send usage statistics,\ndownload lists and databases, or ask a third party for its own address.\nIt applies at once in the process that answers. Other control-plane\nprocesses apply it when they hear of the change, normally within a second,\nand a worker with its next heartbeat. A request already sent is not\ncancelled. What an operator connected keeps working.",
         "operationId": "update_private_server",
         "requestBody": {
           "content": {

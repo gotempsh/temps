@@ -207,8 +207,9 @@ pub struct GeoDatabaseStatusResponse {
     /// `last_refreshed_at` otherwise
     #[schema(example = 3i64)]
     pub age_days: Option<i64>,
-    /// `ok` or `error` for the most recent refresh attempt; `null` when none
-    /// has run yet
+    /// The most recent refresh attempt: `ok`, `error`, or why it downloaded
+    /// nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+    /// when none has run yet
     #[schema(example = "ok")]
     pub last_check_status: Option<String>,
     /// When a refresh was last attempted, successful or not (ISO 8601, UTC)

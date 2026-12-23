@@ -534,7 +534,10 @@ async fn run(
                     backoff = (backoff * 2).min(timings.max_backoff);
                 }
             }
-            Desired::Armed(config, liveness) => {
+            Desired::Armed(mut config, liveness) => {
+                // As it is now, not as it was when the resolver started: the
+                // control plane can change it while the resolver runs.
+                config.private_server = temps_core::outbound::is_private_server();
                 if !liveness.is_alive() {
                     // The agent's resolver died: let go, so the standby
                     // answers until the agent starts one again and arms it.

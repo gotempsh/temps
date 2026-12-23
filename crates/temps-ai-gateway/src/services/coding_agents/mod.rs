@@ -35,6 +35,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use temps_ai_agent_cli::harness_update::{harness_packages, HarnessPackage};
+use temps_core::outbound::OutboundCall;
 use temps_core::{AuditLogger, AuditOperation};
 use temps_entities::ai_agent_cli_settings;
 use tracing::{debug, info, warn};
@@ -331,6 +332,14 @@ impl CodingAgentService {
                 }
                 if self.attempted_recently(package.provider_id, principal_id, now) {
                     continue;
+                }
+                // Before every workspace, so a pass that is running stops
+                // too. No attempt is recorded: the next pass starts afresh.
+                if let Err(blocked) =
+                    temps_core::outbound::permit(OutboundCall::CodingAgentVersions)
+                {
+                    debug!("{blocked}");
+                    break 'packages;
                 }
                 outcome.checked += 1;
                 self.auto_update_workspace(*package, principal_id, now, &mut outcome)

@@ -47,10 +47,42 @@ pub struct OutboundConnectionsResponse {
 /// One declared destination and whether it can be contacted now.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct OutboundConnection {
-    #[serde(flatten)]
-    pub destination: OutboundDestination,
+    /// Stable name.
+    pub id: String,
+    /// What Temps does there.
+    pub title: String,
+    pub trigger: OutboundTrigger,
+    /// Hostnames contacted. A `*` stands for any one label.
+    pub hosts: Vec<String>,
+    /// Ports and protocol, e.g. `443/tcp`.
+    pub ports: Vec<String>,
+    /// Why, and what is lost without it.
+    pub purpose: String,
+    /// When it happens.
+    pub when: String,
+    /// What stops it.
+    pub stopped_by: String,
+    /// Whether the private server setting stops it.
+    pub stopped_by_private_server: bool,
     /// The private server setting is on and stops this one.
     pub stopped: bool,
+}
+
+impl OutboundConnection {
+    fn new(destination: &OutboundDestination, private_server: bool) -> Self {
+        Self {
+            id: destination.id.clone(),
+            title: destination.title.clone(),
+            trigger: destination.trigger,
+            hosts: destination.hosts.clone(),
+            ports: destination.ports.clone(),
+            purpose: destination.purpose.clone(),
+            when: destination.when.clone(),
+            stopped_by: destination.stopped_by.clone(),
+            stopped_by_private_server: destination.stopped_by_private_server,
+            stopped: private_server && destination.stopped_by_private_server,
+        }
+    }
 }
 
 /// The setting to store.
@@ -73,10 +105,7 @@ impl OutboundConnectionsResponse {
             public_address: settings.public_address,
             destinations: temps_core::outbound::declared()
                 .iter()
-                .map(|destination| OutboundConnection {
-                    stopped: settings.enabled && destination.stopped_by_private_server,
-                    destination: destination.clone(),
-                })
+                .map(|destination| OutboundConnection::new(destination, settings.enabled))
                 .collect(),
         }
     }
@@ -130,7 +159,6 @@ impl AuditOperation for PrivateServerUpdatedAudit {
     components(schemas(
         OutboundConnectionsResponse,
         OutboundConnection,
-        OutboundDestination,
         OutboundTrigger,
         UpdatePrivateServerRequest
     ))
@@ -147,7 +175,11 @@ pub fn configure_outbound_routes() -> Router<OutboundRouterState> {
 }
 
 /// Every address Temps contacts by itself or for something connected to it:
-/// what for, when, and what stops it. Usable as a firewall allow-list.
+/// what for, when, and what stops it.
+///
+/// The starting point of a firewall allow-list: add the addresses you entered
+/// yourself (a self-hosted Git server, an S3 endpoint, an SMTP server,
+/// webhooks), which are not listed.
 #[utoipa::path(
     tag = "Settings",
     get,
@@ -179,8 +211,10 @@ async fn get_outbound_connections(
 ///
 /// While it is on, Temps does not check for updates, send usage statistics,
 /// download lists and databases, or ask a third party for its own address.
-/// It applies at once in every control-plane process, and on a worker with
-/// its next heartbeat. What an operator connected keeps working.
+/// It applies at once in the process that answers. Other control-plane
+/// processes apply it when they hear of the change, normally within a second,
+/// and a worker with its next heartbeat. A request already sent is not
+/// cancelled. What an operator connected keeps working.
 #[utoipa::path(
     tag = "Settings",
     put,
@@ -413,13 +447,28 @@ mod tests {
         });
         for entry in &response.destinations {
             assert_eq!(
-                entry.stopped, entry.destination.stopped_by_private_server,
+                entry.stopped, entry.stopped_by_private_server,
                 "{}",
-                entry.destination.id
+                entry.id
             );
-            if entry.destination.trigger == OutboundTrigger::Automatic {
-                assert!(entry.stopped, "{} still runs", entry.destination.id);
+            if entry.trigger == OutboundTrigger::Automatic {
+                assert!(entry.stopped, "{} still runs", entry.id);
             }
+        }
+    }
+
+    /// A schema that forbids unknown properties next to one that adds
+    /// `stopped` would refuse every response.
+    #[test]
+    fn the_documented_entry_is_one_object_with_every_field_it_returns() {
+        let document = serde_json::to_value(OutboundApiDoc::openapi()).expect("document");
+        let schema = &document["components"]["schemas"]["OutboundConnection"];
+        assert!(schema.get("allOf").is_none(), "{schema}");
+        let documented = schema["properties"].as_object().expect("properties");
+        let response = OutboundConnectionsResponse::new(PrivateServerSettings::default());
+        let entry = serde_json::to_value(&response.destinations[0]).expect("entry");
+        for field in entry.as_object().expect("an object").keys() {
+            assert!(documented.contains_key(field), "{field} is not documented");
         }
     }
 

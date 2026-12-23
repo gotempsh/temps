@@ -83,6 +83,11 @@ def literals(text: str):
             yield match.start(), content
 
 
+def code_only(text: str) -> str:
+    """`text` with comments and literals blanked, so a call in one is not a call."""
+    return _TOKEN.sub(" ", text)
+
+
 def hosts_in(content: str) -> set[str]:
     """The internet hosts a string literal names."""
     found = {match.group(1).lower() for match in _URL.finditer(content)}
@@ -108,7 +113,7 @@ def scan(root: Path) -> tuple[dict[str, dict[str, list[str]]], set[str]]:
             for host in hosts_in(content):
                 found[host][source.crate].append(f"{source.rel}:{line_of(text, offset)}")
         if source.rel != CALLS.as_posix():
-            permitted.update(_PERMIT.findall(text))
+            permitted.update(_PERMIT.findall(code_only(text)))
     return found, permitted
 
 
