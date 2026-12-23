@@ -149,3 +149,74 @@ test('a deSEC provider is created with its trimmed token and record scope', asyn
     client.setConfig({ baseUrl: previousBaseUrl })
   }
 })
+
+test('the deSEC token step says that token policies limit writes only', async () => {
+  const view = renderWizard('desec')
+  fireEvent.click(view.getByRole('button', { name: /Next/ }))
+  fireEvent.change(await view.findByLabelText(/^Name/), {
+    target: { value: 'deSEC (example)' },
+  })
+  fireEvent.click(view.getByRole('button', { name: /Next/ }))
+
+  expect(
+    await view.findByText(/token policies limit writes only/i)
+  ).toBeTruthy()
+  expect(view.getByText(/can read every zone of its account/i)).toBeTruthy()
+})
+
+test('Enter pressed again while the provider is being created sends nothing more', async () => {
+  const realFetch = globalThis.fetch
+  const previousBaseUrl = client.getConfig().baseUrl
+  client.setConfig({ baseUrl: 'http://console.example.test/api' })
+  let sent = 0
+  let answer: (response: Response) => void = () => {}
+  // The response is held back until the test releases it.
+  globalThis.fetch = (() => {
+    sent += 1
+    return new Promise<Response>((resolve) => {
+      answer = resolve
+    })
+  }) as unknown as typeof fetch
+
+  try {
+    const view = renderWizard('desec')
+    fireEvent.click(view.getByRole('button', { name: /Next/ }))
+    fireEvent.change(await view.findByLabelText(/^Name/), {
+      target: { value: 'deSEC (example)' },
+    })
+    fireEvent.click(view.getByRole('button', { name: /Next/ }))
+    const token = await view.findByLabelText(/deSEC API token/)
+    fireEvent.change(token, { target: { value: 'example-token' } })
+
+    // Twice before the form has validated, once more while the request is out.
+    fireEvent.keyDown(token, { key: 'Enter' })
+    fireEvent.keyDown(token, { key: 'Enter' })
+    await waitFor(() => expect(sent).toBe(1))
+    fireEvent.keyDown(token, { key: 'Enter' })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(sent).toBe(1)
+
+    // Once it is refused, the form can be sent again.
+    answer(
+      new Response(
+        JSON.stringify({ title: 'Refused', status: 422, detail: 'test' }),
+        {
+          status: 422,
+          headers: { 'content-type': 'application/problem+json' },
+        }
+      )
+    )
+    await waitFor(() =>
+      expect(
+        view
+          .getByRole('button', { name: /Create provider/ })
+          .hasAttribute('disabled')
+      ).toBe(false)
+    )
+    fireEvent.keyDown(token, { key: 'Enter' })
+    await waitFor(() => expect(sent).toBe(2))
+  } finally {
+    globalThis.fetch = realFetch
+    client.setConfig({ baseUrl: previousBaseUrl })
+  }
+})

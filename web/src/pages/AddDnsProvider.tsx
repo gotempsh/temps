@@ -50,6 +50,7 @@ import {
   useState,
   type ComponentType,
   type SVGProps,
+  useRef,
 } from 'react'
 import { useForm } from 'react-hook-form'
 import { Link, useNavigate, useSearchParams } from 'react-router'
@@ -515,9 +516,17 @@ export function AddDnsProvider() {
     },
   })
 
+  // Set from the keypress or click that submits until the request settles.
+  // The mutation only reports pending after the form has validated and the
+  // page has rendered again, which a second Enter can beat.
+  const submitting = useRef(false)
+
   const createProviderMut = useMutation({
     mutationFn: async (request: CreateDnsProviderRequest) => {
       return requireDeliveryData(await createProvider({ body: request }))
+    },
+    onSettled: () => {
+      submitting.current = false
     },
     onSuccess: (provider) => {
       toast.success('DNS provider created successfully')
@@ -763,34 +772,42 @@ export function AddDnsProvider() {
   }
 
   const handleSubmit = () => {
+    if (submitting.current || createProviderMut.isPending) return
+    submitting.current = true
+    // Validation failed: nothing was sent, so the form can be submitted again.
+    const notSent = () => {
+      submitting.current = false
+    }
     switch (providerType) {
       case 'cloudflare':
-        cloudflareForm.handleSubmit(onCloudflareSubmit)()
+        cloudflareForm.handleSubmit(onCloudflareSubmit, notSent)()
         break
       case 'bunny':
-        bunnyForm.handleSubmit(onBunnySubmit)()
+        bunnyForm.handleSubmit(onBunnySubmit, notSent)()
         break
       case 'namecheap':
-        namecheapForm.handleSubmit(onNamecheapSubmit)()
+        namecheapForm.handleSubmit(onNamecheapSubmit, notSent)()
         break
       case 'route53':
-        route53Form.handleSubmit(onRoute53Submit)()
+        route53Form.handleSubmit(onRoute53Submit, notSent)()
         break
       case 'digitalocean':
-        digitaloceanForm.handleSubmit(onDigitalOceanSubmit)()
+        digitaloceanForm.handleSubmit(onDigitalOceanSubmit, notSent)()
         break
       case 'desec':
-        desecForm.handleSubmit(onDeSecSubmit)()
+        desecForm.handleSubmit(onDeSecSubmit, notSent)()
         break
       case 'gcp':
-        gcpForm.handleSubmit(onGcpSubmit)()
+        gcpForm.handleSubmit(onGcpSubmit, notSent)()
         break
       case 'azure':
-        azureForm.handleSubmit(onAzureSubmit)()
+        azureForm.handleSubmit(onAzureSubmit, notSent)()
         break
       case 'powerdns':
-        powerdnsForm.handleSubmit(onPowerDnsSubmit)()
+        powerdnsForm.handleSubmit(onPowerDnsSubmit, notSent)()
         break
+      default:
+        notSent()
     }
   }
 
@@ -1579,9 +1596,13 @@ export function AddDnsProvider() {
                       />
                     </FormControl>
                     <FormDescription>
-                      Use a token that can list your domains and write the DNS
-                      RRsets Temps should manage. Token policies can limit
-                      access to selected zones. Temps encrypts the token before
+                      Use a token that may write the DNS records Temps should
+                      manage. Every deSEC token can read every zone of its
+                      account: token policies limit writes only, so a policy
+                      never hides a zone from Temps. When you verify a zone,
+                      Temps asks deSEC whether the token may write the
+                      zone&apos;s <code>_acme-challenge</code> TXT record,
+                      without changing it. Temps encrypts the token before
                       saving and uses it for DNS records, including automated
                       DNS-01 certificate renewals.{' '}
                       <a
