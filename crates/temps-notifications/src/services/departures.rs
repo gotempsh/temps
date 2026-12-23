@@ -16,10 +16,15 @@ use super::security_delivery::{
 use super::*;
 use crate::security_events::destinations::DeliveryOutcome;
 
+mod target;
+#[cfg(test)]
+mod target_tests;
+
 /// The configuration fields that decide where a provider's messages go, by
-/// provider type. Credentials, sender names and transport options are left
-/// out: changing them does not move the destination. A type not listed here
-/// is compared on its whole configuration.
+/// provider type, for a configuration [`target::delivery_target`] cannot
+/// read. Credentials, sender names and transport options are left out:
+/// changing them does not move the destination. A type not listed here is
+/// compared on its whole configuration.
 fn destination_keys(provider_type: &str) -> Option<&'static [&'static str]> {
     match provider_type {
         "email" => Some(&["smtp_host", "smtp_port"]),
@@ -75,9 +80,16 @@ fn departed_destination(
     let Some(after) = after else {
         return Some(before.clone());
     };
-    let same_place = match destination_keys(provider_type) {
-        Some(keys) => keys.iter().all(|key| before.get(key) == after.get(key)),
-        None => before == after,
+    let same_place = match (
+        target::delivery_target(provider_type, before),
+        target::delivery_target(provider_type, after),
+    ) {
+        (Some(before), Some(after)) => before == after,
+        // Not read as its sender reads it: compare what is stored.
+        _ => match destination_keys(provider_type) {
+            Some(keys) => keys.iter().all(|key| before.get(key) == after.get(key)),
+            None => before == after,
+        },
     };
     if !same_place {
         return Some(before.clone());
