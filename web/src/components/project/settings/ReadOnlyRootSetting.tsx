@@ -24,6 +24,13 @@ function folderList(text: string): string[] {
     .filter(Boolean)
 }
 
+/** How many folders the server counts: `/tmp` and repeated names are free. */
+function countedFolders(folders: string[]): number {
+  const named = new Set(folders.map((folder) => folder.replace(/\/$/, '')))
+  named.delete('/tmp')
+  return named.size
+}
+
 /** What can be said before asking the server, which has the full rules. */
 const schema = z
   .object({ readOnly: z.boolean(), folders: z.string() })
@@ -33,7 +40,7 @@ const schema = z
     const relative = folders.find((folder) => !folder.startsWith('/'))
     const message = relative
       ? `'${relative}' is not a full path. Start it with /, for example /var/cache/nginx.`
-      : folders.length > MAX_FOLDERS
+      : countedFolders(folders) > MAX_FOLDERS
         ? `Name at most ${MAX_FOLDERS} folders.`
         : null
     if (message)

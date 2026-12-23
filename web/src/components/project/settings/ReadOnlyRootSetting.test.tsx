@@ -101,6 +101,25 @@ test('a folder without its full path is refused before it is sent', async () => 
   await waitFor(() => expect(bodies.length).toBe(1))
 })
 
+test('/tmp and repeated names do not count towards the limit', async () => {
+  const bodies: { writable_paths: string[] }[] = []
+  mockApi({
+    [`PUT ${PATH}`]: async (request) => {
+      bodies.push(await request.json())
+      return jsonResponse(security({ read_only_root_paths: [] }))
+    },
+  })
+  const screen = renderSetting(security({ read_only_root_paths: [] }))
+  const named = Array.from({ length: 32 }, (_, i) => `/data/${i}`)
+  const folders = [...named, '/tmp', '/tmp/', '/data/0/']
+  fireEvent.change(screen.getByRole('textbox'), {
+    target: { value: folders.join('\n') },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect(bodies[0].writable_paths).toEqual(folders)
+})
+
 test('turning it off sends no list, and the server says why it refuses', async () => {
   const bodies: unknown[] = []
   mockApi({
