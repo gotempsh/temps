@@ -43,7 +43,7 @@ use regex::Regex;
 use sea_orm::{DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use temps_config::PreviewGatewaySettings;
 use temps_sandbox_providers::preview_gateway::PREVIEW_GATEWAY_LABEL;
 pub use temps_sandbox_providers::preview_gateway::{GatewayName, PREVIEW_GATEWAY_CONTAINER};
@@ -448,7 +448,11 @@ impl PreviewGatewaySpec {
             container_name: container_name(settings),
             network: PREVIEW_GATEWAY_NETWORK.to_string(),
             host_port: settings.effective_host_port(),
-            shared_secret: settings.shared_secret.clone(),
+            shared_secret: if settings.shared_secret.is_empty() {
+                UNSTORED_SECRET.get().cloned().unwrap_or_default()
+            } else {
+                settings.shared_secret.clone()
+            },
         }
     }
 }
@@ -2025,11 +2029,17 @@ pub async fn ensure_shared_secret_db(
                 "failed to persist preview-gateway secret to DB: {} — continuing with in-memory value",
                 reason
             );
+            let secret = UNSTORED_SECRET.get_or_init(|| secret).clone();
             export_env(&secret);
             secret
         }
     }
 }
+
+/// The secret this process runs the gateway with because it could not be
+/// stored. A gateway made without it does not start, so
+/// [`PreviewGatewaySpec::from_settings`] uses it while the settings have none.
+static UNSTORED_SECRET: OnceLock<String> = OnceLock::new();
 
 enum SharedSecretError {
     NotRead(sea_orm::DbErr),

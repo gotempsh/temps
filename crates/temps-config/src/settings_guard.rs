@@ -5,9 +5,10 @@
 //! it may be changed to.
 //!
 //! Temps has no rule of its own here. A plugin (e.g. one that keeps certain
-//! settings within limits) registers a [`SettingsWriteGuard`], and every write
-//! of the settings document asks it first, whichever endpoint, background task
-//! or host command makes the write.
+//! settings within limits) registers a [`SettingsWriteGuard`], and from then on
+//! every write of the settings document in that process asks it first, whichever
+//! endpoint or background task makes the write. [`SettingsWriteGuard`] says how
+//! to cover host commands and what the server stores before its plugins load.
 //!
 //! Everything that changes `settings` row 1 calls [`store_settings_document`].
 //! `scripts/rule_drift.py` fails when production code writes the row itself.

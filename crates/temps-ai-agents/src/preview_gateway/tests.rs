@@ -1073,6 +1073,39 @@ async fn the_stored_shared_secret_is_made_once_and_keeps_the_other_settings() {
     assert_eq!(stored["preview_domain"], "apps.example.com");
 }
 
+/// A restart or an upgrade makes a new container from the settings, and a
+/// gateway without the secret does not start.
+#[tokio::test]
+async fn a_secret_that_could_not_be_stored_is_still_given_to_every_new_container() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_fails = || {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::settings::Model>::new()])
+            .append_query_errors([DbErr::Custom("refused".to_string())])
+            .into_connection()
+    };
+    let secret = ensure_shared_secret_db(&store_fails(), dir.path()).await;
+    assert!(!secret.is_empty());
+    let unstored = PreviewGatewaySettings::default();
+    assert_eq!(
+        PreviewGatewaySpec::from_settings(&unstored).shared_secret,
+        secret
+    );
+    let again = ensure_shared_secret_db(&store_fails(), dir.path()).await;
+    assert_eq!(again, secret, "the running gateway has the first one");
+
+    let stored = PreviewGatewaySettings {
+        shared_secret: "stored".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        PreviewGatewaySpec::from_settings(&stored).shared_secret,
+        "stored"
+    );
+}
+
 #[test]
 fn ensure_shared_secret_rejects_empty_file() {
     let dir = TempDir::new().unwrap();

@@ -89,8 +89,10 @@ class CrateCounts:
 _CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
 
 
-def mask_source(text: str) -> str:
+def mask_source(text: str, keep_strings: bool = False) -> str:
     """Blank out comments, strings and char literals, keeping offsets.
+
+    `keep_strings` leaves string literals, for looking at the SQL in them.
 
     Every masked character becomes a space (newlines are kept), so brace
     matching and regexes on the result see only code while line numbers and
@@ -136,15 +138,18 @@ def mask_source(text: str) -> str:
             close = '"' + hashes
             j = text.find(close, i + len(m.group(0)))
             j = n if j == -1 else j + len(close)
-            blank(i + 1, j)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == "b" and nxt == '"' and not _is_ident_char(text, i - 1):
             j = _end_of_string(text, i + 1)
-            blank(i + 1, j)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == '"':
             j = _end_of_string(text, i)
-            blank(i, j)
+            if not keep_strings:
+                blank(i, j)
             i = j
         elif c == "'":
             m = _CHAR_LITERAL.match(text, i)
@@ -410,7 +415,9 @@ _SETTINGS_ROW_WRITE = re.compile(
     r"|(?<![\w])settings::\{[^}]*\bActiveModel\b"
 )
 _SETTINGS_ROW_WRITE_SQL = re.compile(
-    r"\b(?:UPDATE|INSERT\s+INTO|DELETE\s+FROM)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|WHERE\b|DEFAULT\b)"
+    r"\b(?:(?:UPDATE|INSERT\s+INTO)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|DEFAULT\b)"
+    r"|DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
+    re.IGNORECASE,
 )
 
 
@@ -481,7 +488,7 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
         code = {line_of(masked, m.start()) for m in _SETTINGS_ROW_WRITE.finditer(masked)}
         sql = {
             line_of(stripped_text, m.start())
-            for m in _SETTINGS_ROW_WRITE_SQL.finditer(stripped_text)
+            for m in _SETTINGS_ROW_WRITE_SQL.finditer(mask_source(stripped_text, keep_strings=True))
         }
         for idx in sorted(code | sql):
             findings.append(
