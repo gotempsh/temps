@@ -29,7 +29,7 @@ import { Label } from '@/components/ui/label'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 
 // The projects endpoint pages at 100; a search narrows larger instances.
@@ -63,16 +63,22 @@ export function RouteFilterFields({
         search: search.trim() || undefined,
       },
     }),
+    // The page being left stays on screen until the next one arrives, so the
+    // pagination and the search box under the user's hand do not go away.
+    placeholderData: keepPreviousData,
   })
   const total = projectList.data?.total ?? 0
-  const totalPages = Math.max(1, Math.ceil(total / PROJECT_PAGE_SIZE))
+  // A later page that failed to load reports no total: the page number keeps
+  // the pagination on screen, and with it the way back.
+  const totalPages = Math.max(page, Math.ceil(total / PROJECT_PAGE_SIZE), 1)
   const listed = projectList.data?.projects ?? []
   const listedIds = new Set(listed.map((project) => project.id))
   const selectedIds = [...new Set(projects.map((row) => row.project_id))]
   // Selected projects the current search or page hides stay visible and
   // removable.
   const hiddenSelected = selectedIds.filter((id) => !listedIds.has(id))
-  const searchable = search.trim() !== '' || total > PROJECT_PAGE_SIZE
+  const searchable =
+    search.trim() !== '' || total > PROJECT_PAGE_SIZE || page > 1
 
   return (
     <div className="space-y-6">

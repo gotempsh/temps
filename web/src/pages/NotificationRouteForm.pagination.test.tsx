@@ -3,7 +3,13 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { installBrowserWindow } from '@/test/dom'
@@ -78,6 +84,55 @@ test('the project filter pages through every project', async () => {
 
   await view.findByText('service-21')
   expect(requestedPages).toContain('2')
+  api.restore()
+})
+
+test('the project filter keeps its pagination and search while a page loads and after it fails', async () => {
+  const project = (id: number) => ({
+    id,
+    name: `service-${id}`,
+    slug: `service-${id}`,
+  })
+  let answerPageTwo: (response: Response) => void = () => {}
+  const api = mockApi({
+    'GET /projects': (request) => {
+      const page = new URL(request.url).searchParams.get('page') ?? '1'
+      if (page === '2') {
+        return new Promise<Response>((resolve) => {
+          answerPageTwo = resolve
+        })
+      }
+      return jsonResponse({
+        projects: Array.from({ length: 20 }, (_, i) => project(1 + i)),
+        total: 25,
+        page: 1,
+        per_page: 20,
+      })
+    },
+    'GET /notification-providers': () => jsonResponse([]),
+    'GET /notification-routes/7': () => jsonResponse(ROUTE),
+  })
+  const view = renderEditPage()
+  await view.findByText('service-1')
+
+  fireEvent.click(view.getAllByRole('button', { name: /next page/i })[0])
+
+  // Page 2 has not arrived: the controls just used are still there.
+  await waitFor(() => expect(api.calls.length).toBeGreaterThan(3))
+  expect(view.getByLabelText('Search projects')).not.toBeNull()
+  expect(
+    view.getAllByRole('button', { name: /previous page/i }).length
+  ).toBeGreaterThan(0)
+  expect(view.queryByText('service-1')).not.toBeNull()
+
+  // It fails: the way back to page 1, and the search, stay.
+  await act(async () => {
+    answerPageTwo(jsonResponse({ title: 'Unavailable' }, 500))
+  })
+  await view.findByText('Projects unavailable')
+  expect(view.getByLabelText('Search projects')).not.toBeNull()
+  fireEvent.click(view.getAllByRole('button', { name: /previous page/i })[0])
+  await view.findByText('service-1')
   api.restore()
 })
 
