@@ -2422,9 +2422,9 @@ export type AnalyticsIdentitySettings = {
      */
     limitations: Array<string>;
     /**
-     * `persistent` (the default): ids stored in a cookie or `localStorage`,
-     * visitors recognised across days. `cookieless`: nothing stored on the
-     * device; a visitor is a new visitor every day.
+     * `persistent`: ids stored in a cookie or `localStorage`, visitors
+     * recognised across days. `cookieless` (the default for new projects):
+     * nothing stored on the device; a visitor is a new visitor every day.
      */
     mode: AnalyticsIdentityMode;
     project_id: number;
@@ -10803,6 +10803,10 @@ export type CreateMonitorRequest = {
     check_interval_seconds?: number | null;
     check_path?: string | null;
     environment_id: number;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+     */
+    failure_threshold?: number | null;
     monitor_type: string;
     name: string;
 };
@@ -11747,6 +11751,10 @@ export type CreateTargetMonitorRequest = {
      * How often to check, in seconds (default 60, at least 30).
      */
     check_interval_seconds?: number | null;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+     */
+    failure_threshold?: number | null;
     /**
      * Shown in the console and, unless renamed there, on status pages.
      */
@@ -27315,6 +27323,11 @@ export type MonitorConfig = {
      */
     schedule: MonitorSchedule;
     /**
+     * Severity of the alarm raised when the monitor fails: `info`, `warning`
+     * or `critical`. Defaults to `warning`.
+     */
+    severity?: MonitorSeverity;
+    /**
      * IANA time zone the crontab is read in, e.g. `UTC` or `Europe/Madrid`.
      * Defaults to `UTC`.
      */
@@ -27332,6 +27345,7 @@ export type MonitorConfigPatch = {
     max_runtime?: number | null;
     recovery_threshold?: number | null;
     schedule?: MonitorSchedule | null;
+    severity?: MonitorSeverity | null;
     timezone?: string | null;
 };
 
@@ -27384,6 +27398,10 @@ export type MonitorResponse = {
     check_path?: string | null;
     created_at: string;
     environment_id?: number | null;
+    /**
+     * Failed checks in a row that open an outage; 1, the default, opens it on the first failed check.
+     */
+    failure_threshold: number;
     id: number;
     is_active: boolean;
     /**
@@ -27418,6 +27436,12 @@ export type MonitorSchedule = {
     unit: string;
     value: number;
 };
+
+/**
+ * Severity of a failing cron monitor's alarm, which notification routes
+ * filter on.
+ */
+export type MonitorSeverity = 'info' | 'warning' | 'critical';
 
 export type MonitorStatus = {
     avg_response_time_ms?: number | null;
@@ -31959,6 +31983,34 @@ export type PortMapping = {
     protocol: Protocol;
 };
 
+/**
+ * What the next deployment would do to one linked database.
+ */
+export type PostgresLoginDatabasePreview = {
+    /**
+     * Installed extensions that only the service administrator can update.
+     */
+    administrator_extensions: Array<string>;
+    database: string;
+    /**
+     * Absent when every environment of the project shares the database.
+     */
+    environment?: string | null;
+    /**
+     * Tables, functions and other objects whose owner would change.
+     */
+    objects: number;
+    outcome: PostgresLoginPreviewOutcome;
+    /**
+     * Why the database is blocked, unsupported or could not be read.
+     */
+    reasons: Array<string>;
+    service_id: number;
+    service_name: string;
+};
+
+export type PostgresLoginPreviewOutcome = 'new' | 'ready' | 'already_scoped' | 'unsupported' | 'blocked' | 'unknown';
+
 export type PostgresWalHealth = {
     /**
      * Number of `archive_status*.ready` files — un-shipped WAL segments.
@@ -33294,6 +33346,17 @@ export type ProjectPersonTeam = {
     role?: TeamRole | null;
     team_id: number;
     team_name: string;
+};
+
+/**
+ * What using the project's PostgreSQL login would do, before switching.
+ */
+export type ProjectPostgresLoginPreview = {
+    databases: Array<PostgresLoginDatabasePreview>;
+    /**
+     * The project has more databases than one preview inspects.
+     */
+    truncated: boolean;
 };
 
 /**
@@ -46530,6 +46593,12 @@ export type UpdateContainerSecurityRequest = {
 export type UpdateCronMonitor = {
     config?: MonitorConfigPatch | null;
     enabled?: boolean | null;
+    /**
+     * Refuse the change with a 409 if the monitor already has a
+     * configuration. Set it when `config` was written for a monitor read as
+     * unconfigured, so it cannot replace what a check-in has configured since.
+     */
+    expect_unconfigured?: boolean;
 };
 
 /**
@@ -47413,6 +47482,10 @@ export type UpdateMonitorRequest = {
      */
     check_path?: string | null;
     /**
+     * Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+     */
+    failure_threshold?: number | null;
+    /**
      * Display name; 1 to 255 characters after trimming.
      */
     name?: string | null;
@@ -48154,6 +48227,10 @@ export type UpdateSurveyRequest = {
 export type UpdateTargetMonitorRequest = {
     check?: CheckSpec | null;
     check_interval_seconds?: number | null;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+     */
+    failure_threshold?: number | null;
     /**
      * `false` pauses the monitor.
      */
@@ -52086,6 +52163,10 @@ export type RecordSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type RecordSpeedMetricsError = RecordSpeedMetricsErrors[keyof RecordSpeedMetricsErrors];
@@ -52130,6 +52211,10 @@ export type UpdateSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type UpdateSpeedMetricsError = UpdateSpeedMetricsErrors[keyof UpdateSpeedMetricsErrors];
@@ -93027,7 +93112,7 @@ export type UpdateCronMonitorErrors = {
      */
     404: unknown;
     /**
-     * Already exists
+     * Configured since it was read, with `expect_unconfigured`
      */
     409: unknown;
     /**
@@ -108910,6 +108995,46 @@ export type SetProjectPostgresLoginResponses = {
 };
 
 export type SetProjectPostgresLoginResponse = SetProjectPostgresLoginResponses[keyof SetProjectPostgresLoginResponses];
+
+export type PreviewProjectPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/postgres-login/preview';
+};
+
+export type PreviewProjectPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PreviewProjectPostgresLoginResponses = {
+    /**
+     * What the next deployment would do to each linked database
+     */
+    200: ProjectPostgresLoginPreview;
+};
+
+export type PreviewProjectPostgresLoginResponse = PreviewProjectPostgresLoginResponses[keyof PreviewProjectPostgresLoginResponses];
 
 export type ListProguardMappingsData = {
     body?: never;

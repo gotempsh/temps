@@ -1626,7 +1626,8 @@ async fn process_parsed_envelope(
                     CronMonitorError::NotFound { .. } | CronMonitorError::ScopeNotFound { .. } => {
                         StatusCode::NOT_FOUND
                     }
-                    CronMonitorError::Conflict { .. } => StatusCode::CONFLICT,
+                    CronMonitorError::Conflict { .. }
+                    | CronMonitorError::AlreadyConfigured { .. } => StatusCode::CONFLICT,
                     CronMonitorError::Limit => StatusCode::TOO_MANY_REQUESTS,
                     CronMonitorError::Database(_) if retryable => StatusCode::SERVICE_UNAVAILABLE,
                     CronMonitorError::Database(_)
@@ -4553,6 +4554,11 @@ mod tests {
             preset: Set(Preset::NextJs),
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
+            // Replay storage and forwarding need a stored visitor id; a new
+            // project would otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         }
         .insert(db.connection())
