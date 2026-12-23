@@ -270,6 +270,46 @@ impl Installation {
     fn sent(&self) -> Vec<NotificationData> {
         self.sent.0.lock().unwrap().clone()
     }
+
+    /// What a route filtered by project, environment or source matches on:
+    /// the monitor's project and environment, from uptime monitoring.
+    fn assert_routed_as_uptime(&self, sent: &NotificationData) {
+        assert_eq!(sent.project_id, Some(self.project_id), "{sent:?}");
+        assert_eq!(sent.environment_id, Some(self.environment_id), "{sent:?}");
+        assert_eq!(sent.source, Some(NotificationSource::Uptime), "{sent:?}");
+        assert!(sent.extra_sources.is_empty(), "{sent:?}");
+    }
+}
+
+/// An outage and its recovery say which project and environment they are
+/// about and that they come from uptime monitoring, so a route narrowed to
+/// either, or to that source, receives them and another project's does not.
+#[tokio::test]
+async fn an_outage_and_its_recovery_carry_what_a_route_filters_by() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.report(
+        "major_outage",
+        Some("HTTP 503 Service Unavailable (after 4 attempts)"),
+    )
+    .await;
+    // The outage message, and the alarm raised with it.
+    let down = i.sent();
+    assert!(
+        down.iter()
+            .any(|sent| sent.metadata.contains_key("incident_id")),
+        "{down:?}"
+    );
+    assert!(down.iter().all(|sent| sent.title.contains("is down")));
+
+    i.report("operational", None).await;
+    let sent = i.sent();
+    assert_eq!(sent.len(), down.len() + 1, "{sent:?}");
+    assert!(sent[down.len()].title.contains("back online"), "{sent:?}");
+    for sent in &sent {
+        i.assert_routed_as_uptime(sent);
+    }
 }
 
 /// An application that answers 401 was degraded, with an incident and an
@@ -457,6 +497,7 @@ async fn what_only_a_refusal_opened_is_resolved_as_unverified() {
     let sent = i.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].message.contains(&expected));
+    i.assert_routed_as_uptime(&sent[0]);
     for text in [&sent[0].title, &sent[0].message] {
         assert!(!text.contains("online") && !text.contains("recovered"));
     }

@@ -714,6 +714,11 @@ mod tests {
             data.metadata.get("environment_id").map(String::as_str),
             Some("9")
         );
+        // What a route filtered by project, environment or source matches on.
+        assert_eq!(data.project_id, Some(3));
+        assert_eq!(data.environment_id, Some(9));
+        assert_eq!(data.source, Some(NotificationSource::Platform));
+        assert!(data.extra_sources.is_empty());
         assert!(
             !data.bypass_throttling,
             "the episode decides, not the caller"
