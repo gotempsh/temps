@@ -13166,6 +13166,7 @@ dependencies = [
  "temps-deployment-logs",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-migrations",
  "temps-providers",
  "temps-teams",
@@ -13354,6 +13355,7 @@ dependencies = [
  "temps-flags",
  "temps-geo",
  "temps-git",
+ "temps-image-pins",
  "temps-import",
  "temps-infra",
  "temps-ingress",
@@ -14498,6 +14500,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-image-pins"
+version = "0.1.0-beta.68"
+dependencies = [
+ "bollard",
+ "serde_json",
+ "temps-docker-capture",
+ "temps-docker-util",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "temps-import"
 version = "0.1.0-beta.68"
 dependencies = [
@@ -14518,10 +14532,10 @@ dependencies = [
  "temps-deployer",
  "temps-deployment-logs",
  "temps-deployments",
- "temps-docker-util",
  "temps-entities",
  "temps-environments",
  "temps-git",
+ "temps-image-pins",
  "temps-import-caprover",
  "temps-import-coolify",
  "temps-import-docker",
@@ -14743,8 +14757,10 @@ dependencies = [
  "sysinfo",
  "temps-authz",
  "temps-config",
+ "temps-connector-pins",
  "temps-core",
  "temps-entities",
+ "temps-image-pins",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -15168,6 +15184,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-metrics",
  "temps-network",
  "temps-node-dns",
@@ -15588,6 +15605,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-metrics",
  "temps-migrations",
  "temps-network",
@@ -15649,6 +15667,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-service-protocol",
  "temps-test-utils",
  "temps-workload",
@@ -15687,6 +15706,7 @@ dependencies = [
  "temps-database",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-providers-core",
  "temps-providers-postgres",
  "temps-test-containers",
@@ -15836,6 +15856,7 @@ dependencies = [
  "temps-database",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-providers-core",
  "thiserror 2.0.21",
  "tokio",
@@ -16526,8 +16547,10 @@ dependencies = [
  "temps-core",
  "temps-database",
  "temps-deployer",
+ "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
@@ -16752,7 +16775,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
- "temps-docker-util",
+ "temps-docker-capture",
+ "temps-image-pins",
  "temps-netpol-ebpf-common",
  "temps-workload",
  "thiserror 2.0.21",

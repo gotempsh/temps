@@ -76958,6 +76958,67 @@
         ],
         "type": "object"
       },
+      "ReleaseImage": {
+        "description": "One image this release downloads on its own account.",
+        "properties": {
+          "digest": {
+            "description": "The digest of the multi-architecture index.",
+            "example": "sha256:a0064fc3182a86180937778e99bf5ba4c26b8e4afd03d3f0fd12ffc0318e63cf",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "What Temps runs it for.",
+            "example": "Redis 8 with WAL-G, the default for new Redis services",
+            "type": "string"
+          },
+          "reference": {
+            "description": "The full reference, ending in the digest Temps runs.",
+            "example": "ghcr.io/gotempsh/redis-walg:8-trixie@sha256:a0064fc3182a86180937778e99bf5ba4c26b8e4afd03d3f0fd12ffc0318e63cf",
+            "type": "string"
+          },
+          "used_as": {
+            "$ref": "#/components/schemas/ReleaseImageUse"
+          }
+        },
+        "required": [
+          "reference",
+          "digest",
+          "used_as",
+          "purpose"
+        ],
+        "type": "object"
+      },
+      "ReleaseImageList": {
+        "description": "The images pinned by the release this server runs.",
+        "properties": {
+          "images": {
+            "items": {
+              "$ref": "#/components/schemas/ReleaseImage"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The release tag, as `GET /platform/version` reports it.",
+            "example": "v0.1.0-beta.68",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "images"
+        ],
+        "type": "object"
+      },
+      "ReleaseImageUse": {
+        "description": "What Temps runs an image for.",
+        "enum": [
+          "service",
+          "helper",
+          "connector",
+          "sandbox"
+        ],
+        "type": "string"
+      },
       "ReleaseListResponse": {
         "properties": {
           "releases": {
@@ -166835,6 +166896,39 @@
           }
         ],
         "summary": "What Temps reads about the control plane's machine: processor, memory,\nswap, disk, Docker, ports 80 and 443, its addresses and Tailscale.",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
+    "/platform/images": {
+      "get": {
+        "description": "The databases, helpers, connectors and sandboxes Temps downloads on its\nown account. Each release carries a fixed list, so an operator can review\nit or copy it to a mirror. Images an operator chose for a service, and the\nimages of deployed applications, are not part of it.",
+        "operationId": "list_release_images",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseImageList"
+                }
+              }
+            },
+            "description": "The images pinned by this release"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the images this release runs, by digest",
         "tags": [
           "Platform"
         ]
