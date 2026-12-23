@@ -8,13 +8,15 @@ use super::super::{
     inlined_variables_allow_offload, resolve_placement_constraints, withheld_inlined_variables,
 };
 use super::{FromJobRecord, JobRecord, WorkflowExecutionError};
+use crate::jobs::pull_external_image::remote_pull_credentials;
 use crate::jobs::{BuildImageJob, BuildImageJobBuilder, OffloadFallback};
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::sync::Arc;
 use temps_config::deployment_config::DeploymentConfigExt;
-use temps_deployer::ImageBuilder;
+use temps_deployer::{BuildRegistryCredentials, ImageBuilder};
 use temps_entities::{deployment_jobs, deployments};
+use temps_registry_logins::address::{RegistryAddress, DOCKER_HUB};
 use tracing::{debug, info, warn};
 
 /// The ownership labels for the image the build of `deployment_id` (of
@@ -43,71 +45,39 @@ async fn build_image_labels<C: sea_orm::ConnectionTrait>(
     }
 }
 
-/// The registry a blank Registry URL stands for: the settings page tells the
-/// operator to leave the URL empty for Docker Hub.
-const BLANK_URL_REGISTRY: &str = "docker.io";
-
-/// The credentials of the Docker registry configured in settings, for the
-/// build's base-image pulls: none when it is disabled or incomplete. A blank
-/// URL means Docker Hub. The daemon sends them only to that registry.
+/// The registry logins of a project, for the build's base-image pulls. A build
+/// is sent only those for registries its own Dockerfile pulls from.
 fn build_registry_credentials(
-    registry: &temps_config::DockerRegistrySettings,
-) -> temps_deployer::BuildRegistryCredentials {
-    if !registry.enabled {
-        return Default::default();
-    }
-    let (Some(username), Some(password)) = (registry.username.as_ref(), registry.password.as_ref())
-    else {
-        return Default::default();
-    };
-    // An empty login is no account, whatever the registry: sending it could
-    // turn an anonymous pull that works into a failed login.
-    if username.trim().is_empty() || password.is_empty() {
-        return Default::default();
-    }
-    let registry_url = match registry.registry_url.as_deref() {
-        Some(url) if !url.trim().is_empty() => url,
-        _ => BLANK_URL_REGISTRY,
-    };
-    let credentials = temps_deployer::remote::RemotePullCredentials {
-        username: Some(username.clone()),
-        password: Some(password.clone()),
-        identity_token: None,
-        server_address: Some(registry_url.to_string()),
-    };
-    match temps_deployer::BuildRegistryCredentials::for_registry(registry_url, credentials) {
-        Some(credentials) => {
-            debug!(
-                registries = ?credentials,
-                "Builds pull base images from the configured Docker registry with its credentials"
-            );
-            credentials
+    logins: Vec<temps_registry_logins::RegistryCredentials>,
+) -> BuildRegistryCredentials {
+    let mut credentials = BuildRegistryCredentials::default();
+    for login in logins {
+        let login_id = login.login_id;
+        let registry = login.server_address.clone();
+        // A login leaves the default HTTPS port out, and a build looks one up
+        // by the host as its `FROM` spells it.
+        let with_default_port = if registry == RegistryAddress::server_address(DOCKER_HUB) {
+            ["docker.io", "index.docker.io", "registry-1.docker.io"]
+                .map(|host| format!("{host}:443"))
+                .to_vec()
+        } else {
+            vec![format!("{registry}:443")]
+        };
+        let login = remote_pull_credentials(login);
+        match BuildRegistryCredentials::for_registry(&registry, login.clone()) {
+            Some(login) => credentials.merge(login),
+            None => warn!(
+                login_id,
+                registry, "This registry login names no usable host; builds do not use it"
+            ),
         }
-        None => {
-            warn!(
-                registry_host = %registry_host_for_log(registry_url),
-                "The configured Docker registry URL names no usable host; builds pull base images anonymously"
-            );
-            Default::default()
+        for host in with_default_port {
+            if let Some(login) = BuildRegistryCredentials::for_registry(&host, login.clone()) {
+                credentials.merge(login);
+            }
         }
     }
-}
-
-/// The host a registry URL names, for a log line: the scheme, any
-/// `user:password@` userinfo and the path are dropped, so a URL that embeds
-/// credentials never puts them in the logs.
-fn registry_host_for_log(registry_url: &str) -> &str {
-    let trimmed = registry_url.trim();
-    let without_scheme = temps_deployer::strip_url_scheme(trimmed);
-    // Everything up to the last `@` is userinfo, even when the password
-    // itself holds an `@` or a `/`.
-    let without_userinfo = without_scheme
-        .rsplit_once('@')
-        .map_or(without_scheme, |(_, host)| host);
-    without_userinfo
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
+    credentials
 }
 
 #[async_trait]
@@ -142,16 +112,21 @@ impl FromJobRecord for BuildImageJob {
         let image_tag = format!("{}:latest", deployment.slug);
 
         // Route implicit Docker Hub base images through the
-        // operator's configured registry mirror/prefix, if any, and pull
-        // `FROM` images from the configured Docker registry with its
-        // credentials. Falls back to unconfigured (no rewriting, anonymous
-        // pulls) rather than failing the build if settings can't be read.
-        let settings = service.config_service.get_settings().await.ok();
-        let registry_credentials = settings
-            .as_ref()
-            .map(|settings| build_registry_credentials(&settings.docker_registry))
-            .unwrap_or_default();
-        let registry_mirror_prefix = settings.and_then(|settings| settings.registry_mirror_prefix);
+        // operator's configured registry mirror/prefix, if any. Falls back
+        // to unconfigured (no rewriting) rather than failing the build if
+        // settings can't be read.
+        let registry_mirror_prefix = service
+            .config_service
+            .get_settings()
+            .await
+            .ok()
+            .and_then(|settings| settings.registry_mirror_prefix);
+        let registry_credentials = build_registry_credentials(
+            service
+                .registry_logins
+                .credentials_for_builds(project.id)
+                .await,
+        );
 
         // Same source of truth as placement: a control-plane profile
         // must select a remote builder before constructing the job.
@@ -768,217 +743,79 @@ mod tests {
         );
     }
 
-    fn registry(
-        enabled: bool,
-        registry_url: Option<&str>,
-        password: Option<&str>,
-    ) -> temps_config::DockerRegistrySettings {
-        temps_config::DockerRegistrySettings {
-            enabled,
-            registry_url: registry_url.map(str::to_string),
-            username: Some("builder".to_string()),
-            password: password.map(str::to_string),
-            ..Default::default()
+    fn login(server_address: &str, password: &str) -> temps_registry_logins::RegistryCredentials {
+        temps_registry_logins::RegistryCredentials {
+            login_id: 1,
+            server_address: server_address.to_string(),
+            username: "builder".to_string(),
+            password: password.into(),
         }
     }
 
-    /// The Docker registry configured in settings is the one builds pull a
-    /// private `FROM` image from, with its credentials.
-    #[test]
-    fn builds_use_the_configured_docker_registry_credentials() {
-        let credentials = build_registry_credentials(&registry(
-            true,
-            Some("https://registry.example.com:5000"),
-            Some("registry-password-7f3a"),
-        ));
-        assert_eq!(
-            credentials.registries().collect::<Vec<_>>(),
-            ["registry.example.com:5000"]
-        );
-        let sent = credentials
+    /// The passwords a build with this Dockerfile is sent, by the registry
+    /// name the builder looks them up by.
+    fn sent(
+        credentials: &BuildRegistryCredentials,
+        dockerfile: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        credentials
+            .scoped_to(&temps_deployer::build_protocol::dockerfile_pulled_images(
+                dockerfile,
+                &std::collections::HashMap::new(),
+            ))
             .docker_credentials()
-            .expect("the build carries the credentials");
-        let auth = &sent["registry.example.com:5000"];
-        assert_eq!(auth.username.as_deref(), Some("builder"));
-        assert_eq!(auth.password.as_deref(), Some("registry-password-7f3a"));
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(registry, login)| Some((registry, login.password?)))
+            .collect()
     }
 
-    /// A disabled or incomplete registry, or one whose URL names no host,
-    /// gives the build no credentials: it pulls anonymously, as before.
-    /// An empty login is incomplete too, with a URL or without one, so
-    /// anonymous pulls are not turned into failed logins.
+    /// Each registry a Dockerfile pulls from gets its own login, and no other
+    /// registry's.
     #[test]
-    fn builds_pull_anonymously_without_a_usable_configured_registry() {
-        let login = |registry_url: Option<&str>, username: &str, password: &str| {
-            temps_config::DockerRegistrySettings {
-                username: Some(username.to_string()),
-                ..registry(true, registry_url, Some(password))
-            }
-        };
-        for settings in [
-            registry(false, Some("registry.example.com"), Some("pw")),
-            registry(false, None, Some("pw")),
-            registry(true, None, None),
-            registry(true, Some("registry.example.com"), None),
-            registry(true, Some("https://"), Some("pw")),
-            login(None, " ", "pw"),
-            login(None, "builder", ""),
-            login(Some("registry.example.com"), "", "pw"),
-            login(Some("registry.example.com"), " ", "pw"),
-            login(Some("registry.example.com"), "builder", ""),
-            login(Some("registry.example.com"), "", ""),
-        ] {
-            assert!(
-                build_registry_credentials(&settings).is_empty(),
-                "{:?}",
-                settings.registry_url
-            );
-        }
-    }
-
-    /// The settings page says to leave the Registry URL empty for Docker
-    /// Hub, so a blank URL with a login pulls private Docker Hub images with
-    /// it, and is still not sent to any other registry.
-    #[test]
-    fn a_blank_registry_url_means_docker_hub() {
-        let docker_hub = temps_deployer::BuildRegistryCredentials::for_registry(
-            "docker.io",
-            temps_deployer::remote::RemotePullCredentials::default(),
-        )
-        .expect("docker.io names a registry");
-        let docker_hub: Vec<&str> = docker_hub.registries().collect();
-        let scoped = |credentials: &temps_deployer::BuildRegistryCredentials, dockerfile: &str| {
-            credentials
-                .scoped_to(&temps_deployer::build_protocol::dockerfile_pulled_images(
-                    dockerfile,
-                    &std::collections::HashMap::new(),
-                ))
-                .registries()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-        for url in [None, Some(""), Some("   ")] {
-            let credentials = build_registry_credentials(&registry(true, url, Some("hub-pw-90c1")));
-            assert_eq!(
-                credentials.registries().collect::<Vec<_>>(),
-                docker_hub,
-                "{url:?}"
-            );
-            for dockerfile in [
+    fn a_build_gets_the_login_of_each_registry_it_pulls_from() {
+        let credentials = build_registry_credentials(vec![
+            login("registry.example.com", "pw-one"),
+            login("registry.example.com:5000", "pw-port"),
+            login("https://index.docker.io/v1/", "pw-hub"),
+        ]);
+        for (dockerfile, expected) in [
+            (
+                "FROM registry.example.com/team/base:1\n",
+                vec![("registry.example.com", "pw-one")],
+            ),
+            (
+                "FROM registry.example.com:443/team/base:1\n",
+                vec![("registry.example.com:443", "pw-one")],
+            ),
+            (
+                "FROM registry.example.com:5000/team/base:1 AS a\nFROM registry.example.com/b\n",
+                vec![
+                    ("registry.example.com", "pw-one"),
+                    ("registry.example.com:5000", "pw-port"),
+                ],
+            ),
+            (
                 "FROM team/private:1\n",
-                "FROM library/node:22\n",
-                "FROM docker.io/team/private:1\n",
-            ] {
-                assert_eq!(
-                    scoped(&credentials, dockerfile),
-                    docker_hub,
-                    "{url:?} {dockerfile}"
-                );
-            }
-            assert!(
-                scoped(&credentials, "FROM registry.example.com/team/base:1\n").is_empty(),
-                "{url:?}: another registry gets no Docker Hub login"
-            );
-            let sent = credentials
-                .docker_credentials()
-                .expect("the build carries the credentials");
-            assert!(
-                sent.values()
-                    .all(|auth| auth.password.as_deref() == Some("hub-pw-90c1")),
-                "{url:?}"
-            );
-        }
-        // An explicit URL keeps naming its own registry.
-        assert_eq!(
-            build_registry_credentials(&registry(true, Some("registry.example.com"), Some("pw")))
-                .registries()
-                .collect::<Vec<_>>(),
-            ["registry.example.com"]
-        );
-    }
-
-    /// Collects what a `fmt` subscriber writes, so a test can assert a log line.
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = Self;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// A registry URL holding `user:password@` is rejected, and the warning
-    /// that says so names the host only: the password never reaches the logs.
-    #[test]
-    fn a_rejected_registry_url_with_credentials_is_logged_without_them() {
-        // Keep a second dispatcher registered so the scoped capture is never
-        // the lone one (see `failure_report_service` tests for why).
-        static SECOND_DISPATCHER: std::sync::OnceLock<tracing::Dispatch> =
-            std::sync::OnceLock::new();
-        SECOND_DISPATCHER
-            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-
-        let password = "url-password-91c4";
-        for url in [
-            format!("https://builder:{password}@registry.example.com/v2"),
-            format!("builder:{password}@registry.example.com"),
-            format!("builder:p/{password}@registry.example.com"),
-            format!("builder:p@{password}@registry.example.com:5000"),
+                vec![
+                    ("https://index.docker.io/v1/", "pw-hub"),
+                    ("registry-1.docker.io", "pw-hub"),
+                ],
+            ),
+            (
+                "FROM docker.io:443/team/private:1\n",
+                vec![("docker.io:443", "pw-hub")],
+            ),
+            ("FROM registry.example.com.evil.test/base:1\n", vec![]),
+            ("FROM ghcr.io/team/base:1\n", vec![]),
         ] {
-            let logs = CapturedLogs::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(logs.clone())
-                .with_ansi(false)
-                .finish();
-            let credentials = tracing::subscriber::with_default(subscriber, || {
-                tracing::callsite::rebuild_interest_cache();
-                build_registry_credentials(&registry(true, Some(&url), Some("pw")))
-            });
-            assert!(credentials.is_empty(), "{url} is rejected");
-
-            let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-            assert!(logged.contains("WARN"), "{logged}");
-            assert!(logged.contains("registry.example.com"), "{logged}");
-            assert!(!logged.contains(password), "{logged}");
-            assert!(!logged.contains("builder"), "{logged}");
+            let expected = expected
+                .into_iter()
+                .map(|(registry, password)| (registry.to_string(), password.to_string()))
+                .collect();
+            assert_eq!(sent(&credentials, dockerfile), expected, "{dockerfile}");
         }
-    }
-
-    #[test]
-    fn registry_host_for_log_keeps_only_the_host() {
-        for (url, host) in [
-            ("registry.example.com", "registry.example.com"),
-            (
-                "https://registry.example.com:5000/v2/",
-                "registry.example.com:5000",
-            ),
-            (
-                "https://user:secret@registry.example.com/v2",
-                "registry.example.com",
-            ),
-            (
-                "user:s/e@c#ret@registry.example.com",
-                "registry.example.com",
-            ),
-            ("https://", ""),
-            (
-                "registry.example.com?redirect=https://other.example.com",
-                "registry.example.com",
-            ),
-        ] {
-            assert_eq!(registry_host_for_log(url), host, "{url}");
-        }
+        assert!(build_registry_credentials(Vec::new()).is_empty());
     }
 
     #[tokio::test]
