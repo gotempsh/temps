@@ -856,14 +856,19 @@ impl GitProviderManager {
         Ok(data.clone())
     }
 
-    /// Update access token for a connection (for when tokens expire or are rotated)
-    /// Validates the new token before updating the database
-    pub async fn update_connection_token(
+    /// Check a replacement token for a connection (its token expired or was
+    /// rotated) with the provider, and return it ready for
+    /// [`Self::store_replacement_token`].
+    ///
+    /// This waits up to 30 seconds for the provider and writes nothing. Await it
+    /// in the request itself, never on a detached task: a check that outlives
+    /// its request could store its token over one the user entered later.
+    pub async fn check_replacement_token(
         &self,
         connection_id: i32,
         new_access_token: String,
         new_refresh_token: Option<String>,
-    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
+    ) -> Result<CheckedReplacementToken, GitProviderManagerError> {
         let connection = self.get_connection(connection_id).await?;
 
         // When updating a connection token, we're providing a PAT, so validate it as a PAT
@@ -907,15 +912,13 @@ impl GitProviderManager {
                             "New access token validated successfully for connection {}",
                             connection_id
                         );
-                        // Continue to save the token
-                        return self
-                            .save_updated_connection_token(
-                                new_access_token,
-                                new_refresh_token,
-                                connection_id,
-                                false, // Don't clear installation_id for non-GitHub/GitLab providers
-                            )
-                            .await;
+                        return Ok(CheckedReplacementToken {
+                            connection_id,
+                            access_token: new_access_token,
+                            refresh_token: new_refresh_token,
+                            // Only GitHub connections have an installation.
+                            clear_installation_id: false,
+                        });
                     }
                     Ok(false) => {
                         return Err(GitProviderManagerError::InvalidConfiguration(
@@ -1009,24 +1012,26 @@ impl GitProviderManager {
             );
         }
 
-        self.save_updated_connection_token(
-            new_access_token,
-            new_refresh_token,
+        Ok(CheckedReplacementToken {
             connection_id,
+            access_token: new_access_token,
+            refresh_token: new_refresh_token,
             clear_installation_id,
-        )
-        .await
+        })
     }
 
-    /// Store the new token and return the connection as this write left it:
-    /// the caller's read is older than the validation request made since.
-    async fn save_updated_connection_token(
+    /// Store a checked token and return the connection as this write left it:
+    /// what was read before the check may be out of date.
+    pub async fn store_replacement_token(
         &self,
-        new_access_token: String,
-        new_refresh_token: Option<String>,
-        connection_id: i32,
-        clear_installation_id: bool,
+        checked: CheckedReplacementToken,
     ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
+        let CheckedReplacementToken {
+            connection_id,
+            access_token: new_access_token,
+            refresh_token: new_refresh_token,
+            clear_installation_id,
+        } = checked;
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
         let encrypted_refresh = if let Some(token) = new_refresh_token {

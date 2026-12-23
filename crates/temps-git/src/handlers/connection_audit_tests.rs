@@ -8,19 +8,25 @@
 use super::public_route_tests::state_with_db;
 use super::types::GitAppState;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::{Extension, Json, Router};
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, EntityTrait};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use temps_core::RequestMetadata;
 use temps_test_utils::TestDatabase;
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 const CLIENT_IP: &str = "198.51.100.4";
 const PROVIDER: i32 = 7101;
 const CONNECTION: i32 = 7201;
+const OTHER_PROVIDER: i32 = 7102;
+const OTHER_CONNECTION: i32 = 7202;
 const STORED_ACCESS: &str = "fixture-stored-access";
 const NEW_ACCESS: &str = "fixture-new-access";
+/// The provider says nothing about this token until the test lets it.
+const SLOW_ACCESS: &str = "fixture-slow-access";
 const NEW_REFRESH: &str = "fixture-new-refresh";
 const CLIENT_SECRET: &str = "fixture-client-secret";
 const WEBHOOK_SECRET: &str = "fixture-webhook-secret";
@@ -58,6 +64,13 @@ impl temps_core::AuditLogger for RecordingAudit {
     }
 }
 
+/// Lets a test hold the provider's answer about [`SLOW_ACCESS`].
+#[derive(Default)]
+struct SlowCheck {
+    asked: Notify,
+    answer: Notify,
+}
+
 /// The git routes over one provider with one connection. The provider's API is
 /// a local listener that accepts any token.
 struct Harness {
@@ -65,6 +78,7 @@ struct Harness {
     _database: TestDatabase,
     state: Arc<GitAppState>,
     audit: Arc<RecordingAudit>,
+    slow_check: Arc<SlowCheck>,
     user_id: i32,
 }
 
@@ -87,6 +101,8 @@ impl Harness {
         };
         let db = database.connection_arc();
 
+        let slow_check = Arc::new(SlowCheck::default());
+        let held_check = slow_check.clone();
         let api = Router::new()
             .route(
                 "/oauth/token",
@@ -98,7 +114,15 @@ impl Harness {
                     }))
                 }),
             )
-            .fallback(|| async {
+            .fallback(move |headers: HeaderMap| async move {
+                let slow = format!("Bearer {SLOW_ACCESS}");
+                if headers
+                    .get("authorization")
+                    .is_some_and(|sent| sent == slow.as_str())
+                {
+                    held_check.asked.notify_one();
+                    held_check.answer.notified().await;
+                }
                 Json(serde_json::json!({
                     "id": 1, "username": "example-account", "name": "Example",
                 }))
@@ -133,6 +157,7 @@ impl Harness {
             _database: database,
             state: Arc::new(state),
             audit,
+            slow_check,
             user_id,
         })
     }
@@ -192,6 +217,14 @@ impl Harness {
     fn assert_nothing_recorded(&self) {
         let records = self.audit.records.lock().unwrap();
         assert!(records.is_empty(), "{records:?}");
+    }
+
+    async fn connection(&self) -> temps_entities::git_provider_connections::Model {
+        self.state
+            .git_provider_manager
+            .get_connection(CONNECTION)
+            .await
+            .unwrap()
     }
 
     /// Start an OAuth flow and return the state the callback must bring back.
@@ -338,8 +371,37 @@ async fn deleting_a_provider_records_the_connections_that_went_with_it() {
         let Some(git) = Harness::start().await else {
             return;
         };
+        // A second provider, whose rows must survive.
+        let db = git._database.connection_arc();
+        db.execute_unprepared(&format!(
+            "INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at)
+                VALUES ({OTHER_PROVIDER}, 'Other GitLab', 'gitlab', 'pat', '{{}}', true, false, now(), now());
+             INSERT INTO git_provider_connections (id, provider_id, account_name, account_type, is_active, is_expired, created_at, updated_at)
+                VALUES ({OTHER_CONNECTION}, {OTHER_PROVIDER}, 'example-account', 'User', true, false, now(), now());"
+        ))
+        .await
+        .unwrap();
+        for connection in [CONNECTION, OTHER_CONNECTION] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO repositories (git_provider_connection_id, owner, name, full_name, private, fork, created_at, updated_at, pushed_at, size, stargazers_count, watchers_count, default_branch, open_issues_count, topics, repo_object)
+                    VALUES ({connection}, 'example-account', 'app', 'example-account/app', false, false, now(), now(), now(), 0, 0, 0, 'main', 0, '[]', '{{}}')"
+            ))
+            .await
+            .unwrap();
+        }
         let (status, body) = git.send("DELETE", &uri, None, true).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{uri}: {body}");
+        let kept: Vec<_> = temps_entities::repositories::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|repository| repository.git_provider_connection_id)
+            .collect();
+        assert_eq!(kept, [OTHER_CONNECTION], "{uri}");
+        let manager = &git.state.git_provider_manager;
+        manager.get_provider(OTHER_PROVIDER).await.unwrap();
+        manager.get_connection(OTHER_CONNECTION).await.unwrap();
         let record = git.only_record("GIT_PROVIDER_DELETED");
         assert_eq!(record["provider_id"], PROVIDER);
         assert_eq!(record["provider_name"], "Example GitLab");
@@ -429,6 +491,44 @@ async fn replacing_a_connection_token_records_which_tokens_and_no_value() {
         record["credentials_set"],
         serde_json::json!(["access_token", "refresh_token"])
     );
+}
+
+/// The first client goes away while the provider is still checking its token, and
+/// the user enters another one. The answer to the first must change nothing.
+#[tokio::test]
+async fn an_abandoned_token_update_does_not_replace_a_later_one() {
+    let Some(git) = Harness::start().await else {
+        return;
+    };
+    let uri = format!("/git-connections/{CONNECTION}/update-token");
+    let update = |token: &str| {
+        git.send(
+            "POST",
+            &uri,
+            Some(serde_json::json!({ "access_token": token })),
+            true,
+        )
+    };
+
+    // Dropping the request's future is what a disconnect does to a handler.
+    tokio::select! {
+        response = update(SLOW_ACCESS) => panic!("answered before the check: {response:?}"),
+        asked = tokio::time::timeout(Duration::from_secs(30), git.slow_check.asked.notified()) => {
+            asked.expect("the provider was never asked about the first token");
+        }
+    }
+    let (status, body) = update(NEW_ACCESS).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = git.connection().await;
+    git.only_record("GIT_CONNECTION_TOKEN_UPDATED");
+
+    git.slow_check.answer.notify_one();
+    // A write still under way lands within milliseconds of the answer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let later = git.connection().await;
+    assert_eq!(later.access_token, stored.access_token);
+    assert_eq!(later.credential_generation, stored.credential_generation);
+    git.assert_nothing_recorded();
 }
 
 /// Neither callback has a session: the actor is whoever started the flow.

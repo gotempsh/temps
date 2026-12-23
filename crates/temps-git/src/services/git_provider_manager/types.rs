@@ -12,6 +12,15 @@ pub struct DeletedGitProvider {
     pub connections: Vec<git_provider_connections::Model>,
 }
 
+/// A replacement token its provider accepted, not stored yet. Holds the token in
+/// plaintext, so it has no `Debug`.
+pub struct CheckedReplacementToken {
+    pub(super) connection_id: i32,
+    pub(super) access_token: String,
+    pub(super) refresh_token: Option<String>,
+    pub(super) clear_installation_id: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProjectPresetDomain {
     pub path: String,

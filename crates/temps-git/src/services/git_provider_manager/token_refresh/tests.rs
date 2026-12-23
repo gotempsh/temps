@@ -291,6 +291,18 @@ impl Harness {
             .unwrap();
     }
 
+    /// A user entering a new token, as the update-token route does it.
+    async fn replace_token(
+        &self,
+        token: &str,
+    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
+        let checked = self
+            .manager
+            .check_replacement_token(CONNECTION_ID, token.to_string(), None)
+            .await?;
+        self.manager.store_replacement_token(checked).await
+    }
+
     /// Another process's refresh landing: new tokens in the same generation.
     async fn rotate(&self) {
         let mut row = self.row().await.into_active_model();
@@ -1128,10 +1140,7 @@ async fn replacing_the_token_through_update_token_bumps_the_generation() {
     };
     let before = h.row().await;
 
-    h.manager
-        .update_connection_token(CONNECTION_ID, "replacement-access".to_string(), None)
-        .await
-        .unwrap();
+    h.replace_token("replacement-access").await.unwrap();
 
     let after = h.row().await;
     assert_eq!(
@@ -1163,12 +1172,10 @@ async fn token_updates_from_the_same_read_each_move_the_generation() {
     let before = h.row().await.credential_generation;
     let gate = h.gate_user_route();
 
-    let update = |token: &'static str| {
-        h.manager
-            .update_connection_token(CONNECTION_ID, token.to_string(), None)
-    };
-    let (first, second, refresh_started_from) =
-        tokio::join!(update("first-access"), update("second-access"), async {
+    let (first, second, refresh_started_from) = tokio::join!(
+        h.replace_token("first-access"),
+        h.replace_token("second-access"),
+        async {
             h.wait_for_user_calls(2).await;
             gate.add_permits(1);
             let row = loop {
@@ -1180,7 +1187,8 @@ async fn token_updates_from_the_same_read_each_move_the_generation() {
             };
             gate.add_permits(1);
             row
-        });
+        }
+    );
     first.unwrap();
     second.unwrap();
 
@@ -1206,18 +1214,14 @@ async fn a_connection_deleted_during_validation_is_named_in_the_error() {
     };
     let gate = h.gate_user_route();
 
-    let (result, ()) = tokio::join!(
-        h.manager
-            .update_connection_token(CONNECTION_ID, "orphan-access".to_string(), None),
-        async {
-            h.wait_for_user_calls(1).await;
-            git_provider_connections::Entity::delete_by_id(CONNECTION_ID)
-                .exec(h.db.as_ref())
-                .await
-                .unwrap();
-            gate.add_permits(1);
-        }
-    );
+    let (result, ()) = tokio::join!(h.replace_token("orphan-access"), async {
+        h.wait_for_user_calls(1).await;
+        git_provider_connections::Entity::delete_by_id(CONNECTION_ID)
+            .exec(h.db.as_ref())
+            .await
+            .unwrap();
+        gate.add_permits(1);
+    });
 
     assert!(matches!(
         &result,

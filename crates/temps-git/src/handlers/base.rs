@@ -4646,20 +4646,28 @@ pub async fn update_connection_token(
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsWrite);
 
+    let mut credentials_set = vec!["access_token"];
+    if request.refresh_token.is_some() {
+        credentials_set.push("refresh_token");
+    }
+    // Checked here, not on the task below: asking the provider is slow, and a
+    // request that was given up on meanwhile must not store its token over one
+    // entered since.
+    let checked = state
+        .git_provider_manager
+        .check_replacement_token(
+            connection_id,
+            request.access_token.into_exposed(),
+            request.refresh_token.map(SecretString::into_exposed),
+        )
+        .await?;
+
     let context = audit_context(auth.user_id(), &metadata);
     let operation = format!("replace the token of git connection {connection_id}");
     run_to_completion(operation, async move {
-        let mut credentials_set = vec!["access_token"];
-        if request.refresh_token.is_some() {
-            credentials_set.push("refresh_token");
-        }
         let connection = state
             .git_provider_manager
-            .update_connection_token(
-                connection_id,
-                request.access_token.into_exposed(),
-                request.refresh_token.map(SecretString::into_exposed),
-            )
+            .store_replacement_token(checked)
             .await?;
         record_connection_change(
             &state,
