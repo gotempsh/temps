@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use bollard::Docker;
+use temps_docker_util::image_user::{
+    fetch_container_path, read_identity_files, IdentityFilesNeeded, ImageFileError, ImageIdentity,
+};
 use tracing::warn;
 
 /// Resolve the persistent root directory for materialized secret files.
@@ -320,23 +323,12 @@ pub enum AccountFilesError {
     },
     #[error("image '{image}' has no /etc/passwd")]
     NoPasswd { image: String },
-    #[error("copying {path} out of helper container {container} failed: {source}")]
-    Copy {
-        container: String,
-        path: String,
+    #[error("reading the account files of image '{image}' failed: {source}")]
+    Read {
+        image: String,
         #[source]
-        source: bollard::errors::Error,
+        source: ImageFileError,
     },
-    #[error("{path} is larger than {limit} bytes")]
-    TooLarge { path: String, limit: usize },
-    #[error("reading {path} from the archive Docker returned failed: {source}")]
-    Archive {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("the archive Docker returned for {path} holds no file")]
-    EmptyArchive { path: String },
     #[error("reading the account files of image '{image}' timed out after {seconds}s")]
     Timeout { image: String, seconds: u64 },
     #[error("reading the account files of image '{image}' stopped before it finished: {source}")]
@@ -400,9 +392,6 @@ pub struct ImageAccountFiles {
     pub passwd: String,
     pub group: Option<String>,
 }
-
-/// Largest account file read from an image. Real ones are a few kilobytes.
-const MAX_ACCOUNT_FILE_BYTES: usize = 1 << 20;
 
 /// How long reading an image's account files may take in all.
 const ACCOUNT_FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -475,12 +464,20 @@ async fn read_and_remove_helper(
                 image: image.to_string(),
                 source,
             })?;
-        let passwd = copy_file_out(docker, &name, "/etc/passwd")
-            .await?
-            .ok_or_else(|| AccountFilesError::NoPasswd {
+        // Follows symbolic links: an image may keep its account files
+        // elsewhere and link to them (a Nix image links into its store).
+        let ImageIdentity { passwd, group } =
+            read_identity_files(image, IdentityFilesNeeded::ALL, |path| {
+                fetch_container_path(docker, &name, image, path)
+            })
+            .await
+            .map_err(|source| AccountFilesError::Read {
                 image: image.to_string(),
+                source,
             })?;
-        let group = copy_file_out(docker, &name, "/etc/group").await?;
+        let passwd = passwd.ok_or_else(|| AccountFilesError::NoPasswd {
+            image: image.to_string(),
+        })?;
         Ok(ImageAccountFiles { passwd, group })
     };
     let result = match tokio::time::timeout(ACCOUNT_FILES_TIMEOUT, read).await {
@@ -503,81 +500,6 @@ async fn read_and_remove_helper(
         }
     }
     result
-}
-
-/// The contents of file `path` in container `container`, `None` when the
-/// image has no such file.
-async fn copy_file_out(
-    docker: &Docker,
-    container: &str,
-    path: &str,
-) -> Result<Option<String>, AccountFilesError> {
-    use futures::StreamExt;
-    let mut stream = docker.download_from_container(
-        container,
-        Some(bollard::query_parameters::DownloadFromContainerOptions {
-            path: path.to_string(),
-        }),
-    );
-    let mut archive = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(bytes) => {
-                archive.extend_from_slice(&bytes);
-                // The archive adds headers to the file: allow for them.
-                if archive.len() > MAX_ACCOUNT_FILE_BYTES + 64 * 1024 {
-                    return Err(AccountFilesError::TooLarge {
-                        path: path.to_string(),
-                        limit: MAX_ACCOUNT_FILE_BYTES,
-                    });
-                }
-            }
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => return Ok(None),
-            Err(source) => {
-                return Err(AccountFilesError::Copy {
-                    container: container.to_string(),
-                    path: path.to_string(),
-                    source,
-                })
-            }
-        }
-    }
-    first_file_in_tar(&archive, path).map(Some)
-}
-
-/// The text of the first regular file in a tar archive, the one Docker
-/// returned for `path`.
-pub fn first_file_in_tar(archive: &[u8], path: &str) -> Result<String, AccountFilesError> {
-    use std::io::Read;
-    let archive_error = |source| AccountFilesError::Archive {
-        path: path.to_string(),
-        source,
-    };
-    let mut entries = tar::Archive::new(archive);
-    let entries = entries.entries().map_err(archive_error)?;
-    for entry in entries {
-        let entry = entry.map_err(archive_error)?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let mut text = String::new();
-        entry
-            .take(MAX_ACCOUNT_FILE_BYTES as u64 + 1)
-            .read_to_string(&mut text)
-            .map_err(archive_error)?;
-        if text.len() > MAX_ACCOUNT_FILE_BYTES {
-            return Err(AccountFilesError::TooLarge {
-                path: path.to_string(),
-                limit: MAX_ACCOUNT_FILE_BYTES,
-            });
-        }
-        return Ok(text);
-    }
-    Err(AccountFilesError::EmptyArchive {
-        path: path.to_string(),
-    })
 }
 
 /// Resolve a `USER` spec whose user or group is a name, against an image's
@@ -826,44 +748,66 @@ mod tests {
         assert_eq!(resolve_user_spec("nod", PASSWD, Some(GROUP)), None);
     }
 
-    #[test]
-    fn the_file_is_read_from_the_archive_docker_returns() {
+    /// A tar archive holding one symbolic link, as Docker returns for one.
+    fn link_archive(name: &str, target: &str) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
-        header.set_size(PASSWD.len() as u64);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        builder.append_link(&mut header, name, target).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn file_archive(name: &str, text: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
         header.set_mode(0o644);
-        header.set_cksum();
         builder
-            .append_data(&mut header, "passwd", PASSWD.as_bytes())
+            .append_data(&mut header, name, text.as_bytes())
             .unwrap();
-        let archive = builder.into_inner().unwrap();
-        assert_eq!(first_file_in_tar(&archive, "/etc/passwd").unwrap(), PASSWD);
+        builder.into_inner().unwrap()
+    }
 
-        let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
+    /// An image may link its account files elsewhere, absolutely or beside
+    /// them (Nix images do both). The user is found behind the links.
+    #[tokio::test]
+    async fn linked_account_files_are_followed() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        for (path, archive) in [
+            ("%2Fetc%2Fpasswd", link_archive("passwd", "/nix/store/accounts/passwd")),
+            ("%2Fnix%2Fstore%2Faccounts%2Fpasswd", file_archive("passwd", PASSWD)),
+            ("%2Fetc%2Fgroup", link_archive("group", "group.real")),
+            ("%2Fetc%2Fgroup.real", file_archive("group.real", GROUP)),
+        ] {
+            fake.respond_archive(&format!("path={path}"), archive);
+        }
+        let files = image_account_files(&fake.docker(), "app:1").await.unwrap();
+        assert_eq!(files.passwd, PASSWD);
+        assert_eq!(files.group.as_deref(), Some(GROUP));
+    }
+
+    /// Links that lead back to themselves end in an error naming the file,
+    /// and a link to nothing is a missing file.
+    #[tokio::test]
+    async fn account_file_links_that_reach_no_file_are_refused() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        fake.respond_archive("path=%2Fetc%2Fpasswd", link_archive("passwd", "passwd"));
         assert!(matches!(
-            first_file_in_tar(&empty, "/etc/passwd"),
-            Err(AccountFilesError::EmptyArchive { path }) if path == "/etc/passwd"
+            image_account_files(&fake.docker(), "app:1").await,
+            Err(AccountFilesError::Read {
+                source: ImageFileError::SymlinkLoop { path, .. },
+                ..
+            }) if path == "/etc/passwd"
         ));
 
-        let mut builder = tar::Builder::new(Vec::new());
-        let big = vec![b'x'; MAX_ACCOUNT_FILE_BYTES + 1];
-        let mut header = tar::Header::new_gnu();
-        header.set_size(big.len() as u64);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "passwd", big.as_slice())
-            .unwrap();
-        let archive = builder.into_inner().unwrap();
-        let error = first_file_in_tar(&archive, "/etc/group").unwrap_err();
+        fake.respond_archive("path=%2Fetc%2Fpasswd", link_archive("passwd", "/gone"));
         assert!(matches!(
-            &error,
-            AccountFilesError::TooLarge { path, limit }
-                if path == "/etc/group" && *limit == MAX_ACCOUNT_FILE_BYTES
+            image_account_files(&fake.docker(), "app:1").await,
+            Err(AccountFilesError::NoPasswd { .. })
         ));
-        assert!(
-            error.to_string().contains("/etc/group is larger"),
-            "{error}"
-        );
     }
 
     /// A named user that cannot be resolved refuses the container with the
