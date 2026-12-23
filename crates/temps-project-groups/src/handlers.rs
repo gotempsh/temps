@@ -1949,13 +1949,8 @@ pub async fn clear_group_repository(
     )?;
     require_access_to_all_members(&group, &hidden)?;
     let authorized_followers = require_write_on_followers(&state, &auth, &group).await?;
-    require_source_change_not_held(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        authorized_followers.iter().copied(),
-    )
-    .await?;
-
+    // Not a change of any project's source: each keeps the repository and
+    // branch it has, so nobody has to approve it (ADR-136).
     state
         .repository
         .clear_repository(group_id, &authorized_followers)
@@ -2018,7 +2013,8 @@ pub async fn set_repository_inheritance(
     require_source_change_not_held(
         state.sensitive_action_authorizer.as_ref(),
         &auth,
-        [project_id],
+        // A project that stops following keeps its source as it is.
+        req.inherit.then_some(project_id),
     )
     .await?;
 
@@ -2383,7 +2379,6 @@ mod tests {
         let source = include_str!("handlers.rs");
         for (handler, write) in [
             ("pub async fn set_group_repository(", ".set_repository("),
-            ("pub async fn clear_group_repository(", ".clear_repository("),
             (
                 "pub async fn set_repository_inheritance(",
                 ".set_inheritance(",
@@ -2397,6 +2392,33 @@ mod tests {
             let written = body.find(write).expect(write);
             assert!(asked < written, "{handler} writes before it asks");
         }
+    }
+
+    /// Leaving a group's repository rewrites no project's source, so it is
+    /// not refused while a second person has to approve source changes.
+    #[tokio::test]
+    async fn leaving_a_group_repository_asks_nobody() {
+        let authorizer = SecondPersonForSourceChanges::default();
+        for (inherit, asks) in [(true, true), (false, false)] {
+            let asked = require_source_change_not_held(
+                &authorizer,
+                &user_auth(Role::Admin),
+                inherit.then_some(4),
+            )
+            .await;
+            assert_eq!(asked.is_err(), asks, "inherit = {inherit}");
+        }
+
+        let source = include_str!("handlers.rs");
+        let body = |handler: &str| {
+            let start = source.find(handler).expect("the handler exists");
+            let end = source[start..].find("\n}\n").expect("it ends");
+            &source[start..start + end]
+        };
+        assert!(body("pub async fn set_repository_inheritance(")
+            .contains("req.inherit.then_some(project_id)"));
+        assert!(!body("pub async fn clear_group_repository(")
+            .contains("require_source_change_not_held("));
     }
 
     fn user_auth(role: Role) -> AuthContext {
