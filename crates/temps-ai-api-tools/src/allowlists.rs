@@ -810,6 +810,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // before responding — the actual provider API key is replaced with "***".
     "get_dns_provider",
     "list_dns_providers",
+    // Registry logins: `password` has no field in the response, only
+    // `has_password`.
+    "get_registry_login",
+    "list_registry_logins",
     // Cloudflare Access tokens (ADR 065 D9): the token is never returned,
     // `api_token` is always "***".
     "list_access_providers",
