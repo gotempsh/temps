@@ -506,14 +506,43 @@ impl DeploymentService {
         builder
     }
 
+    /// What a promotion or rollback does when its completion job fails:
+    /// publish the failure when the job itself marked the deployment failed,
+    /// then run the job's cleanup ([`clean_up_failed_completion`]), whose
+    /// message it returns.
+    ///
+    /// A route confirmation or worker propagation that does not complete
+    /// marks the deployment failed in the transaction that restores the
+    /// previous route, before the job's error gets here. The caller's
+    /// [`Self::fail_reuse_deployment`] then finds nothing left to mark and
+    /// publishes nothing, so this is where that failure is announced: once,
+    /// and only when this job made the transition. A deployment cancelled or
+    /// superseded while the job waited keeps its state and publishes no
+    /// failure.
+    pub(super) async fn end_failed_completion(
+        &self,
+        job: &crate::jobs::MarkDeploymentCompleteJob,
+        context: &crate::workflow::WorkflowContext,
+        error: &crate::workflow::WorkflowError,
+        operation: &str,
+    ) -> String {
+        if job.marked_deployment_failed() {
+            self.publish_reuse_failure(context.deployment_id, &error.to_string())
+                .await;
+        }
+        clean_up_failed_completion(job, context, error, operation).await
+    }
+
     /// Publish `DeploymentFailed` for a promotion or rollback that failed,
     /// as the build pipeline does for its deployments, so the failure
     /// reaches the alarm listener, webhooks and pull request comments. Call
     /// it once, where the deployment is marked failed. The event carries
-    /// the classified cause, not `reason`: that can hold container output or
-    /// a probed URL with a credential, and webhooks and plugins forward the
-    /// event as it is. A lookup or queue failure is logged: the deployment
-    /// still shows as failed.
+    /// the classified cause, not the reason: that can hold container output
+    /// or a probed URL with a credential, and webhooks and plugins forward
+    /// the event as it is. The cause is the one stored on the deployment,
+    /// which the console shows; `reason` stands in for a row without one. A
+    /// lookup or queue failure is logged: the deployment still shows as
+    /// failed.
     pub(super) async fn publish_reuse_failure(&self, deployment_id: i32, reason: &str) {
         let found = deployments::Entity::find_by_id(deployment_id)
             .find_also_related(environments::Entity)
@@ -545,7 +574,13 @@ impl DeploymentService {
                 .map(|environment| environment.name)
                 .unwrap_or_default(),
             error_message: crate::services::failure_classifier::describe_failure(
-                Some(reason),
+                Some(
+                    deployment
+                        .cancelled_reason
+                        .as_deref()
+                        .filter(|stored| !stored.trim().is_empty())
+                        .unwrap_or(reason),
+                ),
                 Some(deployment.project_id),
             )
             .map(|failure| failure.title),
@@ -637,7 +672,9 @@ impl DeploymentService {
                     ) =>
                 {
                     // Whoever recorded the terminal state published it: a
-                    // failed deploy step does, and so does an earlier call
+                    // failed deploy step does, a completion job that
+                    // rejected the deployment does through
+                    // `end_failed_completion`, and so does an earlier call
                     // of this function for the same promotion or rollback.
                     DeploymentError::Other(format!(
                         "{reason}; terminal state '{}' was preserved{}",

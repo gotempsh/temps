@@ -3,7 +3,7 @@
 
 //! Promotion of a deployment's build into another environment.
 
-use super::reuse::{clean_up_failed_completion, deployment_asset_origin};
+use super::reuse::deployment_asset_origin;
 use super::*;
 use temps_config::deployment_config::DeploymentConfigExt;
 
@@ -615,13 +615,13 @@ impl DeploymentService {
                     // deployment that already reached completed/deployed
                     // alone, so a late failure never tears down a serving
                     // deployment.
-                    let failure_message = clean_up_failed_completion(
-                        &mark_complete_job,
-                        &cleanup_context,
-                        &e,
-                        "promotion",
-                    )
-                    .await;
+                    //
+                    // A job that rejected the deployment already marked it
+                    // failed: its failure is published here, since the
+                    // outer handler then finds nothing left to mark.
+                    let failure_message = self
+                        .end_failed_completion(&mark_complete_job, &cleanup_context, &e, "promotion")
+                        .await;
 
                     let mut active_job: deployment_jobs::ActiveModel = complete_job_model.into();
                     active_job.status = Set(temps_entities::types::JobStatus::Failure);
