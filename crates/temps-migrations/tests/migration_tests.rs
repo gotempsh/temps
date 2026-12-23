@@ -15633,13 +15633,18 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
     Ok(())
 }
 
-/// A scan stored before the migration, or by the previous binary, has neither
-/// fact about its database; both can be stored afterwards; `down` drops them
-/// and keeps the scan and its counts.
+/// A scan stored before the migration, or by the previous binary, has none of
+/// the facts about its databases; all can be stored afterwards; `down` drops
+/// them and keeps the scan and its counts.
 #[tokio::test]
 async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261224_000003_vulnerability_scan_database_state";
-    const COLUMNS: [&str; 2] = ["database_updated_at", "database_refresh_error"];
+    const COLUMNS: [&str; 4] = [
+        "database_updated_at",
+        "database_refresh_error",
+        "stale_database",
+        "java_database_updated_at",
+    ];
     if external_db_configured() {
         return Ok(());
     }
@@ -15699,7 +15704,8 @@ async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> an
                 .query_one(sea_orm::Statement::from_string(
                     sea_orm::DatabaseBackend::Postgres,
                     format!(
-                        "SELECT database_updated_at, database_refresh_error, total_count \
+                        "SELECT database_updated_at, database_refresh_error, stale_database, \
+                                java_database_updated_at, total_count \
                          FROM vulnerability_scans WHERE id = {id}"
                     ),
                 ))
@@ -15708,34 +15714,46 @@ async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> an
             anyhow::Ok((
                 row.try_get::<Option<sea_orm::prelude::DateTimeUtc>>("", "database_updated_at")?,
                 row.try_get::<Option<String>>("", "database_refresh_error")?,
+                row.try_get::<Option<String>>("", "stale_database")?,
+                row.try_get::<Option<sea_orm::prelude::DateTimeUtc>>(
+                    "",
+                    "java_database_updated_at",
+                )?,
                 row.try_get::<i32>("", "total_count")?,
             ))
         }
     };
     assert_eq!(
         database_state(7).await?,
-        (None, None, 4),
-        "an existing scan knows nothing about its database"
+        (None, None, None, None, 4),
+        "an existing scan knows nothing about its databases"
     );
-    // The previous binary names the columns it knows, and neither of these.
+    // The previous binary names the columns it knows, and none of these.
     db.execute_unprepared(&format!(
         "INSERT INTO vulnerability_scans (id, {SCAN_COLUMNS}) \
          VALUES (9, 1, 'trivy', 'completed', 0, 0, 0, 0, 0, 0, now(), now(), now()); \
          UPDATE vulnerability_scans \
          SET database_updated_at = '2026-12-20T08:00:00Z', \
-             database_refresh_error = 'failed to download vulnerability DB: timeout' \
+             database_refresh_error = 'failed to download Java DB: timeout', \
+             stale_database = 'java', \
+             java_database_updated_at = '2026-10-02T00:21:07Z' \
          WHERE id = 7"
     ))
     .await?;
-    assert_eq!(database_state(9).await?, (None, None, 0));
-    let (published, reason, _) = database_state(7).await?;
+    assert_eq!(database_state(9).await?, (None, None, None, None, 0));
+    let (published, reason, stale, java_published, _) = database_state(7).await?;
     assert_eq!(
         published.map(|date| date.to_rfc3339()),
         Some("2026-12-20T08:00:00+00:00".to_string())
     );
     assert_eq!(
         reason.as_deref(),
-        Some("failed to download vulnerability DB: timeout")
+        Some("failed to download Java DB: timeout")
+    );
+    assert_eq!(stale.as_deref(), Some("java"));
+    assert_eq!(
+        java_published.map(|date| date.to_rfc3339()),
+        Some("2026-10-02T00:21:07+00:00".to_string())
     );
 
     roll_back_through(&db, MIGRATION).await?;
@@ -15748,7 +15766,7 @@ async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> an
     // And up again, with the rows that exist by now: the scans and their
     // counts are kept, what was known about their database is not.
     Migrator::up(&db, None).await?;
-    assert_eq!(database_state(7).await?, (None, None, 4));
-    assert_eq!(database_state(9).await?, (None, None, 0));
+    assert_eq!(database_state(7).await?, (None, None, None, None, 4));
+    assert_eq!(database_state(9).await?, (None, None, None, None, 0));
     Ok(())
 }
