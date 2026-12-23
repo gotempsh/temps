@@ -299,9 +299,9 @@
       "ports": [
         "443/tcp"
       ],
-      "purpose": "Managed services, sandboxes, builds, backups and vulnerability scans run in containers. The Docker daemon makes these calls, and an application's own images come from wherever it names.",
-      "when": "When something that needs an image is created, deployed or updated",
-      "stopped_by": "A registry mirror (Settings > Docker registry), or not using the feature",
+      "purpose": "Managed services, sandboxes, builds, backups and vulnerability scans run in containers. The Docker daemon makes these calls, and an application's own images come from wherever it names. Temps itself asks a registry whether a saved login still works.",
+      "when": "When something that needs an image is created, deployed or updated, and once an hour for each registry login that is on",
+      "stopped_by": "A registry mirror (Settings > Docker registry), turning the registry login off, or not using the feature",
       "stopped_by_private_server": false,
       "crates": [
         "temps-backup",
@@ -317,6 +317,7 @@
         "temps-providers-mariadb",
         "temps-providers-redis",
         "temps-providers-s3",
+        "temps-registry-logins",
         "temps-sandbox",
         "temps-sandbox-providers"
       ]
