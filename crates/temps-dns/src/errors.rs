@@ -76,6 +76,17 @@ pub enum DnsError {
     #[error("Rate limited: {0}")]
     RateLimited(String),
 
+    /// Rate limited, with the wait the provider asks for before the request
+    /// is sent again. Nothing was applied. A caller with time for it waits
+    /// that long and repeats the operation; any other reports the message,
+    /// which names the delay. [`RateLimited`](Self::RateLimited) is the same
+    /// without a delay the provider stated.
+    #[error("Rate limited: {message}")]
+    RateLimitedFor {
+        retry_after: std::time::Duration,
+        message: String,
+    },
+
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 

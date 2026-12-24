@@ -3194,6 +3194,8 @@ mod dns01;
 mod dns01_provider;
 pub(crate) use dns01_provider::desec_create_wrote_nothing;
 #[cfg(test)]
+pub(crate) use dns01_provider::BoundedDnsProvider;
+#[cfg(test)]
 mod dns01_renewal_e2e;
 #[cfg(test)]
 mod overtaken_tests;

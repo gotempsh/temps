@@ -240,6 +240,8 @@ struct MockDnsProvider {
     /// Creates after this many are answered as rate limited, with nothing
     /// written.
     throttle_create_after: Option<u32>,
+    /// The wait a throttled create says the provider asks for, if any.
+    throttle_retry_after: Option<std::time::Duration>,
     /// Creates after this many are applied, but answer with an error, as a
     /// provider whose response is lost or arrives after the deadline.
     lose_create_response_after: Option<u32>,
@@ -363,6 +365,7 @@ impl MockDnsProvider {
             next_id: AtomicU32::new(1),
             fail_create_after: None,
             throttle_create_after: None,
+            throttle_retry_after: None,
             lose_create_response_after: None,
             conflict_on_create: false,
             refuse_duplicate_values: false,
@@ -385,6 +388,7 @@ impl MockDnsProvider {
             next_id: AtomicU32::new(1),
             fail_create_after: Some(successful_creates),
             throttle_create_after: None,
+            throttle_retry_after: None,
             lose_create_response_after: None,
             conflict_on_create: false,
             refuse_duplicate_values: false,
@@ -407,6 +411,11 @@ impl MockDnsProvider {
             throttle_create_after: Some(acknowledged_creates),
             ..Self::new()
         }
+    }
+
+    fn asking_to_retry_after(mut self, delay: std::time::Duration) -> Self {
+        self.throttle_retry_after = Some(delay);
+        self
     }
 
     fn omitting_created_ids(mut self) -> Self {
@@ -541,9 +550,13 @@ impl DnsProvider for MockDnsProvider {
             .throttle_create_after
             .is_some_and(|limit| id.parse::<u32>().unwrap_or(u32::MAX) > limit)
         {
-            return Err(DnsError::RateLimited(
-                "injected: retry after 60 seconds".to_string(),
-            ));
+            return Err(match self.throttle_retry_after {
+                Some(retry_after) => DnsError::RateLimitedFor {
+                    retry_after,
+                    message: format!("injected: retry after {} seconds", retry_after.as_secs()),
+                },
+                None => DnsError::RateLimited("injected: retry after 60 seconds".to_string()),
+            });
         }
         let record = DnsRecord {
             id: Some(id),
@@ -1272,6 +1285,41 @@ async fn a_throttled_desec_create_leaves_no_manual_cleanup_entry() {
             "{provider_type:?}"
         );
     }
+}
+
+/// The automated DNS-01 client waits out a rate limit deSEC puts a time on,
+/// but not one of an hour: the create then fails at once, says how long
+/// deSEC asks, and wrote nothing, so the receipt gets no entry for it.
+#[tokio::test(start_paused = true)]
+async fn a_desec_rate_limit_too_long_to_wait_for_fails_at_once_and_leaves_no_cleanup_entry() {
+    let hour = std::time::Duration::from_secs(3600);
+    let provider = crate::domain_service::BoundedDnsProvider::new(
+        Box::new(
+            MockDnsProvider::throttling_creates_after(0)
+                .asking_to_retry_after(hour)
+                .with_provider_type(DnsProviderType::DeSec),
+        ),
+        "example-dns",
+    );
+    let started = tokio::time::Instant::now();
+
+    let (result, cleanup_record) = create_acme_txt_record(
+        &provider,
+        "example.com",
+        "_acme-challenge.example.com",
+        "this-order-token",
+        &[],
+    )
+    .await;
+
+    assert!(!result.success);
+    assert!(
+        result.message.contains("3600 seconds"),
+        "{}",
+        result.message
+    );
+    assert!(cleanup_record.is_none());
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 #[tokio::test]

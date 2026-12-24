@@ -5,6 +5,11 @@
 //! bounded by a timeout, and a call that failed before the provider could
 //! apply it (rate limited, connection refused) is retried with backoff.
 //!
+//! A provider that says how long it rate limits a call
+//! ([`DnsError::RateLimitedFor`]) gets that long before the next attempt,
+//! up to [`THROTTLE_WAIT_BUDGET`] for the call; a longer wait fails the call
+//! at once.
+//!
 //! A create that timed out or lost its connection is not retried: the
 //! provider may have created the record, and a second one would either be a
 //! record the order's cleanup receipt does not name or be refused as a
@@ -22,9 +27,19 @@ use temps_dns::providers::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordRequest,
     DnsRecordType, DnsZone,
 };
+use tracing::warn;
 
 /// Longest a single provider API call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest one call waits, all of its attempts together, for rate limits
+/// whose length the provider states. deSEC's per-minute limits ask for up to
+/// 60 seconds, so this covers one full window and a shorter wait after it;
+/// its hourly and daily limits ask for more and fail the call at once.
+///
+/// The wait is spent between attempts: no provider request is open during
+/// it, so neither the per-call timeout nor a provider's record lock runs.
+const THROTTLE_WAIT_BUDGET: Duration = Duration::from_secs(90);
 
 /// One attempt's failure: the provider's error, or no answer in time.
 enum Attempt {
@@ -48,7 +63,7 @@ impl std::fmt::Display for Attempt {
 fn is_transient(attempt: &Attempt, idempotent: bool) -> bool {
     match attempt {
         Attempt::TimedOut | Attempt::Failed(DnsError::ConnectionFailed(_)) => idempotent,
-        Attempt::Failed(DnsError::RateLimited(_)) => true,
+        Attempt::Failed(DnsError::RateLimited(_) | DnsError::RateLimitedFor { .. }) => true,
         Attempt::Failed(DnsError::Request(error)) => {
             error.is_connect() || (idempotent && error.is_timeout())
         }
@@ -69,7 +84,7 @@ fn is_transient(attempt: &Attempt, idempotent: bool) -> bool {
 pub(crate) fn desec_create_wrote_nothing(provider_type: DnsProviderType, error: &DnsError) -> bool {
     provider_type == DnsProviderType::DeSec
         && match error {
-            DnsError::RateLimited(_) => true,
+            DnsError::RateLimited(_) | DnsError::RateLimitedFor { .. } => true,
             DnsError::Request(source) => source.is_connect(),
             _ => false,
         }
@@ -81,6 +96,7 @@ pub(crate) struct BoundedDnsProvider {
     provider_name: String,
     call_timeout: Duration,
     retry: RetryConfig,
+    throttle_wait_budget: Duration,
 }
 
 impl BoundedDnsProvider {
@@ -92,6 +108,7 @@ impl BoundedDnsProvider {
             retry: RetryConfig::new(3)
                 .with_base_delay(Duration::from_secs(2))
                 .with_max_delay(Duration::from_secs(10)),
+            throttle_wait_budget: THROTTLE_WAIT_BUDGET,
         }
     }
 
@@ -113,26 +130,86 @@ impl BoundedDnsProvider {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, DnsError>>,
     {
-        let result = self
-            .retry
-            .retry_if(
-                || async {
-                    match tokio::time::timeout(self.call_timeout, call()).await {
-                        Ok(result) => result.map_err(Attempt::Failed),
-                        Err(_) => Err(Attempt::TimedOut),
+        let max_attempts = self.retry.max_attempts.max(1);
+        let mut throttle_waited = Duration::ZERO;
+        let mut attempt: u32 = 0;
+        loop {
+            let failure = match tokio::time::timeout(self.call_timeout, call()).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error)) => Attempt::Failed(error),
+                Err(_) => Attempt::TimedOut,
+            };
+            if attempt + 1 >= max_attempts || !is_transient(&failure, idempotent) {
+                return Err(self.failed(failure, operation, zone));
+            }
+            let delay = match &failure {
+                // The provider said when it takes the request again: sooner
+                // is throttled again, so the usual backoff does not apply.
+                Attempt::Failed(DnsError::RateLimitedFor { retry_after, .. }) => {
+                    if throttle_waited.saturating_add(*retry_after) > self.throttle_wait_budget {
+                        return Err(self.throttled_too_long(
+                            failure,
+                            operation,
+                            zone,
+                            throttle_waited,
+                        ));
                     }
-                },
-                |attempt| is_transient(attempt, idempotent),
-            )
-            .await;
-        result.map_err(|attempt| match attempt {
+                    throttle_waited += *retry_after;
+                    *retry_after
+                }
+                _ => self.retry.compute_delay(attempt),
+            };
+            warn!(
+                provider = %self.provider_name,
+                operation,
+                zone,
+                attempt = attempt + 1,
+                max_attempts,
+                retry_in_ms = delay.as_millis() as u64,
+                "DNS provider call failed; retrying: {failure}"
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
+    }
+
+    /// The error of a call that is not attempted again.
+    fn failed(&self, failure: Attempt, operation: &'static str, zone: &str) -> DnsError {
+        match failure {
             Attempt::Failed(error) => error,
             Attempt::TimedOut => DnsError::ConnectionFailed(format!(
                 "DNS provider {} did not answer {operation} for zone {zone} within {}s",
                 self.provider_name,
                 self.call_timeout.as_secs()
             )),
-        })
+        }
+    }
+
+    /// The error of a call whose provider asks for a longer wait than the
+    /// call has left. It keeps the delay, and says how long that is.
+    fn throttled_too_long(
+        &self,
+        failure: Attempt,
+        operation: &'static str,
+        zone: &str,
+        waited: Duration,
+    ) -> DnsError {
+        match failure {
+            Attempt::Failed(DnsError::RateLimitedFor {
+                retry_after,
+                message,
+            }) => DnsError::RateLimitedFor {
+                retry_after,
+                message: format!(
+                    "DNS provider {} rate limits {operation} for zone {zone} for another {} seconds, and a certificate step waits at most {} seconds for it ({} already waited); nothing was sent again, try again after that delay: {message}",
+                    self.provider_name,
+                    retry_after.as_secs_f64().ceil(),
+                    self.throttle_wait_budget.as_secs(),
+                    waited.as_secs()
+                ),
+            },
+            other => self.failed(other, operation, zone),
+        }
     }
 }
 
@@ -431,6 +508,188 @@ mod tests {
         let (provider, calls) = bounded(2, || Some(DnsError::RateLimited("slow down".into())));
         provider.create_record("example.com", txt()).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// deSEC throttles writes to a zone for up to a minute and says for how
+    /// long. The next attempt is made after that wait, not after the usual
+    /// backoff of a few seconds, which would only be throttled again.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_rate_limited_for_20_seconds_succeeds_on_the_second_attempt() {
+        /// Throttles every create made in its first 20 seconds.
+        struct ThrottledAtFirst {
+            open_at: tokio::time::Instant,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl DnsProvider for ThrottledAtFirst {
+            fn provider_type(&self) -> DnsProviderType {
+                DnsProviderType::DeSec
+            }
+            fn capabilities(&self) -> DnsProviderCapabilities {
+                DnsProviderCapabilities::default()
+            }
+            async fn test_connection(&self) -> Result<bool, DnsError> {
+                Ok(true)
+            }
+            async fn list_zones(&self) -> Result<Vec<DnsZone>, DnsError> {
+                Ok(vec![])
+            }
+            async fn get_zone(&self, _: &str) -> Result<Option<DnsZone>, DnsError> {
+                Ok(None)
+            }
+            async fn list_records(&self, _: &str) -> Result<Vec<DnsRecord>, DnsError> {
+                Ok(vec![])
+            }
+            async fn get_record(
+                &self,
+                _: &str,
+                _: &str,
+                _: DnsRecordType,
+            ) -> Result<Option<DnsRecord>, DnsError> {
+                Ok(None)
+            }
+            async fn create_record(
+                &self,
+                _: &str,
+                _: DnsRecordRequest,
+            ) -> Result<DnsRecord, DnsError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let left = self
+                    .open_at
+                    .saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Ok(record());
+                }
+                Err(DnsError::RateLimitedFor {
+                    retry_after: left,
+                    message: format!("retry after {} seconds", left.as_secs()),
+                })
+            }
+            async fn update_record(
+                &self,
+                _: &str,
+                _: &str,
+                _: DnsRecordRequest,
+            ) -> Result<DnsRecord, DnsError> {
+                Ok(record())
+            }
+            async fn delete_record(&self, _: &str, _: &str) -> Result<(), DnsError> {
+                Ok(())
+            }
+        }
+
+        let started = tokio::time::Instant::now();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = BoundedDnsProvider::new(
+            Box::new(ThrottledAtFirst {
+                open_at: started + Duration::from_secs(20),
+                calls: calls.clone(),
+            }),
+            "example-dns",
+        );
+
+        provider
+            .create_record("example.com", txt())
+            .await
+            .expect("the attempt made after the wait deSEC asked for is not throttled");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+    }
+
+    /// deSEC's hourly and daily limits ask for a wait no certificate step
+    /// can sit through. The call fails at once, says how long, and is not
+    /// sent again.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_longer_than_the_wait_budget_fails_at_once_with_the_delay() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = BoundedDnsProvider::new(
+            Box::new(Flaky {
+                calls: calls.clone(),
+                failures: 10,
+                fail: || {
+                    Some(DnsError::RateLimitedFor {
+                        retry_after: Duration::from_secs(3600),
+                        message: "hourly limit reached".into(),
+                    })
+                },
+            }),
+            "example-dns",
+        );
+        let started = tokio::time::Instant::now();
+
+        let error = provider
+            .create_record("example.com", txt())
+            .await
+            .expect_err("an hour is longer than the call waits");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(
+            matches!(&error, DnsError::RateLimitedFor { retry_after, message }
+                if *retry_after == Duration::from_secs(3600)
+                    && message.contains("3600 seconds")
+                    && message.contains("example-dns")
+                    && message.contains("hourly limit reached")),
+            "{error:?}"
+        );
+        // Nothing was written, so nothing is left to clean up.
+        assert!(desec_create_wrote_nothing(DnsProviderType::DeSec, &error));
+    }
+
+    /// The waits of one call add up against the budget: a second full
+    /// window after a first one is not waited for.
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_waits_of_one_call_share_the_budget() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = BoundedDnsProvider::new(
+            Box::new(Flaky {
+                calls: calls.clone(),
+                failures: 10,
+                fail: || {
+                    Some(DnsError::RateLimitedFor {
+                        retry_after: Duration::from_secs(60),
+                        message: "minute limit reached".into(),
+                    })
+                },
+            }),
+            "example-dns",
+        );
+        let started = tokio::time::Instant::now();
+
+        let error = provider
+            .create_record("example.com", txt())
+            .await
+            .expect_err("the provider keeps throttling");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+        assert!(
+            matches!(&error, DnsError::RateLimitedFor { message, .. }
+                if message.contains("60 already waited")),
+            "{error:?}"
+        );
+    }
+
+    /// A rate limit without a stated delay, as other providers report it,
+    /// is retried on the usual backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_without_a_delay_keeps_the_usual_backoff() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = BoundedDnsProvider::new(
+            Box::new(Flaky {
+                calls: calls.clone(),
+                failures: 2,
+                fail: || Some(DnsError::RateLimited("slow down".into())),
+            }),
+            "example-dns",
+        );
+        let started = tokio::time::Instant::now();
+
+        provider.create_record("example.com", txt()).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(2 + 4));
     }
 
     #[tokio::test]

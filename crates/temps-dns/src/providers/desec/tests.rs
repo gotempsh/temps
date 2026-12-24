@@ -1059,7 +1059,11 @@ async fn retries_throttled_requests_and_maps_final_429_to_rate_limited() {
         .list_zones()
         .await
         .expect_err("persistent throttling should be a typed rate-limit error");
-    assert!(matches!(error, DnsError::RateLimited(message) if message.contains("HTTP 429")));
+    assert!(
+        matches!(&error, DnsError::RateLimitedFor { retry_after, message }
+            if retry_after.is_zero() && message.contains("each of 3 attempts")),
+        "{error:?}"
+    );
 }
 
 /// A rejected token is a credentials problem, not an unreachable provider.
@@ -1263,8 +1267,9 @@ async fn create_of_an_address_that_loses_the_race_to_another_value_is_a_conflict
 }
 
 /// A DNS-01 step gives a provider call 30 seconds. A wait deSEC asks for
-/// that does not fit the operation's allowance is refused at once, with
-/// the delay, instead of being slept through.
+/// that does not fit the operation's allowance is refused at once instead
+/// of being slept through. The error carries the delay as data, so a
+/// caller with more time schedules its next attempt after it.
 #[tokio::test]
 async fn a_retry_after_longer_than_the_allowance_is_rate_limited_at_once_with_the_delay() {
     let server = MockServer::start().await;
@@ -1286,7 +1291,8 @@ async fn a_retry_after_longer_than_the_allowance_is_rate_limited_at_once_with_th
         .expect_err("deSEC throttled the request");
 
     assert!(
-        matches!(&error, DnsError::RateLimited(message) if message.contains("20 seconds")),
+        matches!(&error, DnsError::RateLimitedFor { retry_after, message }
+            if *retry_after == Duration::from_secs(20) && message.contains("20 seconds")),
         "{error:?}"
     );
 }
@@ -1330,7 +1336,8 @@ async fn throttle_waits_of_one_operation_share_a_single_allowance() {
         .expect_err("the second wait does not fit what is left of the allowance");
 
     assert!(
-        matches!(&error, DnsError::RateLimited(message) if message.contains("RRset")),
+        matches!(&error, DnsError::RateLimitedFor { retry_after, message }
+            if *retry_after == Duration::from_millis(250) && message.contains("RRset")),
         "{error:?}"
     );
 }

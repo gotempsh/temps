@@ -287,20 +287,28 @@ impl DeSecProvider {
     ) -> Result<(), DnsError> {
         let delay = Self::throttle_delay(response, attempt);
         if attempt + 1 >= REQUEST_RETRY_ATTEMPTS {
-            return Err(DnsError::RateLimited(format!(
-                "deSEC rate limited the {context} on each of {REQUEST_RETRY_ATTEMPTS} attempts and asks to retry after {} seconds; nothing was sent again",
-                delay.as_secs_f64().ceil()
-            )));
+            return Err(DnsError::RateLimitedFor {
+                retry_after: delay,
+                message: format!(
+                    "deSEC rate limited the {context} on each of {REQUEST_RETRY_ATTEMPTS} attempts and asks to retry after {} seconds; nothing was sent again",
+                    delay.as_secs_f64().ceil()
+                ),
+            });
         }
         let waited = THROTTLE_WAITED
             .try_with(std::cell::Cell::get)
             .unwrap_or_default();
         if delay > self.throttle_allowance.saturating_sub(waited) {
-            return Err(DnsError::RateLimited(format!(
-                "deSEC rate limited the {context} and asks to retry after {} seconds, longer than the {} seconds one operation waits; nothing was sent again, retry after that delay",
-                delay.as_secs_f64().ceil(),
-                self.throttle_allowance.as_secs_f64()
-            )));
+            // The delay travels as data too: a caller with more time than
+            // this operation (a DNS-01 step) waits it out and comes back.
+            return Err(DnsError::RateLimitedFor {
+                retry_after: delay,
+                message: format!(
+                    "deSEC rate limited the {context} and asks to retry after {} seconds, longer than the {} seconds one operation waits; nothing was sent again, retry after that delay",
+                    delay.as_secs_f64().ceil(),
+                    self.throttle_allowance.as_secs_f64()
+                ),
+            });
         }
         warn!(
             context,
@@ -341,9 +349,7 @@ impl DeSecProvider {
             let response = self
                 .send_once(reqwest::Method::GET, url.clone(), None)
                 .await?;
-            if response.status() != StatusCode::TOO_MANY_REQUESTS
-                || attempt + 1 >= REQUEST_RETRY_ATTEMPTS
-            {
+            if response.status() != StatusCode::TOO_MANY_REQUESTS {
                 return Ok(response);
             }
             self.wait_out_throttle(&response, context, attempt).await?;

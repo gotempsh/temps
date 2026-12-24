@@ -711,9 +711,11 @@ impl From<DnsError> for Problem {
             DnsError::PermissionDenied(msg) => problemdetails::new(StatusCode::FORBIDDEN)
                 .with_title("Permission Denied")
                 .with_detail(msg),
-            DnsError::RateLimited(msg) => problemdetails::new(StatusCode::TOO_MANY_REQUESTS)
-                .with_title("Rate Limited")
-                .with_detail(msg),
+            DnsError::RateLimited(msg) | DnsError::RateLimitedFor { message: msg, .. } => {
+                problemdetails::new(StatusCode::TOO_MANY_REQUESTS)
+                    .with_title("Rate Limited")
+                    .with_detail(msg)
+            }
             DnsError::NotSupported(msg) => problemdetails::new(StatusCode::NOT_IMPLEMENTED)
                 .with_title("Not Supported")
                 .with_detail(msg),
