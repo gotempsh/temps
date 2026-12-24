@@ -1224,8 +1224,14 @@ async fn a_desec_create_that_never_reached_the_zone_is_not_a_manual_cleanup_entr
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
+    // No proxy from the environment: through one, the request would reach
+    // the proxy and come back as an answer, not as a refused connection.
     let never_connected = DnsError::Request(
-        reqwest::Client::new()
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("a plain HTTP client builds")
             .get(format!("http://127.0.0.1:{closed_port}/"))
             .send()
             .await
