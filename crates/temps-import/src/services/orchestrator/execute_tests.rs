@@ -6,10 +6,10 @@
 //! deployment) is only observable there.
 
 use super::*;
-use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, PaginatorTrait, QueryFilter, Set};
 use std::sync::Mutex;
 use temps_core::{async_trait::async_trait, Job, JobQueue, QueueError};
-use temps_entities::{deployments, env_vars, environments, projects};
+use temps_entities::{deployments, env_vars, environments, external_services, projects};
 use temps_import_types::plan::*;
 use temps_import_types::validation::{ValidationStatus, ValidationSummary};
 use temps_import_types::{ImportContext, ImportServiceProvider};
@@ -102,7 +102,8 @@ impl Harness {
             )
             .unwrap(),
         );
-        // A client descriptor; nothing in these tests talks to Docker.
+        // A client descriptor; only the tests that create a managed service
+        // talk to Docker, and they check for it first.
         let docker = Arc::new(
             bollard::Docker::connect_with_local_defaults()
                 .or_else(|_| bollard::Docker::connect_with_http_defaults())
@@ -229,7 +230,10 @@ impl Harness {
     ) -> ImportServiceResult<ExecuteImportResponse> {
         self.orchestrator
             .execute_import(
-                USER,
+                &temps_git::ConnectionCaller::with_checked_permission(
+                    USER,
+                    temps_git::ConnectionAccess::Read,
+                ),
                 session_id.to_string(),
                 project_name.to_string(),
                 "nixpacks".to_string(),
@@ -531,6 +535,56 @@ async fn a_dry_run_without_starting_creates_nothing_and_keeps_the_session() {
 
 /// A failed import is a failure however it was asked to run, and the session
 /// stays for a retry.
+/// The plan was made while the connection was shared, and its owner took it
+/// back before the plan ran.
+#[tokio::test]
+async fn a_plan_cannot_run_through_a_connection_no_longer_shared() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let db = harness.test_db.db.as_ref();
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (9701, 'Owner', 'owner-9701@example.com', now(), now()); \
+         INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at) \
+         VALUES (9701, 'Example', 'github', 'pat', '{}', true, false, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, scope, is_active, created_at, updated_at) \
+         VALUES (9701, 9701, 9701, 'acme', 'User', 'personal', true, now(), now())",
+    )
+    .await
+    .unwrap();
+    let session_id = harness.plan_session(plan(ImportSource::Vercel, true));
+    {
+        let mut sessions = harness.orchestrator.sessions_write().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.git_provider_connection_id = Some(9701);
+        session.repo_owner = Some("acme".to_string());
+        session.repo_name = Some("private".to_string());
+    }
+
+    let refused = harness
+        .execute(&session_id, "taken-back", false, false)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ImportServiceError::ConnectionAccess(
+                temps_git::ConnectionAccessError::NotShared {
+                    connection_id: 9701,
+                    ..
+                }
+            ))
+        ),
+        "the connection is checked when the plan runs"
+    );
+    let created = projects::Entity::find()
+        .filter(projects::Column::Name.eq("taken-back"))
+        .count(db)
+        .await
+        .unwrap();
+    assert_eq!(created, 0, "nothing was created");
+}
+
 #[tokio::test]
 async fn a_failed_import_without_starting_is_an_error() {
     let Some(harness) = Harness::new().await else {
@@ -550,4 +604,284 @@ async fn a_failed_import_without_starting_is_an_error() {
         .get_status(USER, &session_id)
         .await
         .is_ok());
+}
+
+/// `plan` with one managed cache to create, named so that its container and
+/// volume are recognizable on a shared Docker.
+fn plan_with_cache(source: ImportSource) -> ImportPlan {
+    let mut plan = plan(source, true);
+    plan.services = vec![ServicePlan {
+        name: "cache".to_string(),
+        service_type: "redis".to_string(),
+        version: None,
+        parameters: HashMap::new(),
+        env_var_mappings: HashMap::new(),
+        action: ServiceAction::Create,
+        action_description: String::new(),
+        data_implications: vec![],
+    }];
+    plan
+}
+
+/// A name no other run on this Docker uses.
+fn unique_project_name(prefix: &str) -> String {
+    format!("{prefix}-{}", &Uuid::new_v4().simple().to_string()[..10])
+}
+
+/// Names of the containers and volumes whose name contains `part`.
+async fn docker_resources_named(part: &str) -> Vec<String> {
+    let docker = bollard::Docker::connect_with_local_defaults().unwrap();
+    let filters = HashMap::from([("name".to_string(), vec![part.to_string()])]);
+    let containers = docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::new()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .unwrap();
+    let volumes = docker
+        .list_volumes(Some(
+            bollard::query_parameters::ListVolumesOptionsBuilder::new()
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .unwrap();
+    containers
+        .into_iter()
+        .flat_map(|container| container.names.unwrap_or_default())
+        .chain(
+            volumes
+                .volumes
+                .unwrap_or_default()
+                .into_iter()
+                .map(|volume| volume.name),
+        )
+        .collect()
+}
+
+/// A service row with no container behind it.
+async fn insert_service(db: &DatabaseConnection, name: &str) -> external_services::Model {
+    let now = chrono::Utc::now();
+    external_services::ActiveModel {
+        name: Set(name.to_string()),
+        service_type: Set("redis".to_string()),
+        status: Set("running".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+async fn service_names(db: &DatabaseConnection) -> Vec<String> {
+    let mut names: Vec<_> = external_services::Entity::find()
+        .all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|service| service.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// The connection is shared when the import starts and taken back while its
+/// services are created, so creating the project is what is refused. The
+/// services had no other purpose: none is left, nor anything they ran in.
+#[tokio::test]
+async fn a_refused_import_leaves_no_service_behind() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let db = harness.test_db.db.as_ref();
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (9702, 'Owner', 'owner-9702@example.com', now(), now()); \
+         INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at) \
+         VALUES (9702, 'Example', 'github', 'pat', '{}', true, false, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, scope, is_active, created_at, updated_at) \
+         VALUES (9702, 9702, 9702, 'acme', 'User', 'team', true, now(), now())",
+    )
+    .await
+    .unwrap();
+    insert_service(db, "already-here").await;
+    db.execute_unprepared(
+        "CREATE FUNCTION take_connection_back() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           UPDATE git_provider_connections SET scope = 'personal' WHERE id = 9702; \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER take_connection_back AFTER INSERT ON external_services \
+         FOR EACH ROW EXECUTE FUNCTION take_connection_back()",
+    )
+    .await
+    .unwrap();
+    let project_name = unique_project_name("refused");
+    let session_id = harness.plan_session(plan_with_cache(ImportSource::Caprover));
+    harness
+        .orchestrator
+        .sessions_write()
+        .unwrap()
+        .get_mut(&session_id)
+        .unwrap()
+        .git_provider_connection_id = Some(9702);
+
+    let error = harness
+        .execute(&session_id, &project_name, false, false)
+        .await
+        .expect_err("the connection was taken back before the project was created");
+
+    let resources = docker_resources_named(&project_name).await;
+    assert!(
+        matches!(&error, ImportServiceError::ExecutionFailed(cause)
+            if cause.contains("Failed to create project") && cause.contains("9702")),
+        "{error}"
+    );
+    assert_eq!(
+        service_names(db).await,
+        ["already-here"],
+        "only the service that existed before remains"
+    );
+    assert!(
+        resources.is_empty(),
+        "no container or volume is left: {resources:?}"
+    );
+    assert_eq!(
+        projects::Entity::find().count(db).await.unwrap(),
+        0,
+        "no project was created"
+    );
+    // The trigger only fires on a creation, so the import did create one.
+    let scope: String = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT scope FROM git_provider_connections WHERE id = 9702",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "scope")
+        .unwrap();
+    assert_eq!(scope, "personal");
+}
+
+/// Once the project exists its variables point at the services, so a later
+/// failure keeps them and says which they are.
+#[tokio::test]
+async fn an_import_failing_after_its_project_exists_names_the_services_it_keeps() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let db = harness.test_db.db.as_ref();
+    let project_name = unique_project_name("halfway");
+    let mut broken = plan_with_cache(ImportSource::Caprover);
+    broken.environment.name = "no-such-environment".to_string();
+    let session_id = harness.plan_session(broken);
+
+    let error = harness
+        .execute(&session_id, &project_name, false, false)
+        .await
+        .unwrap_err();
+
+    let kept = external_services::Entity::find().all(db).await.unwrap();
+    // Before asserting, so a failure leaves nothing running.
+    for service in &kept {
+        harness
+            .orchestrator
+            .resource_executor
+            .external_services()
+            .delete_service(service.id)
+            .await
+            .unwrap();
+    }
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let ImportServiceError::ExecutionFailedLeavingServices {
+        cause, services, ..
+    } = &error
+    else {
+        panic!("the kept service must be reported: {error}");
+    };
+    assert!(cause.contains("no-such-environment"), "{cause}");
+    assert!(
+        services.contains(&format!("'{project_name}-cache' (id {};", kept[0].id)),
+        "{services}"
+    );
+}
+
+/// Only what the run created is removed, and not even that once another
+/// project uses it: it is reported by name instead.
+#[tokio::test]
+async fn a_service_another_project_uses_is_reported_and_kept() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let db = harness.test_db.db.as_ref();
+    let service = insert_service(db, "shop-cache").await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (9703, 'Neighbour', 'neighbour', '', '', '.', 'main', 'nixpacks', now(), now()); \
+         INSERT INTO project_services (project_id, service_id, created_at, updated_at) VALUES (9703, {}, now(), now())",
+        service.id
+    ))
+    .await
+    .unwrap();
+    let last_project_id = harness.orchestrator.last_project_id().await.unwrap();
+    assert_eq!(last_project_id, Some(9703));
+    let created = [super::super::resource_executor::CreatedServiceRecord {
+        plan_name: "cache".to_string(),
+        plan_type: "redis".to_string(),
+        info: temps_providers::ExternalServiceInfo {
+            id: service.id,
+            name: service.name.clone(),
+            service_type: temps_providers::externalsvc::ServiceType::Redis,
+            version: None,
+            status: service.status.clone(),
+            connection_info: None,
+            created_at: service.created_at.to_rfc3339(),
+            updated_at: service.updated_at.to_rfc3339(),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: vec![],
+            error_message: None,
+            metrics_enabled: false,
+            continuous_archive_s3_source_id: None,
+            continuous_archive_pinned_at: None,
+            readiness: None,
+        },
+        local_url: None,
+        source_url: None,
+    }];
+
+    // The neighbour has the name the import asked for, but was there before.
+    let error = harness
+        .orchestrator
+        .roll_back_created_services(
+            "Neighbour",
+            last_project_id,
+            &created,
+            "the name is taken".to_string(),
+        )
+        .await;
+
+    let message = error.to_string();
+    assert!(message.contains("the name is taken"), "{message}");
+    assert!(
+        message.contains(&format!("'shop-cache' (id {};", service.id))
+            && message.contains("linked"),
+        "{message}"
+    );
+    assert_eq!(service_names(db).await, ["shop-cache"]);
 }

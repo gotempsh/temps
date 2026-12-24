@@ -34,7 +34,7 @@ use super::types::{
     UpdateDeploymentConfigRequest, UpdateGitSettingsRequest, UpdateProjectSettingsRequest,
     UpdateServiceTemplateRuntimeRequest, UpgradeServiceTemplateRequest,
 };
-use crate::services::project::{GroupFilter, ProjectOrder, ProjectVisibility};
+use crate::services::project::{GroupFilter, ProjectOrder, ProjectVisibility, RequestedGitSource};
 use crate::template_creation::{
     canonicalize_template_upgrade_environment_variables, missing_required_template_configuration,
     require_template_creation_permissions, resolve_image_template_runtime,
@@ -1161,7 +1161,7 @@ fn refuse_assistant_supplied_service_secrets(
     responses(
         (status = 200, description = "Project created successfully, with its variables, service links and any managed services it asked for", body = ProjectResponse),
         (status = 400, description = "Invalid input, including an invalid managed service or variable; nothing was created"),
-        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
+        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
         (status = 409, description = "Expected project slug, or a managed service name, is already in use"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
@@ -1198,6 +1198,23 @@ pub async fn create_project(
                 Use source_type 'docker_image' or 'static_files' for Git-less deployments.",
             ));
     }
+
+    // A project deploys through its connection's credential: attaching one
+    // needs read access through it (the caller's own, or one shared with the
+    // team), checked before anything is created and again as it is written.
+    let git_source = state
+        .project_service
+        .authorize_git_source_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            None,
+            RequestedGitSource {
+                connection_id: project.git_provider_connection_id,
+                repo_owner: project.repo_owner.as_deref(),
+                repo_name: project.repo_name.as_deref(),
+            },
+        )
+        .await
+        .map_err(Problem::from)?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: project.cloudflare_enabled,
@@ -1286,6 +1303,7 @@ pub async fn create_project(
                         &auth,
                         authorizer.as_ref(),
                     ),
+                    git_source,
                 )
                 .await;
             if let Ok((new_project, created_services)) = &created {
@@ -1661,8 +1679,9 @@ pub async fn get_project_by_slug(
         (status = 200, description = "Project updated successfully", body = ProjectResponse),
         (status = 400, description = "Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden, or choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`)"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Projects",
@@ -1691,6 +1710,22 @@ pub async fn update_project(
             ))
             .build());
     }
+
+    // The project keeps its connection here, so another repository would be
+    // read with it.
+    let git_source = state
+        .project_service
+        .authorize_git_source_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            Some(id),
+            RequestedGitSource {
+                connection_id: None,
+                repo_owner: project.repo_owner.as_deref(),
+                repo_name: project.repo_name.as_deref(),
+            },
+        )
+        .await
+        .map_err(Problem::from)?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
@@ -1735,6 +1770,7 @@ pub async fn update_project(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
+            git_source,
         )
         .await?;
     // Create audit event
@@ -2243,8 +2279,9 @@ pub async fn delete_project(
     responses(
         (status = 200, description = "Project settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"),
+        (status = 403, description = "Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
     ),
@@ -2295,6 +2332,22 @@ pub async fn update_project_settings(
         None
     };
 
+    // Pointing the project at another git connection, or its connection at
+    // another repository, uses that connection; keeping both is not checked.
+    let git_source = state
+        .project_service
+        .authorize_git_source_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            Some(project_id),
+            RequestedGitSource {
+                connection_id: settings.git_provider_connection_id,
+                repo_owner: settings.repo_owner.as_deref(),
+                repo_name: settings.repo_name.as_deref(),
+            },
+        )
+        .await
+        .map_err(Problem::from)?;
+
     let update = state
         .project_service
         .update_project_settings_as(
@@ -2307,6 +2360,7 @@ pub async fn update_project_settings(
                 &auth,
                 state.sensitive_action_authorizer.as_ref(),
             ),
+            git_source,
         )
         .await
         .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), Some(project_id)))
@@ -2431,8 +2485,9 @@ pub async fn update_automatic_deploy(
     responses(
         (status = 200, description = "Git settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again. Or another change to its git settings or webhook is still running; try again in a moment"),
         (status = 400, description = "Invalid git configuration or branch does not exist"),
         (status = 500, description = "Internal server error")
     ),
@@ -2461,64 +2516,97 @@ pub async fn update_git_settings(
         project_id, settings.main_branch, settings.repo_owner, settings.repo_name
     );
 
-    let updated_project = state
+    // Pointing the project at another git connection, or its connection at
+    // another repository, uses that connection. Keeping both (the console
+    // sends them with every save) is not checked, so a project on someone
+    // else's personal connection stays editable.
+    let git_source = state
         .project_service
-        .update_git_settings(
-            project_id,
-            settings.git_provider_connection_id,
-            settings.main_branch.clone(),
-            settings.repo_owner.clone(),
-            settings.repo_name.clone(),
-            settings.preset.clone(),
-            settings.directory.clone(),
-            settings.preset_config.clone(),
-            settings.git_url.clone(),
-            settings.is_public_repo,
-            settings.pull_only_root_directory,
-            // ADR 045: repointing a declared project's repository and pushing
-            // runs the caller's source as host root, without any HTTP deploy
-            // request for the deploy guard to refuse.
-            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-                auth.is_instance_admin(),
-            ),
+        .authorize_git_source_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            Some(project_id),
+            RequestedGitSource {
+                connection_id: settings.git_provider_connection_id,
+                repo_owner: Some(&settings.repo_owner),
+                repo_name: Some(&settings.repo_name),
+            },
         )
         .await
-        .map_err(|e| {
-            error!("Error updating git settings: {:?}", e);
-            Problem::from(e)
-        })?;
+        .map_err(Problem::from)?;
 
-    // Create audit event
-    let audit_context = AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
+    // On a task of its own: the save commits before its webhooks move at the
+    // provider, and a client that disconnects in between must not leave the
+    // project without one, or the change without its audit entry.
+    let saved = tokio::spawn(async move {
+        let updated_project = state
+            .project_service
+            .update_git_settings_as(
+                project_id,
+                settings.git_provider_connection_id,
+                settings.main_branch.clone(),
+                settings.repo_owner.clone(),
+                settings.repo_name.clone(),
+                settings.preset.clone(),
+                settings.directory.clone(),
+                settings.preset_config.clone(),
+                settings.git_url.clone(),
+                settings.is_public_repo,
+                settings.pull_only_root_directory,
+                // ADR 045: repointing a declared project's repository and pushing
+                // runs the caller's source as host root, without any HTTP deploy
+                // request for the deploy guard to refuse.
+                temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                    auth.is_instance_admin(),
+                ),
+                git_source,
+            )
+            .await
+            .map_err(|e| {
+                error!("Error updating git settings: {:?}", e);
+                Problem::from(e)
+            })?;
 
-    let updated_fields = ProjectUpdatedFields {
-        name: None,
-        repo_name: Some(settings.repo_name),
-        repo_owner: Some(settings.repo_owner),
-        directory: Some(settings.directory),
-        main_branch: Some(settings.main_branch),
-        preset: settings.preset,
-        automatic_deploy: None,
-        compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
-        hosting: None,
-    };
+        // Create audit event
+        let audit_context = AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent,
+        };
 
-    let audit_event = ProjectUpdatedAudit {
-        context: audit_context,
-        project_id: updated_project.id,
-        project_name: updated_project.name.clone(),
-        project_slug: updated_project.slug.clone(),
-        updated_fields,
-    };
+        let updated_fields = ProjectUpdatedFields {
+            name: None,
+            repo_name: Some(settings.repo_name),
+            repo_owner: Some(settings.repo_owner),
+            directory: Some(settings.directory),
+            main_branch: Some(settings.main_branch),
+            preset: settings.preset,
+            automatic_deploy: None,
+            compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
+            hosting: None,
+        };
 
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
-    }
+        let audit_event = ProjectUpdatedAudit {
+            context: audit_context,
+            project_id: updated_project.id,
+            project_name: updated_project.name.clone(),
+            project_slug: updated_project.slug.clone(),
+            updated_fields,
+        };
+
+        if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
+            error!("Failed to create audit log: {:?}", e);
+            // Continue with the operation even if audit logging fails
+        }
+        Ok::<_, Problem>(updated_project)
+    });
+    let updated_project = saved.await.map_err(|error| {
+        temps_core::error_builder::internal_server_error()
+            .title("Saving Git Settings Did Not Complete")
+            .detail(format!(
+                "Saving the git settings of project {project_id} stopped unexpectedly: {error}"
+            ))
+            .build()
+    })??;
 
     Ok(Json(ProjectResponse::map_from_project(updated_project)))
 }
@@ -2546,6 +2634,7 @@ fn require_git_settings_permissions(auth: &AuthContext) -> Result<(), Problem> {
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "Another change to the project's git settings or webhook is still running; try again in a moment"),
         (status = 400, description = "Project is not connected to a GitLab repository"),
         (status = 500, description = "Internal server error")
     ),
@@ -2629,6 +2718,7 @@ pub async fn reinstall_gitlab_webhook(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "Another change to the project's git settings or webhook is still running; try again in a moment"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -3991,7 +4081,7 @@ pub async fn create_project_from_template(
             .git_provider_manager
             .create_repository_and_push_template(
                 connection_id,
-                auth.user_id(),
+                &temps_git::ConnectionCaller::from_auth(&auth),
                 repository_name,
                 request.repository_owner.as_deref(),
                 Some(&format!("Created from template: {}", template.name)),
@@ -4062,6 +4152,14 @@ pub async fn create_project_from_template(
                 storage_service_ids: request.storage_service_ids.clone(),
                 storage_service_claim_ids,
                 repository,
+                // Creating the fork needed write access rather than the
+                // permission to read, so only the sharing is checked again.
+                git_source: crate::services::project::GitSourceGrant::reader(
+                    temps_git::ConnectionCaller::with_checked_permission(
+                        auth.user_id(),
+                        temps_git::ConnectionAccess::Read,
+                    ),
+                ),
                 runtime_overrides,
                 defer_initial_deployment: false,
                 instantiation_token: None,

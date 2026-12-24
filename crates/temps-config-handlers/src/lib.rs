@@ -7,6 +7,7 @@ pub mod outbound;
 pub mod plugin;
 pub mod plugin_rules;
 pub mod private_ingress;
+mod second_factor_rules;
 
 pub use handler::{configure_routes, ConsoleSelfUpdater, SettingsApiDoc, SettingsState};
 pub use plugin::ConfigPlugin;

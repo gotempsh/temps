@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::second_factor_rules::{
+    audit_second_factor_rules, no_administrator_with_mfa, refuse_mfa_rule_by_someone_without_mfa,
+    SecondFactorRules,
+};
 use axum::{
     extract::{Extension, State},
     http::{header, StatusCode},
@@ -705,6 +709,12 @@ pub struct AppSettingsResponse {
     /// at password login (bherila/temps#32), and must enrol before an
     /// SSO/OIDC sign-in issues them a session.
     pub require_mfa_for_admins: bool,
+
+    /// When enabled, everybody needs a second factor to sign in. Whoever has
+    /// none sets it up while signing in, and sessions that began without one
+    /// stop working. API keys and existing CLI logins are not affected; a new
+    /// one approved in the browser needs one too.
+    pub require_mfa_for_all_users: bool,
 
     /// How long a console session lasts after sign-in, in hours (1 to 2160,
     /// default 168). Applies to sessions issued after a change.
@@ -1420,6 +1430,7 @@ impl From<AppSettings> for AppSettingsResponse {
             trusted_private_networks: settings.trusted_private_networks,
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            require_mfa_for_all_users: settings.require_mfa_for_all_users,
             session_lifetime_hours: settings.session_lifetime_hours,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
@@ -3970,23 +3981,39 @@ async fn update_settings(
     // Not a setting: the optimistic-concurrency precondition (#2081).
     let expected_revision = take_expected_revision(&mut body)?;
 
-    // A client sends only the fields it changes; the rest are filled from
-    // the stored settings. When another save lands between that read and
-    // this write, the fill would put its fields back as they were (two
-    // operators each flipping one hardening switch would undo each other),
-    // so the service refuses it and the request is merged, validated and
-    // authorized again from the settings as they are now.
+    // A client that disconnects must not separate the write from its audit
+    // records.
+    let saved = temps_auth::run_to_completion("save the settings", async move {
+        save_settings_as_stored(&auth, &app_state, &metadata, body, expected_revision).await
+    })
+    .await?;
+    Ok((StatusCode::OK, Json(saved)))
+}
+
+/// A client sends only the fields it changes; the rest are filled from the
+/// stored settings. When another save lands between that read and this write,
+/// the fill would put its fields back as they were (two operators each
+/// flipping one hardening switch would undo each other), so the service
+/// refuses it and the request is merged, validated and authorized again from
+/// the settings as they are now.
+async fn save_settings_as_stored(
+    auth: &temps_auth::AuthContext,
+    app_state: &SettingsState,
+    metadata: &RequestMetadata,
+    body: serde_json::Value,
+    expected_revision: Option<String>,
+) -> Result<SettingsUpdateResponse, Problem> {
     for attempt in 1..=SETTINGS_SAVE_ATTEMPTS {
         match save_settings(
-            &auth,
-            &app_state,
-            &metadata,
+            auth,
+            app_state,
+            metadata,
             body.clone(),
             expected_revision.clone(),
         )
         .await
         {
-            Ok(saved) => return Ok((StatusCode::OK, Json(saved))),
+            Ok(saved) => return Ok(saved),
             Err(SettingsSaveError::Refused(problem)) => return Err(*problem),
             Err(SettingsSaveError::MergeBaseMoved) => {
                 info!(
@@ -4139,6 +4166,8 @@ async fn save_settings(
             .value("field", "session_lifetime_hours")
             .build()
     })?;
+
+    refuse_mfa_rule_by_someone_without_mfa(auth, &stored_settings, &settings)?;
 
     // Merge the `cloud` block *before* the guard comparison below, not after:
     // a save that never mentioned `cloud` is not a request to widen the spend
@@ -4363,6 +4392,8 @@ async fn save_settings(
     };
 
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
+    let previous_second_factor_rules = SecondFactorRules::from(&stored_settings);
+    let next_second_factor_rules = SecondFactorRules::from(&settings);
     match app_state
         .config_service
         .update_settings_checked(
@@ -4396,6 +4427,18 @@ async fn save_settings(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+
+            audit_second_factor_rules(
+                app_state.audit_service.as_ref(),
+                AuditContext {
+                    user_id: auth.user_id(),
+                    ip_address: Some(metadata.ip_address.clone()),
+                    user_agent: metadata.user_agent.clone(),
+                },
+                previous_second_factor_rules,
+                next_second_factor_rules,
+            )
+            .await;
 
             // ADR-042 §6.3: a change to either bulk-activation guard gets its
             // own record with both sides, because `SETTINGS_UPDATED` carries no
@@ -4645,6 +4688,9 @@ async fn save_settings(
         }
         Err(temps_config::ConfigServiceError::StaleRevision(stale)) => {
             Err(temps_core::revision::stale_revision_problem(&stale).into())
+        }
+        Err(temps_config::ConfigServiceError::NoAdministratorHasSecondFactor) => {
+            Err(no_administrator_with_mfa().into())
         }
         Err(temps_config::ConfigServiceError::InvalidConfiguration { details }) => {
             Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
@@ -8942,6 +8988,162 @@ mod tests {
                 .count(),
             2,
             "one record per save, none for the merge that was redone"
+        );
+    }
+
+    async fn store_administrator_with_mfa(db: &sea_orm::DatabaseConnection) {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{roles, types::RoleType, user_roles, users};
+
+        let user = users::ActiveModel {
+            email: Set("second-factor-admin@example.test".to_string()),
+            name: Set("Administrator".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let name = RoleType::Admin.as_str();
+        let stored = roles::Entity::find()
+            .filter(roles::Column::Name.eq(name))
+            .one(db)
+            .await
+            .unwrap();
+        let role_id = match stored {
+            Some(role) => role.id,
+            None => {
+                let role = roles::ActiveModel {
+                    name: Set(name.to_string()),
+                    ..Default::default()
+                };
+                role.insert(db).await.unwrap().id
+            }
+        };
+        user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(role_id),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    /// Requiring a second factor from everybody needs an administrator who has
+    /// one, so nobody signs the last working administrator out; turning it off
+    /// and saving anything else needs none.
+    #[tokio::test]
+    async fn requiring_a_second_factor_from_everybody_needs_ones_own_first() {
+        use tower::ServiceExt;
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping second factor settings test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let audit = Arc::new(IdentityAudit::default());
+        let state = settings_test_state(test_db.connection_arc(), audit.clone());
+        let rule_changes = || -> Vec<serde_json::Value> {
+            let records = audit.0.lock().unwrap();
+            records
+                .iter()
+                .filter(|(operation, _)| operation == "SECOND_FACTOR_RULES_UPDATED")
+                .map(|(_, record)| serde_json::from_str(record).unwrap())
+                .collect()
+        };
+        let save = |mfa_enabled: bool, body: serde_json::Value| {
+            let state = state.clone();
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(temps_auth::AuthContext::new_session(
+                    rotation_test_user(mfa_enabled),
+                    temps_auth::Role::Admin,
+                ))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            async move {
+                let response = configure_routes()
+                    .with_state(state)
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, body)
+            }
+        };
+        let required = || async {
+            state
+                .config_service
+                .get_settings_uncached()
+                .await
+                .unwrap()
+                .require_mfa_for_all_users
+        };
+        let on = serde_json::json!({ "require_mfa_for_all_users": true });
+        let off = serde_json::json!({ "require_mfa_for_all_users": false });
+
+        let (status, refused) = save(false, on.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error_code"], "OWN_MFA_REQUIRED", "{refused}");
+        assert_eq!(refused["field"], "require_mfa_for_all_users", "{refused}");
+
+        assert!(!required().await, "nothing saved");
+
+        // Their second factor was turned off after the request began.
+        let (status, refused) = save(true, on.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error_code"], "OWN_MFA_REQUIRED", "{refused}");
+        assert!(!required().await, "nothing saved");
+        assert!(rule_changes().is_empty());
+
+        store_administrator_with_mfa(test_db.connection_arc().as_ref()).await;
+        let (status, saved) = save(true, on).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(required().await);
+
+        // Already on: an unrelated save does not trip over the rule.
+        let (status, saved) =
+            save(false, serde_json::json!({ "session_lifetime_hours": 24 })).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(required().await);
+
+        let (status, saved) = save(false, off).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(!required().await);
+
+        let changes: Vec<_> = rule_changes()
+            .iter()
+            .map(|change| {
+                (
+                    change["previous"]["require_mfa_for_all_users"].clone(),
+                    change["new"]["require_mfa_for_all_users"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [(false.into(), true.into()), (true.into(), false.into())],
+            "one record per change, none for the unrelated save"
         );
     }
 
