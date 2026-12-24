@@ -15,34 +15,8 @@
  *   bun run scripts/generate-docs.ts --format json
  */
 
-import { Command } from 'commander'
-import { registerDurableWorkflowCommands } from '../src/commands/workflows/index.js'
-import { registerProjectsCommands } from '../src/commands/projects/index.js'
-import { registerDeployCommands } from '../src/commands/deploy/index.js'
-import { registerDomainsCommands } from '../src/commands/domains/index.js'
-import { registerEnvironmentsCommands } from '../src/commands/environments/index.js'
-import { registerProvidersCommands } from '../src/commands/providers/index.js'
-import { registerBackupsCommands } from '../src/commands/backups/index.js'
-import { registerRuntimeLogsCommand } from '../src/commands/runtime-logs.js'
-import { registerNotificationsCommands } from '../src/commands/notifications/index.js'
-import { registerSecurityNotificationsCommands } from '../src/commands/security-notifications/index.js'
-import { registerDnsCommands } from '../src/commands/dns/index.js'
-import { registerRegistryLoginsCommands } from '../src/commands/registry-logins/index.js'
-import { registerServicesCommands } from '../src/commands/services/index.js'
-import { registerSettingsCommands } from '../src/commands/settings/index.js'
-import { registerPlatformCommands } from '../src/commands/platform/index.js'
-import { registerUsersCommands } from '../src/commands/users/index.js'
-import { registerApiKeysCommands } from '../src/commands/apikeys/index.js'
-import { registerMonitorsCommands } from '../src/commands/monitors/index.js'
-import { registerWebhooksCommands } from '../src/commands/webhooks/index.js'
-import { registerContainersCommands } from '../src/commands/containers/index.js'
-import { registerNodesCommands } from '../src/commands/nodes/index.js'
-import { registerFlagsCommands } from '../src/commands/flags/index.js'
-import { registerDataCommands } from '../src/commands/data/index.js'
-import { registerAnalyticsCommands } from '../src/commands/analytics/index.js'
-import { registerPluginCommands } from '../src/commands/plugin/index.js'
-import { registerRunCommand } from '../src/commands/run/index.js'
-import { registerSandboxCommands } from '../src/commands/sandbox/index.js'
+import type { Command } from 'commander'
+import { createProgram } from '../src/cli.js'
 
 interface CommandInfo {
   name: string
@@ -83,6 +57,12 @@ function parseArgs(): DocsFormat {
   return result
 }
 
+// Hidden commands (not implemented yet, or removed) stay out of the reference
+// for the same reason they stay out of `--help`.
+function isDocumented(cmd: Command): boolean {
+  return !(cmd as Command & { _hidden?: boolean })._hidden
+}
+
 export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
   const name = parentName ? `${parentName} ${cmd.name()}` : cmd.name()
   const aliases = cmd.aliases()
@@ -97,9 +77,9 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
     required: opt.mandatory === true,
   }))
 
-  const subcommands: CommandInfo[] = cmd.commands.map((sub: Command) =>
-    extractCommandInfo(sub, name)
-  )
+  const subcommands: CommandInfo[] = cmd.commands
+    .filter(isDocumented)
+    .map((sub: Command) => extractCommandInfo(sub, name))
 
   return {
     name,
@@ -306,108 +286,16 @@ Use \`bunx @temps-sdk/cli configure show\` to view current configuration.
 `
 }
 
-/**
- * Fail the docs build when a command group exists on disk but was never
- * registered above.
- *
- * Directory names don't always equal command names (`apikeys/` registers
- * `api-keys`, `dns-providers/` registers `dns providers`), so the match is
- * deliberately fuzzy — normalise both sides by stripping separators. False
- * negatives are fine; the point is to catch a whole group being forgotten.
- */
-async function assertEveryCommandGroupIsRegistered(program: Command) {
-  const { readdirSync } = await import('node:fs')
-  const { join, dirname } = await import('node:path')
-  const { fileURLToPath } = await import('node:url')
-
-  const commandsDir = join(
-    dirname(fileURLToPath(import.meta.url)),
-    '../src/commands'
-  )
-  const normalise = (s: string) => s.replace(/[-_\s]/g, '').toLowerCase()
-
-  const registered = new Set<string>()
-  for (const cmd of program.commands) {
-    registered.add(normalise(cmd.name()))
-    for (const alias of cmd.aliases()) registered.add(normalise(alias))
-  }
-
-  const missing = readdirSync(commandsDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => e.name)
-    .filter((dir) => {
-      const key = normalise(dir)
-      // Registered directly, or as part of a multi-word command name.
-      return ![...registered].some(
-        (r) => r === key || r.includes(key) || key.includes(r)
-      )
-    })
-
-  if (missing.length > 0) {
-    // Warn rather than exit: this check found 28 pre-existing unregistered
-    // groups on first run, so failing the build would block every docs
-    // regeneration until that backlog is cleared. The point is to make the
-    // omission visible — silently shipping docs that miss a third of the CLI
-    // is how `data` went undocumented in the first place.
-    console.error(
-      `\n⚠  ${missing.length} command group(s) exist under src/commands/ but are not ` +
-        `registered in generate-docs.ts, so they are ABSENT from the generated docs:\n` +
-        `   ${missing.join(', ')}\n` +
-        `   Fix: add the matching register*Commands import + call below, then re-run.\n`
-    )
-  }
-}
-
 async function main() {
   const args = parseArgs()
 
-  // Create a fresh program to extract command structure
-  const program = new Command()
-  program
-    .name('temps')
-    .description('CLI for Temps deployment platform')
-    .version('0.0.0')
-
-  // Register all commands
-  registerDurableWorkflowCommands(program)
-registerProjectsCommands(program)
-  registerDeployCommands(program)
-  registerDomainsCommands(program)
-  registerEnvironmentsCommands(program)
-  registerProvidersCommands(program)
-  registerBackupsCommands(program)
-  registerRuntimeLogsCommand(program)
-  registerNotificationsCommands(program)
-  registerSecurityNotificationsCommands(program)
-  registerDnsCommands(program)
-  registerRegistryLoginsCommands(program)
-  registerServicesCommands(program)
-  registerSettingsCommands(program)
-  registerPlatformCommands(program)
-  registerUsersCommands(program)
-  registerApiKeysCommands(program)
-  registerMonitorsCommands(program)
-  registerWebhooksCommands(program)
-  registerContainersCommands(program)
-  registerNodesCommands(program)
-  registerFlagsCommands(program)
-  registerDataCommands(program)
-  registerAnalyticsCommands(program)
-  registerPluginCommands(program)
-  registerSandboxCommands(program)
-  registerRunCommand(program)
-
-  // Guard: this file keeps its own hand-maintained registration list rather
-  // than auto-discovering, so a new command group is silently absent from the
-  // docs until someone remembers to add it here. (That is exactly how `data`
-  // shipped undocumented.) Fail loudly instead: every directory under
-  // src/commands/ should surface at least one top-level command.
-  await assertEveryCommandGroupIsRegistered(program)
+  // The same program the CLI runs, so every registered command is documented
+  const program = createProgram()
 
   // Extract command information
-  const commands: CommandInfo[] = program.commands.map((cmd: Command) =>
-    extractCommandInfo(cmd)
-  )
+  const commands: CommandInfo[] = program.commands
+    .filter(isDocumented)
+    .map((cmd: Command) => extractCommandInfo(cmd))
 
   let output: string
 

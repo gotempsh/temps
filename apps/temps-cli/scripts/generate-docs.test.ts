@@ -3,6 +3,8 @@
 
 import { describe, expect, test } from 'bun:test'
 import { Command } from 'commander'
+import { join } from 'node:path'
+import { createProgram } from '../src/cli.js'
 import { registerImportDataCommands } from '../src/commands/services/import-data.js'
 import { registerEnvironmentWorkloadCommands } from '../src/commands/environments/workload.js'
 import { registerUsersCommands } from '../src/commands/users/index.js'
@@ -129,3 +131,24 @@ test('placeholders and braces in descriptions are literal text in MDX', () => {
   expect(markdown).toContain('Make <member> the hub')
   expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
 })
+
+test('the reference documents the same top-level commands as `temps --help`', () => {
+  const generator = Bun.spawnSync([
+    process.execPath,
+    join(import.meta.dir, 'generate-docs.ts'),
+    '--format',
+    'json',
+  ])
+  expect(generator.exitCode).toBe(0)
+  const commands = JSON.parse(generator.stdout.toString()) as {
+    name: string
+    subcommands: { name: string }[]
+  }[]
+  const documented = commands.map((command) => command.name)
+  const shown = createProgram()
+    .commands.filter((command) => !(command as Command & { _hidden?: boolean })._hidden)
+    .map((command) => command.name())
+  expect(documented.sort()).toEqual(shown.sort())
+  const plugin = commands.find((command) => command.name === 'plugin')
+  expect(plugin?.subcommands.map((sub) => sub.name)).not.toContain('plugin publish')
+}, 30_000)
