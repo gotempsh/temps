@@ -191,6 +191,7 @@ tikv-jemallocator = { workspace = true }
 tikv-jemallocator = { workspace = true, features = ["override_allocator_on_supported_platforms"] }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 # The allocator tests in src/main.rs make OpenSSL allocate.
 pingora-openssl = { workspace = true }

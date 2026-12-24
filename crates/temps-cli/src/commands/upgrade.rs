@@ -9,6 +9,7 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::{NamedTempFile, TempPath};
+use temps_core::outbound::OutboundCall;
 use tracing::{debug, info};
 
 mod offered_release;
@@ -1451,13 +1452,15 @@ pub async fn update_notifier_loop(
     tokio::time::sleep(UPDATE_CHECK_STARTUP_DELAY).await;
     loop {
         // Re-read every pass so switching channel in the console takes effect
-        // on the next check instead of requiring a restart.
+        // on the next check instead of requiring a restart. Reading the
+        // settings also publishes the private server setting asked below.
         let configured_channel = config_service
             .get_settings()
             .await
             .ok()
             .and_then(|s| s.self_update().channel);
-        if let Some(notice) = check_for_newer_release(configured_channel.as_deref()).await {
+        let check = check_for_newer_release(configured_channel.as_deref());
+        if let Some(notice) = unless_private(check).await {
             tracing::warn!(
                 current_version = %notice.current_version,
                 latest_version = %notice.latest_version,
@@ -1480,6 +1483,15 @@ pub async fn update_notifier_loop(
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+/// What an automatic update `check` finds; on a private server it is not run.
+async fn unless_private<T>(check: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+    if let Err(blocked) = temps_core::outbound::permit(OutboundCall::UpdateCheck) {
+        debug!("{blocked}");
+        return None;
+    }
+    check.await
 }
 
 /// Determine the platform target string matching release asset names.
@@ -3308,6 +3320,23 @@ fn update_systemd_license_env(license_path: &std::path::Path) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_private_server_does_not_run_the_automatic_update_check() {
+        let asked = std::cell::Cell::new(false);
+        let check = || async {
+            asked.set(true);
+            Some("a newer release")
+        };
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            assert_eq!(unless_private(check()).await, None);
+            assert!(!asked.get(), "nobody was asked");
+        }
+        let _open = temps_core::outbound::testing::private_server(false);
+        assert_eq!(unless_private(check()).await, Some("a newer release"));
+        assert!(asked.get());
+    }
 
     #[test]
     fn a_running_server_elsewhere_gets_a_note_and_not_the_license() {
