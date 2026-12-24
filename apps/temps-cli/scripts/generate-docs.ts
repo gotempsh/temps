@@ -17,6 +17,7 @@
 
 import type { Command } from 'commander'
 import { createProgram } from '../src/cli.js'
+import { inputNeed } from '../src/lib/endpoint.js'
 import { escapeForMarkdown, escapeForMdx } from '../src/lib/mdx-escape.js'
 
 interface CommandInfo {
@@ -78,11 +79,10 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
       opt.defaultValue !== undefined ? String(opt.defaultValue) : undefined,
     // A required argument applies only when its option is supplied. Commander
     // records whether the flag itself must be present separately.
-    required: opt.mandatory === true,
-    // src/lib/endpoint.ts marks a value its command cannot do without. No one
-    // flag is mandatory for it: a secret comes from stdin or a file, and a body
-    // field also from --from-file or --set.
-    valueNeeded: opt.mandatory !== true && (opt.description || '').includes('[required]'),
+    // An endpoint command checks its own flags, to name every missing one at
+    // once, so it says itself which of them it needs.
+    required: opt.mandatory === true || inputNeed(opt) === 'flag',
+    valueNeeded: opt.mandatory !== true && inputNeed(opt) === 'value',
   }))
 
   const subcommands: CommandInfo[] = cmd.commands

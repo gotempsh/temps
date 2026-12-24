@@ -154,21 +154,22 @@ test('placeholders and braces in descriptions are literal text in MDX', () => {
   expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
 })
 
-test('a value that several flags can give is listed as needed, not each flag as required', () => {
-  const parent = new Command('fixture')
-  parent
-    .command('range')
-    .requiredOption('--project <id>', 'Project')
-    .option('--token-stdin', 'The token [required] (read from stdin)')
-    .option('--token-file <path>', 'The token [required] (read from a file)')
-    .option('--limit <n>', 'How many rows')
-  const row = generateMarkdown([extractCommandInfo(parent)])
-    .split('\n')
-    .filter((line) => line.startsWith('| `--'))
-  expect(row[0]).toEndWith('| - | Yes |')
-  expect(row[1]).toEndWith('| - | Value needed |')
-  expect(row[2]).toEndWith('| - | Value needed |')
-  expect(row[3]).toEndWith('| - | No |')
+test('a flag is required only when nothing else can give its value', () => {
+  const rows = (path: string[]) => {
+    let command: Command = createProgram()
+    for (const name of path) command = command.commands.find((sub) => sub.name() === name)!
+    const lines = generateMarkdown([extractCommandInfo(command)]).split('\n')
+    return (flag: string) => lines.find((line) => line.startsWith(`| \`${flag}`))
+  }
+  // Query values: only their own flags set them.
+  const event = rows(['analytics', 'get-event-detail'])
+  expect(event('--start-date')).toEndWith('| - | Yes |')
+  expect(event('--end-date')).toEndWith('| - | Yes |')
+  // A secret comes from stdin or a file, and a body field also from --from-file.
+  const token = rows(['environments', 'reachability', 'check-cloudflare-token'])
+  expect(token('--token-stdin')).toEndWith('| - | Value needed |')
+  expect(token('--token-file')).toEndWith('| - | Value needed |')
+  expect(token('--from-file')).toEndWith('| - | No |')
 })
 
 test('the reference documents the same top-level commands as `temps --help`', () => {
