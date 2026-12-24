@@ -122245,6 +122245,10 @@ export type DisableMfaErrors = {
      */
     403: unknown;
     /**
+     * The caller is an administrator who could not sign in again without a second factor
+     */
+    409: unknown;
+    /**
      * Second factor locked after repeated wrong codes
      */
     429: unknown;
