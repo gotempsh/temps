@@ -148,7 +148,7 @@ The registry must be served over HTTPS. A registry on a private network address 
 
 ### Registries inside a private or disconnected network
 
-An installation with no route to the internet can follow an image in a registry it does reach, such as a Harbor, GitLab, Artifactory or Nexus instance in the same network. Scans only ever contact the registry of the followed image and the token service that registry names.
+An installation with no route to the internet can follow an image in a registry it does reach, such as a Harbor, GitLab, Artifactory or Nexus instance in the same network. Scans only ever contact the registry of the followed image and the token service that registry names. They are listed under **Settings → Outgoing connections** with the other registry calls, and the private server setting does not stop them: you set them up, and pausing or removing the image source ends them.
 
 1. List the registry's network under **Settings → Security → Trusted private networks**.
 2. When the image is private, add a login for the registry under **Settings → Docker registry**.
