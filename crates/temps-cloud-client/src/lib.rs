@@ -1502,6 +1502,34 @@ mod tests {
         );
     }
 
+    /// The private server setting stops the calls Temps makes on its own.
+    /// The link to Temps Cloud is one an administrator made, and what goes
+    /// over it is what they switched on: it is listed as stopped by
+    /// unlinking, and a notification is sent over it all the same.
+    #[tokio::test]
+    async fn a_private_server_still_sends_notifications_to_its_temps_cloud() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let Some((client, state)) = client_of_notification_stub().await else {
+            return;
+        };
+
+        client
+            .send_notification("instance-token", &security_notification())
+            .await
+            .expect("sent, after the stub's one temporary outage");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+
+        let listed = temps_core::outbound::declared()
+            .iter()
+            .find(|destination| destination.id == "temps_cloud")
+            .expect("the Temps Cloud link is a declared destination");
+        assert!(!listed.stopped_by_private_server);
+        assert_eq!(
+            listed.trigger,
+            temps_core::outbound::OutboundTrigger::Configured
+        );
+    }
+
     /// A retryable status is where Cloud puts its most operationally useful
     /// reasons (which object-storage call failed, for which key). Dropping the
     /// body left an operator staring at a bare "returned 503 Service
