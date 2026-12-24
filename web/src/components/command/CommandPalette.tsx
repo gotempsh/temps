@@ -448,6 +448,19 @@ const settingsNavItems: NavigationItem[] = [
     ],
   },
   {
+    title: 'Security notifications',
+    url: '/settings/notifications?tab=security',
+    icon: Bell,
+    keywords: [
+      'security',
+      'alerts',
+      'audit',
+      'administrator',
+      'sign-in',
+      'new network',
+    ],
+  },
+  {
     title: 'Add notification provider',
     url: '/settings/notifications/new',
     icon: BellPlus,
