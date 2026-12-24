@@ -16,8 +16,8 @@ use std::sync::{Arc, LazyLock};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, Set,
-    Statement, TransactionTrait,
+    ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, Schema, Set, Statement, TransactionTrait,
 };
 use serde_json::{json, Value};
 use temps_config::onboarding::{OnboardingError, OnboardingPatch, OnboardingService};
@@ -25,7 +25,7 @@ use temps_config::private_ingress::{PrivateIngressError, PrivateIngressService};
 use temps_config::private_server::PrivateServerChange;
 use temps_config::settings_guard::{
     install_settings_write_guard, store_settings_document, SettingsWrite, SettingsWriteDecision,
-    SettingsWriteGuard,
+    SettingsWriteGuard, StoreSettingsError,
 };
 use temps_config::{AppSettings, ConfigService, ConfigServiceError, ServerConfig};
 use temps_core::settings_refusal::SettingsWriteRefusal;
@@ -492,5 +492,42 @@ async fn the_limit_for_the_guard_ends_with_its_check() {
             .await
             .expect("an allowed change");
         assert_eq!(statement_timeout(&transaction).await, own);
+    }
+}
+
+/// Only PostgreSQL has the statement limit. Elsewhere the guard works without.
+#[tokio::test]
+async fn a_guard_works_on_a_database_without_a_statement_limit() {
+    install_settings_write_guard(Arc::new(TestGuard));
+    let db = Database::connect("sqlite::memory:")
+        .await
+        .expect("connect to SQLite");
+    let backend = db.get_database_backend();
+    let table = Schema::new(backend).create_table_from_entity(settings::Entity);
+    db.execute(backend.build(&table))
+        .await
+        .expect("create the settings table");
+    for (answer, allowed) in [("allow", true), ("refuse", false)] {
+        store_directly(&db, json!({ ANSWER: answer })).await;
+        let transaction = db.begin().await.expect("begin");
+        let row = settings::Entity::find_by_id(1)
+            .one(&transaction)
+            .await
+            .expect("read the settings row");
+        let proposed = json!({ ANSWER: "allow", "changed": true });
+        let result = store_settings_document(&transaction, row, proposed).await;
+        if allowed {
+            result.expect("an allowed change");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(StoreSettingsError::Refused(
+                        SettingsWriteRefusal::Refused { .. }
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
     }
 }

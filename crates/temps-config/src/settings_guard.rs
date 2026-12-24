@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseTransaction, DbErr, Set, Statement};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, Set, Statement,
+};
 use serde_json::Value;
 use temps_core::settings_refusal::SettingsWriteRefusal;
 use temps_entities::settings;
@@ -92,7 +94,7 @@ pub trait SettingsWriteGuard: Send + Sync {
 
 /// How long a guard may take. Without an answer by then the write is refused.
 ///
-/// Each database statement of the guard gets the same limit. PostgreSQL does not
+/// On PostgreSQL each statement of the guard gets the same limit. It does not
 /// stop a statement because nobody waits for its answer any more, and the lock
 /// on the settings lasts until it ends.
 pub const SETTINGS_WRITE_GUARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -175,7 +177,8 @@ pub async fn store_settings_document(
             stored: stored.as_ref().map(|row| &row.data),
             proposed: &proposed,
         };
-        let statement_timeout = if guard.uses_transaction() {
+        let postgres = transaction.get_database_backend() == DbBackend::Postgres;
+        let statement_timeout = if postgres && guard.uses_transaction() {
             Some(limit_statements(transaction).await?)
         } else {
             None
