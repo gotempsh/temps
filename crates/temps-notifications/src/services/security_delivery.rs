@@ -496,8 +496,9 @@ fn message_limit(
 /// Send one message to each of `mailboxes` with `send`, in their order, each
 /// in `within` or its share of the time ([`message_limit`]), all of them in
 /// twice that: one the server never answers for does not keep the others from
-/// theirs. A refused message is tried once more, at once and after the
-/// others: a mail server that has one connection too many takes it then. The
+/// theirs. A message refused for a reason that can pass is tried once more, at
+/// once and after the others: a mail server that has one connection too many
+/// takes it then. One that cannot be sent whenever it is tried is not. The
 /// waits between attempts are the dispatcher's. A message whose own request
 /// timed out counts as one that was not answered, and is not sent again.
 ///
@@ -573,9 +574,10 @@ where
             // The sender's own time limit: the message may have arrived.
             Ok(Err(error)) if outcome_of(&error) == DeliveryOutcome::TimedOut => {}
             Ok(Err(error)) => {
+                let may_pass = matches!(outcome_of(&error), DeliveryOutcome::TryAgain { .. });
                 last_error = Some(error);
                 idle.extend(sender);
-                if again {
+                if again || !may_pass {
                     refused += 1;
                 } else {
                     // Perhaps one connection too many for the server, which
@@ -908,6 +910,7 @@ mod tests {
 
     mod cloud_outage;
     mod same_mailbox;
+    mod second_try;
 
     /// Send through one email provider to `recipients`, and return what the
     /// provider counts as with the recipients the server accepted.
