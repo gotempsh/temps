@@ -8,11 +8,13 @@ use crate::routing::{
     NotificationRoutePage, NotificationRouteTestResult, NotificationRoutingService,
     RouteTestDelivery, RouteTestDeliveryStatus, UpdateNotificationRoute,
 };
-use crate::security_events::departed::{actor_name, departed_destination_notice};
+use crate::security_events::departed::actor_name;
 use crate::services::{
-    CheckedProviderUpdate, DestinationSnapshot, NotificationPreferences,
+    ChangedProvider, CheckedProviderUpdate, DeletedProvider, NotificationPreferences,
     NotificationPreferencesError, NotificationPreferencesService, NotificationProviderConfigError,
-    NotificationProviderCreateError, NotificationProviderRevealError, NotificationService, TlsMode,
+    NotificationProviderCreateError, NotificationProviderRevealError, NotificationService,
+    ProviderChangeError, ProviderEditor, TlsMode, PROVIDER_DELETED_OPERATION,
+    PROVIDER_UPDATED_OPERATION,
 };
 use crate::telegram::TELEGRAM_PROVIDER_TYPE;
 use axum::{
@@ -25,10 +27,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_authz::permission_guard;
-use temps_authz::RequireAuth;
+use temps_authz::{Permission, RequireAuth};
 use temps_core::ai_tool_call::AiToolCall;
 use temps_core::error_builder::ErrorBuilder;
-use temps_core::problemdetails::Problem;
+use temps_core::problemdetails::{PermissionDenialKind, Problem};
 use temps_core::secret_string::SecretString;
 use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
 use tracing::{error, info, warn};
@@ -174,96 +176,79 @@ fn make_audit_context(auth: &temps_authz::AuthContext, metadata: &RequestMetadat
     }
 }
 
-/// A change to a provider in progress: from [`begin_provider_change`], before
-/// anything is written, to [`spawn_departed_notice`], after it succeeded.
-struct ProviderChange {
-    /// Held so the comparison after the change sees this change alone, and so
-    /// the provider is not approved between the check and the write.
-    channel_change: tokio::sync::OwnedMutexGuard<()>,
-    /// Set for a provider approved to receive security notifications: who
-    /// receives them now.
-    approved: Option<DestinationSnapshot>,
-}
-
-impl ProviderChange {
-    fn receives_security_events(&self) -> bool {
-        self.approved.is_some()
-    }
-}
-
-/// Before provider `id` is changed or deleted: refuse the change when the
-/// provider was approved to receive security notifications and the caller may
-/// not decide who does.
-///
-/// Whoever can edit such a provider can send those notifications somewhere
-/// else, or nowhere. `notification_providers:write`, which ordinary users
-/// hold, is not enough for that, and neither is an administrator's assistant,
-/// which acts on text others can write.
-async fn begin_provider_change(
-    app_state: &NotificationState,
+/// Who asks for a provider change, for the service that decides whether they
+/// may make it ([`NotificationService::change_provider`]).
+fn provider_editor(
     auth: &temps_authz::AuthContext,
+    metadata: &RequestMetadata,
     from_assistant: bool,
-    id: i32,
-) -> Result<ProviderChange, Problem> {
-    let service = &app_state.notification_service;
-    let channel_change = service.lock_channel_changes().await;
-    if !service
-        .receives_security_events(id)
-        .await
-        .map_err(|error| provider_not_checked(id, &error))?
-    {
-        return Ok(ProviderChange {
-            channel_change,
-            approved: None,
-        });
+) -> ProviderEditor {
+    ProviderEditor {
+        name: actor_name(auth.user.as_ref()),
+        ip_address: Some(metadata.ip_address.clone()),
+        from_assistant,
+        decides_security_destinations: auth.has_permission(&Permission::SettingsWrite),
     }
-    if from_assistant {
-        return Err(ErrorBuilder::new(StatusCode::FORBIDDEN)
-            .type_(SECURITY_DESTINATION_PROTECTED_PROBLEM_TYPE)
-            .title("Security Notification Destination")
-            .detail(format!(
-                "Provider {id} receives security notifications, so the assistant cannot \
-                 change or delete it. An administrator can, in the notification settings."
-            ))
-            .value("provider_id", id)
-            .build());
+}
+
+/// The answer to a provider change that was refused or failed. `write`
+/// answers a failure of the change itself.
+fn provider_change_problem(
+    error: ProviderChangeError,
+    auth: &temps_authz::AuthContext,
+    write: impl FnOnce(NotificationError) -> Problem,
+) -> Problem {
+    match error {
+        ProviderChangeError::NotChecked {
+            provider_id,
+            source,
+        } => {
+            error!(
+                provider_id,
+                error = %source,
+                "could not check whether a notification provider receives security notifications; it was not changed"
+            );
+            ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .title("Notification Provider Not Changed")
+                .detail(format!(
+                    "Could not check whether provider {provider_id} receives security \
+                     notifications, so it was not changed. Retry."
+                ))
+                .value("provider_id", provider_id)
+                .build()
+        }
+        error @ ProviderChangeError::AssistantRefused { provider_id } => {
+            ErrorBuilder::new(StatusCode::FORBIDDEN)
+                .type_(SECURITY_DESTINATION_PROTECTED_PROBLEM_TYPE)
+                .title("Security Notification Destination")
+                .detail(error.to_string())
+                .value("provider_id", provider_id)
+                .build()
+        }
+        // As `permission_guard!(auth, SettingsWrite)` answers it.
+        ProviderChangeError::AdministratorOnly { .. } => {
+            let required = Permission::SettingsWrite.to_string();
+            ErrorBuilder::new(StatusCode::FORBIDDEN)
+                .type_("https://temps.sh/probs/insufficient-permissions")
+                .title("Insufficient Permissions")
+                .detail(format!("This operation requires the {required} permission"))
+                .value("required_permission", required.clone())
+                .value("user_role", auth.effective_role.to_string())
+                .permission_denial(PermissionDenialKind::InsufficientPermission, Some(required))
+                .build()
+        }
+        ProviderChangeError::Write(error) => write(error),
     }
-    permission_guard!(auth, SettingsWrite);
-    let approved = service
-        .snapshot_destinations()
-        .await
-        .map_err(|error| provider_not_checked(id, &error))?;
-    Ok(ProviderChange {
-        channel_change,
-        approved: Some(approved),
-    })
 }
 
 /// The part of an update that waits for the network, done before
-/// [`begin_provider_change`] takes the lock every channel change shares.
+/// [`NotificationService::change_provider`] takes the lock every channel
+/// change shares.
 /// Nothing is written yet, so a client that disconnects here stops it.
 async fn check_update(request: UpdateProviderRequest) -> CheckedProviderUpdate {
     crate::services::UpdateProviderRequest::from(request)
         .check_destination()
         .await
-}
-
-/// Provider `id` was not changed: who receives security notifications could
-/// not be read.
-fn provider_not_checked(id: i32, error: &dyn std::fmt::Display) -> Problem {
-    error!(
-        provider_id = id,
-        error = %error,
-        "could not check whether a notification provider receives security notifications; it was not changed"
-    );
-    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-        .title("Notification Provider Not Changed")
-        .detail(format!(
-            "Could not check whether provider {id} receives security notifications, \
-             so it was not changed. Retry."
-        ))
-        .value("provider_id", id)
-        .build()
 }
 
 /// Run a notification provider or route change (`operation` on record
@@ -289,43 +274,6 @@ async fn run_to_completion<T: Send + 'static>(
             .value("id", id)
             .build()
     })?
-}
-
-/// Right after a change to a provider that receives security notifications
-/// succeeded, before the handler awaits anything else: tell the destinations
-/// the change took away, in the background
-/// ([`NotificationService::tell_departed_in_background`]). Does nothing for a
-/// provider that does not receive them.
-fn spawn_departed_notice(
-    app_state: &NotificationState,
-    change: ProviderChange,
-    auth: &temps_authz::AuthContext,
-    metadata: &RequestMetadata,
-    operation: &'static str,
-    values: Vec<(&'static str, String)>,
-) {
-    let ProviderChange {
-        channel_change,
-        approved: Some(before),
-    } = change
-    else {
-        return;
-    };
-    let Some(notice) = departed_destination_notice(
-        operation,
-        &actor_name(auth.user.as_ref()),
-        &values,
-        Some(&metadata.ip_address),
-        chrono::Utc::now(),
-    ) else {
-        return;
-    };
-    app_state.notification_service.tell_departed_in_background(
-        channel_change,
-        before,
-        notice,
-        operation,
-    );
 }
 
 #[derive(OpenApi)]
@@ -1108,6 +1056,22 @@ fn notification_provider_write_problem(error: &NotificationError, title: &'stati
         .build()
 }
 
+fn provider_delete_problem(id: i32, error: &NotificationError) -> Problem {
+    if let NotificationError::ProviderInUse { .. } = error {
+        return ErrorBuilder::new(StatusCode::CONFLICT)
+            .type_(NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE)
+            .title("Notification Provider In Use")
+            .detail(error.to_string())
+            .value("provider_id", id)
+            .build();
+    }
+    error!("Failed to delete notification provider {}: {}", id, error);
+    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .title("Failed to delete notification provider")
+        .detail(format!("Error: {}", error))
+        .build()
+}
+
 fn notification_provider_create_problem(
     error: &NotificationProviderCreateError,
     title: &'static str,
@@ -1161,30 +1125,21 @@ async fn update_notification_provider(
     info!("Updating notification provider {}", id);
     let update = check_update(request).await;
     run_to_completion("notification provider update", id, async move {
-        let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
-        let receives_security_events = change.receives_security_events();
+        let editor = provider_editor(&auth, &metadata, ai_call.is_some());
         match app_state
             .notification_service
-            .update_provider(id, update)
+            .change_provider(id, None, update, &editor)
             .await
         {
-            Ok(Some(provider)) => {
-                spawn_departed_notice(
-                    &app_state,
-                    change,
-                    &auth,
-                    &metadata,
-                    "NOTIFICATION_PROVIDER_UPDATED",
-                    vec![
-                        ("provider_id", provider.id.to_string()),
-                        ("provider_type", provider.provider_type.clone()),
-                    ],
-                );
+            Ok(Some(ChangedProvider {
+                provider,
+                receives_security_events,
+            })) => {
                 let audit = NotificationProviderAudit {
                     context: make_audit_context(&auth, &metadata),
                     provider_id: provider.id,
                     provider_type: provider.provider_type.clone(),
-                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                    action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1213,13 +1168,10 @@ async fn update_notification_provider(
                 Ok((StatusCode::OK, Json(response)))
             }
             Ok(None) => Err(provider_not_found(id)),
-            Err(e) => {
+            Err(error) => Err(provider_change_problem(error, &auth, |e| {
                 error!("Failed to update notification provider {}: {}", id, e);
-                Err(notification_provider_write_problem(
-                    &e,
-                    "Failed to update notification provider",
-                ))
-            }
+                notification_provider_write_problem(&e, "Failed to update notification provider")
+            })),
         }
     })
     .await
@@ -1254,23 +1206,20 @@ async fn delete_notification_provider(
     permission_guard!(auth, NotificationProvidersDelete);
     info!("Deleting notification provider {}", id);
     run_to_completion("notification provider deletion", id, async move {
-        let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
-        let receives_security_events = change.receives_security_events();
-        match app_state.notification_service.delete_provider(id).await {
-            Ok(true) => {
-                spawn_departed_notice(
-                    &app_state,
-                    change,
-                    &auth,
-                    &metadata,
-                    "NOTIFICATION_PROVIDER_DELETED",
-                    vec![("provider_id", id.to_string())],
-                );
+        let editor = provider_editor(&auth, &metadata, ai_call.is_some());
+        match app_state
+            .notification_service
+            .remove_provider(id, &editor)
+            .await
+        {
+            Ok(Some(DeletedProvider {
+                receives_security_events,
+            })) => {
                 let audit = NotificationProviderAudit {
                     context: make_audit_context(&auth, &metadata),
                     provider_id: id,
                     provider_type: "unknown".to_string(),
-                    action: "NOTIFICATION_PROVIDER_DELETED".to_string(),
+                    action: PROVIDER_DELETED_OPERATION.to_string(),
                     receives_security_events,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1279,22 +1228,10 @@ async fn delete_notification_provider(
 
                 Ok(StatusCode::NO_CONTENT)
             }
-            Ok(false) => Err(provider_not_found(id)),
-            Err(e @ NotificationError::ProviderInUse { .. }) => {
-                Err(ErrorBuilder::new(StatusCode::CONFLICT)
-                    .type_(NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE)
-                    .title("Notification Provider In Use")
-                    .detail(e.to_string())
-                    .value("provider_id", id)
-                    .build())
-            }
-            Err(e) => {
-                error!("Failed to delete notification provider {}: {}", id, e);
-                Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .title("Failed to delete notification provider")
-                    .detail(format!("Error: {}", e))
-                    .build())
-            }
+            Ok(None) => Err(provider_not_found(id)),
+            Err(error) => Err(provider_change_problem(error, &auth, |e| {
+                provider_delete_problem(id, &e)
+            })),
         }
     })
     .await
@@ -1543,30 +1480,21 @@ async fn update_slack_provider(
     };
     let update = check_update(update_request).await;
     run_to_completion("Slack notification provider update", id, async move {
-        let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
-        let receives_security_events = change.receives_security_events();
+        let editor = provider_editor(&auth, &metadata, ai_call.is_some());
         match app_state
             .notification_service
-            .update_provider_of_type(id, "slack", update)
+            .change_provider(id, Some("slack"), update, &editor)
             .await
         {
-            Ok(Some(provider)) => {
-                spawn_departed_notice(
-                    &app_state,
-                    change,
-                    &auth,
-                    &metadata,
-                    "NOTIFICATION_PROVIDER_UPDATED",
-                    vec![
-                        ("provider_id", provider.id.to_string()),
-                        ("provider_type", provider.provider_type.clone()),
-                    ],
-                );
+            Ok(Some(ChangedProvider {
+                provider,
+                receives_security_events,
+            })) => {
                 let audit = NotificationProviderAudit {
                     context: make_audit_context(&auth, &metadata),
                     provider_id: provider.id,
                     provider_type: "slack".to_string(),
-                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                    action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1595,13 +1523,13 @@ async fn update_slack_provider(
                 Ok((StatusCode::OK, Json(response)))
             }
             Ok(None) => Err(provider_not_found(id)),
-            Err(e) => {
+            Err(error) => Err(provider_change_problem(error, &auth, |e| {
                 error!("Failed to update Slack notification provider {}: {}", id, e);
-                Err(notification_provider_write_problem(
+                notification_provider_write_problem(
                     &e,
                     "Failed to update Slack notification provider",
-                ))
-            }
+                )
+            })),
         }
     })
     .await
@@ -1645,30 +1573,21 @@ async fn update_notification_email_provider(
     };
     let update = check_update(update_request).await;
     run_to_completion("Email notification provider update", id, async move {
-        let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
-        let receives_security_events = change.receives_security_events();
+        let editor = provider_editor(&auth, &metadata, ai_call.is_some());
         match app_state
             .notification_service
-            .update_provider_of_type(id, "email", update)
+            .change_provider(id, Some("email"), update, &editor)
             .await
         {
-            Ok(Some(provider)) => {
-                spawn_departed_notice(
-                    &app_state,
-                    change,
-                    &auth,
-                    &metadata,
-                    "NOTIFICATION_PROVIDER_UPDATED",
-                    vec![
-                        ("provider_id", provider.id.to_string()),
-                        ("provider_type", provider.provider_type.clone()),
-                    ],
-                );
+            Ok(Some(ChangedProvider {
+                provider,
+                receives_security_events,
+            })) => {
                 let audit = NotificationProviderAudit {
                     context: make_audit_context(&auth, &metadata),
                     provider_id: provider.id,
                     provider_type: "email".to_string(),
-                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                    action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1697,13 +1616,13 @@ async fn update_notification_email_provider(
                 Ok((StatusCode::OK, Json(response)))
             }
             Ok(None) => Err(provider_not_found(id)),
-            Err(e) => {
+            Err(error) => Err(provider_change_problem(error, &auth, |e| {
                 error!("Failed to update Email notification provider {}: {}", id, e);
-                Err(notification_provider_write_problem(
+                notification_provider_write_problem(
                     &e,
                     "Failed to update Email notification provider",
-                ))
-            }
+                )
+            })),
         }
     })
     .await
@@ -1828,30 +1747,21 @@ async fn update_webhook_provider(
     };
     let update = check_update(update_request).await;
     run_to_completion("Webhook notification provider update", id, async move {
-        let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
-        let receives_security_events = change.receives_security_events();
+        let editor = provider_editor(&auth, &metadata, ai_call.is_some());
         match app_state
             .notification_service
-            .update_provider_of_type(id, "webhook", update)
+            .change_provider(id, Some("webhook"), update, &editor)
             .await
         {
-            Ok(Some(provider)) => {
-                spawn_departed_notice(
-                    &app_state,
-                    change,
-                    &auth,
-                    &metadata,
-                    "NOTIFICATION_PROVIDER_UPDATED",
-                    vec![
-                        ("provider_id", provider.id.to_string()),
-                        ("provider_type", provider.provider_type.clone()),
-                    ],
-                );
+            Ok(Some(ChangedProvider {
+                provider,
+                receives_security_events,
+            })) => {
                 let audit = NotificationProviderAudit {
                     context: make_audit_context(&auth, &metadata),
                     provider_id: provider.id,
                     provider_type: "webhook".to_string(),
-                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                    action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1880,16 +1790,16 @@ async fn update_webhook_provider(
                 Ok((StatusCode::OK, Json(response)))
             }
             Ok(None) => Err(provider_not_found(id)),
-            Err(e) => {
+            Err(error) => Err(provider_change_problem(error, &auth, |e| {
                 error!(
                     "Failed to update Webhook notification provider {}: {}",
                     id, e
                 );
-                Err(notification_provider_write_problem(
+                notification_provider_write_problem(
                     &e,
                     "Failed to update Webhook notification provider",
-                ))
-            }
+                )
+            })),
         }
     })
     .await
@@ -2003,30 +1913,21 @@ async fn update_cloudflare_provider(
     };
     let update = check_update(update_request).await;
     run_to_completion("Cloudflare notification provider update", id, async move {
-        let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
-        let receives_security_events = change.receives_security_events();
+        let editor = provider_editor(&auth, &metadata, ai_call.is_some());
         match app_state
             .notification_service
-            .update_provider_of_type(id, "cloudflare", update)
+            .change_provider(id, Some("cloudflare"), update, &editor)
             .await
         {
-            Ok(Some(provider)) => {
-                spawn_departed_notice(
-                    &app_state,
-                    change,
-                    &auth,
-                    &metadata,
-                    "NOTIFICATION_PROVIDER_UPDATED",
-                    vec![
-                        ("provider_id", provider.id.to_string()),
-                        ("provider_type", provider.provider_type.clone()),
-                    ],
-                );
+            Ok(Some(ChangedProvider {
+                provider,
+                receives_security_events,
+            })) => {
                 let audit = NotificationProviderAudit {
                     context: make_audit_context(&auth, &metadata),
                     provider_id: provider.id,
                     provider_type: "cloudflare".to_string(),
-                    action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+                    action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -2055,16 +1956,16 @@ async fn update_cloudflare_provider(
                 Ok((StatusCode::OK, Json(response)))
             }
             Ok(None) => Err(provider_not_found(id)),
-            Err(e) => {
+            Err(error) => Err(provider_change_problem(error, &auth, |e| {
                 error!(
                     "Failed to update Cloudflare notification provider {}: {}",
                     id, e
                 );
-                Err(notification_provider_write_problem(
+                notification_provider_write_problem(
                     &e,
                     "Failed to update Cloudflare notification provider",
-                ))
-            }
+                )
+            })),
         }
     })
     .await
@@ -2168,40 +2069,33 @@ async fn update_telegram_provider(
     };
     let update = check_update(update_request).await;
     run_to_completion("Telegram notification provider update", id, async move {
-        let change = begin_provider_change(&app_state, &auth, ai_call.is_some(), id).await?;
-        let receives_security_events = change.receives_security_events();
-        let provider = app_state
+        let editor = provider_editor(&auth, &metadata, ai_call.is_some());
+        let ChangedProvider {
+            provider,
+            receives_security_events,
+        } = app_state
             .notification_service
-            .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update)
+            .change_provider(id, Some(TELEGRAM_PROVIDER_TYPE), update, &editor)
             .await
-            .map_err(|e| {
-                error!(
-                    "Failed to update Telegram notification provider {}: {}",
-                    id, e
-                );
-                notification_provider_write_problem(
-                    &e,
-                    "Failed to update Telegram notification provider",
-                )
+            .map_err(|error| {
+                provider_change_problem(error, &auth, |e| {
+                    error!(
+                        "Failed to update Telegram notification provider {}: {}",
+                        id, e
+                    );
+                    notification_provider_write_problem(
+                        &e,
+                        "Failed to update Telegram notification provider",
+                    )
+                })
             })?
             .ok_or_else(|| provider_not_found(id))?;
 
-        spawn_departed_notice(
-            &app_state,
-            change,
-            &auth,
-            &metadata,
-            "NOTIFICATION_PROVIDER_UPDATED",
-            vec![
-                ("provider_id", provider.id.to_string()),
-                ("provider_type", provider.provider_type.clone()),
-            ],
-        );
         let audit = NotificationProviderAudit {
             context: make_audit_context(&auth, &metadata),
             provider_id: provider.id,
             provider_type: TELEGRAM_PROVIDER_TYPE.to_string(),
-            action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+            action: PROVIDER_UPDATED_OPERATION.to_string(),
             receives_security_events,
         };
         if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -3280,89 +3174,82 @@ mod tests {
         }
     }
 
-    /// A provider nobody approved is an ordinary one: the same callers change
-    /// it as before, and its audit row does not raise a security event.
-    #[tokio::test]
-    async fn an_ordinary_provider_needs_no_administrator() {
-        for from_assistant in [false, true] {
-            let state = state_over(
-                MockDatabase::new(sea_orm::DatabaseBackend::Postgres).append_query_results([
-                    Vec::<temps_entities::security_notification_destinations::Model>::new(),
-                ]),
-            );
-            let mut auth = test_auth_context();
-            auth.effective_role = temps_authz::Role::User;
-            let change = begin_provider_change(&state, &auth, from_assistant, 9)
-                .await
-                .expect("an ordinary provider is not protected");
-            assert!(!change.receives_security_events());
+    /// The refusal of an account that may not decide who receives security
+    /// notifications is the one `permission_guard!` gives, so clients read
+    /// the missing permission from it as from any other.
+    #[test]
+    fn an_account_that_may_not_change_an_approved_provider_is_told_the_permission() {
+        fn guard(auth: &temps_authz::AuthContext) -> Result<(), Problem> {
+            permission_guard!(auth, SettingsWrite);
+            Ok(())
         }
+        let mut auth = test_auth_context();
+        auth.effective_role = temps_authz::Role::User;
+        let expected = guard(&auth).expect_err("ordinary users may not write the settings");
+
+        let problem = provider_change_problem(
+            ProviderChangeError::AdministratorOnly { provider_id: 9 },
+            &auth,
+            |_| panic!("not a failed write"),
+        );
+        assert_eq!(problem.status_code, expected.status_code);
+        for field in [
+            "type",
+            "title",
+            "detail",
+            "required_permission",
+            "user_role",
+        ] {
+            assert!(expected.body.contains_key(field), "{field}");
+            assert_eq!(problem.body.get(field), expected.body.get(field), "{field}");
+        }
+        // The mark that puts the refusal in the audit log.
+        let denial = |problem: Problem| {
+            problem
+                .into_response()
+                .extensions()
+                .get::<temps_core::problemdetails::PermissionDenialMarker>()
+                .cloned()
+        };
+        let expected = denial(expected);
+        assert!(expected.is_some());
+        assert_eq!(denial(problem), expected);
+
+        assert!(
+            !provider_editor(&auth, &test_request_metadata(), false).decides_security_destinations
+        );
+        assert!(
+            provider_editor(&test_auth_context(), &test_request_metadata(), false)
+                .decides_security_destinations
+        );
     }
 
-    /// When it cannot be told whether the provider is approved, it is not
-    /// changed.
+    /// When it cannot be told whether the provider is approved, the answer
+    /// says that it was not changed.
     #[tokio::test]
     async fn a_provider_whose_approval_cannot_be_read_is_not_changed() {
         let state = state_over(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_errors([sea_orm::DbErr::Custom("unavailable".to_string())]),
         );
-        let Err(problem) = begin_provider_change(&state, &test_auth_context(), false, 9).await
-        else {
-            panic!("the change must not go ahead");
-        };
-        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(problem.body["provider_id"], 9);
-    }
-
-    /// The notice to destinations a change took away is owned by its own
-    /// task from the moment the change succeeds: the task holds the
-    /// channel-change lock through the comparison, so a request dropped by a
-    /// disconnecting client takes neither with it, and releases the lock
-    /// once it knows what the change took away.
-    #[tokio::test]
-    async fn a_departed_notice_owns_the_channel_change_until_its_comparison() {
-        use futures::FutureExt;
-
-        // Provider 9 is approved, and is gone once it is deleted.
-        let state = state_over(
-            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results([vec![approval_of(9)]])
-                .append_query_results([vec![(
-                    approval_of(9),
-                    None::<notification_providers::Model>,
-                )]])
-                .append_query_results([Vec::<
-                    temps_entities::security_notification_destinations::Model,
-                >::new()]),
-        );
-        let change = begin_provider_change(&state, &test_auth_context(), false, 9)
-            .await
-            .expect("an administrator may change an approved provider");
-        assert!(change.receives_security_events());
-
-        spawn_departed_notice(
-            &state,
-            change,
-            &test_auth_context(),
-            &test_request_metadata(),
-            "NOTIFICATION_PROVIDER_DELETED",
-            vec![("provider_id", "9".to_string())],
-        );
-
-        // The caller has returned; the task still holds the lock.
-        assert!(state
-            .notification_service
-            .lock_channel_changes()
-            .now_or_never()
-            .is_none());
-        // And lets it go once it has compared.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            state.notification_service.lock_channel_changes(),
+        let problem = delete_notification_provider(
+            State(state),
+            Path(9),
+            RequireAuth(test_auth_context()),
+            Extension(test_request_metadata()),
+            None,
         )
         .await
-        .expect("the notice task releases the channel-change lock after comparing");
+        .map(IntoResponse::into_response)
+        .expect_err("the deletion must not go ahead");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["title"], "Notification Provider Not Changed");
+        assert_eq!(problem.body["provider_id"], 9);
+        // The database's own words are logged, not sent.
+        assert!(!problem.body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unavailable"));
     }
 
     /// Whoever may edit a provider chooses the host of its webhook. While

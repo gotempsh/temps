@@ -39,6 +39,11 @@ use utoipa::ToSchema;
 
 mod departures;
 pub use departures::{Departures, DestinationSnapshot};
+mod provider_changes;
+pub use provider_changes::{
+    ChangedProvider, DeletedProvider, ProviderChangeError, ProviderEditor,
+    PROVIDER_DELETED_OPERATION, PROVIDER_UPDATED_OPERATION,
+};
 mod security_delivery;
 pub use security_delivery::SecurityDestination;
 
@@ -3316,7 +3321,10 @@ impl NotificationService {
         Ok(provider)
     }
 
-    pub async fn update_provider(
+    /// The write alone: [`Self::change_provider`] also decides whether the
+    /// caller may change this provider, and tells the destinations it takes
+    /// away.
+    pub(crate) async fn update_provider(
         &self,
         provider_id: i32,
         update: CheckedProviderUpdate,
@@ -3329,7 +3337,7 @@ impl NotificationService {
     /// writing anything, a provider whose stored type is not `expected_type`.
     /// The provider type never changes after creation, so the check made on
     /// the row loaded here holds for the write that follows.
-    pub async fn update_provider_of_type(
+    pub(crate) async fn update_provider_of_type(
         &self,
         provider_id: i32,
         expected_type: &'static str,
@@ -3483,7 +3491,11 @@ impl NotificationService {
     /// assigned to it concurrently waits (its `notification_route_providers`
     /// insert needs the row) and then fails on the deleted provider instead of
     /// slipping in between.
-    pub async fn delete_provider(&self, provider_id: i32) -> Result<bool> {
+    ///
+    /// The write alone: [`Self::remove_provider`] also decides whether the
+    /// caller may delete this provider, and tells the destinations it takes
+    /// away.
+    pub(crate) async fn delete_provider(&self, provider_id: i32) -> Result<bool> {
         let transaction = self
             .db
             .begin()

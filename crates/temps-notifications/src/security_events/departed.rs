@@ -7,7 +7,7 @@
 //! destinations as they are after it. One the change removed (a deleted or
 //! disabled provider, an approval withdrawn) or redirected (a provider given
 //! a new address) would never hear of it, and with no other destination
-//! nobody would. So before such a change the handler snapshots the
+//! nobody would. So the service making such a change first snapshots the
 //! destinations
 //! ([`crate::services::NotificationService::snapshot_destinations`]), and
 //! once the change succeeded it sends each one the change took away the
