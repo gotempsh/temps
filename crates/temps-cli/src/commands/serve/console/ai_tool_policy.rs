@@ -524,6 +524,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["set_egress_recording", "set_environment_egress_recording"],
     ),
     (
+        "an image source deploys whatever its registry serves from then on, with no person confirming each deployment; what an environment follows is a standing decision an operator makes in the console or CLI, so a prompt injection cannot point an environment at an image of its choosing",
+        &["put_image_source", "delete_image_source", "sync_image_source"],
+    ),
+    (
         "decides whether an environment's credentials are container environment variables or files only; a prompt injection must not be able to move them back into the environment",
         &["set_environment_credential_delivery"],
     ),

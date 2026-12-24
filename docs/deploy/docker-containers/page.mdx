@@ -498,6 +498,8 @@ registry.example.com:5000/app:latest
   Pre-built image deployments skip the build step entirely. Temps pulls the image, inspects it for `EXPOSE` directives, and deploys it directly.
 </Note>
 
+An environment can also follow an image and redeploy by itself when a new one is pushed; see [Follow an image in a registry](/docs/follow-an-image-in-a-registry).
+
 ---
 
 ## Resource limits {{ anchor: true, id: 'resource-limits' }}

@@ -1114,6 +1114,7 @@ Manage environments and environment variables
 - `ingress` - Whether visitors must sign in to Temps to open an environment
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
+- `image-source` - The image an environment follows in a registry and redeploys when it changes
 - `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 
@@ -1524,6 +1525,94 @@ List the outbound connections a recording environment's deployments made, newest
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments image-source`
+
+The image an environment follows in a registry and redeploys when it changes
+
+**Subcommands:**
+
+- `show` - Show what the environment follows and how its last scan went
+- `set` - Follow an image, or replace what the environment follows
+- `sync` - Scan the registry now instead of waiting for the next interval
+- `pause` - Keep the configuration and stop scanning
+- `resume` - Scan again after a pause
+- `remove` - Stop following the image; the environment keeps its current deployment
+
+#### `environments image-source show <environment>`
+
+Show what the environment follows and how its last scan went
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source set <environment>`
+
+Follow an image, or replace what the environment follows
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--image <image>` | Repository to follow, without a tag or digest (e.g. ghcr.io/org/app) | - | Yes |
+| `--policy <policy>` | Which tag to deploy: tag, semver, alphabetical, numerical (default: tag with --tag, semver with --semver-range) | - | No |
+| `--tag <tag>` | The tag to follow (policy tag) | - | No |
+| `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, &lt;2.0.0" (policy semver) | - | No |
+| `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
+| `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
+| `--paused` | Save the configuration without scanning | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source sync <environment>`
+
+Scan the registry now instead of waiting for the next interval
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it and no other deployment is on its way | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source pause <environment>`
+
+Keep the configuration and stop scanning
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source resume <environment>`
+
+Scan again after a pause
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source remove <environment>`
+
+Stop following the image; the environment keeps its current deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments credential-delivery <environment>`

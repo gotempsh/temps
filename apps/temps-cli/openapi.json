@@ -48538,6 +48538,196 @@
         ],
         "type": "object"
       },
+      "ImageSourceResponse": {
+        "description": "An environment's image source and the state of its last scan.",
+        "properties": {
+          "configured_by": {
+            "description": "The user who last changed the configuration.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "consecutive_failures": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "environment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "image": {
+            "description": "`registry_host/repository`.",
+            "example": "ghcr.io/org/app",
+            "type": "string"
+          },
+          "interval_seconds": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_attempted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_attempted_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_attempted_tag": {
+            "description": "The tag and digest a deployment was last queued for. A scan deploys\nonly when the registry resolves to a different digest.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_scan_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_scan_error": {
+            "description": "Why the last scan failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_scan_status": {
+            "description": "`ok`, `no_match` (the registry was read and no tag qualifies) or\n`failed`. Absent before the first scan.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_seen_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_seen_tag": {
+            "description": "The tag the policy selected in the last successful scan.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_scan_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/PolicyKind"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "registry_host": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "semver_range": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag_pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "version": {
+            "description": "Names this configuration of this source. It changes whenever the\nconfiguration is saved, and a source removed and created again never\nhas an earlier one. Send it back with a change, a removal or a scan\nrequest so that it applies to what was read. Opaque: compare it, do\nnot parse it.",
+            "example": "12.4",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "project_id",
+          "environment_id",
+          "image",
+          "registry_host",
+          "repository",
+          "policy",
+          "interval_seconds",
+          "paused",
+          "next_scan_at",
+          "consecutive_failures",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "ImageSourceStatusResponse": {
+        "description": "Whether the environment follows an image, and the source if it does.\nAlways `200`: \"not configured\" is a state the console onboards from, not\nan error.",
+        "properties": {
+          "available": {
+            "description": "Whether a source can be saved for this environment.",
+            "type": "boolean"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImageSourceResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unavailable_reason": {
+            "description": "Why not, when `available` is false: the project does not deploy\nimages, runs elsewhere, or holds host Docker access, or this is a\npreview environment.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "available"
+        ],
+        "type": "object"
+      },
       "ImpactComparison": {
         "properties": {
           "absolute_change": {
@@ -68826,6 +69016,16 @@
         ],
         "type": "object"
       },
+      "PolicyKind": {
+        "description": "How a source chooses its tag.",
+        "enum": [
+          "tag",
+          "semver",
+          "alphabetical",
+          "numerical"
+        ],
+        "type": "string"
+      },
       "PolicySource": {
         "description": "Which policy decided a test.",
         "enum": [
@@ -75328,6 +75528,69 @@
           "id",
           "image_ref",
           "pushed_at"
+        ],
+        "type": "object"
+      },
+      "PutImageSourceRequest": {
+        "description": "What an environment should follow.",
+        "properties": {
+          "image": {
+            "description": "Repository to follow, without a tag or digest.",
+            "example": "ghcr.io/org/app",
+            "type": "string"
+          },
+          "interval_seconds": {
+            "description": "Seconds between scans, 60 to 86400. Defaults to 300.",
+            "example": 300,
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "paused": {
+            "description": "Keep the configuration but stop scanning.",
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/PolicyKind"
+          },
+          "semver_range": {
+            "description": "Version requirement. Required for policy `semver`, refused otherwise.",
+            "example": ">=1.0.0, <2.0.0",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag": {
+            "description": "The tag to follow. Required for policy `tag`, refused otherwise.",
+            "example": "latest",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag_pattern": {
+            "description": "Regular expression a whole tag must match (policies `semver`,\n`alphabetical` and `numerical`). Its first capture group, if any, is\nthe text that is compared.",
+            "example": "main-[0-9a-f]+-(\\d+)",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "The `version` of the source this change was made from, or `none`\nwhen the environment followed nothing. When sent, the change is saved\nonly if that is still so, and refused with `409` if somebody created,\nchanged, replaced or removed the source meanwhile. Leave it out to\nreplace whatever is there.",
+            "example": "12.4",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "image",
+          "policy"
         ],
         "type": "object"
       },
@@ -94766,6 +95029,23 @@
           "detail",
           "started_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SyncImageSourceRequest": {
+        "properties": {
+          "redeploy": {
+            "description": "Also forget the digest that was last attempted, so the scan deploys\nwhat the registry serves even if it was deployed before. Use after a\nfailed deployment, or to return to the registry's image after a\nrollback. Nothing is deployed when the environment already runs\nexactly that image and no other deployment is on its way there.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "The `version` the source had when it was read. The scan is asked for\nonly if the source is still that one, so an image somebody else\npointed the environment at meanwhile is not deployed on the strength\nof what was shown before.",
+            "example": "12.4",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
         ],
         "type": "object"
       },
@@ -190266,6 +190546,286 @@
         ]
       }
     },
+    "/projects/{project_id}/environments/{environment_id}/image-source": {
+      "delete": {
+        "description": "`version` names the source that was read: only that one is removed. If\nthe environment follows something else by now the answer is `409` and the\nsource stays.",
+        "operationId": "delete_image_source",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `version` the source had when it was read. The source is removed\nonly if it is still that one.",
+            "example": "12.4",
+            "in": "query",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Image source removed"
+          },
+          "400": {
+            "description": "No `version` was sent"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Environment not found, or it follows no image"
+          },
+          "409": {
+            "description": "The source is not the `version` the request names any more; nothing was removed"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Stop an environment following an image. Its deployments are untouched.",
+        "tags": [
+          "Image Automation"
+        ]
+      },
+      "get": {
+        "operationId": "get_image_source",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageSourceStatusResponse"
+                }
+              }
+            },
+            "description": "The environment's image source, if it has one"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Project or environment not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether an environment follows an image, and the state of its last scan.",
+        "tags": [
+          "Image Automation"
+        ]
+      },
+      "put": {
+        "description": "Changing the repository or the policy forgets the scan state: the next\nscan deploys what it resolves. Changing only the interval or `paused`\nkeeps it.\n\nSend the `version` of the source the change was made from to have it\nrefused with `409`, and nothing written, when somebody else changed the\nsource meanwhile.",
+        "operationId": "put_image_source",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutImageSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageSourceResponse"
+                }
+              }
+            },
+            "description": "Image source saved"
+          },
+          "400": {
+            "description": "Invalid image, policy or interval"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Project or environment not found"
+          },
+          "409": {
+            "description": "The project cannot follow an image, or the source is not the `version` the request names any more"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Make an environment follow an image, or change what it follows.",
+        "tags": [
+          "Image Automation"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/image-source/sync": {
+      "post": {
+        "description": "The scan runs in the background; read the source again to see its result.\nWith `redeploy`, the digest that was last attempted is forgotten first, so\nthe scan deploys what the registry serves even if it was deployed before,\nunless the environment already runs exactly that image and no other\ndeployment is on its way there.\n\n`version` names the source that was read: if the environment follows\nsomething else by now the answer is `409` and no scan is asked for.",
+        "operationId": "sync_image_source",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncImageSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageSourceResponse"
+                }
+              }
+            },
+            "description": "Scan scheduled"
+          },
+          "400": {
+            "description": "No `version` was sent"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Environment not found, or it follows no image"
+          },
+          "409": {
+            "description": "The image source is paused, or it is not the `version` the request names any more"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Scan the registry now instead of waiting for the interval.",
+        "tags": [
+          "Image Automation"
+        ]
+      }
+    },
     "/projects/{project_id}/environments/{environment_id}/ip-access": {
       "delete": {
         "description": "The environment goes back to inheriting the project-wide policy.",
@@ -232919,6 +233479,10 @@
     {
       "description": "ADR-055 opt-in volumes for single-container deployments",
       "name": "Workload Volumes"
+    },
+    {
+      "description": "Environments that follow an image in a registry and redeploy when it changes",
+      "name": "Image Automation"
     },
     {
       "description": "Standalone sandbox API (`/v1/sandboxes/*`) for running isolated containers.",

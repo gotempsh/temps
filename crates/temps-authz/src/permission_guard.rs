@@ -1357,6 +1357,10 @@ mod tests {
             // member of a project could otherwise flip that project's flags
             // with the instance-wide FlagsWrite the default role carries.
             "temps-flags",
+            // An image source (ADR-140) decides what one project's
+            // environment deploys: reading it narrows DeploymentsRead, and
+            // writing, deleting or syncing it narrows DeploymentsCreate.
+            "temps-image-automation",
             // Reachability (ADR 064) reads and changes how one project's
             // environment reaches visitors.
             "temps-ingress",
