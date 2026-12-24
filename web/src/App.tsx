@@ -531,6 +531,11 @@ const McpServerPage = lazy(() =>
     default: m.McpServerPage,
   }))
 )
+const OutboundConnectionsPage = lazy(() =>
+  import('./pages/settings/OutboundConnectionsPage').then((m) => ({
+    default: m.OutboundConnectionsPage,
+  }))
+)
 const TelemetrySettingsPage = lazy(() =>
   import('./pages/settings/TelemetrySettingsPage').then((m) => ({
     default: m.TelemetrySettingsPage,
@@ -1112,6 +1117,10 @@ const FullAppRoutes = () => {
                           <Route
                             path="telemetry"
                             element={<TelemetrySettingsPage />}
+                          />
+                          <Route
+                            path="outbound"
+                            element={<OutboundConnectionsPage />}
                           />
                           <Route path="nodes" element={<NodesPage />} />
                           <Route

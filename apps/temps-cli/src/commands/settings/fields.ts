@@ -54,6 +54,7 @@ export const SETTING_FIELDS = {
   plugin_installation_reporting_enabled: 'Share verified plugin installation counts with the registry',
   preview_domain: 'Domain preview hostnames are generated under',
   preview_gateway: 'Workspace preview gateway (also: temps preview-gateway)',
+  private_server: 'Whether this server makes no outgoing connection of its own (changed through /settings/private-server)',
   production_hostname_template: 'Hostname label of an environment named production',
   public_ingress_url: 'Base URL third parties call back into (tracking, webhooks)',
   rate_limiting: 'Proxy rate limiting',

@@ -327,6 +327,8 @@ impl ProxyCommand {
         // Create tokio runtime for database connection since we need async for this
         let rt = tokio::runtime::Runtime::new()?;
         let db = rt.block_on(temps_schema::establish_connection(&database_url))?;
+        // Before anything that refreshes a list or a database starts.
+        rt.block_on(temps_config::private_server::publish_stored(&db))?;
 
         // Services are now available for use
         debug!("Cookie crypto and encryption services initialized");
@@ -401,6 +403,11 @@ impl ProxyCommand {
             )?),
             db.clone(),
         ));
+        // Applies a saved setting that this process reads from process-wide
+        // values (the private server setting, TLS verification, the trusted
+        // networks) at once instead of at the next poll. `config_service`
+        // stays on this stack while Pingora serves, which keeps it running.
+        rt.block_on(async { config_service.start_settings_listener() });
         let settings = rt.block_on(async {
             match config_service.get_settings().await {
                 Ok(settings) => {

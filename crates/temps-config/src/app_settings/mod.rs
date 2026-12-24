@@ -10,12 +10,15 @@ use temps_core::{
 };
 use utoipa::ToSchema;
 
+use crate::private_server::PrivateServerSettings;
+
 mod env_migration;
 mod error_ingest;
 mod ip_names;
 mod on_demand_zone;
 mod otel_backup;
 mod session_lifetime;
+mod shield;
 #[cfg(test)]
 mod tests;
 mod unrouted_hosts;
@@ -38,6 +41,7 @@ use session_lifetime::default_session_lifetime_hours;
 pub use session_lifetime::{
     DEFAULT_SESSION_LIFETIME_HOURS, SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
 };
+pub use shield::ShieldSettings;
 pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
 
 /// Application settings stored in the database
@@ -391,6 +395,12 @@ pub struct AppSettings {
     /// an older client round-tripping the whole document cannot flip it.
     #[serde(default)]
     pub anonymous_telemetry_enabled: Option<bool>,
+
+    /// Whether this server stops the calls it makes on its own, and its public
+    /// address. Owned by `PUT /settings/private-server`, which validates and
+    /// audits it; the generic settings update preserves the stored value.
+    #[serde(default)]
+    pub private_server: PrivateServerSettings,
 
     /// One-click "Update now" from the console. Enabled by default; an admin
     /// can turn it off here to keep upgrades on the CLI/config-management path.
@@ -2362,6 +2372,10 @@ pub const GEO_CHECK_STATUS_ERROR: &str = "error";
 /// being refreshed by design, and the status endpoint, `temps doctor` and the
 /// settings UI all render this as "add a license key to enable refreshes".
 pub const GEO_CHECK_STATUS_SKIPPED_NO_LICENSE_KEY: &str = "skipped_no_license_key";
+/// `GeoSettings::last_check_status` when the scheduled job downloaded nothing
+/// because the private server setting stops it. Not a failure: the database
+/// on disk stays in use, and downloads resume when the setting is off.
+pub const GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER: &str = "skipped_private_server";
 
 /// Whether a settings write intended to change the stored MaxMind license key.
 ///
@@ -2735,6 +2749,7 @@ impl Default for AppSettings {
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
+            private_server: PrivateServerSettings::default(),
             self_update: None,
             console_version: None,
         }
@@ -3021,10 +3036,14 @@ impl AppSettings {
                     serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // Another section that does not parse must not reopen a server an
+            // administrator made private.
+            let private_server = PrivateServerSettings::from_document(&value);
             Self {
                 anonymous_telemetry_enabled,
                 session_lifetime_hours,
                 require_mfa_for_admins,
+                private_server,
                 expose_platform_identity,
                 clickhouse,
                 on_demand_tls,
@@ -3394,24 +3413,5 @@ mod cloudflare_new_project_tests {
         let restored = AppSettings::from_json(settings.to_json());
         assert!(restored.bunny_new_projects);
         assert!(!restored.cloudflare_new_projects);
-    }
-}
-
-/// Platform-wide Shield settings (ADR 066, I10).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
-pub struct ShieldSettings {
-    /// Whether what one environment's visitors did counts for every
-    /// environment (D9): addresses and fingerprints learned from events are
-    /// proposed, and an approved proposal applies fleet-wide. Nothing
-    /// applies without an approval. Off, nothing is proposed or applied.
-    pub share_observations: bool,
-}
-
-impl Default for ShieldSettings {
-    fn default() -> Self {
-        Self {
-            share_observations: true,
-        }
     }
 }
