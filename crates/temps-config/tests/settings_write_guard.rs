@@ -15,13 +15,17 @@ use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, Set};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, Schema, Set, Statement, TransactionTrait,
+};
 use serde_json::{json, Value};
 use temps_config::onboarding::{OnboardingError, OnboardingPatch, OnboardingService};
 use temps_config::private_ingress::{PrivateIngressError, PrivateIngressService};
 use temps_config::private_server::PrivateServerChange;
 use temps_config::settings_guard::{
-    install_settings_write_guard, SettingsWrite, SettingsWriteDecision, SettingsWriteGuard,
+    install_settings_write_guard, store_settings_document, SettingsWrite, SettingsWriteDecision,
+    SettingsWriteGuard, StoreSettingsError,
 };
 use temps_config::{AppSettings, ConfigService, ConfigServiceError, ServerConfig};
 use temps_core::settings_refusal::SettingsWriteRefusal;
@@ -59,6 +63,17 @@ impl SettingsWriteGuard for TestGuard {
         match stored.get(ANSWER).and_then(Value::as_str) {
             Some("refuse") => Ok(refuse()),
             Some("fail") => Err("the rules could not be read".into()),
+            Some("timeout") => {
+                let timeout = statement_timeout(transaction).await;
+                assert_eq!(write.proposed["expected_timeout"], timeout);
+                Ok(SettingsWriteDecision::Allow)
+            }
+            Some("query") => {
+                transaction
+                    .execute_unprepared("SELECT pg_sleep(60)")
+                    .await?;
+                Ok(SettingsWriteDecision::Allow)
+            }
             Some("hang") => {
                 // Let the time limit pass at once.
                 tokio::time::pause();
@@ -67,6 +82,19 @@ impl SettingsWriteGuard for TestGuard {
             _ => Ok(SettingsWriteDecision::Allow),
         }
     }
+}
+
+async fn statement_timeout(transaction: &DatabaseTransaction) -> String {
+    transaction
+        .query_one(Statement::from_string(
+            transaction.get_database_backend(),
+            "SHOW statement_timeout",
+        ))
+        .await
+        .expect("show the limit")
+        .expect("a limit")
+        .try_get("", "statement_timeout")
+        .expect("read the limit")
 }
 
 async fn test_database(what: &str) -> Option<temps_test_utils::TestDatabase> {
@@ -485,6 +513,93 @@ async fn a_refused_change_of_a_security_setting_is_not_recorded() {
             );
             assert!(recorded.is_empty(), "{recorded:?}");
             assert_eq!(stored(&db).await, Some(before));
+        }
+    }
+}
+
+/// The time limit gives up on the guard, but PostgreSQL goes on with the
+/// statement the guard has started, and the row stays locked meanwhile.
+#[tokio::test]
+async fn a_statement_of_the_guard_does_not_keep_the_settings_locked() {
+    let Some(database) = test_database("slow settings guard test").await else {
+        return;
+    };
+    let db = database.db.clone();
+    let before = document("query");
+    store_directly(&db, before.clone()).await;
+    let started = std::time::Instant::now();
+    let result = config_service(&db)
+        .set_join_token_hash(Some("changed".to_string()))
+        .await;
+    assert!(
+        matches!(result, Err(ConfigServiceError::ChangeRefused(_))),
+        "{result:?}"
+    );
+    assert_eq!(stored(&db).await, Some(before));
+    // This needs the row's lock.
+    store_directly(&db, document("allow")).await;
+    let took = started.elapsed();
+    assert!(took.as_secs() < 40, "the row was locked for {took:?}");
+}
+
+#[tokio::test]
+async fn the_limit_for_the_guard_ends_with_its_check() {
+    let Some(database) = test_database("statement limit test").await else {
+        return;
+    };
+    let db = database.db.clone();
+    for (own, during) in [("0", "10s"), ("3s", "3s"), ("1min", "10s")] {
+        store_directly(&db, json!({ ANSWER: "timeout" })).await;
+        let transaction = db.begin().await.expect("begin");
+        transaction
+            .execute_unprepared(&format!("SET LOCAL statement_timeout = '{own}'"))
+            .await
+            .expect("set the limit");
+        let row = settings::Entity::find_by_id(1)
+            .one(&transaction)
+            .await
+            .expect("read the settings row");
+        let proposed = json!({ ANSWER: "allow", "expected_timeout": during });
+        store_settings_document(&transaction, row, proposed)
+            .await
+            .expect("an allowed change");
+        assert_eq!(statement_timeout(&transaction).await, own);
+    }
+}
+
+/// Only PostgreSQL has the statement limit. Elsewhere the guard works without.
+#[tokio::test]
+async fn a_guard_works_on_a_database_without_a_statement_limit() {
+    install_settings_write_guard(Arc::new(TestGuard));
+    let db = Database::connect("sqlite::memory:")
+        .await
+        .expect("connect to SQLite");
+    let backend = db.get_database_backend();
+    let table = Schema::new(backend).create_table_from_entity(settings::Entity);
+    db.execute(backend.build(&table))
+        .await
+        .expect("create the settings table");
+    for (answer, allowed) in [("allow", true), ("refuse", false)] {
+        store_directly(&db, json!({ ANSWER: answer })).await;
+        let transaction = db.begin().await.expect("begin");
+        let row = settings::Entity::find_by_id(1)
+            .one(&transaction)
+            .await
+            .expect("read the settings row");
+        let proposed = json!({ ANSWER: "allow", "changed": true });
+        let result = store_settings_document(&transaction, row, proposed).await;
+        if allowed {
+            result.expect("an allowed change");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(StoreSettingsError::Refused(
+                        SettingsWriteRefusal::Refused { .. }
+                    ))
+                ),
+                "{result:?}"
+            );
         }
     }
 }

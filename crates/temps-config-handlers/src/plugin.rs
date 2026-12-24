@@ -321,6 +321,10 @@ mod tests {
                 _ => SettingsWriteDecision::Allow,
             })
         }
+
+        fn uses_transaction(&self) -> bool {
+            false
+        }
     }
 
     #[tokio::test]
