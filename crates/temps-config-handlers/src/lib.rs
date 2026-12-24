@@ -3,6 +3,7 @@
 
 mod handler;
 pub mod onboarding;
+pub mod outbound;
 pub mod plugin;
 pub mod private_ingress;
 

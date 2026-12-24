@@ -49,6 +49,18 @@ describe('summarizeTelemetryState', () => {
     expect(summary.reason).toContain('overrides')
   })
 
+  it('names the private server setting when it stops telemetry', () => {
+    const summary = summarizeTelemetryState({
+      ...base,
+      enabled: false,
+      source: 'private_server',
+    })
+    expect(summary.tone).toBe('idle')
+    expect(summary.label).toBe('Off')
+    expect(summary.reason).toContain('private server')
+    expect(summary.reason).toContain('Outgoing connections')
+  })
+
   it('attributes an admin choice in both directions', () => {
     expect(
       summarizeTelemetryState({
