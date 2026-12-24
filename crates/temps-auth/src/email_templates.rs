@@ -133,12 +133,13 @@ impl AuthEmailService {
     /// holder may not have asked for it, and from now on hears nothing at
     /// that address. The new address is left out, and so is the instance's
     /// when `external_url` (its configured one) is `None`.
+    /// Returns `false` when nothing can send email.
     pub async fn send_email_changed_notice(
         &self,
         previous_email: &str,
         external_url: Option<&str>,
         by_the_account: bool,
-    ) -> Result<(), NotificationError> {
+    ) -> Result<bool, NotificationError> {
         let account = match external_url {
             Some(url) => format!(
                 "your account at {}",
@@ -163,9 +164,7 @@ impl AuthEmailService {
             from: None,
             reply_to: None,
         };
-        self.notification_service
-            .send_transactional_email(message)
-            .await
+        self.notification_service.send_account_notice(message).await
     }
 }
 
