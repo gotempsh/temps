@@ -270,6 +270,11 @@ pub enum UserServiceError {
     MfaNeededToSignIn { user_id: i32 },
 
     #[error(
+        "The second factor of user {user_id} was not removed: they are the only administrator who has one, and this instance requires one from everybody and from administrators before they sign in, so no administrator could sign in"
+    )]
+    LastAdministratorWithMfa { user_id: i32 },
+
+    #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
     )]
     MfaLocked {
@@ -1346,7 +1351,9 @@ impl UserService {
     ///
     /// Refuses a deleted user (restore them first) and a user with no
     /// factor at all, so an administrator who picked the wrong account is
-    /// told so instead of silently signing that user out everywhere.
+    /// told so instead of silently signing that user out everywhere. Refuses
+    /// the only administrator with a second factor while both rules are on:
+    /// nobody could sign in to turn one of them off.
     pub async fn admin_reset_mfa(
         &self,
         user_id: i32,
@@ -1363,6 +1370,15 @@ impl UserService {
         }
         if !user.mfa_enabled {
             return Err(UserServiceError::MfaNotEnrolled { user_id });
+        }
+        // Held for the reason `verify_and_disable_mfa` holds them.
+        let settings = crate::auth_service::hold_settings_on(&transaction).await?;
+        if crate::auth_service::needs_to_keep_mfa_on(&transaction, &settings, user_id).await? {
+            // Two administrators resetting each other: the second sees the first.
+            lock_admin_removals(&transaction).await?;
+            if !temps_config::another_administrator_has_mfa(&transaction, user_id).await? {
+                return Err(UserServiceError::LastAdministratorWithMfa { user_id });
+            }
         }
 
         let cleared = clear_mfa_enrollment(&transaction, user).await?;
@@ -1777,7 +1793,13 @@ impl UserService {
         }
     }
 
-    async fn disable_mfa(&self, user_id: i32) -> Result<(), UserServiceError> {
+    /// Turn off the user's own second factor, given a valid code for it.
+    pub async fn verify_and_disable_mfa(
+        &self,
+        user_id: i32,
+        code: &str,
+    ) -> Result<(), UserServiceError> {
+        // One transaction, so a refusal spends no recovery code.
         let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
             .lock_exclusive()
@@ -1790,49 +1812,43 @@ impl UserService {
         if crate::auth_service::needs_to_keep_mfa_on(&transaction, &settings, user_id).await? {
             return Err(UserServiceError::MfaNeededToSignIn { user_id });
         }
-
-        let mut user_update: temps_entities::users::ActiveModel = user.into();
-        user_update.mfa_secret = Set(None);
-        user_update.mfa_enabled = Set(false);
-        user_update.mfa_recovery_codes = Set(None);
-
-        user_update.update(&transaction).await?;
-
-        temps_entities::sessions::Entity::update_many()
-            .col_expr(
-                temps_entities::sessions::Column::StepUpExpiresAt,
-                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<Utc>>::None),
-            )
-            .filter(temps_entities::sessions::Column::UserId.eq(user_id))
-            .exec(&transaction)
-            .await?;
-        transaction.commit().await?;
-
-        Ok(())
-    }
-
-    pub async fn verify_and_disable_mfa(
-        &self,
-        user_id: i32,
-        code: &str,
-    ) -> Result<(), UserServiceError> {
-        // Before the code, which is spent once it verifies: a refusal must
-        // not cost a recovery code.
-        let db = self.db.as_ref();
-        let settings = crate::auth_service::get_settings_on(db).await?;
-        if crate::auth_service::needs_to_keep_mfa_on(db, &settings, user_id).await? {
-            return Err(UserServiceError::MfaNeededToSignIn { user_id });
-        }
-        if !self.verify_mfa_code(user_id, code).await? {
+        if !self
+            .verify_mfa_code_in_transaction(&transaction, user_id, code)
+            .await?
+        {
+            // Committed, so the wrong code counts towards the lockout.
+            transaction.commit().await?;
             return Err(UserServiceError::Validation(
                 "Invalid verification code".to_string(),
             ));
         }
-
-        // If verification succeeds, disable MFA. It asks again under the
-        // user row lock, as the settings and the roles may have changed.
-        self.disable_mfa(user_id).await
+        disable_mfa_in(&transaction, user).await?;
+        transaction.commit().await?;
+        Ok(())
     }
+}
+
+/// Clear the user's second factor and every recent verification made with it.
+async fn disable_mfa_in(
+    transaction: &DatabaseTransaction,
+    user: temps_entities::users::Model,
+) -> Result<(), sea_orm::DbErr> {
+    let user_id = user.id;
+    let mut user_update: temps_entities::users::ActiveModel = user.into();
+    user_update.mfa_secret = Set(None);
+    user_update.mfa_enabled = Set(false);
+    user_update.mfa_recovery_codes = Set(None);
+    user_update.update(transaction).await?;
+
+    temps_entities::sessions::Entity::update_many()
+        .col_expr(
+            temps_entities::sessions::Column::StepUpExpiresAt,
+            sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<Utc>>::None),
+        )
+        .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+        .exec(transaction)
+        .await?;
+    Ok(())
 }
 
 /// A duplicate email on insert is the caller's to fix, not a database
@@ -2799,28 +2815,20 @@ mod tests {
     async fn disabling_mfa_clears_every_session_elevation() {
         let enabled = user(true, None);
         let disabled = user(false, None);
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![enabled]])
-                .append_query_results([Vec::<temps_entities::settings::Model>::new()])
-                .append_query_results([vec![disabled]])
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 2,
-                }])
-                .into_connection(),
-        );
-        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
-
-        service
-            .disable_mfa(7)
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![disabled]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 2,
+            }])
+            .into_connection();
+        let transaction = db.begin().await.unwrap();
+        disable_mfa_in(&transaction, enabled)
             .await
             .expect("MFA disable should clear elevations");
+        transaction.commit().await.unwrap();
 
-        drop(service);
-        let log = Arc::try_unwrap(db)
-            .expect("service released the database")
-            .into_transaction_log();
+        let log = db.into_transaction_log();
         let statements: Vec<_> = log
             .iter()
             .flat_map(|transaction| transaction.statements())

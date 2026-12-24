@@ -703,7 +703,7 @@ pub struct AppSettingsResponse {
     /// When enabled, everybody needs a second factor to sign in. Whoever has
     /// none sets it up while signing in, and sessions that began without one
     /// stop working. API keys and existing CLI logins are not affected; a new
-    /// `temps login` is approved in a console session, so it needs one too.
+    /// one approved in the browser needs one too.
     pub require_mfa_for_all_users: bool,
 
     /// How long a console session lasts after sign-in, in hours (1 to 2160,
@@ -3963,23 +3963,39 @@ async fn update_settings(
     // Not a setting: the optimistic-concurrency precondition (#2081).
     let expected_revision = take_expected_revision(&mut body)?;
 
-    // A client sends only the fields it changes; the rest are filled from
-    // the stored settings. When another save lands between that read and
-    // this write, the fill would put its fields back as they were (two
-    // operators each flipping one hardening switch would undo each other),
-    // so the service refuses it and the request is merged, validated and
-    // authorized again from the settings as they are now.
+    // A client that disconnects must not separate the write from its audit
+    // records.
+    let saved = temps_auth::run_to_completion("save the settings", async move {
+        save_settings_as_stored(&auth, &app_state, &metadata, body, expected_revision).await
+    })
+    .await?;
+    Ok((StatusCode::OK, Json(saved)))
+}
+
+/// A client sends only the fields it changes; the rest are filled from the
+/// stored settings. When another save lands between that read and this write,
+/// the fill would put its fields back as they were (two operators each
+/// flipping one hardening switch would undo each other), so the service
+/// refuses it and the request is merged, validated and authorized again from
+/// the settings as they are now.
+async fn save_settings_as_stored(
+    auth: &temps_auth::AuthContext,
+    app_state: &SettingsState,
+    metadata: &RequestMetadata,
+    body: serde_json::Value,
+    expected_revision: Option<String>,
+) -> Result<SettingsUpdateResponse, Problem> {
     for attempt in 1..=SETTINGS_SAVE_ATTEMPTS {
         match save_settings(
-            &auth,
-            &app_state,
-            &metadata,
+            auth,
+            app_state,
+            metadata,
             body.clone(),
             expected_revision.clone(),
         )
         .await
         {
-            Ok(saved) => return Ok((StatusCode::OK, Json(saved))),
+            Ok(saved) => return Ok(saved),
             Err(SettingsSaveError::Refused(problem)) => return Err(*problem),
             Err(SettingsSaveError::MergeBaseMoved) => {
                 info!(

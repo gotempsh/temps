@@ -26,15 +26,31 @@ pub(super) async fn locks_every_administrator_out<C: ConnectionTrait>(
     if !saved.require_mfa_for_all_users || stored.require_mfa_for_all_users {
         return Ok(false);
     }
-    let protected = user_roles::Entity::find()
+    Ok(!administrator_has_mfa(conn, None).await?)
+}
+
+/// Whether an active administrator other than `user_id` has a second factor.
+pub async fn another_administrator_has_mfa<C: ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<bool, DbErr> {
+    administrator_has_mfa(conn, Some(user_id)).await
+}
+
+async fn administrator_has_mfa<C: ConnectionTrait>(
+    conn: &C,
+    except: Option<i32>,
+) -> Result<bool, DbErr> {
+    let mut administrators = user_roles::Entity::find()
         .join(JoinType::InnerJoin, user_roles::Relation::Role.def())
         .join(JoinType::InnerJoin, user_roles::Relation::User.def())
         .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
         .filter(users::Column::DeletedAt.is_null())
-        .filter(users::Column::MfaEnabled.eq(true))
-        .count(conn)
-        .await?;
-    Ok(protected == 0)
+        .filter(users::Column::MfaEnabled.eq(true));
+    if let Some(user_id) = except {
+        administrators = administrators.filter(users::Column::Id.ne(user_id));
+    }
+    Ok(administrators.count(conn).await? > 0)
 }
 
 #[cfg(test)]

@@ -1081,7 +1081,14 @@ mod tests {
         let secret = crate::mfa_guard::test_support::new_secret();
         let mut enrolled: users::ActiveModel = admin.clone().into();
         enrolled.mfa_enabled = Set(true);
-        enrolled.mfa_secret = Set(Some(secret.clone()));
+        enrolled.mfa_secret = Set(Some(secret));
+        let (code, canonical) = crate::mfa_guard::generate_recovery_code();
+        let hash =
+            argon2::PasswordHasher::hash_password(&argon2::Argon2::default(), canonical.as_bytes())
+                .unwrap()
+                .to_string();
+        let recovery_codes = Some(serde_json::json!([hash]).to_string());
+        enrolled.mfa_recovery_codes = Set(recovery_codes.clone());
         enrolled.update(fx.db.as_ref()).await.unwrap();
 
         let save = fx.db.begin().await.unwrap();
@@ -1091,7 +1098,6 @@ mod tests {
             .await
             .unwrap();
         let service = fx.state.user_service.clone();
-        let code = totp_now(&secret);
         let off =
             tokio::spawn(async move { service.verify_and_disable_mfa(admin.id, &code).await });
         let waiting = async {
@@ -1134,7 +1140,49 @@ mod tests {
             matches!(refused, Err(UserServiceError::MfaNeededToSignIn { user_id }) if user_id == admin.id),
             "{refused:?}"
         );
-        assert!(fx.reload(admin.id).await.mfa_enabled);
+        let stored = fx.reload(admin.id).await;
+        assert!(stored.mfa_enabled);
+        assert_eq!(
+            stored.mfa_recovery_codes, recovery_codes,
+            "a refusal must not spend the recovery code"
+        );
+    }
+
+    /// With both rules on, resetting the second factor of the only
+    /// administrator who has one would leave none who can sign in.
+    #[tokio::test]
+    async fn the_last_administrator_with_a_second_factor_is_not_reset() {
+        let both = serde_json::json!({
+            "require_mfa_for_all_users": true,
+            "require_mfa_for_admins": true,
+        });
+        let Some(fx) = fixture_with(both.clone()).await else {
+            return;
+        };
+        let mut people = Vec::new();
+        for role in [RoleType::Admin, RoleType::Admin, RoleType::User] {
+            let person = fx.person(role).await;
+            let mut enrolled: users::ActiveModel = person.clone().into();
+            enrolled.mfa_enabled = Set(true);
+            enrolled.mfa_secret = Set(Some(crate::mfa_guard::test_support::new_secret()));
+            enrolled.update(fx.db.as_ref()).await.unwrap();
+            people.push(person.id);
+        }
+        let reset = |user_id: i32| fx.state.user_service.admin_reset_mfa(user_id);
+
+        reset(people[0]).await.expect("another one can sign in");
+        let refused = reset(people[1]).await;
+        assert!(
+            matches!(refused, Err(UserServiceError::LastAdministratorWithMfa { user_id }) if user_id == people[1]),
+            "{refused:?}"
+        );
+        assert!(fx.reload(people[1]).await.mfa_enabled);
+        reset(people[2]).await.expect("not an administrator");
+
+        // They can set one up with their password again.
+        fx.set_settings(serde_json::json!({ "require_mfa_for_all_users": true }))
+            .await;
+        reset(people[1]).await.expect("one rule alone");
     }
 
     /// The rule for administrators can be turned on while one of them is

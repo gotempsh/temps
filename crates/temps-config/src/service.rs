@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 mod cloud_external_url;
 mod hostname_claim;
 mod second_factor_rule;
+pub use second_factor_rule::another_administrator_has_mfa;
 
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
 

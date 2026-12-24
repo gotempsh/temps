@@ -7274,7 +7274,7 @@
           },
           "require_mfa_for_all_users": {
             "default": false,
-            "description": "When `true`, every person needs a second factor to sign in, whatever\ntheir role. One who has none sets it up while signing in, with a\npassword or through single sign-on, before a session is issued. A\nsession that began without a second factor stops working, and its\nowner signs in again. API keys, deployment tokens and existing CLI\nlogins are not sign-ins and keep working; a new `temps login` is approved\nin a console session, so it needs the second factor too. Defaults to off.\n\n`require_mfa_for_admins` stays the stricter rule for administrators:\nwith both on, an administrator without a second factor cannot set one\nup with a password alone.",
+            "description": "When `true`, every person needs a second factor to sign in, whatever\ntheir role. One who has none sets it up while signing in, with a\npassword or through single sign-on, before a session is issued. A\nsession that began without a second factor stops working, and its\nowner signs in again. API keys, deployment tokens and existing CLI\nlogins are not sign-ins and keep working; a new one approved in the\nbrowser needs the second factor too. Defaults to off.\n\n`require_mfa_for_admins` stays the stricter rule for administrators:\nwith both on, an administrator without a second factor cannot set one\nup with a password alone.",
             "type": "boolean"
           },
           "screenshots": {
@@ -7589,7 +7589,7 @@
             "type": "boolean"
           },
           "require_mfa_for_all_users": {
-            "description": "When enabled, everybody needs a second factor to sign in. Whoever has\nnone sets it up while signing in, and sessions that began without one\nstop working. API keys and existing CLI logins are not affected; a new\n`temps login` is approved in a console session, so it needs one too.",
+            "description": "When enabled, everybody needs a second factor to sign in. Whoever has\nnone sets it up while signing in, and sessions that began without one\nstop working. API keys and existing CLI logins are not affected; a new\none approved in the browser needs one too.",
             "type": "boolean"
           },
           "revision": {
@@ -225519,7 +225519,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "User is deleted, or has no MFA enrolled"
+            "description": "User is deleted, has no MFA enrolled, or is the only administrator who can sign in"
           },
           "428": {
             "description": "Recent identity verification (step-up) required"

@@ -2769,7 +2769,7 @@ async fn reset_user_password(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa)"),
         (status = 404, description = "User not found"),
-        (status = 409, description = "User is deleted, or has no MFA enrolled"),
+        (status = 409, description = "User is deleted, has no MFA enrolled, or is the only administrator who can sign in"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),

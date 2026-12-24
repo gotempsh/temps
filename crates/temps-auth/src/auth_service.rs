@@ -2003,15 +2003,15 @@ pub(crate) fn opened_by_sso(challenge: &temps_entities::sessions::Model) -> bool
 }
 
 /// Whether the rule for administrators keeps the user from setting up a
-/// second factor with a password alone, read through `conn` so that a caller
-/// about to write one sees the rule and the roles as of now.
-pub(crate) async fn password_may_not_set_up_mfa_on<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+/// second factor with a password alone. The rule is held until `transaction`,
+/// which writes that factor, ends: it cannot be turned on in between.
+pub(crate) async fn password_may_not_set_up_mfa_on(
+    transaction: &sea_orm::DatabaseTransaction,
     user_id: i32,
 ) -> Result<bool, sea_orm::DbErr> {
-    let settings = get_settings_on(conn).await?;
+    let settings = hold_settings_on(transaction).await?;
     Ok(settings.require_mfa_for_admins
-        && settings.forbids_mfa_setup_with_password(holds_admin_role(conn, user_id).await?))
+        && settings.forbids_mfa_setup_with_password(holds_admin_role(transaction, user_id).await?))
 }
 
 /// Whether turning off their second factor would keep the user out: with a
