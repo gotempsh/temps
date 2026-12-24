@@ -9242,7 +9242,8 @@ export type ContainerSecurityResponse = {
      */
     can_edit: boolean;
     /**
-     * Whether the caller may change the read-only root filesystem.
+     * Whether the caller may change the read-only root filesystem and
+     * `refuse_root_images`.
      */
     can_edit_read_only_root: boolean;
     /**
@@ -9261,6 +9262,13 @@ export type ContainerSecurityResponse = {
      * next deployment, and to `job` crons from their next run.
      */
     read_only_root_paths?: Array<string> | null;
+    /**
+     * `false` (the default): an image that runs as root is deployed with a
+     * warning. `true`: its deployment fails before a container starts from
+     * it, and so does that of an image whose user cannot be told. Applies
+     * from the next deployment, and not to Compose services.
+     */
+    refuse_root_images: boolean;
 };
 
 /**
@@ -47379,6 +47387,34 @@ export type UndrainNodeResponse = {
 };
 
 /**
+ * A rule whose plugin is not running. Nothing is refused because of it.
+ */
+export type UnenforcedRule = {
+    /**
+     * Stable name.
+     */
+    key: string;
+    /**
+     * What the rule is about.
+     */
+    label: string;
+    /**
+     * When the plugin noted it (ISO 8601).
+     */
+    since: string;
+};
+
+/**
+ * The rules that are set on this server and not enforced.
+ */
+export type UnenforcedRulesResponse = {
+    /**
+     * Empty when every rule is enforced, or none is set.
+     */
+    rules: Array<UnenforcedRule>;
+};
+
+/**
  * Merged cross-project trace result (Phase 2 unified waterfall).
  *
  * Spans are sorted by `start_time ASC`.  At most 20 projects and 10,000
@@ -49393,6 +49429,13 @@ export type UpdateReadOnlyRootRequest = {
      * starts empty and is gone when the container stops.
      */
     writable_paths: Array<string> | null;
+};
+
+export type UpdateRefuseRootImagesRequest = {
+    /**
+     * Whether a deployment of an image that runs as root fails.
+     */
+    refuse_root_images: boolean;
 };
 
 /**
@@ -88753,6 +88796,43 @@ export type UpdateReadOnlyRootResponses = {
 
 export type UpdateReadOnlyRootResponse = UpdateReadOnlyRootResponses[keyof UpdateReadOnlyRootResponses];
 
+export type UpdateRefuseRootImagesData = {
+    body: UpdateRefuseRootImagesRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/refuse-root-images';
+};
+
+export type UpdateRefuseRootImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to accept such images again without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRefuseRootImagesResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateRefuseRootImagesResponse = UpdateRefuseRootImagesResponses[keyof UpdateRefuseRootImagesResponses];
+
 export type GetProjectDeploymentsData = {
     body?: never;
     path: {
@@ -119699,6 +119779,81 @@ export type UpdateTelemetrySettingsResponses = {
 };
 
 export type UpdateTelemetrySettingsResponse = UpdateTelemetrySettingsResponses[keyof UpdateTelemetrySettingsResponses];
+
+export type GetUnenforcedRulesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/unenforced-rules';
+};
+
+export type GetUnenforcedRulesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The rules could not be read
+     */
+    500: unknown;
+};
+
+export type GetUnenforcedRulesResponses = {
+    /**
+     * The rules nothing enforces
+     */
+    200: UnenforcedRulesResponse;
+};
+
+export type GetUnenforcedRulesResponse = GetUnenforcedRulesResponses[keyof GetUnenforcedRulesResponses];
+
+export type DismissUnenforcedRuleData = {
+    body?: never;
+    path: {
+        /**
+         * The rule's stable name
+         */
+        key: string;
+    };
+    query?: never;
+    url: '/settings/unenforced-rules/{key}';
+};
+
+export type DismissUnenforcedRuleErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator
+     */
+    403: unknown;
+    /**
+     * No plugin noted this rule
+     */
+    404: unknown;
+    /**
+     * The rule is enforced; turn it off where it was set
+     */
+    409: unknown;
+    /**
+     * The notice could not be removed
+     */
+    500: unknown;
+};
+
+export type DismissUnenforcedRuleResponses = {
+    /**
+     * Dismissed
+     */
+    204: void;
+};
+
+export type DismissUnenforcedRuleResponse = DismissUnenforcedRuleResponses[keyof DismissUnenforcedRuleResponses];
 
 export type GetUpdateCapabilityData = {
     body?: never;

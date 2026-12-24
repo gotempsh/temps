@@ -4,6 +4,7 @@
 import {
   updateContainerSecurity,
   updateReadOnlyRoot,
+  updateRefuseRootImages,
   type ContainerCapability,
   type ContainerSecurityResponse,
 } from '@/api/client'
@@ -127,4 +128,30 @@ export function useSaveReadOnlyRoot(projectId: number) {
       .fetchQuery({ ...options, staleTime: 0 })
       .catch((): undefined => undefined)
   return { save, reload }
+}
+
+/** Saves whether root images are refused and keeps the answer in the cache. */
+export function useSaveRefuseRootImages(projectId: number) {
+  const queryClient = useQueryClient()
+  const { queryKey } = getContainerSecurityOptions({ path: { id: projectId } })
+  return useMutation({
+    retry: false,
+    mutationFn: async (
+      refuse_root_images: boolean
+    ): Promise<ContainerSecurityResponse> => {
+      const { data } = await updateRefuseRootImages({
+        path: { id: projectId },
+        body: { refuse_root_images },
+        throwOnError: true,
+      })
+      return data
+    },
+    onSuccess: async (data) => {
+      await queryClient.cancelQueries({ queryKey })
+      queryClient.setQueryData(queryKey, (old) => ({
+        ...(old ?? data),
+        refuse_root_images: data.refuse_root_images,
+      }))
+    },
+  })
 }

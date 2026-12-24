@@ -31,6 +31,7 @@ function security(
     read_only_root_paths: null,
     always_writable: ['/tmp'],
     can_edit_read_only_root: true,
+    refuse_root_images: false,
     ...overrides,
   }
 }

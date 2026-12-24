@@ -12,6 +12,7 @@ pub mod loopback_reservation;
 pub mod node_client;
 pub mod onboarding;
 pub mod otel_export;
+pub mod plugin_rules;
 pub mod private_ingress;
 pub mod private_server;
 pub mod public_ingress;

@@ -1110,6 +1110,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // Every address Temps contacts itself, why, and what stops it: a
     // declared list, no credential.
     "get_outbound_connections",
+    // Names of rules nothing enforces; what they say is not in it.
+    "get_unenforced_rules",
     "get_cloud_ai_capability",
     "get_cloud_capability",
     "get_cloud_status",
@@ -1268,6 +1270,8 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "update_container_security",
     // Loosening it needs the owner's confirmation, as above.
     "update_read_only_root",
+    // Accepting images that run as root again needs it too.
+    "update_refuse_root_images",
     // ── Identical builds (reversible: `parallel` is today's behaviour) ──
     "update_identical_builds",
     // ── Container runtime control (reversible) ──
