@@ -1531,6 +1531,13 @@ pub trait ImageBuilder: Send + Sync {
         self.import_image(archive.path().to_path_buf(), tag).await
     }
 
+    /// Give the image `source` names here the additional name `tag`.
+    async fn tag_image(&self, source: &str, tag: &str) -> Result<(), BuilderError> {
+        Err(BuilderError::Other(format!(
+            "Cannot tag image '{source}' as '{tag}' on this builder"
+        )))
+    }
+
     /// Export (save) an image to a tar archive file.
     /// Equivalent to `docker save <image_name> -o <output_path>`.
     async fn save_image(&self, image_name: &str, output_path: &Path) -> Result<(), BuilderError>;

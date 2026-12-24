@@ -97,6 +97,8 @@ temps-test-utils = { path = "../temps-test-utils" }
 temps-network-policy = { path = "../temps-network-policy" }
 sea-orm-migration = { workspace = true }
 temps-migrations = { path = "../temps-migrations" }
+temps-test-containers = { path = "../temps-test-containers" }
+testcontainers = { workspace = true }
 tokio-test = { workspace = true }
 mockall = { workspace = true }
 tower = { workspace = true }

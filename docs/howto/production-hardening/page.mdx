@@ -264,6 +264,8 @@ bunx @temps-sdk/cli platform images # from your workstation
 
 The console shows the same list under **Settings > Version**. To fill a registry you control, pull each reference and push it there, or use a tool that copies every architecture, such as `skopeo copy --all`.
 
+Filling a registry does not make Temps pull from it: Temps always asks for exactly the references on the list. To avoid a download while a service starts, pull the listed references on each server beforehand. To serve the images from your own registry, configure it as a mirror in the Docker daemon (`registry-mirrors`, which covers images from Docker Hub only).
+
 A new container of a managed service runs the digest on this list, even if the tag in its configuration has moved since. Upgrading Temps does not recreate existing services. If the host already holds a newer build of a database image under the same tag, Temps keeps using that build, because an older one may not be able to read data the newer one wrote. An image you chose yourself, by another tag or from another registry, is not on the list and is pulled as you wrote it.
 
 A worker uses the list of the Temps version it runs. While the control plane and a worker run different versions, their digests can differ, and a worker from before this list existed pulls by tag. Run `temps images` on the worker to see its own list, and upgrade the workers to make them agree.

@@ -29,8 +29,9 @@ use temps_core::EncryptionService;
 use temps_deployer::remote::RemoteNodeDeployer;
 use temps_deployer::{
     ContainerDeployer, ContainerLogConfig, ContainerStatus, DeployRequest, DeployerError,
-    ImageBuilder, ResourceLimits,
+    ImageBuilder, ImageImportStream, ResourceLimits,
 };
+use temps_docker_util::image_reference::{is_content_of, name_to_export, transferred_name};
 use temps_entities::deployment_config::DeploymentConfig;
 use temps_entities::{environments, nodes, projects};
 use temps_workload::stream::{
@@ -344,6 +345,58 @@ fn oci_reference(artifact: &Artifact) -> Result<String, DriverError> {
     }
 }
 
+/// Whether an image built for `image` starts on a node running `node`. A
+/// platform nobody reported (an older agent) is not a reason to refuse it.
+fn runs_on(image: &str, node: Option<&str>) -> bool {
+    match node {
+        Some(node) if !image.trim().is_empty() => {
+            temps_deployer::platform::platforms_match(image, node)
+        }
+        _ => true,
+    }
+}
+
+/// Name an image that has a digest but no tag here, so that it can be sent.
+/// `None` when it cannot be named; the node pulls the image then.
+async fn name_after_digest(images: &dyn ImageBuilder, reference: &str) -> Option<String> {
+    let name = transferred_name(reference)?;
+    match images.tag_image(reference, &name).await {
+        Ok(()) => Some(name),
+        Err(error) => {
+            tracing::warn!(image = %reference, %error, "could not name an untagged image to send it to a node");
+            None
+        }
+    }
+}
+
+/// `archive`, Docker's export of `name`, which breaks off instead of ending
+/// when `name` no longer means `image_id`. Docker exports by name, and a pull
+/// that moved it in the meantime can have put another image into the archive.
+/// The node names what it received only after a complete archive, so a copy it
+/// already has under that name stays what it is. The archive's own name is how
+/// a node finds what it loaded, so it cannot be exported by ID instead; what
+/// this does not see is a name moved after the inspect, and back to the very
+/// same image before the archive ends.
+fn ends_only_if_unmoved(
+    archive: ImageImportStream,
+    images: Arc<dyn ImageBuilder>,
+    name: String,
+    image_id: String,
+) -> ImageImportStream {
+    use futures::StreamExt;
+
+    let check = futures::stream::once(async move {
+        let problem = match images.inspect_image(&name).await {
+            Ok(image) if image.id == image_id => return None,
+            Ok(_) => "it was replaced on the control plane while it was sent".to_string(),
+            Err(error) => format!("it could not be checked after its export: {error}"),
+        };
+        tracing::warn!(image = %name, "Stopped sending an image to a node: {problem}");
+        Some(Err(std::io::Error::other(format!("'{name}': {problem}"))))
+    });
+    Box::pin(archive.chain(check.filter_map(futures::future::ready)))
+}
+
 /// A worker driven through its `/agent/*` API (agents without the
 /// `state_stream` capability, and every workload holding the ADR-045
 /// socket, whose grant the executing agent decides).
@@ -535,30 +588,73 @@ impl RuntimeDriver for AgentApiDriver {
                 local_ref: reference,
             });
         }
+        // A digest can name an image built for several platforms, of which this
+        // server and the node each hold their own. The registry has the node's.
+        let node_platform = self.remote.refresh_platform().await;
+        let runs_here =
+            |image: &temps_deployer::ImageInfo| runs_on(&image.platform, node_platform.as_deref());
+        // An earlier transfer left it under a name made from the digest. A tag
+        // of that name can also come from the registry, so the content decides.
+        if let Some(name) = transferred_name(&reference) {
+            if let Ok(held) = self.remote.inspect_image(&name).await {
+                if is_content_of(&reference, &held.id, &held.repo_digests) && runs_here(&held) {
+                    return Ok(PreparedArtifact {
+                        artifact: artifact.clone(),
+                        local_ref: name,
+                    });
+                }
+            }
+        }
+        let mut other_platform = None;
         if let Some(local) = &self.local_images {
-            if local.inspect_image(&reference).await.is_ok() {
+            let exported = match local.inspect_image(&reference).await {
+                Ok(image) if !runs_here(&image) => {
+                    other_platform = Some(image.platform);
+                    None
+                }
+                Ok(image) => {
+                    let name = match name_to_export(&reference, &image.tags) {
+                        Some(name) => Some(name),
+                        None => name_after_digest(local.as_ref(), &reference).await,
+                    };
+                    name.map(|name| (name, image.id))
+                }
+                Err(_) => None,
+            };
+            if let Some((name, image_id)) = exported {
+                let held_as = transferred_name(&reference).unwrap_or_else(|| name.clone());
                 let stream = local
-                    .export_image_stream(&reference)
+                    .export_image_stream(&name)
                     .await
                     .map_err(|e| failed(format!("exporting it from the control plane: {e}")))?;
-                ImageBuilder::import_image_stream(self.remote.as_ref(), stream, &reference)
+                let stream = ends_only_if_unmoved(stream, local.clone(), name, image_id);
+                ImageBuilder::import_image_stream(self.remote.as_ref(), stream, &held_as)
                     .await
                     .map_err(|e| failed(format!("importing it on the node: {e}")))?;
                 tracing::info!(
                     node_id = self.node_id,
                     image = %reference,
+                    imported_as = %held_as,
                     "moved the control plane's image to the node for a workload"
                 );
                 return Ok(PreparedArtifact {
                     artifact: artifact.clone(),
-                    local_ref: reference,
+                    local_ref: held_as,
                 });
             }
         }
         self.remote
             .pull_image_from_registry(&reference, None)
             .await
-            .map_err(|e| failed(format!("pulling it on the node: {e}")))?;
+            .map_err(|e| {
+                failed(match (&other_platform, &node_platform) {
+                    (Some(held), Some(wanted)) => format!(
+                        "the control plane's copy is for {held}, the node runs {wanted}, \
+                         and pulling it on the node failed: {e}"
+                    ),
+                    _ => format!("pulling it on the node: {e}"),
+                })
+            })?;
         Ok(PreparedArtifact {
             artifact: artifact.clone(),
             local_ref: reference,
@@ -990,187 +1086,4 @@ impl AttemptPlacement for NodeWorkloadPlacement {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-    use temps_workload::{
-        InstanceLimits, LogRotation, NetworkAttachment, WorkloadKind, WorkloadRef,
-    };
-
-    fn spec() -> InstanceSpec {
-        InstanceSpec {
-            owner: WorkloadRef::new(WorkloadKind::Job, 3),
-            name: "temps-job-9-a1".into(),
-            image: "registry.example.test/app:1".into(),
-            platform: None,
-            env: vec![("APP_MODE".into(), "worker".into())],
-            secret_files: Vec::new(),
-            command: Some(vec!["bin/cleanup".into()]),
-            entrypoint: None,
-            workdir: None,
-            user: None,
-            ports: Vec::new(),
-            restart: temps_workload::RestartPolicy::Never,
-            limits: InstanceLimits {
-                nano_cpus: Some(500_000_000),
-                memory_bytes: Some(256 * 1024 * 1024),
-                ..Default::default()
-            },
-            log_rotation: Some(LogRotation {
-                max_size: "10m".into(),
-                max_file: 3,
-            }),
-            labels: BTreeMap::from([("sh.temps.project_id".into(), "4".into())]),
-            security: SecurityProfile::Trusted,
-            capabilities: Vec::new(),
-            read_only_root: None,
-        }
-    }
-
-    fn driver() -> AgentApiDriver {
-        let remote = RemoteNodeDeployer::new(
-            "http://10.233.0.9:3100".into(),
-            "token".into(),
-            "worker-a".into(),
-        )
-        .expect("client");
-        AgentApiDriver::new(2, "worker-a".into(), Arc::new(remote), None)
-    }
-
-    #[test]
-    fn a_job_instance_becomes_an_agent_deploy_request() {
-        let attach = Attachments {
-            network: NetworkAttachment {
-                primary: Some("temps".into()),
-                required: vec!["db-net".into()],
-                ..Default::default()
-            },
-            volumes: Vec::new(),
-        };
-        let request = driver().deploy_request(&spec(), &attach).expect("request");
-        assert_eq!(request.container_name, "temps-job-9-a1");
-        assert_eq!(request.network_name.as_deref(), Some("temps"));
-        assert_eq!(request.extra_networks, vec!["db-net".to_string()]);
-        assert!(matches!(
-            request.restart_policy,
-            temps_deployer::RestartPolicy::Never
-        ));
-        assert_eq!(request.resource_limits.memory_limit_mb, Some(256));
-        assert_eq!(request.resource_limits.cpu_limit, Some(0.5));
-        assert_eq!(
-            request.environment_vars.get("APP_MODE").map(String::as_str),
-            Some("worker")
-        );
-        assert!(!request.control_plane_grants_socket);
-        // Without the ownership marker every agent's info/stop/remove
-        // endpoints report the container as absent and the run as lost.
-        assert_eq!(
-            request.labels.get("sh.temps.managed").map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(
-            request
-                .labels
-                .get("sh.temps.project_id")
-                .map(String::as_str),
-            Some("4")
-        );
-    }
-
-    #[test]
-    fn dockerfile_runtime_overrides_reach_the_agent() {
-        for entrypoint in [None, Some(vec![]), Some(vec!["/app/start".into()])] {
-            let mut spec = spec();
-            spec.entrypoint = entrypoint.clone();
-            let request = driver()
-                .deploy_request(&spec, &Attachments::default())
-                .unwrap();
-            assert_eq!(request.command, spec.command);
-            assert_eq!(request.entrypoint, entrypoint);
-        }
-    }
-
-    #[test]
-    fn what_the_agent_api_cannot_express_is_refused_by_name() {
-        let mut with_workdir = spec();
-        with_workdir.workdir = Some("/app".into());
-        let error = driver()
-            .deploy_request(&with_workdir, &Attachments::default())
-            .expect_err("refused");
-        assert!(error.to_string().contains("working directory"), "{error}");
-        assert!(error.to_string().contains("temps-job-9-a1"), "{error}");
-    }
-
-    #[test]
-    fn only_a_socket_workload_carries_the_control_plane_declaration() {
-        let declared = driver().with_project(Some("infra-agent".into()), true);
-        let plain = declared
-            .deploy_request(&spec(), &Attachments::default())
-            .expect("request");
-        assert!(!plain.control_plane_grants_socket);
-        assert_eq!(plain.project_slug.as_deref(), Some("infra-agent"));
-        let mut privileged = spec();
-        privileged.security = SecurityProfile::HostPrivileged;
-        let request = declared
-            .deploy_request(&privileged, &Attachments::default())
-            .expect("request");
-        assert!(request.control_plane_grants_socket);
-    }
-
-    #[test]
-    fn the_capability_is_read_from_the_heartbeat_capacity() {
-        assert!(advertises_state_stream(&serde_json::json!({
-            "cpu_usage": 3.0,
-            "node_capabilities": ["state_stream"]
-        })));
-        assert!(!advertises_state_stream(
-            &serde_json::json!({ "cpu_usage": 3.0 })
-        ));
-        assert!(!advertises_state_stream(&serde_json::json!({
-            "node_capabilities": "state_stream"
-        })));
-    }
-
-    /// An older agent would ignore the setting and start the container with a
-    /// writable root filesystem.
-    #[test]
-    fn a_read_only_root_is_streamed_only_to_a_node_that_applies_it() {
-        let older = serde_json::json!({ "node_capabilities": ["state_stream"] });
-        let current = serde_json::json!({
-            "node_capabilities": ["state_stream", "read_only_root"]
-        });
-        let mut process = temps_workload::Process::default();
-        assert!(streams(&older, &process) && streams(&current, &process));
-        process.read_only_root = Some(temps_workload::ReadOnlyRoot::default());
-        assert!(!streams(&older, &process) && streams(&current, &process));
-    }
-
-    #[test]
-    fn job_targets_take_the_environment_then_the_project() {
-        let config =
-            |nodes: Option<Vec<i32>>, labels: Option<serde_json::Value>| DeploymentConfig {
-                target_nodes: nodes,
-                target_labels: labels,
-                ..Default::default()
-            };
-        let project = config(Some(vec![3]), Some(serde_json::json!({"zone": "a"})));
-        let environment = config(Some(vec![5]), None);
-        let targets = job_targets(Some(&environment), Some(&project), Some("shop".into()));
-        assert_eq!(targets.target_nodes, Some(vec![5]));
-        assert_eq!(
-            targets.target_labels,
-            Some(serde_json::json!({"zone": "a"}))
-        );
-        assert_eq!(targets.project_slug.as_deref(), Some("shop"));
-
-        // An empty override is the API's "inherit" sentinel.
-        let inherit = config(Some(vec![]), Some(serde_json::json!({})));
-        let targets = job_targets(Some(&inherit), Some(&project), None);
-        assert_eq!(targets.target_nodes, Some(vec![3]));
-        assert_eq!(
-            targets.target_labels,
-            Some(serde_json::json!({"zone": "a"}))
-        );
-        assert_eq!(job_targets(None, None, None), JobTargets::default());
-    }
-}
+mod tests;

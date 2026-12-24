@@ -3574,6 +3574,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
@@ -7270,6 +7271,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };

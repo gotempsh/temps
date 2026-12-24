@@ -22,6 +22,7 @@ temps-core = { path = "../temps-core" }
 temps-host-policy = { path = "../temps-host-policy" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }
+temps-docker-util = { path = "../temps-docker-util" }
 temps-dns = { path = "../temps-dns" }
 # ADR-095: DNS report wire types and test resolution against a resolver.
 temps-node-dns = { path = "../temps-node-dns" }
