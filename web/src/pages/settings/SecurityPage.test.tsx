@@ -123,3 +123,37 @@ test('requiring a second factor from everybody is saved on its own', async () =>
   expect(saves[0].require_mfa_for_all_users).toBe(true)
   expect(saves[0].require_mfa_for_admins).toBeUndefined()
 })
+
+test('requiring it from everybody waits for your own second factor', async () => {
+  let required = false
+  mockApi({
+    'GET /settings': () =>
+      jsonResponse({
+        preview_domain: 'apps.example.test',
+        session_lifetime_hours: 168,
+        require_mfa_for_all_users: required,
+        require_mfa_for_admins: false,
+      }),
+    'GET /user/me': () => jsonResponse({ id: 1, mfa_enabled: false }),
+  })
+  const everybody = (page: ReturnType<typeof renderPage>) =>
+    page.getByRole('switch', { name: 'Everybody' }) as HTMLButtonElement
+  const view = renderPage()
+  const link = await waitFor(() =>
+    view.getByRole('link', { name: 'Set up your own second factor' })
+  )
+  expect(link.getAttribute('href')).toBe('/account')
+  expect(everybody(view).disabled).toBe(true)
+  view.unmount()
+
+  // Already on: it can still be turned off.
+  required = true
+  const on = renderPage()
+  await waitFor(() =>
+    expect(everybody(on).getAttribute('aria-checked')).toBe('true')
+  )
+  expect(everybody(on).disabled).toBe(false)
+  expect(
+    on.queryByRole('link', { name: 'Set up your own second factor' })
+  ).toBeNull()
+})

@@ -369,8 +369,9 @@ pub struct AppSettings {
     /// their role. One who has none sets it up while signing in, with a
     /// password or through single sign-on, before a session is issued. A
     /// session that began without a second factor stops working, and its
-    /// owner signs in again. API keys, CLI logins and deployment tokens are
-    /// not sign-ins and keep working. Defaults to off.
+    /// owner signs in again. API keys, deployment tokens and existing CLI
+    /// logins are not sign-ins and keep working; a new `temps login` is approved
+    /// in a console session, so it needs the second factor too. Defaults to off.
     ///
     /// `require_mfa_for_admins` stays the stricter rule for administrators:
     /// with both on, an administrator without a second factor cannot set one

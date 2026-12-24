@@ -2019,9 +2019,9 @@ pub(crate) async fn password_may_not_set_up_mfa_on<C: sea_orm::ConnectionTrait>(
 /// for administrators keeps them from setting one up with a password again.
 pub(crate) async fn needs_to_keep_mfa_on<C: sea_orm::ConnectionTrait>(
     conn: &C,
+    settings: &temps_config::AppSettings,
     user_id: i32,
 ) -> Result<bool, sea_orm::DbErr> {
-    let settings = get_settings_on(conn).await?;
     Ok(settings.require_mfa_for_all_users
         && settings.require_mfa_for_admins
         && settings.forbids_mfa_setup_with_password(holds_admin_role(conn, user_id).await?))
@@ -2042,6 +2042,20 @@ pub(crate) async fn get_settings_on<C: sea_orm::ConnectionTrait>(
 ) -> Result<temps_config::AppSettings, sea_orm::DbErr> {
     let record = temps_entities::settings::Entity::find_by_id(1)
         .one(conn)
+        .await?;
+    Ok(record
+        .map(|r| temps_config::AppSettings::from_json(r.data))
+        .unwrap_or_default())
+}
+
+/// The application settings, held as they are until `transaction` ends: a
+/// save in progress is waited for, and the next one waits.
+pub(crate) async fn hold_settings_on(
+    transaction: &sea_orm::DatabaseTransaction,
+) -> Result<temps_config::AppSettings, sea_orm::DbErr> {
+    let record = temps_entities::settings::Entity::find_by_id(1)
+        .lock_shared()
+        .one(transaction)
         .await?;
     Ok(record
         .map(|r| temps_config::AppSettings::from_json(r.data))

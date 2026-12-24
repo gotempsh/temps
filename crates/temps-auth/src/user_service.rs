@@ -1784,7 +1784,10 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
-        if crate::auth_service::needs_to_keep_mfa_on(&transaction, user_id).await? {
+        // Held, so that a save that starts to require a second factor either
+        // is seen here or sees this one gone.
+        let settings = crate::auth_service::hold_settings_on(&transaction).await?;
+        if crate::auth_service::needs_to_keep_mfa_on(&transaction, &settings, user_id).await? {
             return Err(UserServiceError::MfaNeededToSignIn { user_id });
         }
 
@@ -1815,7 +1818,9 @@ impl UserService {
     ) -> Result<(), UserServiceError> {
         // Before the code, which is spent once it verifies: a refusal must
         // not cost a recovery code.
-        if crate::auth_service::needs_to_keep_mfa_on(self.db.as_ref(), user_id).await? {
+        let db = self.db.as_ref();
+        let settings = crate::auth_service::get_settings_on(db).await?;
+        if crate::auth_service::needs_to_keep_mfa_on(db, &settings, user_id).await? {
             return Err(UserServiceError::MfaNeededToSignIn { user_id });
         }
         if !self.verify_mfa_code(user_id, code).await? {

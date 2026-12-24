@@ -60,7 +60,7 @@ export const SETTING_FIELDS = {
   rate_limiting: 'Proxy rate limiting',
   registry_mirror_prefix: 'Mirror prefix for Docker Hub base images in generated builds',
   request_timeouts: 'Proxy request, SSE and WebSocket timeouts',
-  require_mfa_for_admins: 'Refuse a password sign-in by an administrator who has no second factor',
+  require_mfa_for_admins: 'Refuse a password sign-in by an administrator who has no second factor; with single sign-on they set one up before they get a session',
   require_mfa_for_all_users: 'Require a second factor from everybody; people without one set it up at their next sign-in, except administrators while require_mfa_for_admins is on: they need single sign-on for that',
   screenshots: 'Deployment screenshots',
   security_headers: 'Security headers added by the proxy',

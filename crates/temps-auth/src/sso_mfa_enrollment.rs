@@ -1069,6 +1069,74 @@ mod tests {
         }
     }
 
+    /// A save that starts to require a second factor holds the settings row.
+    /// Turning one off waits for it and answers by what it saved.
+    #[tokio::test]
+    async fn turning_a_second_factor_off_waits_for_a_save_in_progress() {
+        use sea_orm::ConnectionTrait;
+        let Some(fx) = fixture_with(serde_json::json!({})).await else {
+            return;
+        };
+        let admin = fx.person(RoleType::Admin).await;
+        let secret = crate::mfa_guard::test_support::new_secret();
+        let mut enrolled: users::ActiveModel = admin.clone().into();
+        enrolled.mfa_enabled = Set(true);
+        enrolled.mfa_secret = Set(Some(secret.clone()));
+        enrolled.update(fx.db.as_ref()).await.unwrap();
+
+        let save = fx.db.begin().await.unwrap();
+        temps_entities::settings::Entity::find_by_id(1)
+            .lock_exclusive()
+            .one(&save)
+            .await
+            .unwrap();
+        let service = fx.state.user_service.clone();
+        let code = totp_now(&secret);
+        let off =
+            tokio::spawn(async move { service.verify_and_disable_mfa(admin.id, &code).await });
+        let waiting = async {
+            loop {
+                let row = fx
+                    .db
+                    .query_one(sea_orm::Statement::from_string(
+                        sea_orm::DatabaseBackend::Postgres,
+                        "SELECT COUNT(*) AS waiting FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                           AND query ILIKE '%settings%FOR SHARE%'",
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if row.try_get::<i64>("", "waiting").unwrap() > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .expect("turning it off waits for the settings row");
+        temps_entities::settings::ActiveModel {
+            id: Set(1),
+            data: Set(serde_json::json!({
+                "require_mfa_for_all_users": true,
+                "require_mfa_for_admins": true,
+            })),
+            ..Default::default()
+        }
+        .update(&save)
+        .await
+        .unwrap();
+        save.commit().await.unwrap();
+
+        let refused = off.await.unwrap();
+        assert!(
+            matches!(refused, Err(UserServiceError::MfaNeededToSignIn { user_id }) if user_id == admin.id),
+            "{refused:?}"
+        );
+        assert!(fx.reload(admin.id).await.mfa_enabled);
+    }
+
     /// The rule for administrators can be turned on while one of them is
     /// setting up a factor with a password. Neither step may finish then: not
     /// writing the new secret, nor confirming it. Single sign-on still may.

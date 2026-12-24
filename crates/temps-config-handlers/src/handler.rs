@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::second_factor_rules::{
+    audit_second_factor_rules, no_administrator_with_mfa, refuse_mfa_rule_by_someone_without_mfa,
+    SecondFactorRules,
+};
 use axum::{
     extract::{Extension, State},
     http::{header, StatusCode},
@@ -698,7 +702,8 @@ pub struct AppSettingsResponse {
 
     /// When enabled, everybody needs a second factor to sign in. Whoever has
     /// none sets it up while signing in, and sessions that began without one
-    /// stop working. API keys and CLI logins are not affected.
+    /// stop working. API keys and existing CLI logins are not affected; a new
+    /// `temps login` is approved in a console session, so it needs one too.
     pub require_mfa_for_all_users: bool,
 
     /// How long a console session lasts after sign-in, in hours (1 to 2160,
@@ -2718,31 +2723,6 @@ fn preserve_omitted_security_fields(incoming: &mut AppSettings, current: &AppSet
     }
 }
 
-/// Requiring a second factor from everybody ends the sessions of whoever has
-/// none. The administrator turning it on needs one already, so that at least
-/// one administrator can still sign in without setting anything up.
-fn refuse_mfa_rule_by_someone_without_mfa(
-    auth: &temps_auth::AuthContext,
-    stored: &AppSettings,
-    next: &AppSettings,
-) -> Result<(), Problem> {
-    let turning_on = next.require_mfa_for_all_users && !stored.require_mfa_for_all_users;
-    if !turning_on || auth.user.as_ref().is_some_and(|user| user.mfa_enabled) {
-        return Ok(());
-    }
-    Err(ErrorBuilder::new(StatusCode::CONFLICT)
-        .type_("https://temps.sh/probs/own-mfa-required")
-        .title("Set Up Your Own Second Factor First")
-        .detail(
-            "Requiring a second factor from everybody would sign you out, because your account \
-             has none. Set up two-factor authentication for your account, then turn this on. \
-             Nothing was saved.",
-        )
-        .value("error_code", "OWN_MFA_REQUIRED")
-        .value("field", "require_mfa_for_all_users")
-        .build())
-}
-
 /// Restore every value the GET response masks or elides, so a client that
 /// round-trips `GET /settings` into `PUT /settings` never overwrites a stored
 /// secret with its mask (`"******"`), an empty string, or nothing.
@@ -4378,6 +4358,8 @@ async fn save_settings(
     };
 
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
+    let previous_second_factor_rules = SecondFactorRules::from(&stored_settings);
+    let next_second_factor_rules = SecondFactorRules::from(&settings);
     match app_state
         .config_service
         .update_settings_checked(
@@ -4411,6 +4393,18 @@ async fn save_settings(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+
+            audit_second_factor_rules(
+                app_state.audit_service.as_ref(),
+                AuditContext {
+                    user_id: auth.user_id(),
+                    ip_address: Some(metadata.ip_address.clone()),
+                    user_agent: metadata.user_agent.clone(),
+                },
+                previous_second_factor_rules,
+                next_second_factor_rules,
+            )
+            .await;
 
             // ADR-042 §6.3: a change to either bulk-activation guard gets its
             // own record with both sides, because `SETTINGS_UPDATED` carries no
@@ -4660,6 +4654,9 @@ async fn save_settings(
         }
         Err(temps_config::ConfigServiceError::StaleRevision(stale)) => {
             Err(temps_core::revision::stale_revision_problem(&stale).into())
+        }
+        Err(temps_config::ConfigServiceError::NoAdministratorHasSecondFactor) => {
+            Err(no_administrator_with_mfa().into())
         }
         Err(temps_config::ConfigServiceError::InvalidConfiguration { details }) => {
             Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
@@ -8957,6 +8954,46 @@ mod tests {
         );
     }
 
+    async fn store_administrator_with_mfa(db: &sea_orm::DatabaseConnection) {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{roles, types::RoleType, user_roles, users};
+
+        let user = users::ActiveModel {
+            email: Set("second-factor-admin@example.test".to_string()),
+            name: Set("Administrator".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let name = RoleType::Admin.as_str();
+        let stored = roles::Entity::find()
+            .filter(roles::Column::Name.eq(name))
+            .one(db)
+            .await
+            .unwrap();
+        let role_id = match stored {
+            Some(role) => role.id,
+            None => {
+                let role = roles::ActiveModel {
+                    name: Set(name.to_string()),
+                    ..Default::default()
+                };
+                role.insert(db).await.unwrap().id
+            }
+        };
+        user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(role_id),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
     /// Requiring a second factor from everybody needs an administrator who has
     /// one, so nobody signs the last working administrator out; turning it off
     /// and saving anything else needs none.
@@ -8970,7 +9007,16 @@ mod tests {
         let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .expect("test database");
-        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let audit = Arc::new(IdentityAudit::default());
+        let state = settings_test_state(test_db.connection_arc(), audit.clone());
+        let rule_changes = || -> Vec<serde_json::Value> {
+            let records = audit.0.lock().unwrap();
+            records
+                .iter()
+                .filter(|(operation, _)| operation == "SECOND_FACTOR_RULES_UPDATED")
+                .map(|(_, record)| serde_json::from_str(record).unwrap())
+                .collect()
+        };
         let save = |mfa_enabled: bool, body: serde_json::Value| {
             let state = state.clone();
             let request = axum::http::Request::builder()
@@ -9026,6 +9072,14 @@ mod tests {
 
         assert!(!required().await, "nothing saved");
 
+        // Their second factor was turned off after the request began.
+        let (status, refused) = save(true, on.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error_code"], "OWN_MFA_REQUIRED", "{refused}");
+        assert!(!required().await, "nothing saved");
+        assert!(rule_changes().is_empty());
+
+        store_administrator_with_mfa(test_db.connection_arc().as_ref()).await;
         let (status, saved) = save(true, on).await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert!(required().await);
@@ -9039,6 +9093,21 @@ mod tests {
         let (status, saved) = save(false, off).await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert!(!required().await);
+
+        let changes: Vec<_> = rule_changes()
+            .iter()
+            .map(|change| {
+                (
+                    change["previous"]["require_mfa_for_all_users"].clone(),
+                    change["new"]["require_mfa_for_all_users"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [(false.into(), true.into()), (true.into(), false.into())],
+            "one record per change, none for the unrelated save"
+        );
     }
 
     #[tokio::test]

@@ -5,7 +5,10 @@ import { useQuery } from '@tanstack/react-query'
 import { KeyRound } from 'lucide-react'
 import { type Control, type UseFormSetValue, useWatch } from 'react-hook-form'
 import { Link } from 'react-router'
-import { listUsersOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getCurrentUserOptions,
+  listUsersOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import { Label } from '@/components/ui/label'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Switch } from '@/components/ui/switch'
@@ -33,6 +36,9 @@ export function SecondFactorSettings({
   const users = useQuery(
     listUsersOptions({ query: { include_deleted: false } })
   )
+  const me = useQuery(getCurrentUserOptions({}))
+  // The server refuses the rule from somebody who has none themselves.
+  const ownMissing = me.data?.mfa_enabled === false && !everybody
   const without = users.data ? countWithoutSecondFactor(users.data) : null
   const everybodyMissing = without
     ? describeWithoutSecondFactor(without.everybody, 'person', 'people')
@@ -60,6 +66,14 @@ export function SecondFactorSettings({
               People without one are signed out and set it up when they sign in
               again. API keys keep working.
             </p>
+            {ownMissing ? (
+              <p className="text-sm">
+                <Link to="/account" className="underline">
+                  Set up your own second factor
+                </Link>{' '}
+                to turn this on.
+              </p>
+            ) : null}
             {everybodyMissing ? (
               <p className="text-sm text-muted-foreground">
                 <Link to="/settings/users" className="underline">
@@ -71,7 +85,7 @@ export function SecondFactorSettings({
           <Switch
             id="require-mfa-for-all-users"
             checked={everybody}
-            disabled={saving}
+            disabled={saving || ownMissing}
             onCheckedChange={(checked) =>
               setValue('require_mfa_for_all_users', checked, {
                 shouldDirty: true,
