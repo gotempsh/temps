@@ -188,6 +188,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // database in order to link or inspect it.
     "list_services",
     "get_service_health_status",
+    // Whether the service's WAL archiving alarms would reach anyone: booleans,
+    // a reason and a console path. No destination or credential is returned.
+    "getWalAlarmCoverage",
     "list_service_health_statuses",
     "get_service_stats",
     "get_service_runtime",

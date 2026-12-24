@@ -28,6 +28,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use temps_auth::{permission_guard, RequireAuth};
+use temps_core::error_builder::internal_server_error;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use tracing::error;
@@ -399,11 +400,12 @@ pub async fn get_wal_alarm_coverage(
         .await
         .map_err(|e| {
             error!(service_id = id, error = %e, "Failed to load the WAL archiving alert rules of a service for its alarm coverage");
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Failed to check alarm coverage")
-                .with_detail(format!(
+            internal_server_error()
+                .title("Failed to check alarm coverage")
+                .detail(format!(
                     "Could not load the WAL archiving alert rules of service {id}"
                 ))
+                .build()
         })?;
     if severities.is_empty() {
         return Ok(Json(WalAlarmCoverageResponse::not_raised(id)));
@@ -416,11 +418,12 @@ pub async fn get_wal_alarm_coverage(
         .await
         .map_err(|e| {
             error!(service_id = id, error = %e, "Failed to load the linked projects of a service for its alarm coverage");
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Failed to check alarm coverage")
-                .with_detail(format!(
+            internal_server_error()
+                .title("Failed to check alarm coverage")
+                .detail(format!(
                     "Could not load the projects service {id} is linked to"
                 ))
+                .build()
         })?;
     let unchecked = project_ids.len() > MAX_ALARM_COVERAGE_PROJECTS;
     project_ids.truncate(MAX_ALARM_COVERAGE_PROJECTS);
@@ -830,6 +833,54 @@ mod tests {
             body_json(get_wal_alarm_coverage(RequireAuth(key), State(app), Path(7)).await).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(body["detail"].is_string(), "Problem Details body: {body}");
+    }
+
+    /// Neither the alert rules nor the linked projects could be read: the
+    /// answer says which, and is a typed problem like any other error.
+    #[tokio::test]
+    async fn alarm_coverage_that_cannot_be_read_is_a_typed_problem() {
+        use sea_orm::IntoMockRow;
+        let failed = || sea_orm::DbErr::Custom("connection lost".to_string());
+        let owned = || {
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![service("postgres")]])
+                .append_query_results([Vec::<project_services::Model>::new()])
+        };
+        let severity =
+            std::collections::BTreeMap::from([("severity", sea_orm::Value::from("critical"))])
+                .into_mock_row();
+        for (db, what) in [
+            (
+                owned().append_query_errors([failed()]),
+                "alert rules of service 7",
+            ),
+            (
+                owned()
+                    .append_query_results([vec![severity]])
+                    .append_query_errors([failed()]),
+                "projects service 7 is linked to",
+            ),
+        ] {
+            let app = state(db, RecordingAuditLogger::default());
+            let (status, body) = body_json(
+                get_wal_alarm_coverage(
+                    RequireAuth(auth(temps_auth::Role::Admin)),
+                    State(app),
+                    Path(7),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(
+                body["type"], "https://temps.sh/probs/internal-server-error",
+                "{body}"
+            );
+            assert!(
+                body["detail"].as_str().is_some_and(|d| d.contains(what)),
+                "{body}"
+            );
+        }
     }
 
     /// The alarm is raised for any linked project, so one linked project
