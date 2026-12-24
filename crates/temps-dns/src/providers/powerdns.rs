@@ -52,12 +52,14 @@ use std::time::Duration;
 use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, info};
 
+use super::addition::{conflict, plan_addition, RecordAddition};
 use super::credentials::PowerDnsCredentials;
 use super::traits::{
     decode_txt_presentation, dns_names_equal, encode_txt_presentation, truncate_error_body,
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
     DnsRecordRequest, DnsRecordType, DnsZone,
 };
+use super::METADATA_DISABLED;
 use crate::errors::DnsError;
 
 /// PowerDNS's built-in server ID; the only one a stock install exposes.
@@ -68,9 +70,6 @@ const DEFAULT_TTL: u32 = 300;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Metadata key carrying a zone's PowerDNS kind (Native, Master, Slave, ...).
 pub const METADATA_ZONE_KIND: &str = "kind";
-/// Metadata key set to `"true"` on a value PowerDNS has disabled (stored but
-/// not served).
-pub const METADATA_DISABLED: &str = "disabled";
 /// Separator between the parts of a record ID: `fqdn::TYPE::value`. A DNS
 /// name or type never contains it; the value may (IPv6), so the value is
 /// always the last part.
@@ -432,15 +431,24 @@ impl PowerDnsProvider {
             request = request.json(body);
         }
         let response = request.send().await.map_err(|e| {
-            DnsError::ConnectionFailed(format!(
+            let message = format!(
                 "PowerDNS API {method} {url} failed: {e} (check that the API URL is reachable from this server and that the PowerDNS webserver/API is enabled)"
-            ))
+            );
+            if method == Method::GET || e.is_connect() {
+                DnsError::ConnectionFailed(message)
+            } else {
+                DnsError::WriteUnconfirmed { reason: message }
+            }
         })?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read PowerDNS API response for {method} {url} (HTTP {status}): {e}"
-            ))
+        let text = response.text().await.or_else(|e| {
+            DnsError::unread_body(
+                method != Method::GET,
+                status,
+                format!(
+                    "Failed to read PowerDNS API response for {method} {url} (HTTP {status}): {e}"
+                ),
+            )
         })?;
         Ok((status, text))
     }
@@ -734,6 +742,31 @@ impl PowerDnsProvider {
         }))
     }
 
+    /// Every value stored at (`name`, `record_type`), disabled ones included
+    /// and flagged. A value temps cannot read is a conflict.
+    async fn stored_records(
+        &self,
+        domain: &str,
+        name: &str,
+        record_type: DnsRecordType,
+    ) -> Result<Vec<DnsRecord>, DnsError> {
+        let zone = self.resolve_zone(domain).await?;
+        let fqdn = Self::record_fqdn(name, &zone.name);
+        let Some(rrset) = self.find_rrset(&zone, &fqdn, record_type).await? else {
+            return Ok(Vec::new());
+        };
+        let records = Self::convert_rrset(&rrset, &zone.name);
+        if records.len() != rrset.records.len() {
+            return Err(conflict(
+                domain,
+                name,
+                record_type,
+                "the PowerDNS record set at this name and type contains a value temps cannot read, so temps will not manage it".to_string(),
+            ));
+        }
+        Ok(records)
+    }
+
     /// Lock serializing writes to one RRset in this process.
     fn write_lock(
         &self,
@@ -794,7 +827,10 @@ impl PowerDnsProvider {
                 "PowerDNS rejected the {operation}: {message}"
             )));
         }
-        Err(self.status_error(&operation, status, &body))
+        Err(match self.status_error(&operation, status, &body) {
+            DnsError::ApiError(message) => DnsError::failed_status(true, status, message),
+            other => other,
+        })
     }
 
     fn replace(
@@ -986,29 +1022,34 @@ impl DnsProvider for PowerDnsProvider {
         name: &str,
         record_type: DnsRecordType,
     ) -> Result<Vec<DnsRecord>, DnsError> {
-        let zone = self.resolve_zone(domain).await?;
-        let fqdn = Self::record_fqdn(name, &zone.name);
-        let Some(rrset) = self.find_rrset(&zone, &fqdn, record_type).await? else {
-            return Ok(Vec::new());
-        };
-        let conflict = |reason: &str| DnsError::RecordConflict {
-            domain: domain.to_string(),
-            name: name.to_string(),
-            record_type: record_type.to_string(),
-            reason: reason.to_string(),
-        };
-        if rrset.records.iter().any(|record| record.disabled) {
+        let records = self.stored_records(domain, name, record_type).await?;
+        if records.iter().any(DnsRecord::is_disabled) {
             return Err(conflict(
-                "the PowerDNS record set at this name and type contains a disabled value; temps will not manage a record set it cannot see completely. Enable or remove the disabled value in PowerDNS",
-            ));
-        }
-        let records = Self::convert_rrset(&rrset, &zone.name);
-        if records.len() != rrset.records.len() {
-            return Err(conflict(
-                "the PowerDNS record set at this name and type contains a value temps cannot read, so temps will not manage it",
+                domain,
+                name,
+                record_type,
+                "the PowerDNS record set at this name and type contains a disabled value; temps will not manage a record set it cannot see completely. Enable or remove the disabled value in PowerDNS".to_string(),
             ));
         }
         Ok(records)
+    }
+
+    /// Unlike [`Self::get_records`], this looks past disabled values: they are
+    /// not served, and [`Self::create_record`] keeps them as they are.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        let existing = self
+            .stored_records(domain, &request.name, request.content.record_type())
+            .await?;
+        if let Some(record) = plan_addition(domain, &existing, &request)? {
+            return Ok(RecordAddition::AlreadyPresent(record));
+        }
+        self.create_record(domain, request)
+            .await
+            .map(RecordAddition::Added)
     }
 
     /// Adds one value to the (name, type) RRset, keeping every value already
@@ -1534,6 +1575,51 @@ mod api_tests {
         );
         // `comments` is never sent, so PowerDNS keeps the existing ones.
         assert!(patches[0]["rrsets"][0].get("comments").is_none());
+    }
+
+    /// A disabled value is not served, so it neither answers nor stands in the
+    /// way of another one, and it stays as it is.
+    #[tokio::test]
+    async fn a_disabled_value_does_not_stop_an_addition() {
+        let policy = "v=spf1 include:mail.example.net ~all";
+        let parked = json!({"content": "\"site-verification=abc\"", "disabled": true});
+        let live = json!({"content": format!("\"{policy}\""), "disabled": false});
+        let turned_off = json!({"content": format!("\"{policy}\""), "disabled": true});
+        let rrset = |records: Value| json!([{"name": "_acme-challenge.example.com.", "type": "TXT", "ttl": 120, "records": records}]);
+
+        let server = MockServer::start().await;
+        mount_zone(&server, "Native", rrset(json!([parked, live]))).await;
+        mount_patch(&server).await;
+        let present = provider(&server)
+            .add_record_keeping_existing("example.com", txt_request(policy))
+            .await
+            .unwrap();
+        assert!(matches!(present, RecordAddition::AlreadyPresent(_)));
+        assert!(patches(&server).await.is_empty());
+
+        let server = MockServer::start().await;
+        mount_zone(&server, "Native", rrset(json!([parked]))).await;
+        mount_patch(&server).await;
+        let added = provider(&server)
+            .add_record_keeping_existing("example.com", txt_request(policy))
+            .await
+            .unwrap();
+        assert!(matches!(added, RecordAddition::Added(_)));
+        assert_eq!(
+            patches(&server).await[0]["rrsets"][0]["records"],
+            json!([parked, live])
+        );
+
+        // The value asked for, turned off: only the operator can decide.
+        let server = MockServer::start().await;
+        mount_zone(&server, "Native", rrset(json!([turned_off]))).await;
+        mount_patch(&server).await;
+        let refused = provider(&server)
+            .add_record_keeping_existing("example.com", txt_request(policy))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("disabled"), "{refused}");
+        assert!(patches(&server).await.is_empty());
     }
 
     #[tokio::test]
