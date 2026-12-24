@@ -85,12 +85,14 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 ///
 /// # Operators who want the stricter posture
 ///
-/// `AppSettings::require_mfa_for_admins` is **not** sufficient on its own: it
-/// gates the password-login path only, and OIDC logins are intentionally
-/// unaffected. On an SSO instance, admins keep `users.mfa_enabled == false`
-/// and so pass this gate without a challenge. Closing that requires either
-/// enforcing enrolment in the identity provider, or registering a custom
-/// [`SensitiveActionAuthorizer`] that denies unenrolled principals.
+/// `AppSettings::require_mfa_for_admins` covers both sign-in paths: a
+/// password sign-in by an unenrolled admin is refused, and an OIDC sign-in
+/// has them enrol before it issues a session. Sessions issued before the
+/// setting was turned on are not touched, so an admin holding one keeps
+/// `users.mfa_enabled == false` and passes this gate without a challenge
+/// until it expires. Closing that window requires revoking those sessions,
+/// or registering a custom [`SensitiveActionAuthorizer`] that denies
+/// unenrolled principals.
 pub struct DefaultSensitiveActionAuthorizer {
     db: Arc<sea_orm::DatabaseConnection>,
 }
@@ -461,6 +463,7 @@ mod tests {
             step_up_expires_at,
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
+            created_at: None,
         }
     }
 
