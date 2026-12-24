@@ -58,8 +58,8 @@ const SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(2
 
 /// Longest wait a server may ask for and still get a second try after it. The
 /// other recipients may have their message by then, and a notification that
-/// reached somebody is not sent by this provider again. Second tries are made
-/// one at a time, so a longer wait could use up the time of all of them.
+/// reached somebody is not sent by this provider again. A longer wait would
+/// take too much of the time all the messages have.
 const LONGEST_SECOND_TRY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether an email provider writes to the administrators besides the
@@ -530,22 +530,27 @@ where
     let total = mailboxes.len();
     let deadline = tokio::time::Instant::now() + within * 2;
     let (open, send) = (&open, &send);
-    let attempt = |known: Option<S>, mailbox: String, again: Option<std::time::Duration>, limit| async move {
+    let attempt = |known: Option<S>,
+                   mailbox: String,
+                   again: Option<tokio::time::Instant>,
+                   limit| async move {
         let accepted_before = known.is_some();
         let sender = match known.map_or_else(open, Ok) {
             Ok(sender) => sender,
             Err(error) => return (None, mailbox, again, Ok(Err(error))),
         };
-        if let Some(pause) = again {
-            tokio::time::sleep(pause).await;
+        if let Some(not_before) = again {
+            let paused = tokio::time::Instant::now() + SECOND_TRY_PAUSE;
+            tokio::time::sleep_until(not_before.max(paused)).await;
         }
         let sent = tokio::time::timeout(limit, send(sender.clone(), mailbox.clone())).await;
         // Only a sender the server has accepted a message from is kept.
         let keep = accepted_before || matches!(sent, Ok(Ok(())));
         (keep.then_some(sender), mailbox, again, sent)
     };
-    // Each with the pause before it when it is a second try.
-    let mut waiting: VecDeque<(String, Option<std::time::Duration>)> = mailboxes
+    // Each with the time it may be sent from when it is a second try: waits
+    // the server asked for at once are over at once.
+    let mut waiting: VecDeque<(String, Option<tokio::time::Instant>)> = mailboxes
         .into_iter()
         .map(|mailbox| (mailbox, None))
         .collect();
@@ -583,14 +588,15 @@ where
             // The sender's own time limit: the message may have arrived.
             Ok(Err(error)) if outcome_of(&error) == DeliveryOutcome::TimedOut => {}
             Ok(Err(error)) => {
-                let pause = match outcome_of(&error) {
-                    DeliveryOutcome::TryAgain { after } => {
-                        Some(after.unwrap_or_default().max(SECOND_TRY_PAUSE))
+                let wait = match outcome_of(&error) {
+                    DeliveryOutcome::TryAgain { after } if again.is_none() => {
+                        Some(after.unwrap_or_default())
                     }
                     _ => None,
                 };
-                let second_try =
-                    pause.filter(|pause| again.is_none() && *pause <= LONGEST_SECOND_TRY_WAIT);
+                let second_try = wait
+                    .filter(|wait| *wait <= LONGEST_SECOND_TRY_WAIT)
+                    .map(|wait| tokio::time::Instant::now() + wait);
                 last_error = Some(error);
                 idle.extend(sender);
                 if second_try.is_none() {

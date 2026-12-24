@@ -103,3 +103,36 @@ async fn a_short_wait_a_server_asks_for_is_kept_before_the_second_try() {
     assert_eq!(sent.accepted.len(), 2);
     assert_eq!((sent.refused, sent.timed_out), (0, 0));
 }
+
+/// Recipients asked to wait at the same time wait together: one after the
+/// other, a long list would run out of time before its last ones.
+#[tokio::test]
+async fn the_waits_a_server_asks_several_recipients_for_overlap() {
+    let asked = std::time::Duration::from_secs(1);
+    let tried = Mutex::new(HashSet::new());
+    let started = std::time::Instant::now();
+    let sent = send_to_each(
+        (0..5).map(|n| format!("r{n}@example.test")).collect(),
+        WITHIN,
+        || Ok(()),
+        |(), mailbox| {
+            let first = tried.lock().unwrap().insert(mailbox.clone());
+            async move {
+                if first {
+                    return Err(NotificationError::CloudflareRejected {
+                        to: mailbox,
+                        status: 429,
+                        body: String::new(),
+                        retry_after: Some(asked),
+                    });
+                }
+                Ok(())
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(sent.accepted.len(), 5);
+    let took = started.elapsed();
+    assert!(took >= asked && took < asked * 4, "{took:?}");
+}
