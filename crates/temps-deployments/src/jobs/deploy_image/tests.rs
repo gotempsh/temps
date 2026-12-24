@@ -3186,7 +3186,11 @@ impl temps_deployer::ImageBuilder for RecordingImageBuilder {
                 os: "linux".to_string(),
                 platform: "linux/amd64".to_string(),
                 size_bytes: 0,
-                tags: vec![image_name.to_string()],
+                // Asked by digest, Docker lists the tags that name it.
+                tags: vec![match image_name.split_once('@') {
+                    Some((name, _)) => format!("{name}:v1"),
+                    None => image_name.to_string(),
+                }],
                 created: None,
                 working_dir: None,
                 config: None,
@@ -3271,7 +3275,7 @@ fn write_saved_image_archive(
     )
 }
 
-fn job_with_target(container_deployer: Arc<dyn ContainerDeployer>) -> DeployImageJob {
+pub(super) fn job_with_target(container_deployer: Arc<dyn ContainerDeployer>) -> DeployImageJob {
     DeployImageJob::new(
         "deploy".to_string(),
         "build".to_string(),
@@ -3607,8 +3611,15 @@ async fn the_archive_of_a_transferred_image_never_outlives_the_transfer() {
         let context = crate::test_utils::create_test_context("wf-transfer".to_string(), 1, 1, 1);
 
         let transfer = tokio::spawn(async move {
-            job.transfer_image_via_import("myapp:latest", None, &remote, "worker-1", &context)
-                .await
+            job.transfer_image_via_import(
+                "myapp:latest",
+                "myapp:latest",
+                None,
+                &remote,
+                "worker-1",
+                &context,
+            )
+            .await
         });
         let archive = saved.recv().await.expect("the image was saved");
 
@@ -4363,6 +4374,289 @@ async fn ensure_image_on_remote_falls_back_to_verified_control_plane_copy() {
         save_image_called.load(Ordering::SeqCst),
         "expected the fallback to export the control plane's copy"
     );
+}
+
+/// A copy of an image known by digest gets a name of its own on the node.
+/// Under its ordinary tag, a newer image another deployment sends there would
+/// take its place, also for the cron runs of this one.
+#[tokio::test]
+async fn a_copy_of_a_pinned_image_is_kept_under_a_name_no_other_image_gets() {
+    let digits = "a".repeat(64);
+    let pinned = format!("ghcr.io/example-org/app@sha256:{digits}");
+    let expected = format!("ghcr.io/example-org/app:temps-{digits}");
+    let imported_as = Arc::new(Mutex::new(None));
+    let seen = imported_as.clone();
+    let agent_url = spawn_sequenced_agent(5, move |request| {
+        match agent_request_kind(request).as_str() {
+            "exists" => ("200 OK", r#"{"success":true,"data":false}"#.to_string()),
+            "import" => {
+                *seen.lock().unwrap() = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-image-tag: "))
+                    .map(str::to_string);
+                (
+                    "200 OK",
+                    r#"{"success":true,"data":"sha256:local"}"#.to_string(),
+                )
+            }
+            _ => (PULL_FAILS.0, PULL_FAILS.1.to_string()),
+        }
+    })
+    .await;
+    let remote = Arc::new(
+        temps_deployer::remote::RemoteNodeDeployer::new(
+            agent_url,
+            "token".to_string(),
+            "worker-1".to_string(),
+        )
+        .unwrap()
+        .with_platform(Some("linux/amd64".to_string())),
+    );
+    let save_image_called = Arc::new(AtomicBool::new(false));
+    let (job, context) = registry_fallback_job(&save_image_called, Some("sha256:local"));
+
+    let held = job
+        .ensure_worker_image_on_remote(&pinned, None, &remote, "worker-1", &context, None, Some(1))
+        .await
+        .expect("this server's copy is sent");
+
+    assert!(save_image_called.load(Ordering::SeqCst));
+    assert_eq!(imported_as.lock().unwrap().as_deref(), Some(&*expected));
+    assert_eq!(held, expected, "the container starts from that name");
+}
+
+/// This server's copy once its tag was pulled again and names a newer image:
+/// Docker still knows it by digest, and lists no tag for it.
+struct UntaggedCopy {
+    copy: RecordingImageBuilder,
+    /// The names it was given, or why none can be.
+    named: Result<Mutex<Vec<(String, String)>>, &'static str>,
+    saved_as: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl temps_deployer::ImageBuilder for UntaggedCopy {
+    async fn build_image(
+        &self,
+        request: temps_deployer::BuildRequest,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        self.copy.build_image(request).await
+    }
+
+    async fn build_image_with_callback(
+        &self,
+        request: temps_deployer::BuildRequestWithCallback,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        self.copy.build_image_with_callback(request).await
+    }
+
+    async fn import_image(
+        &self,
+        image_path: PathBuf,
+        tag: &str,
+    ) -> Result<String, temps_deployer::BuilderError> {
+        self.copy.import_image(image_path, tag).await
+    }
+
+    async fn tag_image(&self, source: &str, tag: &str) -> Result<(), temps_deployer::BuilderError> {
+        match &self.named {
+            Ok(named) => {
+                named
+                    .lock()
+                    .unwrap()
+                    .push((source.to_string(), tag.to_string()));
+                Ok(())
+            }
+            Err(reason) => Err(temps_deployer::BuilderError::Other(reason.to_string())),
+        }
+    }
+
+    async fn save_image(
+        &self,
+        image_name: &str,
+        output_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        *self.saved_as.lock().unwrap() = Some(image_name.to_string());
+        self.copy.save_image(image_name, output_path).await
+    }
+
+    async fn extract_from_image(
+        &self,
+        image_name: &str,
+        source_path: &str,
+        destination_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        self.copy
+            .extract_from_image(image_name, source_path, destination_path)
+            .await
+    }
+
+    async fn list_images(&self) -> Result<Vec<String>, temps_deployer::BuilderError> {
+        self.copy.list_images().await
+    }
+
+    async fn remove_image(&self, image_name: &str) -> Result<(), temps_deployer::BuilderError> {
+        self.copy.remove_image(image_name).await
+    }
+
+    async fn inspect_image(
+        &self,
+        image_name: &str,
+    ) -> Result<temps_deployer::ImageInfo, temps_deployer::BuilderError> {
+        let mut image = self.copy.inspect_image(image_name).await?;
+        image.tags.clear();
+        Ok(image)
+    }
+
+    fn get_native_platform(&self) -> String {
+        self.copy.get_native_platform()
+    }
+}
+
+/// A job whose server holds only an [`UntaggedCopy`] of the image.
+fn untagged_copy_job(
+    named: Result<Mutex<Vec<(String, String)>>, &'static str>,
+) -> (DeployImageJob, WorkflowContext, Arc<UntaggedCopy>) {
+    let save_image_called = Arc::new(AtomicBool::new(false));
+    let (mut job, context) = registry_fallback_job(&save_image_called, Some("sha256:local"));
+    let builder = Arc::new(UntaggedCopy {
+        copy: RecordingImageBuilder {
+            save_image_called,
+            has_image: true,
+        },
+        named,
+        saved_as: Mutex::new(None),
+    });
+    job.image_builder = Some(builder.clone());
+    (job, context, builder)
+}
+
+/// A node that cannot reach the registry still gets an image whose tag moved
+/// on: the copy is named after its digest and sent under that name.
+#[tokio::test]
+async fn a_copy_without_a_tag_is_named_after_its_digest_and_sent() {
+    let digits = "a".repeat(64);
+    let pinned = format!("ghcr.io/example-org/app@sha256:{digits}");
+    let expected = format!("ghcr.io/example-org/app:temps-{digits}");
+    let (remote, requests) = spawn_recording_agent(PULL_FAILS).await;
+    let (job, context, builder) = untagged_copy_job(Ok(Mutex::default()));
+
+    let held = job
+        .ensure_worker_image_on_remote(&pinned, None, &remote, "worker-1", &context, None, Some(1))
+        .await
+        .expect("this server's copy is sent");
+
+    assert_eq!(held, expected);
+    assert_agent_requests(
+        &requests,
+        &["exists", "exists", "pull", "import", "inspect"],
+        "looked for by digest and by name, then sent",
+    );
+    assert_eq!(
+        *builder.named.as_ref().unwrap().lock().unwrap(),
+        [(pinned, expected.clone())]
+    );
+    assert_eq!(*builder.saved_as.lock().unwrap(), Some(expected));
+}
+
+/// When the copy cannot be named, nothing is sent and the error says why.
+#[tokio::test]
+async fn a_copy_that_cannot_be_named_is_not_sent() {
+    let pinned = format!("ghcr.io/example-org/app@sha256:{}", "a".repeat(64));
+    let (remote, requests) = spawn_recording_agent(PULL_FAILS).await;
+    let (job, context, builder) = untagged_copy_job(Err("the daemon said no"));
+
+    let message = job
+        .ensure_worker_image_on_remote(&pinned, None, &remote, "worker-1", &context, None, Some(1))
+        .await
+        .expect_err("an archive without a name cannot be loaded")
+        .to_string();
+
+    assert!(message.contains(&pinned), "{message}");
+    assert!(message.contains("worker-1"), "{message}");
+    assert!(message.contains("the daemon said no"), "{message}");
+    assert_agent_requests(&requests, &["exists", "exists", "pull"], "nothing is sent");
+    assert_eq!(*builder.saved_as.lock().unwrap(), None);
+}
+
+/// A node that was sent the image before runs that copy again, also when
+/// neither the registry nor this server has the image any more. A copy for
+/// another architecture is not used, and neither is one that only has the
+/// name: whoever can push to the repository can push a tag of that name.
+#[tokio::test]
+async fn a_copy_sent_to_the_node_before_is_used_again() {
+    let digits = "a".repeat(64);
+    let wanted = format!("sha256:{digits}");
+    let pinned = format!("ghcr.io/example-org/app@{wanted}");
+    let sent = format!("ghcr.io/example-org/app:temps-{digits}");
+    for (held_id, recorded_id, architecture, reused) in [
+        // The ID is the digest (Docker's containerd image store).
+        (wanted.as_str(), None, "amd64", true),
+        // The ID is the one this deployment resolved (the classic store).
+        ("sha256:held", Some("sha256:held"), "amd64", true),
+        ("sha256:held", Some("sha256:held"), "arm64", false),
+        // Nothing but the name says that it is this image.
+        ("sha256:held", None, "amd64", false),
+        ("sha256:held", Some("sha256:other"), "amd64", false),
+    ] {
+        let case = format!("{held_id} {recorded_id:?} {architecture}");
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let seen = kinds.clone();
+        let encoded = sent.replace('/', "%2F").replace(':', "%3A");
+        let held_id = held_id.to_string();
+        let agent_url = spawn_sequenced_agent(6, move |request| {
+            let kind = agent_request_kind(request);
+            seen.lock().unwrap().push(kind.clone());
+            match kind.as_str() {
+                "exists" => {
+                    let held = request.contains(&encoded);
+                    ("200 OK", format!(r#"{{"success":true,"data":{held}}}"#))
+                }
+                "inspect" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "id": held_id, "architecture": architecture, "os": "linux",
+                        "platform": format!("linux/{architecture}"),
+                        "size_bytes": 0, "tags": [],
+                    })
+                    .to_string(),
+                ),
+                _ => (PULL_FAILS.0, PULL_FAILS.1.to_string()),
+            }
+        })
+        .await;
+        let remote = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                agent_url,
+                "token".to_string(),
+                "worker-1".to_string(),
+            )
+            .unwrap()
+            .with_platform(Some("linux/amd64".to_string())),
+        );
+        let save_image_called = Arc::new(AtomicBool::new(false));
+        let (mut job, context) = registry_fallback_job(&save_image_called, recorded_id);
+        job.image_builder = None;
+
+        let held = job
+            .ensure_worker_image_on_remote(
+                &pinned,
+                None,
+                &remote,
+                "worker-1",
+                &context,
+                None,
+                Some(1),
+            )
+            .await;
+
+        let pulled = kinds.lock().unwrap().iter().any(|kind| kind == "pull");
+        assert_eq!(pulled, !reused, "{case}: {:?}", kinds.lock().unwrap());
+        match held {
+            Ok(name) => assert!(reused && name == sent, "{case}: {name}"),
+            Err(error) => assert!(!reused, "{case}: {error}"),
+        }
+    }
 }
 
 /// The registry fallback imports the control plane's copy; a copy without

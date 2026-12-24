@@ -292,9 +292,11 @@ impl DeploymentService {
     /// own. An uploaded or control-plane-built image must be streamed to the
     /// worker; only a registry image can be pulled there.
     ///
-    /// For a registry image, the expected identity is the digest recorded on
-    /// the origin's registered external image, when one was recorded. Without
-    /// it the deploy job never substitutes the control plane's copy of the tag
+    /// For a registry image, the expected identity is the digest `target`
+    /// resolved and ran, which is also what the reuse starts. For a deployment
+    /// that recorded none it is the digest on the origin's registered external
+    /// image, when there is one; the tag can have moved between that
+    /// registration and the deployment. Without either the deploy job never substitutes the control plane's copy of the tag
     /// for a failed worker pull.
     pub(super) async fn reuse_image_provenance(
         &self,
@@ -332,10 +334,15 @@ impl DeploymentService {
             image_name,
         );
 
+        let resolved = target
+            .resolved_image
+            .as_deref()
+            .and_then(crate::jobs::ExpectedImageIdentity::repo_digest);
         let expected_identity = match (
             source,
             metadata.and_then(|metadata| metadata.external_image_id),
         ) {
+            (crate::jobs::DeployImageSource::Registry, _) if resolved.is_some() => resolved,
             (crate::jobs::DeployImageSource::Registry, Some(external_image_id)) => {
                 temps_entities::external_images::Entity::find_by_id(external_image_id)
                     .filter(temps_entities::external_images::Column::ProjectId.eq(project.id))
