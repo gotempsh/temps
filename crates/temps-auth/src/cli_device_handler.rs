@@ -74,8 +74,9 @@ const MIN_POLL_SPACING_MS: i64 = 750;
 const POLL_SESSIONS_PER_IP: u32 = 4;
 /// Lifetime for the API key minted by an approved device-code session.
 const CLI_KEY_TTL_DAYS: i64 = 90;
-/// Audit `login_method` value for device-code approvals.
-const CLI_DEVICE_LOGIN_METHOD: &str = "cli_device";
+/// Audit `login_method` value for device-code approvals. Security
+/// notifications know it, so as not to take an approval for a sign-in.
+const CLI_DEVICE_LOGIN_METHOD: &str = temps_core::security_events::DEVICE_APPROVAL_METHOD;
 
 /// Status strings persisted on the `cli_login_sessions.status` column.
 mod status {
@@ -1539,9 +1540,27 @@ mod tests {
                 !key_audit.to_string().contains(&minted),
                 "the audit row must not carry the minted key: {key_audit}"
             );
-            assert!(events
-                .iter()
-                .any(|(operation, _)| operation == "LOGIN_SUCCESS"));
+            // The approval is recorded under the login operation, but the
+            // approver was signed in already: of the two records only the key
+            // is a security event.
+            let security_event = |wanted: &str| {
+                let (operation, payload) = events
+                    .iter()
+                    .find(|(operation, _)| operation == wanted)
+                    .unwrap_or_else(|| panic!("no {wanted} in {events:?}"));
+                temps_core::security_events::classify_security_event(
+                    operation,
+                    Some(admin.id),
+                    &payload.to_string(),
+                )
+                .unwrap()
+                .map(|matched| matched.rule.key)
+            };
+            assert_eq!(security_event("LOGIN_SUCCESS"), None);
+            assert_eq!(
+                security_event("API_KEY_CREATED"),
+                Some("administrator_api_key_created")
+            );
             test_db.cleanup().await;
         }
 

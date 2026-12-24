@@ -2391,6 +2391,44 @@ Remove a notification route
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
 
+## `security-notifications` (alias: `security-alerts`)
+
+Notify administrators when security-relevant changes happen
+
+**Subcommands:**
+
+- `show` (`get`) - List security notifications, whether each is sent and which destinations receive them
+- `enable` - Send the given security notifications (keys from `show`)
+- `disable` - Stop sending the given security notifications (keys from `show`)
+- `approve` - Send security notifications to the given destinations (keys from `show`)
+- `remove` - Stop sending security notifications to the given destinations (keys from `show`)
+
+### `security-notifications show` (alias: `get`)
+
+List security notifications, whether each is sent and which destinations receive them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `security-notifications enable <keys...>`
+
+Send the given security notifications (keys from `show`)
+
+### `security-notifications disable <keys...>`
+
+Stop sending the given security notifications (keys from `show`)
+
+### `security-notifications approve <destinations...>`
+
+Send security notifications to the given destinations (keys from `show`)
+
+### `security-notifications remove <destinations...>`
+
+Stop sending security notifications to the given destinations (keys from `show`)
+
 ## `dns`
 
 Manage DNS providers and Temps-managed DNS records
@@ -3305,6 +3343,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `outbound` - List every address this server contacts and what stops it, or make the server private
 
 ### `settings show` (alias: `get`)
 
@@ -3505,6 +3544,21 @@ Generate and send the weekly digest now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings outbound`
+
+List every address this server contacts and what stops it, or make the server private
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--allowlist` | Print only host and ports, for a firewall | - | No |
+| `--private` | Stop the calls Temps makes on its own (updates, usage data, downloaded lists, address lookups) | - | No |
+| `--public` | Allow them again | - | No |
+| `--public-address <ip>` | Address DNS records should point at, instead of asking a third party | - | No |
+| `--clear-public-address` | Forget the address | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `platform` (alias: `plat`)
