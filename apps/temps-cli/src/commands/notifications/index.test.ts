@@ -568,12 +568,40 @@ describe('notification routes against a server without route filters', () => {
     const run = await runWithApi(
       registerNotificationsCommands,
       ['notifications', 'routes', 'update', '--id', '5', '--enabled', 'true', '--expected-updated-at', filteredRoute.updated_at],
-      { 'PUT /notification-routes/5': { ...filteredRoute, enabled: true } }
+      { [COVERAGE]: withFilters, 'PUT /notification-routes/5': { ...filteredRoute, enabled: true } }
     )
     expect(run.error).toBeUndefined()
     expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
       { enabled: true, expected_updated_at: filteredRoute.updated_at },
     ])
+  })
+
+  // A server that ignores the version would apply the change to a route
+  // someone else saved since, and answer as if it had checked.
+  for (const [server, answer, message] of [
+    ['that ignores versions', withoutFilters, 'does not check --expected-updated-at'],
+    ['it cannot probe', cannotRead, 'Could not confirm that this Temps server supports --expected-updated-at'],
+  ] as const) {
+    test(`update meant for one version changes nothing on a server ${server}`, async () => {
+      const run = await runWithApi(
+        registerNotificationsCommands,
+        ['notifications', 'routes', 'update', '--id', '5', '--name', 'renamed', '--expected-updated-at', legacyRoute.updated_at],
+        { [COVERAGE]: answer, 'PUT /notification-routes/5': { ...legacyRoute, name: 'renamed' } }
+      )
+      expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+      expect(output(run)).toContain(message)
+      expect(output(run)).toContain('Route 5 was not changed')
+    })
+  }
+
+  test('update without a version or filters does not probe', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'update', '--id', '5', '--name', 'renamed'],
+      { 'PUT /notification-routes/5': { ...legacyRoute, name: 'renamed' } }
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['PUT /notification-routes/5'])
   })
 
   test('create that cannot probe never sends an enabled route to a server that drops the filters', async () => {

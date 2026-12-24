@@ -2378,7 +2378,7 @@ async fn route_filters_migration_applies_and_reverts() {
     let migrations = Migrator::migrations();
     let migration_index = migrations
         .iter()
-        .position(|migration| migration.name() == "m20261225_000004_notification_route_filters")
+        .position(|migration| migration.name() == "m20261225_000006_notification_route_filters")
         .expect("notification route filters migration must be registered");
     let migrations_to_remove = (migrations.len() - migration_index) as u32;
     let now = Utc::now();

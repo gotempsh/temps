@@ -2813,6 +2813,11 @@ impl NotificationService {
         }
     }
 
+    /// How long repeats of a notification no destination has accepted yet are
+    /// held back. Shorter than the five minutes after which callers retry an
+    /// alert that did not go out, so that retry is sent.
+    const UNACCEPTED_RETRY_DELAY: Duration = Duration::minutes(4);
+
     /// Returns the maximum gap between notifications for a given priority.
     /// Exponential backoff is clamped here so a long-running incident still
     /// produces an occasional reminder rather than going completely silent.
@@ -3042,6 +3047,12 @@ impl NotificationService {
             }
         })?;
         let next_allowed = Self::get_next_allowed_time(&notification.priority, previous_attempts);
+        // Repeats are held back for the whole gap only once a destination
+        // accepted this one ([`Self::hold_repeats_until`]). Until then a
+        // short gap applies, also when every destination fails or the caller
+        // gives up waiting: an alert nobody received must not keep its own
+        // retry quiet for a day.
+        let retry_allowed = next_allowed.min(now + Self::UNACCEPTED_RETRY_DELAY);
 
         // Create new notification record
         let new_notification = notifications::ActiveModel {
@@ -3054,7 +3065,7 @@ impl NotificationService {
             created_at: Set(now),
             batch_key: Set(batch_key_str.clone()),
             occurrence_count: Set(1),
-            next_allowed_at: Set(next_allowed),
+            next_allowed_at: Set(retry_allowed),
             ..Default::default()
         };
 
@@ -3095,10 +3106,19 @@ impl NotificationService {
             .get_enabled_providers(&notification, excluded_provider_kinds)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
+        if providers.is_empty() {
+            // Nothing was tried, so there is nothing to retry soon.
+            self.hold_repeats_until(inserted.id, next_allowed).await;
+        }
         let mut accepted = 0;
         for provider in &providers {
             match provider.send(&notification).await {
-                Ok(()) => accepted += 1,
+                Ok(()) => {
+                    accepted += 1;
+                    if accepted == 1 {
+                        self.hold_repeats_until(inserted.id, next_allowed).await;
+                    }
+                }
                 Err(e) => error!("Failed to send notification via provider: {}", e),
             }
         }
@@ -3107,6 +3127,27 @@ impl NotificationService {
             row: Box::new(inserted),
             accepted,
         })
+    }
+
+    /// Hold back repeats of the notification recorded as row `id` until
+    /// `next_allowed`. When this cannot be saved the short gap the row was
+    /// recorded with stays, so a repeat goes out early rather than never.
+    async fn hold_repeats_until(&self, id: i32, next_allowed: DateTime<Utc>) {
+        if let Err(e) = notifications::Entity::update_many()
+            .col_expr(
+                notifications::Column::NextAllowedAt,
+                sea_orm::sea_query::Expr::value(next_allowed),
+            )
+            .filter(notifications::Column::Id.eq(id))
+            .exec(self.db.as_ref())
+            .await
+        {
+            warn!(
+                notification_row = id,
+                error = %e,
+                "Could not record when a notification may be repeated; a repeat may be sent early"
+            );
+        }
     }
 
     pub async fn is_configured(&self) -> Result<bool> {
@@ -5185,9 +5226,11 @@ mod tests {
         let log = Arc::try_unwrap(db)
             .expect("service released the mock database")
             .into_transaction_log();
-        assert_eq!(log.len(), 5, "{log:?}");
+        assert_eq!(log.len(), 6, "{log:?}");
         assert!(log[2].statements()[0].sql.starts_with("INSERT"));
-        let update = &log[4].statements()[0];
+        // log[4] holds back repeats: nothing was tried, so nothing is retried soon.
+        assert!(log[4].statements()[0].sql.contains("next_allowed_at"));
+        let update = &log[5].statements()[0];
         assert!(update.sql.starts_with("UPDATE"));
         assert!(
             format!("{:?}", update.values).contains("episode_undelivered_at"),
@@ -5233,6 +5276,82 @@ mod tests {
         );
         let delivered = working.send_notification_confirmed(data("delivered")).await;
         assert!(delivered.expect("send"));
+    }
+
+    /// When the newest notification titled `title` may be repeated, from now.
+    async fn repeat_allowed_in(db: &DatabaseConnection, title: &str) -> Duration {
+        let row = notifications::Entity::find()
+            .filter(notifications::Column::Title.eq(title))
+            .order_by_desc(notifications::Column::Id)
+            .one(db)
+            .await
+            .expect("read the notification")
+            .expect("the notification was recorded");
+        row.next_allowed_at - Utc::now()
+    }
+
+    /// A send no destination accepted, or that its caller gave up on, does
+    /// not hold back the retry for the hour (or day) an accepted one does.
+    #[tokio::test]
+    async fn a_send_nobody_accepted_is_retried_within_minutes() {
+        let test_db = test_database_or_skip!();
+        let service = |cloud: MockManagedNotificationSender| {
+            service_with_managed_sender(
+                test_db.db.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "unaccepted-send-test",
+                )),
+                Arc::new(cloud),
+            )
+        };
+        let data = |title: &str| NotificationData {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            message: "m".into(),
+            notification_type: temps_core::notifications::NotificationType::Warning,
+            priority: temps_core::notifications::NotificationPriority::Normal,
+            timestamp: Utc::now(),
+            ..Default::default()
+        };
+        let failing = service(MockManagedNotificationSender::failing());
+        let working = service(MockManagedNotificationSender::new(true, true));
+        let unconfigured = service(MockManagedNotificationSender::new(false, false));
+        let (failing, working, unconfigured): (
+            &dyn CoreNotificationService,
+            &dyn CoreNotificationService,
+            &dyn CoreNotificationService,
+        ) = (&failing, &working, &unconfigured);
+
+        let lost = failing.send_notification_confirmed(data("lost")).await;
+        assert!(!lost.expect("send"), "every destination failed");
+        let wait = repeat_allowed_in(&test_db.db, "lost").await;
+        assert!(
+            wait < Duration::minutes(5),
+            "retried by the next five-minute run, not in {wait}"
+        );
+
+        // The short gap over, the retry goes out, and now that somebody got
+        // it repeats wait the whole gap.
+        notifications::Entity::update_many()
+            .col_expr(
+                notifications::Column::NextAllowedAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - Duration::seconds(1)),
+            )
+            .filter(notifications::Column::Title.eq("lost"))
+            .exec(test_db.db.as_ref())
+            .await
+            .expect("let the short gap pass");
+        let retried = working.send_notification_confirmed(data("lost")).await;
+        assert!(retried.expect("send"), "the retry is not batched");
+        assert!(repeat_allowed_in(&test_db.db, "lost").await > Duration::hours(23));
+
+        // With no destination at all nothing was tried: the whole gap, so a
+        // server without providers does not record a row every few minutes.
+        let nowhere = unconfigured
+            .send_notification_confirmed(data("nowhere"))
+            .await;
+        assert!(!nowhere.expect("send"));
+        assert!(repeat_allowed_in(&test_db.db, "nowhere").await > Duration::hours(23));
     }
 
     /// Notifications routed at different severities never share a throttle

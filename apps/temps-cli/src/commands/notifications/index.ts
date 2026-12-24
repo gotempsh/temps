@@ -260,6 +260,9 @@ export function routeHasFilters(route: unknown): boolean {
 export const ROUTE_FILTERS_UNSUPPORTED =
   'This Temps server does not support filtering notification routes by project or source. Upgrade the server, or leave out --projects and --sources.'
 
+const EXPECTED_VERSION_UNSUPPORTED =
+  'This Temps server does not check --expected-updated-at, so it would apply the change even if someone else saved the route since. Upgrade the server, or leave out --expected-updated-at.'
+
 /** A notification source no server accepts, sent only to ask whether route filters exist. */
 export const ROUTE_FILTER_PROBE_SOURCE = 'cli-route-filter-probe'
 
@@ -1722,15 +1725,19 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
   const updated = await withSpinner('Updating notification route...', async () => {
     // A server without route filters would drop them and apply the rest
     // (destinations, enabled) to a route for every project: change nothing
-    // unless the server is known to store them.
-    if (filtersRequested) {
+    // unless the server is known to store them. The same server ignores the
+    // version the change is meant for, and would apply it to whatever the
+    // route is by now.
+    if (filtersRequested || options.expectedUpdatedAt !== undefined) {
       const support = await probeRouteFilterSupport()
       if (support.kind === 'unsupported') {
-        throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} Route ${id} was not changed.`)
+        throw new Error(
+          `${filtersRequested ? ROUTE_FILTERS_UNSUPPORTED : EXPECTED_VERSION_UNSUPPORTED} Route ${id} was not changed.`
+        )
       }
       if (support.kind === 'unknown') {
         throw new Error(
-          `Could not confirm that this Temps server supports route filters (${support.reason}). Route ${id} was not changed; checking needs permission to read notification routes.`
+          `Could not confirm that this Temps server supports ${filtersRequested ? 'route filters' : '--expected-updated-at'} (${support.reason}). Route ${id} was not changed; checking needs permission to read notification routes.`
         )
       }
     }

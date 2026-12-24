@@ -285,12 +285,13 @@ pub struct WalAlarmCoverageResponse {
 }
 
 impl WalAlarmCoverageResponse {
-    /// Neither WAL archiving rule of service `service_id` is on.
-    fn not_raised(service_id: i32) -> Self {
+    /// Neither WAL archiving rule of service `service_id` is on; `linked`
+    /// says whether it is linked to a project all the same.
+    fn not_raised(service_id: i32, linked: bool) -> Self {
         Self {
             configured: false,
             uncertain: false,
-            linked: false,
+            linked,
             raised: false,
             reason: Some(
                 "No WAL archiving alert rule of this database is on, so no alarm is raised"
@@ -407,9 +408,6 @@ pub async fn get_wal_alarm_coverage(
                 ))
                 .build()
         })?;
-    if severities.is_empty() {
-        return Ok(Json(WalAlarmCoverageResponse::not_raised(id)));
-    }
     // Every linked project, also the ones this caller cannot list: the alarm
     // is raised for any of them. Only a yes or no about them is returned.
     let mut project_ids = app_state
@@ -428,6 +426,9 @@ pub async fn get_wal_alarm_coverage(
     let unchecked = project_ids.len() > MAX_ALARM_COVERAGE_PROJECTS;
     project_ids.truncate(MAX_ALARM_COVERAGE_PROJECTS);
     let linked = !project_ids.is_empty();
+    if severities.is_empty() {
+        return Ok(Json(WalAlarmCoverageResponse::not_raised(id, linked)));
+    }
     let raised_for: Vec<Option<i32>> = if linked {
         project_ids.into_iter().map(Some).collect()
     } else {
@@ -734,33 +735,28 @@ mod tests {
         project_ids: &[i32],
     ) -> MockDatabase {
         use sea_orm::IntoMockRow;
-        let mut db = MockDatabase::new(DatabaseBackend::Postgres)
+        let severities: Vec<_> = rule_severities
+            .iter()
+            .map(|severity| {
+                std::collections::BTreeMap::from([("severity", sea_orm::Value::from(*severity))])
+                    .into_mock_row()
+            })
+            .collect();
+        let projects: Vec<_> = project_ids
+            .iter()
+            .map(|project_id| {
+                std::collections::BTreeMap::from([(
+                    "project_id",
+                    sea_orm::Value::from(*project_id),
+                )])
+                .into_mock_row()
+            })
+            .collect();
+        MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![service.clone()]])
             .append_query_results([Vec::<project_services::Model>::new()])
-            .append_query_results([rule_severities
-                .iter()
-                .map(|severity| {
-                    std::collections::BTreeMap::from([(
-                        "severity",
-                        sea_orm::Value::from(*severity),
-                    )])
-                    .into_mock_row()
-                })
-                .collect::<Vec<_>>()]);
-        // Linked projects are not read when no alarm is raised.
-        if !rule_severities.is_empty() {
-            db = db.append_query_results([project_ids
-                .iter()
-                .map(|project_id| {
-                    std::collections::BTreeMap::from([(
-                        "project_id",
-                        sea_orm::Value::from(*project_id),
-                    )])
-                    .into_mock_row()
-                })
-                .collect::<Vec<_>>()]);
-        }
-        db
+            .append_query_results([severities])
+            .append_query_results([projects])
     }
 
     /// The coverage of a service whose enabled WAL rules store
@@ -1027,6 +1023,11 @@ mod tests {
                 .is_some_and(|reason| reason.contains("no alarm is raised")),
             "{body}"
         );
+        // Whether the database is linked does not depend on its rules.
+        assert_eq!(body["linked"], true, "{body}");
+        let (_, body, _) = alarm_coverage(&[], &[], &CRITICAL_ONLY).await;
+        assert_eq!(body["raised"], false, "{body}");
+        assert_eq!(body["linked"], false, "{body}");
     }
 
     /// Two severities for twenty projects are forty cases, asked in one
