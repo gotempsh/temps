@@ -160,7 +160,12 @@ async fn a_run_does_not_start_on_what_was_true_before_its_image_was_checked() {
             1,
             Some("ConcurrencyForbidden"),
         ),
-        (Meanwhile::Removed(db.clone(), cron.id), 0, None),
+        // Its occurrence is claimed, so that it did not run is recorded.
+        (
+            Meanwhile::Removed(db.clone(), cron.id),
+            0,
+            Some("CronRemoved"),
+        ),
     ] {
         for run in plane.list_active(&owner).await.expect("active") {
             plane
@@ -867,7 +872,7 @@ async fn a_run_whose_cron_cannot_be_read_after_the_check_is_recorded_as_failed()
         failed
             .error_message
             .as_deref()
-            .is_some_and(|message| message.starts_with("DatabaseError: the cron could not be read")),
+            .is_some_and(|message| message.starts_with("NotStarted: the run due at ")),
         "{failed:?}"
     );
 }

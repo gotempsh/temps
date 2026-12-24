@@ -21,6 +21,7 @@ use tracing::info;
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::types::AppState;
+use crate::services::cron_jobs::pending_run_due_at;
 use crate::services::database_cron_service::{interrupted_call_message, HTTP_CALL_STALE_AFTER};
 
 #[derive(OpenApi)]
@@ -176,12 +177,15 @@ impl CronRunState {
 }
 
 /// An `http` call recorded as running for longer than any call can take.
+/// Not the row of a `job` occurrence that is claimed and not decided yet,
+/// which the scheduler settles itself.
 fn is_interrupted_http_call(
     exec: &temps_entities::cron_executions::Model,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
     exec.workload_id.is_none()
         && exec.workflow_run_id.is_none()
+        && pending_run_due_at(&exec.headers).is_none()
         && chrono::Duration::from_std(HTTP_CALL_STALE_AFTER)
             .is_ok_and(|stale_after| exec.executed_at + stale_after <= now)
 }
@@ -235,7 +239,13 @@ impl From<temps_entities::cron_executions::Model> for CronExecutionInfo {
             executed_at: exec.executed_at.to_rfc3339(),
             url: exec.url,
             status_code: exec.status_code,
-            headers: exec.headers,
+            // What a claimed `job` occurrence keeps there until it is
+            // decided is the scheduler's, not an answer's headers.
+            headers: if pending_run_due_at(&exec.headers).is_some() {
+                "{}".to_string()
+            } else {
+                exec.headers
+            },
             response_time_ms: exec.response_time_ms,
             state,
             error_message,
@@ -507,5 +517,25 @@ mod tests {
             CronRunState::at(&call, chrono::Utc::now()),
             CronRunState::Running
         );
+    }
+
+    /// A `job` occurrence that is claimed and not decided yet has no
+    /// workload, as an `http` call has none. It is not taken for a call
+    /// that lost its server, however long ago it was claimed: the scheduler
+    /// settles it, and what it keeps in `headers` meanwhile is not shown as
+    /// an answer's headers.
+    #[test]
+    fn a_claimed_job_occurrence_is_reported_as_running_not_as_an_interrupted_call() {
+        let mut claimed = execution(Some(cron_executions::STATE_RUNNING), 0);
+        claimed.executed_at = chrono::Utc::now()
+            - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).expect("duration")
+            - chrono::Duration::minutes(5);
+        claimed.headers = crate::services::cron_jobs::pending_run_headers(chrono::Utc::now());
+
+        let reported = serde_json::to_value(CronExecutionInfo::from(claimed)).expect("serialize");
+
+        assert_eq!(reported["state"], "running");
+        assert_eq!(reported["error_message"], serde_json::Value::Null);
+        assert_eq!(reported["headers"], "{}");
     }
 }

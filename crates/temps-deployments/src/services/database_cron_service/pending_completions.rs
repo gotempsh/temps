@@ -3,7 +3,8 @@
 
 //! Completions of `http` cron calls that the database could not take when
 //! the call ended: the answer (or failure) of a call whose row is still
-//! `running`, and the alarm of a failed call. A row left `running` skips the
+//! `running`, and the alarm of a failed call. Also why a claimed `job`
+//! occurrence did not start, when that could not be written to its row. A row left `running` skips the
 //! cron's next occurrences on every server, so each sweep writes these again
 //! before it claims anything, whoever claims the cron's next occurrence and
 //! whenever that is. The HTTP request itself is never made again.
@@ -25,6 +26,7 @@ use temps_monitoring::alarm_service::{AlarmError, AlarmService, FireAlarmRequest
 use tokio::time;
 use tracing::{error, info, warn};
 
+use super::job_dispatch::JobClaim;
 use super::{is_transient_db_error, ALARM_DELIVERY_TIMEOUT, HTTP_CALL_STALE_AFTER};
 
 /// Most completions kept at once. Each is one call of one cron, and a cron
@@ -42,6 +44,12 @@ pub(super) struct PendingCompletion {
     pub(super) alarm: Option<FireAlarmRequest>,
     /// When the call started.
     pub(super) at: DateTime<Utc>,
+    /// For the row of a `job` occurrence that did not start: since when the
+    /// row is this server's ([`JobClaim`]). It is written only while it
+    /// still is, so that an occurrence another server took over meanwhile
+    /// is not closed under it. `None` for an `http` call, whose row no
+    /// other server writes.
+    pub(super) held_since: Option<DateTime<Utc>>,
 }
 
 /// The completions this server could not write, by execution id.
@@ -157,8 +165,18 @@ pub(super) async fn flush(
             continue;
         }
         if let Some(execution) = completion.execution.take() {
-            match execution.clone().update(db).await {
-                Ok(_) => info!(
+            let written = match completion.held_since {
+                Some(held_since) => {
+                    JobClaim::of_row(execution_id, held_since)
+                        .write(db, execution.clone())
+                        .await
+                }
+                None => execution.clone().update(db).await.map(|_| true),
+            };
+            match written {
+                // Another server holds the occurrence now: its to write.
+                Ok(false) => {}
+                Ok(true) => info!(
                     cron_id = completion.cron_id,
                     execution_id,
                     "Recorded the result of a cron call that could not be written when it ended"
@@ -245,6 +263,7 @@ pub(super) fn spawn_alarm(
                             execution: None,
                             alarm: Some(request),
                             at,
+                            held_since: None,
                         },
                     );
                 }
@@ -278,6 +297,7 @@ mod tests {
             }),
             alarm: None,
             at,
+            held_since: None,
         }
     }
 
