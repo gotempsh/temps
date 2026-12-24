@@ -1270,11 +1270,12 @@ impl UserService {
             }
         }
 
-        // A deleted account has no address in use to speak of.
+        // A deleted account has no address in use to speak of, and an older
+        // address corrected to lower case still is the same mailbox.
         let previous_email = email
             .is_some()
             .then(|| existing_user.email.clone())
-            .filter(|previous| !is_deleted && Some(previous) != email.as_ref());
+            .filter(|previous| !is_deleted && Some(previous.trim().to_lowercase()) != email);
         let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
         if let Some(stored_email) = &stored_email {
             user_update.email = Set(stored_email.clone());
@@ -3931,11 +3932,22 @@ mod tests {
         let solo = insert_legacy_account(&db, "Solo", "Solo@Example.test").await;
 
         let updated = service
-            .update_user(solo, Some("solo@example.test".to_string()), None)
+            .update_user_details(solo, Some("solo@example.test".to_string()), None)
             .await
             .expect("an address only this account holds is free for it to take");
-        assert_eq!(updated.user.email, "solo@example.test");
+        assert_eq!(updated.user.user.email, "solo@example.test");
         assert_eq!(stored_user(&db, solo).await.email, "solo@example.test");
+        // The same mailbox: nobody is told that their address was replaced.
+        assert_eq!(updated.previous_email, None);
+
+        let replaced = service
+            .update_user_details(solo, Some("other@example.test".to_string()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            replaced.previous_email.as_deref(),
+            Some("solo@example.test")
+        );
     }
 
     /// Reproduces the create side of #2448's case problem: `create_user`
