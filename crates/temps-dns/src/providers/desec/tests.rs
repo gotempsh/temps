@@ -1604,6 +1604,88 @@ async fn set_record_does_not_replace_an_address_that_won_the_race_for_an_empty_n
     );
 }
 
+/// TXT values share a name, which is what lets the challenges of several
+/// certificate orders sit side by side. An ownership marker must not: two
+/// markers at one registry name would each tell an install that the record
+/// is its own. A marker is created only where there is none, also when the
+/// other one appears between this create's read and its write.
+#[tokio::test]
+async fn an_ownership_marker_is_never_created_next_to_another_one() {
+    const REGISTRY_PATH: &str = "/domains/example.com/rrsets/_temps-owned-a.app/TXT/";
+    let other_marker = || rrset_json("_temps-owned-a.app", &["\"other install's marker\""]);
+    let create = |server: &MockServer| {
+        let provider = provider(server);
+        async move {
+            provider
+                .create_record(
+                    "example.com",
+                    txt_request("_temps-owned-a.app", "this install's marker"),
+                )
+                .await
+                .expect_err("another marker is there")
+        }
+    };
+    let assert_conflict = |error: DnsError| {
+        assert!(
+            matches!(&error, DnsError::RecordConflict { name, reason, .. }
+                if name == "_temps-owned-a.app" && reason.contains("another ownership marker")),
+            "{error:?}"
+        );
+    };
+
+    // Already there when the create reads the name. A set by name does not
+    // join it either.
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    Mock::given(method("GET"))
+        .and(path(REGISTRY_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(other_marker()))
+        .mount(&server)
+        .await;
+    refuse_writes(&server).await;
+    assert_conflict(create(&server).await);
+    assert_conflict(
+        provider(&server)
+            .set_record(
+                "example.com",
+                txt_request("_temps-owned-a.app", "this install's marker"),
+            )
+            .await
+            .expect_err("another marker is there"),
+    );
+
+    // Not there at the read, there by the time deSEC gets the create.
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path(REGISTRY_PATH))
+        .respond_with(move |_request: &wiremock::Request| {
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(404)
+            } else {
+                ResponseTemplate::new(200).set_body_json(other_marker())
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/domains/example.com/rrsets/"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"non_field_errors": [DESEC_RRSET_EXISTS]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    assert_conflict(create(&server).await);
+}
+
 /// The same for the delete of an RRset's last value: after the wait the
 /// RRset holds someone else's value too, so only this one is taken out.
 #[tokio::test]

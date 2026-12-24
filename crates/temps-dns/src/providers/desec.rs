@@ -1069,10 +1069,21 @@ impl DeSecProvider {
         described
     }
 
+    /// Whether `subname` is a name of Temps' ownership registry, where the
+    /// TXT marker that says who manages a record lives. A registry name holds
+    /// one marker: a second one next to it would make two installs each read
+    /// the record as theirs.
+    fn is_ownership_registry_name(subname: &str) -> bool {
+        crate::ownership::parse_registry_record_name(&subname.to_ascii_lowercase()).is_some()
+    }
+
     /// Adds one value to the (subname, type) RRset. A TXT value is added next
-    /// to the values already there, which belong to whoever published them.
-    /// Any other type is created only where the name has no value of that
-    /// type yet: a second address or target would split the name's traffic.
+    /// to the values already there, which belong to whoever published them
+    /// (ACME challenges of several orders share a name this way), except at
+    /// an ownership registry name, where a marker is created only if there
+    /// is none. Any other type is created only where the name has no value
+    /// of that type yet: a second address or target would split the name's
+    /// traffic.
     /// Adding a value the RRset already holds is a conflict, never a silent
     /// success: the returned ID would let a later delete remove a value temps
     /// did not create.
@@ -1102,10 +1113,22 @@ impl DeSecProvider {
             reason: "deSEC already holds this exact value at this name and type, and a create never claims a value it did not add".to_string(),
         }
         };
+        let ownership_marker = type_name == "TXT" && Self::is_ownership_registry_name(&subname);
         // What stops this value from joining the ones the RRset holds.
         let conflict_with = |records: &[String]| {
             if holds_value(records) {
                 return Some(already_present());
+            }
+            if ownership_marker && !records.is_empty() {
+                // Also when it appeared between this create's read and its
+                // write: deSEC then refuses the create, and the next read
+                // finds the marker that won.
+                return Some(DnsError::RecordConflict {
+                    domain: zone.name.clone(),
+                    name: Self::display_name(&subname),
+                    record_type: type_name.clone(),
+                    reason: "another ownership marker is already at this name, and a marker is created only where there is none: the record it covers is managed by whoever wrote that marker".to_string(),
+                });
             }
             (type_name != "TXT" && !records.is_empty()).then(|| DnsError::RecordConflict {
                 domain: zone.name.clone(),
@@ -1243,6 +1266,11 @@ impl DeSecProvider {
                     });
                 }
                 if record_type == DnsRecordType::TXT {
+                    if Self::is_ownership_registry_name(&subname) {
+                        return Err(conflict(
+                            "another ownership marker is already at this name; a marker is rewritten only by its record ID and never joined by a second one".to_string(),
+                        ));
+                    }
                     let same_kind = policy_kind.as_ref().and_then(|kind| {
                         rrset.records.iter().find(|record| {
                             Self::txt_policy_kind(&decode_txt_presentation(record)).as_ref()
