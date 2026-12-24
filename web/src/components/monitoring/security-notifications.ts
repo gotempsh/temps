@@ -43,17 +43,17 @@ function setupAction(
   if (setupPath === SECURITY_TAB_PATH) return null
   if (setupPath.startsWith(DEFAULT_SETUP_PATH)) {
     return {
-      label: 'Add a notification provider',
+      label: 'Add a provider',
       then: ', then choose it below.',
     }
   }
-  return {
-    label:
-      setupPath === CLOUD_PATH
-        ? 'Connect Temps Cloud and turn on its notifications'
-        : 'Enable an approved provider',
-    then: '.',
+  if (setupPath === CLOUD_PATH) {
+    return {
+      label: 'Connect Temps Cloud',
+      then: ' and turn on its notifications.',
+    }
   }
+  return { label: 'Enable a provider', then: ' approved below.' }
 }
 
 /** What approving `destination` did: a disabled one still receives nothing. */

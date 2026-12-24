@@ -142,7 +142,7 @@ test('without a provider the events stay listed under a callout that links to se
   expect(html).toContain('Security notifications won&#x27;t reach anyone yet')
   expect(html).toContain('No notification provider is configured')
   expect(html).toContain('href="/settings/notifications/new"')
-  expect(html).toContain('Add a notification provider')
+  expect(html).toContain('Add a provider')
   expect(html).toContain('Administrator created or promoted')
 })
 
@@ -194,7 +194,7 @@ test('with providers but none approved the callout points at the list, not at a 
 
   const html = render(data)
   expect(html).toContain('Choose who receives them below.')
-  expect(html).not.toContain('Add a notification provider')
+  expect(html).not.toContain('Add a provider')
   const [contacts] = switches(html)
   expect(contacts).toContain(
     'aria-label="Send security notifications to Security contacts"'
@@ -204,10 +204,15 @@ test('with providers but none approved the callout points at the list, not at a 
 })
 
 test('when every approved destination is off the callout links to turning it on', () => {
-  for (const [setupPath, label] of [
-    ['/settings/notifications', 'Enable an approved provider'],
-    ['/settings/cloud', 'Connect Temps Cloud and turn on its notifications'],
+  for (const [setupPath, label, then] of [
+    ['/settings/notifications', 'Enable a provider', ' approved below.'],
+    [
+      '/settings/cloud',
+      'Connect Temps Cloud',
+      ' and turn on its notifications.',
+    ],
   ]) {
+    expect(label.split(' ').length).toBeLessThanOrEqual(3)
     const html = render(
       response({
         configured: false,
@@ -218,9 +223,9 @@ test('when every approved destination is off the callout links to turning it on'
       })
     )
     expect(html).toContain(`href="${setupPath}"`)
-    expect(html).toContain(label)
+    expect(html).toContain(`>${label}</a>${then}`)
     expect(html).not.toContain('Choose who receives them below.')
-    expect(html).not.toContain('Add a notification provider')
+    expect(html).not.toContain('Add a provider')
   }
 })
 
