@@ -187,6 +187,8 @@ pub struct ApiKeyCreatedAudit {
     pub environment_id: Option<i32>,
     pub role_type: String,
     pub permissions: Option<Vec<String>>,
+    /// The source networks the key may be used from; `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key rotation audit. Rotation invalidates the old secret and mints a new
@@ -197,6 +199,12 @@ pub struct ApiKeyRotatedAudit {
     pub context: AuditContext,
     pub api_key_id: i32,
     pub api_key_name: String,
+    /// The key's expiry after the rotation, which an API key that rotates it
+    /// can bring forward to its own.
+    pub expires_at: Option<temps_core::UtcDateTime>,
+    /// The source networks the key may be used from after the rotation, which
+    /// an API key that rotates it can narrow to its own; `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key update audit. A rename, deactivation or new expiry changes how
@@ -207,10 +215,14 @@ pub struct ApiKeyUpdatedAudit {
     pub context: AuditContext,
     pub api_key_id: i32,
     pub api_key_name: String,
-    /// The fields the request set: `name`, `is_active`, `expires_at`.
+    /// The fields the request set: `name`, `is_active`, `expires_at`,
+    /// `allowed_cidrs`.
     pub changed_fields: Vec<&'static str>,
     pub is_active: bool,
     pub expires_at: Option<temps_core::UtcDateTime>,
+    /// The source networks the key may be used from after the change;
+    /// `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key deletion audit. Deleting a key revokes it permanently; the id, name
@@ -245,6 +257,9 @@ pub struct OidcProviderCreatedAudit {
     /// non-Okta user get an account auto-linked?" should be able to
     /// answer it from this payload alone.
     pub trust_idp_email: bool,
+    /// Whether a privileged role from this provider's claims waits for an
+    /// administrator's confirmation instead of being granted at sign-in.
+    pub confirm_privileged_roles: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -259,6 +274,13 @@ pub struct OidcProviderUpdatedAudit {
     /// reveals whether `client_secret` was rotated, which is the
     /// single most interesting forensic question.
     pub fields_changed: Vec<String>,
+    /// Users who must link again because the edit pointed the provider at
+    /// another issuer.
+    pub identities_unlinked: u64,
+    /// Role requests the edit withdrew (provider disabled or re-pointed).
+    pub role_requests_withdrawn: u64,
+    /// Sessions and sign-in challenges the edit ended, for the same reasons.
+    pub sessions_revoked: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

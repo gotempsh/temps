@@ -7,7 +7,9 @@ import {
   canCloseSensitiveActionDialog,
   oneShotSensitiveActionRetry,
   requiresMfaSetup,
+  saveWithVerificationRetry,
   sensitiveActionErrorMessage,
+  type SaveCallbacks,
   type SensitiveActionProblem,
 } from './sensitiveActionProblem'
 
@@ -57,6 +59,51 @@ describe('sensitive action problems', () => {
     retry()
 
     expect(attempts).toBe(1)
+  })
+
+  test('a save retried after verification still runs its onSaved', () => {
+    const stepUp = problem({ error_code: 'STEP_UP_REQUIRED' })
+    const attempts: string[] = []
+    let pendingRetry: (() => void) | undefined
+    const failures: unknown[] = []
+    // The first attempt needs verification; the retry is stored.
+    const mutate = (body: string, callbacks: SaveCallbacks) => {
+      attempts.push(body)
+      if (attempts.length === 1) callbacks.onError(stepUp)
+      else callbacks.onSuccess()
+    }
+    const save = saveWithVerificationRetry(
+      mutate,
+      (error, retry) => {
+        if (!isStepUpRequired(error)) return false
+        pendingRetry = retry
+        return true
+      },
+      (error) => failures.push(error)
+    )
+    let saved = 0
+    save('confirm off', () => saved++)
+    expect(saved).toBe(0)
+    expect(failures).toEqual([])
+
+    pendingRetry?.()
+    expect(attempts).toEqual(['confirm off', 'confirm off'])
+    expect(saved).toBe(1)
+    expect(failures).toEqual([])
+  })
+
+  test('a save that fails for another reason reports it and never runs onSaved', () => {
+    const notFound = { title: 'Not Found', status: 404 }
+    let saved = 0
+    const failures: unknown[] = []
+    const save = saveWithVerificationRetry<string>(
+      (_body, callbacks) => callbacks.onError(notFound),
+      () => false,
+      (error) => failures.push(error)
+    )
+    save('body', () => saved++)
+    expect(saved).toBe(0)
+    expect(failures).toEqual([notFound])
   })
 
   test('the dialog cannot close while verification is in flight', () => {

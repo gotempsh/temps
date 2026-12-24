@@ -28,6 +28,12 @@ pub enum SensitiveAction {
     RotateApiKey {
         api_key_id: i32,
     },
+    /// Widen or clear the networks an API key may be used from (ADR-137): a
+    /// copy of the key taken earlier starts working from more places.
+    /// Narrowing them is not sensitive and is never challenged.
+    WidenApiKeyNetworks {
+        api_key_id: i32,
+    },
     DeleteEnvironment {
         project_id: i32,
         environment_id: i32,
@@ -88,6 +94,16 @@ pub enum SensitiveAction {
     ResetUserMfa {
         user_id: i32,
     },
+    /// Remove the identities another user signs in with through single
+    /// sign-on, revoking all of their sessions, so their next sign-in links
+    /// an identity again.
+    ResetUserSsoLink {
+        user_id: i32,
+    },
+    /// Let the caller's own next single sign-on link an identity to their
+    /// account, which a sign-in alone does not do for a privileged account
+    /// on a provider that confirms privileged access.
+    AllowOwnSsoLink,
     UpdateAccountEmail,
     RotateClusterCa,
     RestoreExternalService {
@@ -195,6 +211,7 @@ impl SensitiveAction {
             Self::ChangeExternalPluginGrants { .. } => "change_external_plugin_grants",
             Self::UninstallExternalPlugin { .. } => "uninstall_external_plugin",
             Self::RotateApiKey { .. } => "rotate_api_key",
+            Self::WidenApiKeyNetworks { .. } => "widen_api_key_networks",
             Self::DeleteEnvironment { .. } => "delete_environment",
             Self::DrainNode { .. } => "drain_node",
             Self::RemoveNode { .. } => "remove_node",
@@ -213,6 +230,8 @@ impl SensitiveAction {
             Self::AssignRole { .. } => "assign_role",
             Self::ResetUserPassword { .. } => "reset_user_password",
             Self::ResetUserMfa { .. } => "reset_user_mfa",
+            Self::ResetUserSsoLink { .. } => "reset_user_sso_link",
+            Self::AllowOwnSsoLink => "allow_own_sso_link",
             Self::UpdateAccountEmail => "update_account_email",
             Self::RotateClusterCa => "rotate_cluster_ca",
             Self::RestoreExternalService { .. } => "restore_external_service",
@@ -366,6 +385,14 @@ mod tests {
         assert_eq!(
             SensitiveAction::ResetUserMfa { user_id: 1 }.as_str(),
             "reset_user_mfa"
+        );
+        assert_eq!(
+            SensitiveAction::ResetUserSsoLink { user_id: 1 }.as_str(),
+            "reset_user_sso_link"
+        );
+        assert_eq!(
+            SensitiveAction::AllowOwnSsoLink.as_str(),
+            "allow_own_sso_link"
         );
         assert_eq!(
             SensitiveAction::UpdateAccountEmail.as_str(),

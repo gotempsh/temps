@@ -49,9 +49,16 @@ pub struct ApiKeyCommand {
     #[arg(long, value_delimiter = ',')]
     pub permissions: Option<Vec<String>>,
 
-    /// Expiration in days (default: 365 days / 1 year)
+    /// Expiration in days (default: 90 days)
     #[arg(long)]
     pub expires_in_days: Option<i64>,
+
+    /// Source networks the key may be used from (comma-separated IP
+    /// addresses or CIDRs, at most 32). Without it the key works from any
+    /// address.
+    /// Example: --allowed-cidrs "203.0.113.0/24,2001:db8::/32"
+    #[arg(long, value_delimiter = ',')]
+    pub allowed_cidrs: Option<Vec<String>>,
 
     /// Output format: text (human-readable) or json (machine-readable)
     #[arg(long, value_enum, default_value = "text")]
@@ -118,6 +125,7 @@ impl ApiKeyCommand {
         let api_key_service = ApiKeyService::new(db.clone());
 
         let request = CreateApiKeyRequest {
+            allowed_cidrs: self.allowed_cidrs.clone(),
             project_id: None,
             environment_id: None,
             name: self.name.clone(),
@@ -143,6 +151,7 @@ impl ApiKeyCommand {
                     "user_id": user.id,
                     "user_email": user.email,
                     "expires_at": response.expires_at,
+                    "allowed_cidrs": response.allowed_cidrs,
                     "created_at": response.created_at,
                 });
                 println!("{}", serde_json::to_string_pretty(&output)?);
@@ -190,6 +199,13 @@ impl ApiKeyCommand {
                             .format("%Y-%m-%d %H:%M:%S UTC")
                             .to_string()
                             .bright_cyan()
+                    );
+                }
+                if let Some(allowed_cidrs) = &response.allowed_cidrs {
+                    println!(
+                        "{:>14} {}",
+                        "Allowed from:".bright_white().bold(),
+                        allowed_cidrs.join(", ").bright_cyan()
                     );
                 }
                 println!();
