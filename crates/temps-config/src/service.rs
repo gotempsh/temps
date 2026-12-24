@@ -5,9 +5,8 @@ use crate::resolve_installation_secrets;
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
-    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, EntityTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QuerySelect, Statement, TransactionTrait,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -52,6 +51,7 @@ pub async fn anonymous_telemetry_preference(
 const GEO_SETTINGS_KEY: &str = "geo";
 
 use crate::private_server::{self, PrivateServerChange, PrivateServerSettings, PRIVATE_SERVER_KEY};
+use crate::settings_guard::{store_settings_document, StoreSettingsError};
 use crate::AgentSandboxSettings;
 use crate::AnalyticsRetentionSettings;
 use crate::AppSettings;
@@ -61,6 +61,7 @@ use crate::GeoLicenseKeyIntent;
 use crate::KvSettings;
 use crate::PreviewGatewaySettings;
 use serde_derive::{Deserialize, Serialize};
+use temps_core::settings_refusal::SettingsWriteRefusal;
 use temps_core::{ClickHouseCompression, ObservabilityRetentionSettings, PublicHostnameStrategy};
 
 /// Whether a settings write explicitly changes outbound private-network trust.
@@ -326,6 +327,10 @@ pub enum ConfigServiceError {
     #[error("Invalid configuration: {details}")]
     InvalidConfiguration { details: String },
 
+    /// See [`crate::settings_guard::SettingsWriteGuard`].
+    #[error(transparent)]
+    ChangeRefused(#[from] SettingsWriteRefusal),
+
     #[error("Settings section '{section}' is malformed")]
     MalformedSettingsSection { section: &'static str },
 
@@ -378,6 +383,27 @@ pub enum ConfigServiceError {
         #[source]
         source: sea_orm::DbErr,
     },
+}
+
+impl ConfigServiceError {
+    /// The API response when a settings change was refused, `None` for every
+    /// other error. An endpoint that stores settings asks this before its own
+    /// mapping, so the reason reaches whoever made the change.
+    pub fn refusal_problem(&self) -> Option<temps_core::problemdetails::Problem> {
+        match self {
+            Self::ChangeRefused(refusal) => Some(refusal.to_problem()),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreSettingsError> for ConfigServiceError {
+    fn from(error: StoreSettingsError) -> Self {
+        match error {
+            StoreSettingsError::Refused(refusal) => Self::ChangeRefused(refusal),
+            StoreSettingsError::Database(error) => Self::Database(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2543,26 +2569,15 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             }
         }
 
-        if let Some(existing_model) = existing {
-            // Update existing settings. Merge into the stored document rather
-            // than replacing it: the `settings` row carries sub-documents owned
-            // by other subsystems (`admin_gate`) that `AppSettings` cannot
-            // round-trip. See `AppSettings::to_json_merged`.
-            let merged = settings.to_json_merged(&existing_model.data);
-            let mut active_model: settings::ActiveModel = existing_model.into();
-            active_model.data = Set(merged);
-            active_model.updated_at = Set(now);
-            active_model.update(&txn).await?;
-        } else {
-            // Create new settings
-            let new_settings = settings::ActiveModel {
-                id: Set(1),
-                data: Set(settings.to_json()),
-                created_at: Set(now),
-                updated_at: Set(now),
-            };
-            new_settings.insert(&txn).await?;
-        }
+        // Merge into the stored document rather than replacing it: the `settings`
+        // row carries sub-documents owned by other subsystems (`admin_gate`)
+        // that `AppSettings` cannot round-trip. See
+        // `AppSettings::to_json_merged`.
+        let document = match &existing {
+            Some(model) => settings.to_json_merged(&model.data),
+            None => settings.to_json(),
+        };
+        store_settings_document(&txn, existing, document).await?;
         // Of exactly what is written, which is also what the next read sees.
         result.revision = revision_check
             .as_ref()
@@ -3055,7 +3070,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(transaction).await?;
-        let now = Utc::now();
 
         let mut document = existing
             .as_ref()
@@ -3074,21 +3088,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         })?;
         fields.insert(section_name.to_string(), section);
 
-        if let Some(model) = existing {
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document);
-            active.updated_at = Set(now);
-            active.update(transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(document),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(transaction)
-            .await?;
-        }
+        store_settings_document(transaction, existing, document).await?;
 
         Ok(value)
     }
@@ -3108,7 +3108,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(&transaction).await?;
-        let now = Utc::now();
 
         if let Some(model) = existing {
             let mut document = model.data.clone();
@@ -3135,21 +3134,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 serde_json::json!(allowed_node_ids),
             );
 
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
+            store_settings_document(&transaction, Some(model), document).await?;
         } else {
             let mut settings = AppSettings::default();
             settings.agent_sandbox.allowed_node_ids = allowed_node_ids;
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(settings.to_json()),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
+            store_settings_document(&transaction, None, settings.to_json()).await?;
         }
 
         transaction.commit().await?;
@@ -3175,7 +3164,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(&transaction).await?;
-        let now = Utc::now();
 
         if let Some(model) = existing {
             let mut document = model.data.clone();
@@ -3199,21 +3187,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                     })?;
             multi_node.insert("join_token_hash".to_string(), serde_json::json!(token_hash));
 
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
+            store_settings_document(&transaction, Some(model), document).await?;
         } else {
             let mut settings = AppSettings::default();
             settings.multi_node.join_token_hash = token_hash;
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(settings.to_json()),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
+            store_settings_document(&transaction, None, settings.to_json()).await?;
         }
 
         transaction.commit().await?;
@@ -3286,23 +3264,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         if let Some(value) = console_access_enabled {
             current.cloud.console_access_enabled = value;
         }
-        let now = Utc::now();
-        if let Some(model) = existing {
-            let merged = current.to_json_merged(&model.data);
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(merged);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(current.to_json()),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        let document = match &existing {
+            Some(model) => current.to_json_merged(&model.data),
+            None => current.to_json(),
+        };
+        store_settings_document(&transaction, existing, document).await?;
         transaction.commit().await?;
         // Invalidate instead of publishing this transaction's clone: another
         // writer may commit later but update the cache earlier, and publishing
@@ -3369,22 +3335,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             "telemetry_consent_bootstrapped".to_string(),
             serde_json::Value::Bool(true),
         );
-        let now = Utc::now();
-        if let Some(model) = existing {
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document.clone());
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(document.clone()),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        store_settings_document(&transaction, existing, document.clone()).await?;
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(Some(AppSettings::from_json(document)))
@@ -3409,23 +3360,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             .map(|model| AppSettings::from_json(model.data.clone()))
             .unwrap_or_default();
         current.cloud.console_access_enabled = enabled;
-        let now = Utc::now();
-        if let Some(model) = existing {
-            let merged = current.to_json_merged(&model.data);
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(merged);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(current.to_json()),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        let document = match &existing {
+            Some(model) => current.to_json_merged(&model.data),
+            None => current.to_json(),
+        };
+        store_settings_document(&transaction, existing, document).await?;
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(current)
@@ -3458,23 +3397,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             .map(|model| AppSettings::from_json(model.data.clone()))
             .unwrap_or_default();
         current.cloud.backend_url = backend_url.to_string();
-        let now = Utc::now();
-        if let Some(model) = existing {
-            let merged = current.to_json_merged(&model.data);
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(merged);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(current.to_json()),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        let document = match &existing {
+            Some(model) => current.to_json_merged(&model.data),
+            None => current.to_json(),
+        };
+        store_settings_document(&transaction, existing, document).await?;
         transaction.commit().await?;
         // Invalidate instead of publishing this transaction's clone: another
         // writer may commit later but update the cache earlier, and publishing
@@ -3508,7 +3435,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(&transaction).await?;
-        let now = Utc::now();
 
         let mut document = existing
             .as_ref()
@@ -3525,21 +3451,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             serde_json::Value::Bool(enabled),
         );
 
-        if let Some(model) = existing {
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(document),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        store_settings_document(&transaction, existing, document).await?;
 
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
@@ -3567,7 +3479,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(&transaction).await?;
-        let now = Utc::now();
         let mut document = existing
             .as_ref()
             .map(|model| model.data.clone())
@@ -3586,21 +3497,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                     section: "settings",
                 })?;
         fields.insert(PRIVATE_SERVER_KEY.to_string(), value);
-        if let Some(model) = existing {
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(document),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        store_settings_document(&transaction, existing, document).await?;
         {
             // Commit and publish under the settings-cache guard, so a load
             // that read the row before this change cannot publish the old
@@ -3657,7 +3554,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(&transaction).await?;
-        let now = Utc::now();
 
         if let Some(model) = existing {
             let mut document = model.data.clone();
@@ -3695,10 +3591,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 }
             }
 
-            let mut active: settings::ActiveModel = model.into();
-            active.data = Set(document);
-            active.updated_at = Set(now);
-            active.update(&transaction).await?;
+            store_settings_document(&transaction, Some(model), document).await?;
             transaction.commit().await?;
             // Invalidate rather than publish this clone, for the same
             // commit-order reason documented on `update_cloud_features`.
@@ -3715,14 +3608,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             geo,
             ..AppSettings::default()
         };
-        settings::ActiveModel {
-            id: Set(1),
-            data: Set(settings.to_json()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&transaction)
-        .await?;
+        store_settings_document(&transaction, None, settings.to_json()).await?;
         transaction.commit().await?;
         // Invalidate rather than publish this clone, for the same commit-order
         // reason documented on `update_cloud_features`.
@@ -3824,21 +3710,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             serde_json::Value::Bool(verified),
         );
         providers.insert(provider_id.into(), serde_json::Value::Object(provider));
-        if let Some(row) = existing {
-            let mut active: settings::ActiveModel = row.into();
-            active.data = Set(data);
-            active.updated_at = Set(Utc::now());
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(data),
-                created_at: Set(Utc::now()),
-                updated_at: Set(Utc::now()),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        store_settings_document(&transaction, existing, data).await?;
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(())
@@ -3927,6 +3799,22 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         .await
     }
 
+    /// Store the encrypted token of the older single-provider setup, which
+    /// still feeds `provider_config("claude_cli")`.
+    pub async fn set_legacy_agent_token(
+        &self,
+        encrypted: String,
+    ) -> Result<(), ConfigServiceError> {
+        self.mutate_agent_sandbox_json(|sandbox| {
+            sandbox.insert(
+                "api_key_encrypted".into(),
+                serde_json::Value::String(encrypted),
+            );
+            Ok(())
+        })
+        .await
+    }
+
     async fn mutate_agent_sandbox_json<T>(
         &self,
         mutate: impl FnOnce(
@@ -3956,21 +3844,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 details: "agent_sandbox is not a JSON object".into(),
             })?;
         let result = mutate(sandbox)?;
-        if let Some(row) = existing {
-            let mut active: settings::ActiveModel = row.into();
-            active.data = Set(data);
-            active.updated_at = Set(Utc::now());
-            active.update(&transaction).await?;
-        } else {
-            settings::ActiveModel {
-                id: Set(1),
-                data: Set(data),
-                created_at: Set(Utc::now()),
-                updated_at: Set(Utc::now()),
-            }
-            .insert(&transaction)
-            .await?;
-        }
+        store_settings_document(&transaction, existing, data).await?;
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(result)
@@ -4046,23 +3920,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                     .into()],
                 ))
                 .await?;
-            let now = Utc::now();
-            if let Some(model) = existing {
-                let merged = current.to_json_merged(&model.data);
-                let mut active: settings::ActiveModel = model.into();
-                active.data = Set(merged);
-                active.updated_at = Set(now);
-                active.update(&transaction).await?;
-            } else {
-                settings::ActiveModel {
-                    id: Set(1),
-                    data: Set(current.to_json()),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                }
-                .insert(&transaction)
-                .await?;
-            }
+            let document = match &existing {
+                Some(model) => current.to_json_merged(&model.data),
+                None => current.to_json(),
+            };
+            store_settings_document(&transaction, existing, document).await?;
         }
 
         transaction.commit().await?;
@@ -4130,10 +3992,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         current.multi_node.cluster_ca_key_encrypted = Some(replacement_key_encrypted);
         let now = Utc::now();
         let merged = current.to_json_merged(&model.data);
-        let mut active: settings::ActiveModel = model.into();
-        active.data = Set(merged);
-        active.updated_at = Set(now);
-        active.update(&transaction).await?;
+        store_settings_document(&transaction, Some(model), merged).await?;
 
         let revoked = node_enrollment_tokens::Entity::update_many()
             .col_expr(
@@ -4347,6 +4206,7 @@ impl Drop for ConfigService {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use sea_orm::{ActiveModelTrait, Set};
     use sea_orm::{DatabaseBackend, MockDatabase, Value};
     use std::collections::BTreeMap;
 

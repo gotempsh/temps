@@ -204,6 +204,11 @@ fn problem(error: CloudServiceError) -> Problem {
     if let CloudServiceError::Clearance(refused) = error {
         return Problem::from(refused);
     }
+    if let CloudServiceError::Configuration(source) = &error {
+        if let Some(refused) = source.refusal_problem() {
+            return refused;
+        }
+    }
     let status = match &error {
         CloudServiceError::Client(temps_cloud_client::CloudError::EnrollmentRefused { .. }) => {
             StatusCode::UNPROCESSABLE_ENTITY
@@ -1328,6 +1333,16 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use temps_core::StartedTelemetryActivation;
+
+    #[test]
+    fn a_refused_settings_change_is_a_conflict_with_its_reason() {
+        let refusal = temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        };
+        let problem = problem(CloudServiceError::Configuration(refusal.into()));
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+    }
 
     // ── ADR-042 P3: the enroll path's fire-and-forget activation ─────────
 
