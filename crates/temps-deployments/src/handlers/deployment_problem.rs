@@ -133,6 +133,19 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Deployment Number Allocation Failed")
                     .with_detail(err.to_string())
             }
+            DeploymentError::DeclaredSecretsUnreadable { .. }
+            | DeploymentError::DeclaredSecretsPlannerMissing { .. }
+            | DeploymentError::JobContainerUnreadable { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Container Credentials Unavailable")
+                    .with_detail(err.to_string())
+            }
+            // Fixed by renaming the variable the detail names, not by a retry.
+            DeploymentError::JobVariablesUndeliverable { .. } => {
+                problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
+                    .with_title("Variables Cannot Be Delivered as Files")
+                    .with_detail(err.to_string())
+            }
             DeploymentError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(msg),

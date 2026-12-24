@@ -146,6 +146,7 @@ fn api_key(id: i32, user_id: i32, created_by: Option<i32>) -> temps_entities::ap
         project_id: None,
         environment_id: None,
         bundle_id: None,
+        allowed_cidrs: None,
     }
 }
 

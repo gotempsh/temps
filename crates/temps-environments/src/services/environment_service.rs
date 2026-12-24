@@ -2733,6 +2733,7 @@ pub(crate) mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
         let mut fenced = environment.clone();
@@ -2813,6 +2814,7 @@ pub(crate) mod tests {
             "ingress_mode",
             "workload_mode",
             "egress_recording",
+            "credential_delivery",
         ]
         .map(|column| format!(r#""environments"."{column}""#))
         .join(", ");
@@ -2933,6 +2935,7 @@ pub(crate) mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
 
@@ -3102,6 +3105,7 @@ pub(crate) mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
         let updated_env = environments::Model {
@@ -3803,6 +3807,7 @@ pub(crate) mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }
@@ -3932,6 +3937,7 @@ pub(crate) mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }

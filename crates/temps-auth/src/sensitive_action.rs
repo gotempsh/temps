@@ -313,6 +313,7 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeExternalPluginGrants { .. }
         | SensitiveAction::UninstallExternalPlugin { .. }
         | SensitiveAction::RotateApiKey { .. }
+        | SensitiveAction::WidenApiKeyNetworks { .. }
         | SensitiveAction::DeleteEnvironment { .. }
         | SensitiveAction::DrainNode { .. }
         | SensitiveAction::RemoveNode { .. }

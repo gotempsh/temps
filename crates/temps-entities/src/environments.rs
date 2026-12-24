@@ -88,6 +88,14 @@ pub struct Model {
     /// and the control plane re-checks it on every record it ingests.
     #[serde(default)]
     pub egress_recording: bool,
+    /// How this environment's deployments receive credentials (ADR-137):
+    /// in the container's configured environment (`env`, the column
+    /// default and what every environment had before the column), or only
+    /// as files under `/run/secrets` (`file`). Applies to containers
+    /// created after it changes. A serialized row from before the column
+    /// reads as `env`.
+    #[serde(default)]
+    pub credential_delivery: super::environment_credential_delivery::EnvironmentCredentialDelivery,
 }
 
 /// Serialize a claim on the global preview-hostname namespace and return any

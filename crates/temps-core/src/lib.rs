@@ -82,6 +82,7 @@ pub mod registry_prefix;
 #[cfg(test)]
 mod release_manifest;
 pub mod request_policy_gate;
+pub mod source_networks;
 pub mod tls_provider;
 pub mod trusted_proxies;
 pub mod tunnel_origin;
@@ -179,7 +180,7 @@ pub use change_approval::{
 };
 pub use clearance::{Clearance, ClearanceRefused, QueuedClearance};
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
-pub use client_ip::resolve_client_ip;
+pub use client_ip::{resolve_client_ip, resolve_client_ip_addr};
 pub use cloud_telemetry_activation::{
     CloudTelemetryActivationTrigger, StartedTelemetryActivation, TelemetryActivationOutcome,
     TelemetryActivationSkipped,

@@ -10,6 +10,7 @@ pub use temps_nodes::handlers::compose_placement;
 pub mod container_exec;
 pub mod crons;
 pub use temps_ci_tokens::handlers::deployment_tokens;
+pub mod credential_delivery;
 mod deployment_problem;
 pub mod deployments;
 pub(crate) mod docker_socket;

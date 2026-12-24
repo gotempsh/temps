@@ -944,3 +944,24 @@ async fn a_chunk_is_measured_against_the_remaining_budget_before_it_is_copied() 
     .unwrap_err();
     assert!(matches!(error, ImageFileError::TooLarge { .. }), "{error}");
 }
+
+/// Docker reads fields missing after the gid as empty, so a short entry is
+/// the user's, with `/` for its home. One without a numeric gid is not an
+/// entry.
+#[test]
+fn a_passwd_entry_may_stop_after_its_gid() {
+    for line in ["app:x:7:8", "app:x:7:8:gecos", "app:x:7:8:gecos:"] {
+        let user = resolve_image_user("app", Some(line), None).unwrap();
+        assert_eq!(
+            (user.uid, user.gid, user.home.as_str()),
+            (7, 8, "/"),
+            "{line}"
+        );
+    }
+    for line in ["app:x:7", "app:x:7:", "app:x::8"] {
+        assert!(
+            resolve_image_user("app", Some(line), None).is_err(),
+            "{line}"
+        );
+    }
+}
