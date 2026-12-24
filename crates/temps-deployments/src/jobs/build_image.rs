@@ -4647,6 +4647,7 @@ mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
 
@@ -5019,6 +5020,7 @@ mod tests {
             created: None,
             working_dir: Some("/srv".to_string()),
             config: None,
+            repo_digests: Vec::new(),
         };
         assert_eq!(BuiltImageConfig::from_image_info(&info), None);
 
@@ -7964,6 +7966,7 @@ mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
 

@@ -234,6 +234,7 @@ mod tests {
                 request,
                 TopLevelBuildSettings::default(),
                 DeployCaller::default(),
+                GitSourceGrant::trusted(),
             )
             .await
             .unwrap();

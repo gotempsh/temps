@@ -1118,6 +1118,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // Databases and notifications
     "get_query_container_info",
     "get_notification_delivery_coverage",
+    // Which security notifications are on and whether they reach anyone; no
+    // secret in the response.
+    "get_security_notifications",
     // ── Workload plane (ADR-055): placement, volumes, node resources,
     //    workload modes and network policy, read only ──
     "admin_environment_pinning_recommendation",
@@ -1159,6 +1162,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // The image an environment follows in a registry and how its last scan
+    // went (ADR-140): repository, policy, the tag and digest it resolved, and
+    // the registry's error when a scan failed. No credential is in it.
+    // Changing what is followed is withheld (see `EXCLUDED`).
+    "get_image_source",
     // How an environment's containers receive credential-like variables
     // (ADR-137): the mode, whether files can be selected and why not. A
     // setting, never a variable's name or value. Changing it is withheld

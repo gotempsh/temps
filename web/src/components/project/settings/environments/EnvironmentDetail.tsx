@@ -28,6 +28,7 @@ import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
 import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
 import { EnvironmentEgressCard } from './EnvironmentEgressCard'
+import { EnvironmentImageSourceCard } from './EnvironmentImageSourceCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
@@ -307,6 +308,18 @@ export function EnvironmentDetail({
         environment={environment}
         onUpdate={storeSavedEnvironment}
       />
+
+      {/* A preview cannot follow an image, so the card is not even asked
+          for; the server decides the rest. A project hosted elsewhere is
+          asked: it may still hold the source it had before it moved, and the
+          card is where that is said and removed. */}
+      {!environment.is_preview && (
+        <EnvironmentImageSourceCard
+          key={`image-source:${environment.id}`}
+          projectId={project.id}
+          environmentId={environment.id}
+        />
+      )}
 
       <ProjectIpAccessCard
         key={`ip-access:${environment.id}`}

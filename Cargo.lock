@@ -13355,6 +13355,7 @@ dependencies = [
  "temps-flags",
  "temps-geo",
  "temps-git",
+ "temps-image-automation",
  "temps-image-pins",
  "temps-import",
  "temps-infra",
@@ -13561,11 +13562,13 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "temps-audit",
  "temps-auth",
  "temps-clickhouse",
  "temps-config",
  "temps-core",
  "temps-entities",
+ "temps-geo",
  "temps-test-utils",
  "tokio",
  "tower",
@@ -14503,6 +14506,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-image-automation"
+version = "0.1.0-beta.68"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures",
+ "hex",
+ "regex",
+ "reqwest 0.12.28",
+ "sea-orm 1.1.20",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "temps-authz",
+ "temps-config",
+ "temps-core",
+ "temps-entities",
+ "temps-registry-logins",
+ "temps-test-utils",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "utoipa",
+ "wiremock",
+]
+
+[[package]]
 name = "temps-image-pins"
 version = "0.1.0-beta.68"
 dependencies = [
@@ -15303,6 +15337,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures",
  "lettre",
  "reqwest 0.12.28",
  "sea-orm 1.1.20",
@@ -15310,11 +15345,13 @@ dependencies = [
  "serde",
  "serde_json",
  "temps-alarms",
+ "temps-audit",
  "temps-authz",
  "temps-cloud",
  "temps-cloud-protocol",
  "temps-core",
  "temps-entities",
+ "temps-geo",
  "temps-migrations",
  "temps-test-containers",
  "temps-test-utils",

@@ -137,6 +137,11 @@ pub struct OidcResolvedUser {
     /// A privileged role the sign-in's claims asked for and did not grant,
     /// left for an administrator to confirm.
     pub pending_elevation: Option<super::role_elevation::PendingElevation>,
+    /// The role this sign-in gave the account: the one a provisioned account
+    /// was created with, or one an existing account did not hold.
+    pub granted_role: Option<temps_entities::types::RoleType>,
+    /// Roles this sign-in took away from an existing account.
+    pub removed_roles: Vec<temps_entities::types::RoleType>,
 }
 
 /// What an administrator's reset of a user's single sign-on link did.
@@ -386,7 +391,7 @@ impl OidcService {
         };
         let user = self
             .user_service
-            .create_passwordless_user_on(&txn, display_name, email, initial_role)
+            .create_passwordless_user_on(&txn, display_name, email, initial_role.clone())
             .await
             .map_err(|e| OidcError::DiscoveryFailed {
                 issuer: provider.issuer_url.clone(),
@@ -410,6 +415,8 @@ impl OidcService {
             resolution: OidcResolution::Provisioned,
             last_admin_kept: applied.last_admin_kept,
             pending_elevation: applied.pending,
+            granted_role: Some(initial_role),
+            removed_roles: applied.removed,
         })
     }
 
@@ -503,6 +510,8 @@ impl OidcService {
             resolution: OidcResolution::Returning,
             last_admin_kept: applied.last_admin_kept,
             pending_elevation: applied.pending,
+            granted_role: applied.granted,
+            removed_roles: applied.removed,
         }))
     }
 
@@ -635,6 +644,8 @@ impl OidcService {
             resolution,
             last_admin_kept: applied.last_admin_kept,
             pending_elevation: applied.pending,
+            granted_role: applied.granted,
+            removed_roles: applied.removed,
         })
     }
 

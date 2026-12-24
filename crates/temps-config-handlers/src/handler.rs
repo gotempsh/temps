@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::second_factor_rules::{
+    audit_second_factor_rules, no_administrator_with_mfa, refuse_mfa_rule_by_someone_without_mfa,
+    SecondFactorRules,
+};
 use axum::{
     extract::{Extension, State},
     http::{header, StatusCode},
@@ -53,6 +57,9 @@ pub struct SettingsState {
     pub config_service: Arc<ConfigService>,
     pub encryption_service: Arc<temps_core::EncryptionService>,
     pub audit_service: Arc<dyn AuditLogger>,
+    /// The audit writer itself, for the record of a security settings change:
+    /// only the writer can write it inside the settings transaction.
+    pub security_audit_service: Arc<temps_audit::AuditService>,
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
     pub route_table_refresher: Option<Arc<dyn temps_core::route_table::RouteTableRefresher>>,
     /// Node enrollment token minting/listing/revocation (ADR-020 WS-1.1).
@@ -411,6 +418,160 @@ impl AuditOperation for GeoLicenseKeyUpdatedAudit {
     }
 }
 
+/// One security setting's value before and after a save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct SecuritySettingChange {
+    from: bool,
+    to: bool,
+}
+
+/// `SECURITY_SETTINGS_UPDATED` — a setting that decides how accounts and
+/// worker nodes prove who they are changed: whether administrators must use
+/// a second factor, whether nodes must present a client certificate, and
+/// whether the shared enrollment token is still accepted.
+///
+/// A separate event from `SETTINGS_UPDATED`, which carries no field values:
+/// under that row alone, turning one of these off cannot be told apart from
+/// an unrelated save. Keyed by setting name, with both sides. The security
+/// notifications announce this event to the instance's administrators.
+#[derive(Debug, Clone, serde::Serialize)]
+struct SecuritySettingsUpdatedAudit {
+    context: AuditContext,
+    changes: std::collections::BTreeMap<&'static str, SecuritySettingChange>,
+}
+
+impl AuditOperation for SecuritySettingsUpdatedAudit {
+    fn operation_type(&self) -> String {
+        temps_core::security_events::SECURITY_SETTINGS_OPERATION.to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// Save the settings, writing the `SECURITY_SETTINGS_UPDATED` record of a
+/// changed security setting through the same transaction: the change and its
+/// record are committed together or not at all. The record is offered to the
+/// notifier once both are.
+///
+/// Runs on a task of its own, so a client that disconnects after the commit
+/// does not take the notification with it. The outer error is that task not
+/// finishing.
+async fn save_settings_recording_security_changes(
+    app_state: &SettingsState,
+    settings: AppSettings,
+    geo_license_key_intent: temps_config::GeoLicenseKeyIntent,
+    trusted_private_networks_intent: TrustedPrivateNetworksIntent,
+    proxy_intent: TrustedProxyRangesIntent,
+    revision_check: temps_config::SettingsRevisionCheck,
+    context: AuditContext,
+) -> Result<Result<temps_config::SettingsUpdateResult, temps_config::ConfigServiceError>, Problem> {
+    let config_service = app_state.config_service.clone();
+    let audit_service = app_state.security_audit_service.clone();
+    tokio::spawn(async move {
+        let user_id = context.user_id;
+        // Before the transaction opens: it reads the connection pool.
+        let origin = audit_service
+            .resolve_origin(
+                temps_core::security_events::SECURITY_SETTINGS_OPERATION,
+                context.ip_address.clone(),
+            )
+            .await;
+        let stored = Arc::new(std::sync::Mutex::new(None));
+        let recorder: temps_config::SecuritySettingsRecorder = {
+            let audit_service = audit_service.clone();
+            let stored = stored.clone();
+            Box::new(move |previous, next, txn| {
+                Box::pin(async move {
+                    let audit = SecuritySettingsUpdatedAudit {
+                        context,
+                        changes: security_setting_changes(previous, next),
+                    };
+                    let row = audit_service.insert_audit_log(origin, &audit, txn).await?;
+                    *stored
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row);
+                    Ok(())
+                })
+            })
+        };
+        let saved = config_service
+            .update_settings_checked(
+                settings,
+                geo_license_key_intent,
+                trusted_private_networks_intent,
+                proxy_intent,
+                Some(revision_check),
+                Some(recorder),
+            )
+            .await?;
+        let recorded = stored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(row) = recorded {
+            audit_service.publish(row);
+            info!(
+                user_id,
+                changes = ?security_setting_changes(saved.previous_security, saved.security),
+                "Security settings changed"
+            );
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|join_error| {
+        error!(error = %join_error, "settings save did not complete");
+        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .type_("https://temps.sh/probs/settings-error")
+            .title("Settings Error")
+            .detail("The settings save did not complete. Reload the settings to see their state.")
+            .build()
+    })
+}
+
+/// The security settings whose value differs between `previous` and `next`.
+fn security_setting_changes(
+    previous: temps_config::SecuritySettingValues,
+    next: temps_config::SecuritySettingValues,
+) -> std::collections::BTreeMap<&'static str, SecuritySettingChange> {
+    [
+        (
+            "require_mfa_for_admins",
+            previous.require_mfa_for_admins,
+            next.require_mfa_for_admins,
+        ),
+        (
+            "require_mfa_for_all_users",
+            previous.require_mfa_for_all_users,
+            next.require_mfa_for_all_users,
+        ),
+        (
+            "multi_node.require_mtls",
+            previous.require_mtls,
+            next.require_mtls,
+        ),
+        (
+            "multi_node.legacy_shared_token_enabled",
+            previous.legacy_shared_token_enabled,
+            next.legacy_shared_token_enabled,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, from, to)| from != to)
+    .map(|(setting, from, to)| (setting, SecuritySettingChange { from, to }))
+    .collect()
+}
+
 /// Audit record for a console-triggered platform update. Written before the
 /// process exits, so the trail survives the restart it causes.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -695,6 +856,12 @@ pub struct AppSettingsResponse {
     /// at password login (bherila/temps#32), and must enrol before an
     /// SSO/OIDC sign-in issues them a session.
     pub require_mfa_for_admins: bool,
+
+    /// When enabled, everybody needs a second factor to sign in. Whoever has
+    /// none sets it up while signing in, and sessions that began without one
+    /// stop working. API keys and existing CLI logins are not affected; a new
+    /// one approved in the browser needs one too.
+    pub require_mfa_for_all_users: bool,
 
     /// How long a console session lasts after sign-in, in hours (1 to 2160,
     /// default 168). Applies to sessions issued after a change.
@@ -1410,6 +1577,7 @@ impl From<AppSettings> for AppSettingsResponse {
             trusted_private_networks: settings.trusted_private_networks,
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            require_mfa_for_all_users: settings.require_mfa_for_all_users,
             session_lifetime_hours: settings.session_lifetime_hours,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
@@ -1641,6 +1809,10 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
         .merge(temps_auth::never_for_plugins(
             token_routes(),
             "Tokens that let a machine join",
+        ))
+        // A setting that was saved is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
         ))
 }
 
@@ -3952,23 +4124,39 @@ async fn update_settings(
     // Not a setting: the optimistic-concurrency precondition (#2081).
     let expected_revision = take_expected_revision(&mut body)?;
 
-    // A client sends only the fields it changes; the rest are filled from
-    // the stored settings. When another save lands between that read and
-    // this write, the fill would put its fields back as they were (two
-    // operators each flipping one hardening switch would undo each other),
-    // so the service refuses it and the request is merged, validated and
-    // authorized again from the settings as they are now.
+    // A client that disconnects must not separate the write from its audit
+    // records.
+    let saved = temps_auth::run_to_completion("save the settings", async move {
+        save_settings_as_stored(&auth, &app_state, &metadata, body, expected_revision).await
+    })
+    .await?;
+    Ok((StatusCode::OK, Json(saved)))
+}
+
+/// A client sends only the fields it changes; the rest are filled from the
+/// stored settings. When another save lands between that read and this write,
+/// the fill would put its fields back as they were (two operators each
+/// flipping one hardening switch would undo each other), so the service
+/// refuses it and the request is merged, validated and authorized again from
+/// the settings as they are now.
+async fn save_settings_as_stored(
+    auth: &temps_auth::AuthContext,
+    app_state: &SettingsState,
+    metadata: &RequestMetadata,
+    body: serde_json::Value,
+    expected_revision: Option<String>,
+) -> Result<SettingsUpdateResponse, Problem> {
     for attempt in 1..=SETTINGS_SAVE_ATTEMPTS {
         match save_settings(
-            &auth,
-            &app_state,
-            &metadata,
+            auth,
+            app_state,
+            metadata,
             body.clone(),
             expected_revision.clone(),
         )
         .await
         {
-            Ok(saved) => return Ok((StatusCode::OK, Json(saved))),
+            Ok(saved) => return Ok(saved),
             Err(SettingsSaveError::Refused(problem)) => return Err(*problem),
             Err(SettingsSaveError::MergeBaseMoved) => {
                 info!(
@@ -4121,6 +4309,8 @@ async fn save_settings(
             .value("field", "session_lifetime_hours")
             .build()
     })?;
+
+    refuse_mfa_rule_by_someone_without_mfa(auth, &stored_settings, &settings)?;
 
     // Merge the `cloud` block *before* the guard comparison below, not after:
     // a save that never mentioned `cloud` is not a request to widen the spend
@@ -4345,25 +4535,31 @@ async fn save_settings(
     };
 
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
-    match app_state
-        .config_service
-        .update_settings_checked(
-            settings,
-            geo_license_key_intent,
-            trusted_private_networks_intent,
-            if trusted_proxy_cidrs_sent {
-                TrustedProxyRangesIntent::Replace(body_proxy_cidrs)
-            } else {
-                TrustedProxyRangesIntent::Unchanged
-            },
-            Some(temps_config::SettingsRevisionCheck {
-                expected: expected_revision,
-                revision_of: settings_revision,
-                merge_base: Some(stored_settings),
-            }),
-        )
-        .await
-    {
+    let previous_second_factor_rules = SecondFactorRules::from(&stored_settings);
+    let next_second_factor_rules = SecondFactorRules::from(&settings);
+    let save = save_settings_recording_security_changes(
+        app_state,
+        settings,
+        geo_license_key_intent,
+        trusted_private_networks_intent,
+        if trusted_proxy_cidrs_sent {
+            TrustedProxyRangesIntent::Replace(body_proxy_cidrs)
+        } else {
+            TrustedProxyRangesIntent::Unchanged
+        },
+        temps_config::SettingsRevisionCheck {
+            expected: expected_revision,
+            revision_of: settings_revision,
+            merge_base: Some(stored_settings),
+        },
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+    )
+    .await?;
+    match save {
         Ok(saved) => {
             let saved_revision = saved.revision;
             let previous_trusted_private_networks = saved.previous_trusted_private_networks;
@@ -4378,6 +4574,18 @@ async fn save_settings(
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+
+            audit_second_factor_rules(
+                app_state.audit_service.as_ref(),
+                AuditContext {
+                    user_id: auth.user_id(),
+                    ip_address: Some(metadata.ip_address.clone()),
+                    user_agent: metadata.user_agent.clone(),
+                },
+                previous_second_factor_rules,
+                next_second_factor_rules,
+            )
+            .await;
 
             // ADR-042 §6.3: a change to either bulk-activation guard gets its
             // own record with both sides, because `SETTINGS_UPDATED` carries no
@@ -4627,6 +4835,21 @@ async fn save_settings(
         }
         Err(temps_config::ConfigServiceError::StaleRevision(stale)) => {
             Err(temps_core::revision::stale_revision_problem(&stale).into())
+        }
+        Err(error @ temps_config::ConfigServiceError::SecurityChangeNotRecorded { .. }) => {
+            error!(user_id = auth.user_id(), error = %error, "security settings change not recorded");
+            Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .type_("https://temps.sh/probs/security-settings-change-not-recorded")
+                .title("Settings Not Saved")
+                .detail(
+                    "The audit record of this security settings change could not be written, \
+                     so nothing was saved. Retry.",
+                )
+                .build()
+                .into())
+        }
+        Err(temps_config::ConfigServiceError::NoAdministratorHasSecondFactor) => {
+            Err(no_administrator_with_mfa().into())
         }
         Err(temps_config::ConfigServiceError::InvalidConfiguration { details }) => {
             Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
@@ -8261,6 +8484,21 @@ mod tests {
         configure_routes().with_state(settings_test_state(db, Arc::new(NoopAuditLogger)))
     }
 
+    /// The audit writer over `db`. Where a request came from is looked up in
+    /// a database of its own, so it takes no result queued for the test.
+    fn security_audit_over(db: Arc<sea_orm::DatabaseConnection>) -> Arc<temps_audit::AuditService> {
+        let geoip = Arc::new(temps_geo::geoip_service::GeoIpService::Mock(
+            temps_geo::geoip_service::MockGeoIpService::new(),
+        ));
+        let lookups = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        Arc::new(temps_audit::AuditService::new(
+            db,
+            Arc::new(temps_geo::IpAddressService::new(lookups, geoip)),
+        ))
+    }
+
     fn settings_test_state(
         db: Arc<sea_orm::DatabaseConnection>,
         audit: Arc<dyn AuditLogger>,
@@ -8283,6 +8521,7 @@ mod tests {
                     .expect("valid test encryption key"),
             ),
             audit_service: audit,
+            security_audit_service: security_audit_over(db.clone()),
             sensitive_action_authorizer: Arc::new(AllowSensitiveActions),
             route_table_refresher: None,
             enrollment_token_service: Arc::new(
@@ -8725,6 +8964,7 @@ mod tests {
                     revision_of: settings_revision,
                     merge_base: Some(snapshot.clone()),
                 }),
+                None,
             )
             .await;
         assert!(
@@ -8830,7 +9070,7 @@ mod tests {
     /// token back on.
     #[tokio::test]
     async fn two_partial_saves_at_once_both_stay() {
-        use sea_orm::{ConnectionTrait, TransactionTrait};
+        use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
         use tower::ServiceExt;
         if !temps_test_utils::docker_available().await {
             eprintln!("Skipping concurrent partial saves test: Docker unavailable");
@@ -8840,6 +9080,16 @@ mod tests {
             .await
             .expect("test database");
         let db = test_db.connection_arc();
+        // Both saves change a security setting, so each is stored with an
+        // audit record, which names an account that exists.
+        sea_orm::ActiveModelTrait::insert(
+            sea_orm::IntoActiveModel::<temps_entities::users::ActiveModel>::into_active_model(
+                rotation_test_user(false),
+            ),
+            db.as_ref(),
+        )
+        .await
+        .expect("the administrator who saves");
         let audit = Arc::new(IdentityAudit::default());
         let state = settings_test_state(db.clone(), audit.clone());
         let mut stored = state.config_service.get_settings_uncached().await.unwrap();
@@ -8922,6 +9172,221 @@ mod tests {
             2,
             "one record per save, none for the merge that was redone"
         );
+        // The record of each security change is stored with it: one per save,
+        // naming only what that save changed.
+        let mut recorded: Vec<serde_json::Value> = temps_entities::audit_logs::Entity::find()
+            .filter(
+                temps_entities::audit_logs::Column::OperationType.eq("SECURITY_SETTINGS_UPDATED"),
+            )
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str::<serde_json::Value>(&row.data).unwrap()["changes"].take()
+            })
+            .collect();
+        recorded.sort_by_key(|changes| changes.to_string());
+        assert_eq!(
+            recorded,
+            [
+                serde_json::json!({
+                    "multi_node.legacy_shared_token_enabled": {"from": true, "to": false},
+                }),
+                serde_json::json!({"multi_node.require_mtls": {"from": false, "to": true}}),
+            ]
+        );
+    }
+
+    async fn store_administrator_with_mfa(db: &sea_orm::DatabaseConnection) {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{roles, types::RoleType, user_roles, users};
+
+        let user = users::ActiveModel {
+            email: Set("second-factor-admin@example.test".to_string()),
+            name: Set("Administrator".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let name = RoleType::Admin.as_str();
+        let stored = roles::Entity::find()
+            .filter(roles::Column::Name.eq(name))
+            .one(db)
+            .await
+            .unwrap();
+        let role_id = match stored {
+            Some(role) => role.id,
+            None => {
+                let role = roles::ActiveModel {
+                    name: Set(name.to_string()),
+                    ..Default::default()
+                };
+                role.insert(db).await.unwrap().id
+            }
+        };
+        user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(role_id),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    /// Requiring a second factor from everybody needs an administrator who has
+    /// one, so nobody signs the last working administrator out; turning it off
+    /// and saving anything else needs none.
+    #[tokio::test]
+    async fn requiring_a_second_factor_from_everybody_needs_ones_own_first() {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+        use tower::ServiceExt;
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping second factor settings test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        // Changing the rule is stored with an audit record, which names an
+        // account that exists. This one has no second factor.
+        sea_orm::ActiveModelTrait::insert(
+            sea_orm::IntoActiveModel::<temps_entities::users::ActiveModel>::into_active_model(
+                rotation_test_user(false),
+            ),
+            test_db.connection_arc().as_ref(),
+        )
+        .await
+        .expect("the administrator who saves");
+        let audit = Arc::new(IdentityAudit::default());
+        let state = settings_test_state(test_db.connection_arc(), audit.clone());
+        let rule_changes = || -> Vec<serde_json::Value> {
+            let records = audit.0.lock().unwrap();
+            records
+                .iter()
+                .filter(|(operation, _)| operation == "SECOND_FACTOR_RULES_UPDATED")
+                .map(|(_, record)| serde_json::from_str(record).unwrap())
+                .collect()
+        };
+        let save = |mfa_enabled: bool, body: serde_json::Value| {
+            let state = state.clone();
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(temps_auth::AuthContext::new_session(
+                    rotation_test_user(mfa_enabled),
+                    temps_auth::Role::Admin,
+                ))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            async move {
+                let response = configure_routes()
+                    .with_state(state)
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, body)
+            }
+        };
+        let required = || async {
+            state
+                .config_service
+                .get_settings_uncached()
+                .await
+                .unwrap()
+                .require_mfa_for_all_users
+        };
+        let on = serde_json::json!({ "require_mfa_for_all_users": true });
+        let off = serde_json::json!({ "require_mfa_for_all_users": false });
+
+        let (status, refused) = save(false, on.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error_code"], "OWN_MFA_REQUIRED", "{refused}");
+        assert_eq!(refused["field"], "require_mfa_for_all_users", "{refused}");
+
+        assert!(!required().await, "nothing saved");
+
+        // Their second factor was turned off after the request began.
+        let (status, refused) = save(true, on.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error_code"], "OWN_MFA_REQUIRED", "{refused}");
+        assert!(!required().await, "nothing saved");
+        assert!(rule_changes().is_empty());
+
+        store_administrator_with_mfa(test_db.connection_arc().as_ref()).await;
+        let (status, saved) = save(true, on).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(required().await);
+
+        // Already on: an unrelated save does not trip over the rule.
+        let (status, saved) =
+            save(false, serde_json::json!({ "session_lifetime_hours": 24 })).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(required().await);
+
+        let (status, saved) = save(false, off).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(!required().await);
+
+        let changes: Vec<_> = rule_changes()
+            .iter()
+            .map(|change| {
+                (
+                    change["previous"]["require_mfa_for_all_users"].clone(),
+                    change["new"]["require_mfa_for_all_users"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [(false.into(), true.into()), (true.into(), false.into())],
+            "one record per change, none for the unrelated save"
+        );
+
+        // The records the security notifications announce, stored with each
+        // change of the rule.
+        let announced: Vec<serde_json::Value> = temps_entities::audit_logs::Entity::find()
+            .filter(
+                temps_entities::audit_logs::Column::OperationType
+                    .eq(temps_core::security_events::SECURITY_SETTINGS_OPERATION),
+            )
+            .order_by_asc(temps_entities::audit_logs::Column::Id)
+            .all(test_db.connection_arc().as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str::<serde_json::Value>(&row.data).unwrap()["changes"].take()
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            [
+                serde_json::json!({"require_mfa_for_all_users": {"from": false, "to": true}}),
+                serde_json::json!({"require_mfa_for_all_users": {"from": true, "to": false}}),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -8934,6 +9399,16 @@ mod tests {
         let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .expect("test database");
+        // A changed security setting is saved only with its audit record, which
+        // names an account that exists.
+        sea_orm::ActiveModelTrait::insert(
+            sea_orm::IntoActiveModel::<temps_entities::users::ActiveModel>::into_active_model(
+                rotation_test_user(false),
+            ),
+            test_db.connection_arc().as_ref(),
+        )
+        .await
+        .expect("the administrator who saves");
         let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
         let call = |method: &str, body: Option<serde_json::Value>| {
             let state = state.clone();
@@ -9101,6 +9576,399 @@ mod tests {
                 && payload["previous_enabled"] == false
                 && payload["new_enabled"] == true
         }));
+    }
+
+    /// Security records published to the notifier.
+    #[derive(Default)]
+    struct PublishedEvents(std::sync::Mutex<Vec<temps_core::AuditedEvent>>);
+
+    impl temps_core::AuditEventSink for PublishedEvents {
+        fn accepts(&self, _operation_type: &str) -> bool {
+            true
+        }
+
+        fn offer(&self, event: temps_core::AuditedEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    struct SettingsSave {
+        status: StatusCode,
+        body: serde_json::Value,
+        /// What went through the ordinary audit logger.
+        audited: Vec<(String, String)>,
+        /// What the notifier was offered.
+        published: Vec<temps_core::AuditedEvent>,
+        /// The statements of the transaction that wrote the settings; none
+        /// when no attempt got that far.
+        transaction: Vec<String>,
+        /// Every statement of the save, the refused attempts included.
+        statements: Vec<String>,
+    }
+
+    impl SettingsSave {
+        /// How many statements of the whole save start with `start`.
+        fn count(&self, start: &str) -> usize {
+            self.statements
+                .iter()
+                .filter(|sql| sql.starts_with(start))
+                .count()
+        }
+    }
+
+    /// Settings reads a save makes before it writes the record of a changed
+    /// security setting, the updated row included.
+    const SETTINGS_READS_BEFORE_RECORD: usize = 4;
+
+    /// Reads of an attempt refused because the row had moved: the settings it
+    /// merges onto, one check before its transaction, and the row under the
+    /// write lock.
+    const SETTINGS_READS_OF_A_REFUSED_ATTEMPT: usize = 3;
+
+    /// [`save_settings_while_they_change`] with nobody else saving.
+    async fn save_settings(
+        payload: &'static str,
+        record: Result<(), sea_orm::DbErr>,
+    ) -> SettingsSave {
+        save_settings_while_they_change(payload, record, 0).await
+    }
+
+    /// Save `payload` over the default settings as an administrator, on a
+    /// database that stores the security record or refuses it, and whose
+    /// settings somebody else saves during each of the first `moves` attempts.
+    async fn save_settings_while_they_change(
+        payload: &'static str,
+        record: Result<(), sea_orm::DbErr>,
+        moves: usize,
+    ) -> SettingsSave {
+        use sea_orm::MockExecResult;
+        use tower::ServiceExt;
+        let now = chrono::Utc::now();
+        let row_with = |external_url: Option<String>| temps_entities::settings::Model {
+            id: 1,
+            data: AppSettings {
+                external_url,
+                ..AppSettings::default()
+            }
+            .to_json(),
+            created_at: now,
+            updated_at: now,
+        };
+        let row = || row_with(None);
+        // No two reads agree while the settings keep changing.
+        let changing = (0..moves * SETTINGS_READS_OF_A_REFUSED_ATTEMPT)
+            .map(|save| vec![row_with(Some(format!("https://save-{save}.example.test")))]);
+        let stored = |last_insert_id| MockExecResult {
+            last_insert_id,
+            rows_affected: 1,
+        };
+        let changes_security = payload.contains("require_m");
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
+            .append_query_results(changing)
+            .append_query_results(vec![vec![row()]; SETTINGS_READS_BEFORE_RECORD])
+            .append_exec_results([stored(1)]);
+        if changes_security {
+            db = match record {
+                Ok(()) => db
+                    .append_exec_results([stored(31)])
+                    .append_query_results([vec![temps_entities::audit_logs::Model {
+                        id: 31,
+                        user_id: Some(71),
+                        user_agent: "test".to_string(),
+                        operation_type: "SECURITY_SETTINGS_UPDATED".to_string(),
+                        ip_address_id: None,
+                        audit_date: now,
+                        created_at: now,
+                        data: "{}".to_string(),
+                    }]]),
+                Err(error) => db.append_exec_errors([error]),
+            };
+        }
+        let db = Arc::new(
+            db.append_query_results(vec![vec![row()]; 8])
+                .into_connection(),
+        );
+        let audit = Arc::new(IdentityAudit::default());
+        let published = Arc::new(PublishedEvents::default());
+        let tap = Arc::new(temps_core::AuditEventTap::new());
+        tap.install(published.clone()).unwrap();
+        let mut state = settings_test_state(db.clone(), audit.clone());
+        let writable = Arc::get_mut(&mut state).unwrap();
+        writable.security_audit_service = Arc::new(
+            Arc::try_unwrap(security_audit_over(db.clone()))
+                .unwrap_or_else(|_| panic!("the writer is not shared yet"))
+                .with_event_tap(tap),
+        );
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/settings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(guard_principal(temps_auth::Role::Admin))
+            .extension(RequestMetadata {
+                ip_address: "127.0.0.1".to_string(),
+                user_agent: "test".to_string(),
+                headers: Default::default(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            })
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let response = configure_routes()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let transactions = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the save has finished"))
+            .into_transaction_log()
+            .into_iter()
+            .map(|transaction| {
+                transaction
+                    .statements()
+                    .iter()
+                    .map(|statement| statement.sql.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let transaction = transactions
+            .iter()
+            .find(|sql| position(sql, "UPDATE \"settings\"").is_some())
+            .cloned()
+            .unwrap_or_default();
+        let audited = audit.0.lock().unwrap().clone();
+        let published = published.0.lock().unwrap().clone();
+        SettingsSave {
+            status,
+            body: serde_json::from_slice(&body).unwrap(),
+            audited,
+            published,
+            transaction,
+            statements: transactions.concat(),
+        }
+    }
+
+    fn position(sql: &[String], start: &str) -> Option<usize> {
+        sql.iter().position(|sql| sql.starts_with(start))
+    }
+
+    /// `SETTINGS_UPDATED` says only that somebody saved. Turning off a
+    /// setting that decides how accounts and nodes authenticate is recorded
+    /// on its own, inside the transaction that saves it, and announced once
+    /// that is committed.
+    #[tokio::test]
+    async fn changing_a_security_setting_is_recorded_in_the_same_transaction() {
+        let save = save_settings(
+            r#"{"require_mfa_for_admins":true,"multi_node":{"require_mtls":false,"legacy_shared_token_enabled":false}}"#,
+            Ok(()),
+        )
+        .await;
+
+        assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+        let sql = &save.transaction;
+        let update = position(sql, "UPDATE \"settings\"").unwrap();
+        let record = position(sql, "INSERT INTO \"audit_logs\"")
+            .unwrap_or_else(|| panic!("not recorded in the settings transaction: {sql:?}"));
+        let commit = position(sql, "COMMIT").unwrap();
+        assert!(update < record && record < commit, "{sql:?}");
+        assert_eq!(save.published.len(), 1);
+        assert_eq!(save.published[0].audit_log_id, 31);
+        assert_eq!(
+            save.published[0].operation_type,
+            "SECURITY_SETTINGS_UPDATED"
+        );
+        // Written once: not again through the ordinary logger.
+        assert!(!save
+            .audited
+            .iter()
+            .any(|(event, _)| event == "SECURITY_SETTINGS_UPDATED"));
+    }
+
+    /// The record is the evidence and the alert. When it cannot be written
+    /// the setting does not change, the client is told so, and nobody is
+    /// told of a change that did not happen.
+    #[tokio::test]
+    async fn a_security_setting_that_cannot_be_recorded_is_not_changed() {
+        let save = save_settings(
+            r#"{"require_mfa_for_admins":true}"#,
+            Err(sea_orm::DbErr::Custom(
+                "audit store unavailable".to_string(),
+            )),
+        )
+        .await;
+
+        assert_eq!(save.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            save.body["type"],
+            "https://temps.sh/probs/security-settings-change-not-recorded"
+        );
+        assert!(
+            !save.body.to_string().contains("audit store unavailable"),
+            "{}",
+            save.body
+        );
+        assert!(position(&save.transaction, "ROLLBACK").is_some());
+        assert!(position(&save.transaction, "COMMIT").is_none());
+        assert!(save.published.is_empty());
+        assert!(save.audited.is_empty(), "{:?}", save.audited);
+    }
+
+    #[tokio::test]
+    async fn a_save_that_leaves_the_security_settings_alone_records_no_security_event() {
+        let save = save_settings(r#"{"expose_platform_identity":true}"#, Ok(())).await;
+
+        assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+        assert!(save
+            .audited
+            .iter()
+            .any(|(event, _)| event == "SETTINGS_UPDATED"));
+        assert!(position(&save.transaction, "COMMIT").is_some());
+        assert_eq!(save.count("INSERT INTO \"audit_logs\""), 0);
+        assert!(save.published.is_empty(), "{:?}", save.published);
+    }
+
+    /// Somebody else saved while this one was being prepared, so it is merged
+    /// and tried again. Only the attempt that changes the setting records it:
+    /// the refused ones write no record, not even one that is rolled back.
+    #[tokio::test]
+    async fn a_security_change_saved_on_a_later_attempt_is_recorded_once() {
+        let last = SETTINGS_SAVE_ATTEMPTS - 1;
+        for refused in [1, last] {
+            let save = save_settings_while_they_change(
+                r#"{"require_mfa_for_admins":true}"#,
+                Ok(()),
+                refused,
+            )
+            .await;
+
+            assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+            assert_eq!(save.count("ROLLBACK"), refused, "{:?}", save.statements);
+            assert_eq!(save.count("COMMIT"), 1);
+            assert_eq!(save.count("UPDATE \"settings\""), 1);
+            assert_eq!(
+                save.count("INSERT INTO \"audit_logs\""),
+                1,
+                "one record for one change: {:?}",
+                save.statements
+            );
+            assert!(
+                position(&save.transaction, "INSERT INTO \"audit_logs\"").is_some(),
+                "recorded with the change: {:?}",
+                save.transaction
+            );
+            assert_eq!(save.published.len(), 1, "{:?}", save.published);
+            assert_eq!(save.published[0].audit_log_id, 31);
+            assert_eq!(
+                save.audited
+                    .iter()
+                    .filter(|(event, _)| event == "SETTINGS_UPDATED")
+                    .count(),
+                1,
+                "{:?}",
+                save.audited
+            );
+        }
+    }
+
+    /// The settings changed during every attempt: nothing is saved, so there
+    /// is nothing to record or to announce.
+    #[tokio::test]
+    async fn a_security_change_that_is_finally_refused_is_not_recorded() {
+        let save = save_settings_while_they_change(
+            r#"{"require_mfa_for_admins":true}"#,
+            Ok(()),
+            SETTINGS_SAVE_ATTEMPTS,
+        )
+        .await;
+
+        assert_eq!(save.status, StatusCode::CONFLICT, "{}", save.body);
+        assert_eq!(save.body["title"], "Settings Kept Changing");
+        assert_eq!(save.count("ROLLBACK"), SETTINGS_SAVE_ATTEMPTS);
+        for write in ["COMMIT", "UPDATE", "INSERT"] {
+            assert_eq!(save.count(write), 0, "{write}: {:?}", save.statements);
+        }
+        assert!(save.published.is_empty(), "{:?}", save.published);
+        assert!(save.audited.is_empty(), "{:?}", save.audited);
+    }
+
+    /// The stored record names each setting with both values, and is an event
+    /// the security notifications announce.
+    #[test]
+    fn the_security_settings_record_names_both_values_and_is_announced() {
+        let previous = AppSettings {
+            require_mfa_for_all_users: true,
+            ..AppSettings::default()
+        };
+        let mut next = previous.clone();
+        next.require_mfa_for_admins = true;
+        next.require_mfa_for_all_users = false;
+        next.multi_node.require_mtls = false;
+        next.multi_node.legacy_shared_token_enabled = false;
+        let values = temps_config::SecuritySettingValues::of;
+        let audit = SecuritySettingsUpdatedAudit {
+            context: AuditContext {
+                user_id: 71,
+                ip_address: None,
+                user_agent: "test".to_string(),
+            },
+            changes: security_setting_changes(values(&previous), values(&next)),
+        };
+        let operation = audit.operation_type();
+        let payload = AuditOperation::serialize(&audit).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            stored["changes"],
+            serde_json::json!({
+                "multi_node.legacy_shared_token_enabled": {"from": true, "to": false},
+                "multi_node.require_mtls": {"from": true, "to": false},
+                "require_mfa_for_admins": {"from": false, "to": true},
+                "require_mfa_for_all_users": {"from": true, "to": false},
+            })
+        );
+        let event =
+            temps_core::security_events::classify_security_event(&operation, Some(71), &payload)
+                .unwrap()
+                .expect("a security settings change is a security event");
+        assert_eq!(event.rule.key, "security_settings_changed");
+        assert_eq!(event.details.len(), 1);
+        assert_eq!(event.details[0].0, "Changes");
+        assert_eq!(
+            event.details[0].1,
+            "multi_node.legacy_shared_token_enabled: {from: yes, to: no}, \
+             multi_node.require_mtls: {from: yes, to: no}, \
+             require_mfa_for_admins: {from: no, to: yes}, \
+             require_mfa_for_all_users: {from: yes, to: no}"
+        );
+    }
+
+    #[test]
+    fn only_the_security_settings_that_differ_are_reported() {
+        let previous = AppSettings::default();
+        let values = temps_config::SecuritySettingValues::of;
+        assert!(security_setting_changes(values(&previous), values(&previous)).is_empty());
+
+        let mut next = previous.clone();
+        next.multi_node.require_mtls = !previous.multi_node.require_mtls;
+        next.preview_domain = "preview.example.test".to_string();
+
+        let changes = security_setting_changes(values(&previous), values(&next));
+        assert_eq!(
+            changes.into_iter().collect::<Vec<_>>(),
+            vec![(
+                "multi_node.require_mtls",
+                SecuritySettingChange {
+                    from: previous.multi_node.require_mtls,
+                    to: next.multi_node.require_mtls,
+                }
+            )]
+        );
     }
 
     #[tokio::test]

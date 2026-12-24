@@ -1757,6 +1757,40 @@ pub struct SetRepositoryInheritanceRequest {
     pub inherit: bool,
 }
 
+/// Run `work` on project group `group_id` in a task of its own and wait for
+/// it: a client that disconnects must not stop it between saving a service's
+/// git settings and moving its webhook to the new repository, or recording the
+/// change in the audit log.
+async fn run_to_completion<T: Send + 'static>(
+    operation: &'static str,
+    group_id: i32,
+    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::spawn(async move {
+        let result = work.await;
+        // Logged here: once the client is gone nobody else sees it.
+        if let Err(problem) = &result {
+            tracing::warn!(
+                group_id,
+                operation,
+                status = problem.status_code.as_u16(),
+                "A project group change failed"
+            );
+        }
+        result
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(group_id, operation, error = %error, "A project group change stopped unexpectedly");
+        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .title("Operation Did Not Complete")
+            .detail(format!(
+                "The request to {operation} project group {group_id} stopped unexpectedly: {error}"
+            ))
+            .build()
+    })?
+}
+
 /// The git permissions the project's own git settings endpoint requires.
 fn require_git_permissions(auth: &temps_authz::context::AuthContext) -> Result<(), Problem> {
     permission_guard!(auth, GitConnectionsRead);
@@ -1801,7 +1835,7 @@ pub async fn get_group_repository(
     responses(
         (status = 200, description = "Repository set and written through to every project that follows it; see `services` for per-project outcomes", body = SetGroupRepositoryResponse),
         (status = 400, description = "Connection, repository or branch not usable"),
-        (status = 403, description = "Insufficient permissions, or no access to every project in the group"),
+        (status = 403, description = "Insufficient permissions, no access to every project in the group, or a git connection that is someone else's and not shared (`code: connection_not_shared`)"),
         (status = 404, description = "Project group not found"),
         (status = 409, description = "A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now; nothing was changed. Retry the request"),
         (status = 429, description = "Too many repository changes are being written through at once on this server; nothing was changed. Retry shortly"),
@@ -1830,6 +1864,19 @@ pub async fn set_group_repository(
     require_access_to_all_members(&group, &hidden)?;
     let authorized_followers = require_write_on_followers(&state, &auth, &group).await?;
 
+    let reader = temps_git::ConnectionCaller::from_auth(&auth);
+    if let Some(connection_id) = req.git_provider_connection_id {
+        state
+            .repository
+            .authorize_repository_change(
+                &reader,
+                &group.group,
+                connection_id,
+                &req.repo_owner,
+                &req.repo_name,
+            )
+            .await?;
+    }
     let source = match (req.git_provider_connection_id, req.public_provider) {
         (Some(connection_id), None) => RepositorySource::Connection(connection_id),
         (None, Some(provider)) => RepositorySource::Public(provider),
@@ -1840,49 +1887,54 @@ pub async fn set_group_repository(
             .into())
         }
     };
-    let (_, services) = state
-        .repository
-        .set_repository(
-            group_id,
-            GroupRepositoryInput {
-                source,
-                repo_owner: req.repo_owner,
-                repo_name: req.repo_name,
-                main_branch: req.main_branch,
-            },
-            &authorized_followers,
-            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-                auth.is_instance_admin(),
-            ),
-        )
-        .await?;
-    let group = state.service.get_group(group_id).await?;
+    let (group, services) = run_to_completion("set the repository of", group_id, async move {
+        let (_, services) = state
+            .repository
+            .set_repository(
+                group_id,
+                GroupRepositoryInput {
+                    source,
+                    repo_owner: req.repo_owner,
+                    repo_name: req.repo_name,
+                    main_branch: req.main_branch,
+                },
+                &authorized_followers,
+                temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                    auth.is_instance_admin(),
+                ),
+                &reader,
+            )
+            .await?;
+        let group = state.service.get_group(group_id).await?;
 
-    let mut audit = ProjectGroupAudit::new(
-        "PROJECT_GROUP_REPOSITORY_SET",
-        &auth,
-        &metadata,
-        group.group.id,
-        &group.group.slug,
-    );
-    audit.project_ids = services
-        .iter()
-        .filter(|s| s.error.is_none())
-        .map(|s| s.project_id)
-        .collect();
-    audit.repository = group
-        .group
-        .repo_owner
-        .as_ref()
-        .zip(group.group.repo_name.as_ref())
-        .zip(group.group.main_branch.as_ref())
-        .map(
-            |((owner, name), branch)| match &group.group.public_provider {
-                Some(provider) => format!("{owner}/{name}@{branch} (public, {provider})"),
-                None => format!("{owner}/{name}@{branch}"),
-            },
+        let mut audit = ProjectGroupAudit::new(
+            "PROJECT_GROUP_REPOSITORY_SET",
+            &auth,
+            &metadata,
+            group.group.id,
+            &group.group.slug,
         );
-    audit.record(&state.audit).await;
+        audit.project_ids = services
+            .iter()
+            .filter(|s| s.error.is_none())
+            .map(|s| s.project_id)
+            .collect();
+        audit.repository = group
+            .group
+            .repo_owner
+            .as_ref()
+            .zip(group.group.repo_name.as_ref())
+            .zip(group.group.main_branch.as_ref())
+            .map(
+                |((owner, name), branch)| match &group.group.public_provider {
+                    Some(provider) => format!("{owner}/{name}@{branch} (public, {provider})"),
+                    None => format!("{owner}/{name}@{branch}"),
+                },
+            );
+        audit.record(&state.audit).await;
+        Ok((group, services))
+    })
+    .await?;
 
     Ok(Json(SetGroupRepositoryResponse {
         group: ProjectGroupResponse::build(group, &hidden),
@@ -1980,31 +2032,39 @@ pub async fn set_repository_inheritance(
         ProjectGroupError::NotFound { group_id },
     )?;
 
-    state
-        .repository
-        .set_inheritance(
-            group_id,
-            project_id,
-            req.inherit,
-            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-                auth.is_instance_admin(),
-            ),
-        )
-        .await?;
-    let group = state.service.get_group(group_id).await?;
-    let mut audit = ProjectGroupAudit::new(
-        if req.inherit {
-            "PROJECT_GROUP_PROJECT_FOLLOWS_REPOSITORY"
-        } else {
-            "PROJECT_GROUP_PROJECT_UNFOLLOWS_REPOSITORY"
+    let group = run_to_completion(
+        "change who follows the repository of",
+        group_id,
+        async move {
+            state
+                .repository
+                .set_inheritance(
+                    group_id,
+                    project_id,
+                    req.inherit,
+                    temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                        auth.is_instance_admin(),
+                    ),
+                )
+                .await?;
+            let group = state.service.get_group(group_id).await?;
+            let mut audit = ProjectGroupAudit::new(
+                if req.inherit {
+                    "PROJECT_GROUP_PROJECT_FOLLOWS_REPOSITORY"
+                } else {
+                    "PROJECT_GROUP_PROJECT_UNFOLLOWS_REPOSITORY"
+                },
+                &auth,
+                &metadata,
+                group.group.id,
+                &group.group.slug,
+            );
+            audit.project_id = Some(project_id);
+            audit.record(&state.audit).await;
+            Ok(group)
         },
-        &auth,
-        &metadata,
-        group.group.id,
-        &group.group.slug,
-    );
-    audit.project_id = Some(project_id);
-    audit.record(&state.audit).await;
+    )
+    .await?;
     Ok(Json(ProjectGroupResponse::build(group, &hidden)))
 }
 
@@ -2245,6 +2305,39 @@ pub struct ProjectGroupsApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dropping the request, as a disconnected client does, must not stop a
+    /// change that has started.
+    #[tokio::test]
+    async fn a_group_change_outlives_its_request() {
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (go_on, may_go_on) = tokio::sync::oneshot::channel::<()>();
+        let (finished, has_finished) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(run_to_completion("change", 7, async move {
+            let _ = started.send(());
+            let _ = may_go_on.await;
+            let _ = finished.send(());
+            Ok(())
+        }));
+        has_started.await.expect("the change starts");
+        request.abort();
+        assert!(request.await.expect_err("aborted").is_cancelled());
+        go_on.send(()).expect("the change is still waiting");
+        has_finished.await.expect("the change finishes");
+    }
+
+    #[tokio::test]
+    async fn a_group_change_that_panics_is_a_500_naming_the_group() {
+        let problem = run_to_completion::<()>("change", 7, async { panic!("boom") })
+            .await
+            .expect_err("a panic is not a success");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(problem.body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("project group 7"));
+    }
+
     use temps_authz::context::AuthContext;
     use temps_authz::permissions::Role;
 

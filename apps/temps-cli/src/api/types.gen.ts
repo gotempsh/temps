@@ -3465,6 +3465,20 @@ export type AppSettings = {
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
+    /**
+     * When `true`, every person needs a second factor to sign in, whatever
+     * their role. One who has none sets it up while signing in, with a
+     * password or through single sign-on, before a session is issued. A
+     * session that began without a second factor stops working, and its
+     * owner signs in again. API keys, deployment tokens and existing CLI
+     * logins are not sign-ins and keep working; a new one approved in the
+     * browser needs the second factor too. Defaults to off.
+     *
+     * `require_mfa_for_admins` stays the stricter rule for administrators:
+     * with both on, an administrator without a second factor cannot set one
+     * up with a password alone.
+     */
+    require_mfa_for_all_users?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
@@ -3711,6 +3725,13 @@ export type AppSettingsResponse = {
      * SSO/OIDC sign-in issues them a session.
      */
     require_mfa_for_admins: boolean;
+    /**
+     * When enabled, everybody needs a second factor to sign in. Whoever has
+     * none sets it up while signing in, and sessions that began without one
+     * stop working. API keys and existing CLI logins are not affected; a new
+     * one approved in the browser needs one too.
+     */
+    require_mfa_for_all_users: boolean;
     /**
      * Revision of these settings. Send it back as `expected_revision` when
      * saving, so a save made by someone else since this read is not
@@ -8407,6 +8428,20 @@ export type ConnectedService = {
 };
 
 /**
+ * What the caller may do through a connection.
+ */
+export type ConnectionAccessResponse = {
+    /**
+     * May read repositories through it (copy, deploy, attach to a project).
+     */
+    read: boolean;
+    /**
+     * May change repositories through it (create, commit, open pull requests).
+     */
+    write: boolean;
+};
+
+/**
  * Per-upstream concurrent-connection limiting. Protects the proxy's own
  * connection/file-descriptor budget from a single slow or malicious
  * customer upstream — independent of the request/idle timeouts in
@@ -8440,6 +8475,12 @@ export type ConnectionListResponse = {
 };
 
 export type ConnectionResponse = {
+    /**
+     * What the caller of this request may do through the connection, worked
+     * out by the same check every use goes through. Show it; don't re-derive
+     * it.
+     */
+    access: ConnectionAccessResponse;
     account_name: string;
     account_type: string;
     consecutive_health_failures: number;
@@ -8469,7 +8510,23 @@ export type ConnectionResponse = {
     last_sync_error?: string | null;
     last_sync_error_at?: string | null;
     last_synced_at?: string | null;
+    /**
+     * The person who connected it, by name; null when nobody did (an
+     * installation created without a signed-in user) or the user is gone.
+     */
+    owner_name?: string | null;
     provider_id: number;
+    /**
+     * Who may use the connection: `personal` (only the person who
+     * connected it) or `team` (everyone on this Temps, within their
+     * permissions).
+     */
+    scope: GitConnectionScope;
+    /**
+     * The person who connected it, when it is shared with the team; null
+     * for a personal connection or one nobody connected.
+     */
+    shared_by?: string | null;
     /**
      * Running count of repositories persisted by the current (or most
      * recent) sync. Resets to 0 when a new sync begins; useful for showing
@@ -21061,6 +21118,11 @@ export type GitChangedFile = {
 };
 
 /**
+ * Who may use a git connection.
+ */
+export type GitConnectionScope = 'personal' | 'team';
+
+/**
  * Git push event information that triggered the deployment
  */
 export type GitPushEvent = {
@@ -23095,6 +23157,85 @@ export type ImageRuntimeConfig = {
     command?: Array<string> | null;
     healthCheckPath?: string | null;
     imageRef: string;
+};
+
+/**
+ * An environment's image source and the state of its last scan.
+ */
+export type ImageSourceResponse = {
+    /**
+     * The user who last changed the configuration.
+     */
+    configured_by?: number | null;
+    consecutive_failures: number;
+    created_at: string;
+    environment_id: number;
+    id: number;
+    /**
+     * `registry_host/repository`.
+     */
+    image: string;
+    interval_seconds: number;
+    last_attempted_at?: string | null;
+    last_attempted_digest?: string | null;
+    /**
+     * The tag and digest a deployment was last queued for. A scan deploys
+     * only when the registry resolves to a different digest.
+     */
+    last_attempted_tag?: string | null;
+    last_scan_at?: string | null;
+    /**
+     * Why the last scan failed.
+     */
+    last_scan_error?: string | null;
+    /**
+     * `ok`, `no_match` (the registry was read and no tag qualifies) or
+     * `failed`. Absent before the first scan.
+     */
+    last_scan_status?: string | null;
+    last_seen_digest?: string | null;
+    /**
+     * The tag the policy selected in the last successful scan.
+     */
+    last_seen_tag?: string | null;
+    next_scan_at: string;
+    paused: boolean;
+    policy: PolicyKind;
+    project_id: number;
+    registry_host: string;
+    repository: string;
+    semver_range?: string | null;
+    tag?: string | null;
+    tag_pattern?: string | null;
+    updated_at: string;
+    /**
+     * Names this configuration of this source. It changes whenever the
+     * configuration is saved, and a source removed and created again never
+     * has an earlier one. Send it back with a change, a removal or a scan
+     * request so that it applies to what was read. Opaque: compare it, do
+     * not parse it.
+     */
+    version: string;
+};
+
+/**
+ * Whether the environment follows an image, and the source if it does.
+ * Always `200`: "not configured" is a state the console onboards from, not
+ * an error.
+ */
+export type ImageSourceStatusResponse = {
+    /**
+     * Whether a source can be saved for this environment.
+     */
+    available: boolean;
+    configured: boolean;
+    source?: ImageSourceResponse | null;
+    /**
+     * Why not, when `available` is false: the project does not deploy
+     * images, runs elsewhere, or holds host Docker access, or this is a
+     * preview environment.
+     */
+    unavailable_reason?: string | null;
 };
 
 export type ImpactComparison = {
@@ -32429,6 +32570,11 @@ export type PluginAiToolsResponse = {
 };
 
 /**
+ * How a source chooses its tag.
+ */
+export type PolicyKind = 'tag' | 'semver' | 'alphabetical' | 'numerical';
+
+/**
  * Which policy decided a test.
  */
 export type PolicySource = 'draft' | 'environment' | 'project' | 'none';
@@ -35682,6 +35828,47 @@ export type PushedExternalImageResponse = {
     image_ref: string;
     pushed_at: string;
     size?: number | null;
+};
+
+/**
+ * What an environment should follow.
+ */
+export type PutImageSourceRequest = {
+    /**
+     * Repository to follow, without a tag or digest.
+     */
+    image: string;
+    /**
+     * Seconds between scans, 60 to 86400. Defaults to 300.
+     */
+    interval_seconds?: number | null;
+    /**
+     * Keep the configuration but stop scanning.
+     */
+    paused?: boolean;
+    policy: PolicyKind;
+    /**
+     * Version requirement. Required for policy `semver`, refused otherwise.
+     */
+    semver_range?: string | null;
+    /**
+     * The tag to follow. Required for policy `tag`, refused otherwise.
+     */
+    tag?: string | null;
+    /**
+     * Regular expression a whole tag must match (policies `semver`,
+     * `alphabetical` and `numerical`). Its first capture group, if any, is
+     * the text that is compared.
+     */
+    tag_pattern?: string | null;
+    /**
+     * The `version` of the source this change was made from, or `none`
+     * when the environment followed nothing. When sent, the change is saved
+     * only if that is still so, and refused with `409` if somebody created,
+     * changed, replaced or removed the source meanwhile. Leave it out to
+     * replace whatever is there.
+     */
+    version?: string | null;
 };
 
 export type QueryDataRequest = {
@@ -40179,6 +40366,115 @@ export type SecurityHeadersSettings = {
     x_xss_protection?: string;
 };
 
+/**
+ * A place security notifications can be sent to: a notification provider, or
+ * Temps Cloud.
+ */
+export type SecurityNotificationDestinationResponse = {
+    /**
+     * Whether an administrator approved it to receive security
+     * notifications. They say who did what, with the email address and the
+     * IP address of the account.
+     */
+    approved: boolean;
+    /**
+     * The provider type; `cloud` for Temps Cloud.
+     */
+    destination_type: string;
+    /**
+     * Whether it delivers notifications at all.
+     */
+    enabled: boolean;
+    /**
+     * Stable identifier: `provider:<id>`, or `temps_cloud`.
+     */
+    key: string;
+    name: string;
+    /**
+     * The notification provider; absent for Temps Cloud.
+     */
+    provider_id?: number | null;
+};
+
+/**
+ * One security notification and whether it is sent.
+ */
+export type SecurityNotificationEventResponse = {
+    /**
+     * `false` for the notifications that report changes to these settings
+     * and to the providers that receive security notifications.
+     */
+    can_be_turned_off: boolean;
+    description: string;
+    enabled: boolean;
+    /**
+     * Stable identifier of the notification.
+     */
+    key: string;
+    label: string;
+    /**
+     * Severity it is sent at.
+     */
+    severity: string;
+    /**
+     * When an administrator last changed it; absent when never changed.
+     */
+    updated_at?: string | null;
+};
+
+/**
+ * The security notifications, who receives them, and what the
+ * notifier has had to give up on since the server started.
+ */
+export type SecurityNotificationsResponse = {
+    /**
+     * Whether an approved destination would receive them.
+     */
+    configured: boolean;
+    /**
+     * Every destination that can be approved. Security notifications go to
+     * the approved ones only; notification routes do not apply to them.
+     */
+    destinations: Array<SecurityNotificationDestinationResponse>;
+    /**
+     * Events not notified since the server started because the queue between
+     * the audit log and the notifier was full or the notifier had stopped.
+     */
+    dropped_events: number;
+    events: Array<SecurityNotificationEventResponse>;
+    /**
+     * Events since the server started whose notification failed with an
+     * error.
+     */
+    failed_events: number;
+    /**
+     * Notifications since the server started that some approved destinations
+     * accepted and others did not.
+     */
+    partly_delivered_events: number;
+    /**
+     * Events the queue holds before it drops new ones.
+     */
+    queue_capacity: number;
+    /**
+     * What is missing, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * Networks remembered per administrator for new-network sign-ins.
+     */
+    remembered_networks_per_account: number;
+    /**
+     * Console path that fixes it, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * Notifications since the server started that no destination accepted,
+     * or for which none was approved.
+     */
+    undelivered_events: number;
+};
+
 export type SelectOption = {
     description?: string | null;
     id: string;
@@ -44673,6 +44969,24 @@ export type SwitchoverStatus = {
     updated_at: string;
 };
 
+export type SyncImageSourceRequest = {
+    /**
+     * Also forget the digest that was last attempted, so the scan deploys
+     * what the registry serves even if it was deployed before. Use after a
+     * failed deployment, or to return to the registry's image after a
+     * rollback. Nothing is deployed when the environment already runs
+     * exactly that image and no other deployment is on its way there.
+     */
+    redeploy?: boolean;
+    /**
+     * The `version` the source had when it was read. The scan is asked for
+     * only if the source is still that one, so an image somebody else
+     * pointed the environment at meanwhile is not deployed on the strength
+     * of what was shown before.
+     */
+    version: string;
+};
+
 export type SyncedRepositoryListQuery = {
     direction?: string | null;
     git_provider_connection_id?: number | null;
@@ -47308,6 +47622,14 @@ export type UpdateConfigBody = {
     config?: ProviderConfig | null;
 };
 
+/**
+ * Fields of a git connection that can be changed. Absent fields are left as
+ * they are.
+ */
+export type UpdateConnectionRequest = {
+    scope?: GitConnectionScope | null;
+};
+
 export type UpdateConnectorRequest = {
     /**
      * Publish every worker-served hostname under the domain (true), or only
@@ -48801,6 +49123,34 @@ export type UpdateSecretBody = {
      * removed; an empty value is rejected.
      */
     signing_secret: SecretString;
+};
+
+export type UpdateSecurityNotificationDestination = {
+    /**
+     * Whether it receives security notifications.
+     */
+    approved: boolean;
+    /**
+     * Key of the destination, as listed by the GET endpoint.
+     */
+    key: string;
+};
+
+export type UpdateSecurityNotificationEvent = {
+    enabled: boolean;
+    /**
+     * Key of the notification, as listed by the GET endpoint.
+     */
+    key: string;
+};
+
+/**
+ * The notifications and destinations to change. Ones not listed keep their
+ * setting.
+ */
+export type UpdateSecurityNotificationsRequest = {
+    destinations?: Array<UpdateSecurityNotificationDestination>;
+    events?: Array<UpdateSecurityNotificationEvent>;
 };
 
 export type UpdateSelfRequest = {
@@ -51999,6 +52349,20 @@ export type AppSettingsWritable = {
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
+    /**
+     * When `true`, every person needs a second factor to sign in, whatever
+     * their role. One who has none sets it up while signing in, with a
+     * password or through single sign-on, before a session is issued. A
+     * session that began without a second factor stops working, and its
+     * owner signs in again. API keys, deployment tokens and existing CLI
+     * logins are not sign-ins and keep working; a new one approved in the
+     * browser needs the second factor too. Defaults to off.
+     *
+     * `require_mfa_for_admins` stays the stricter rule for administrators:
+     * with both on, an administrator without a second factor cannot set one
+     * up with a password alone.
+     */
+    require_mfa_for_all_users?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
@@ -62325,11 +62689,11 @@ export type StartSsoMfaEnrollmentData = {
 
 export type StartSsoMfaEnrollmentErrors = {
     /**
-     * No live pending single sign-on challenge
+     * No live pending sign-in challenge
      */
     401: unknown;
     /**
-     * The challenge was not opened by single sign-on, or the request came from another origin
+     * A password may not enrol this user, or the request came from another origin
      */
     403: unknown;
     /**
@@ -74089,6 +74453,50 @@ export type GetConnectionResponses = {
 
 export type GetConnectionResponse = GetConnectionResponses[keyof GetConnectionResponses];
 
+export type UpdateConnectionData = {
+    body: UpdateConnectionRequest;
+    path: {
+        /**
+         * Connection ID
+         */
+        connection_id: number;
+    };
+    query?: never;
+    url: '/git-connections/{connection_id}';
+};
+
+export type UpdateConnectionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not the connection's owner, or an administrator sharing someone else's connection
+     */
+    403: unknown;
+    /**
+     * Connection not found
+     */
+    404: unknown;
+    /**
+     * The connection has no owner and cannot be made personal
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateConnectionResponses = {
+    /**
+     * The connection after the change
+     */
+    200: ConnectionResponse;
+};
+
+export type UpdateConnectionResponse = UpdateConnectionResponses[keyof UpdateConnectionResponses];
+
 export type ActivateConnectionData = {
     body?: never;
     path: {
@@ -74340,7 +74748,7 @@ export type CreateRepositoryData = {
 
 export type CreateRepositoryErrors = {
     /**
-     * Invalid name, owner or description, or the connection is inactive
+     * Invalid name, owner or description, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74348,15 +74756,15 @@ export type CreateRepositoryErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
     /**
-     * A repository with that name already exists
+     * A repository with that name already exists, or the connection is deactivated
      */
     409: unknown;
     /**
@@ -74396,7 +74804,7 @@ export type CommitRepositoryFilesData = {
 
 export type CommitRepositoryFilesErrors = {
     /**
-     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive
+     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74404,15 +74812,15 @@ export type CommitRepositoryFilesErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
     /**
-     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)
+     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated
      */
     409: unknown;
     /**
@@ -74456,7 +74864,7 @@ export type OpenRepositoryPullRequestData = {
 
 export type OpenRepositoryPullRequestErrors = {
     /**
-     * Invalid title, branch or body, or the connection is inactive
+     * Invalid title, branch or body, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74464,13 +74872,17 @@ export type OpenRepositoryPullRequestErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
+    /**
+     * The connection is deactivated
+     */
+    409: unknown;
     /**
      * The git provider rejected or failed the request
      */
@@ -75870,7 +76282,7 @@ export type CreatePlanErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the repository's git connection is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
 };
@@ -82150,6 +82562,10 @@ export type UpdateCloudflareProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -82162,6 +82578,8 @@ export type UpdateCloudflareProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateCloudflareProviderError = UpdateCloudflareProviderErrors[keyof UpdateCloudflareProviderErrors];
 
 export type UpdateCloudflareProviderResponses = {
     /**
@@ -82217,6 +82635,10 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -82229,6 +82651,8 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateNotificationEmailProviderError = UpdateNotificationEmailProviderErrors[keyof UpdateNotificationEmailProviderErrors];
 
 export type UpdateNotificationEmailProviderResponses = {
     /**
@@ -82284,6 +82708,10 @@ export type UpdateSlackProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -82296,6 +82724,8 @@ export type UpdateSlackProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateSlackProviderError = UpdateSlackProviderErrors[keyof UpdateSlackProviderErrors];
 
 export type UpdateSlackProviderResponses = {
     /**
@@ -82363,9 +82793,9 @@ export type UpdateTelegramProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82379,6 +82809,8 @@ export type UpdateTelegramProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateTelegramProviderError = UpdateTelegramProviderErrors[keyof UpdateTelegramProviderErrors];
 
 export type UpdateTelegramProviderResponses = {
     /**
@@ -82434,6 +82866,10 @@ export type UpdateWebhookProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -82446,6 +82882,8 @@ export type UpdateWebhookProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateWebhookProviderError = UpdateWebhookProviderErrors[keyof UpdateWebhookProviderErrors];
 
 export type UpdateWebhookProviderResponses = {
     /**
@@ -82470,6 +82908,10 @@ export type DeleteNotificationProviderData = {
 
 export type DeleteNotificationProviderErrors = {
     /**
+     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -82482,6 +82924,8 @@ export type DeleteNotificationProviderErrors = {
      */
     500: unknown;
 };
+
+export type DeleteNotificationProviderError = DeleteNotificationProviderErrors[keyof DeleteNotificationProviderErrors];
 
 export type DeleteNotificationProviderResponses = {
     /**
@@ -82542,6 +82986,10 @@ export type UpdateNotificationProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
@@ -82550,6 +82998,8 @@ export type UpdateNotificationProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateNotificationProviderError = UpdateNotificationProviderErrors[keyof UpdateNotificationProviderErrors];
 
 export type UpdateNotificationProviderResponses = {
     /**
@@ -87344,7 +87794,7 @@ export type SetGroupRepositoryErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or no access to every project in the group
+     * Insufficient permissions, no access to every project in the group, or a git connection that is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
     /**
@@ -87547,7 +87997,7 @@ export type CreateProjectErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
+     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
      */
     403: unknown;
     /**
@@ -87814,13 +88264,17 @@ export type UpdateProjectErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -99841,6 +100295,212 @@ export type ListEnvironmentEgressRecordsResponses = {
 
 export type ListEnvironmentEgressRecordsResponse = ListEnvironmentEgressRecordsResponses[keyof ListEnvironmentEgressRecordsResponses];
 
+export type DeleteImageSourceData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query: {
+        /**
+         * The `version` the source had when it was read. The source is removed
+         * only if it is still that one.
+         */
+        version: string;
+    };
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type DeleteImageSourceErrors = {
+    /**
+     * No `version` was sent
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found, or it follows no image
+     */
+    404: unknown;
+    /**
+     * The source is not the `version` the request names any more; nothing was removed
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteImageSourceResponses = {
+    /**
+     * Image source removed
+     */
+    204: void;
+};
+
+export type DeleteImageSourceResponse = DeleteImageSourceResponses[keyof DeleteImageSourceResponses];
+
+export type GetImageSourceData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type GetImageSourceErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project or environment not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetImageSourceResponses = {
+    /**
+     * The environment's image source, if it has one
+     */
+    200: ImageSourceStatusResponse;
+};
+
+export type GetImageSourceResponse = GetImageSourceResponses[keyof GetImageSourceResponses];
+
+export type PutImageSourceData = {
+    body: PutImageSourceRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type PutImageSourceErrors = {
+    /**
+     * Invalid image, policy or interval
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project or environment not found
+     */
+    404: unknown;
+    /**
+     * The project cannot follow an image, or the source is not the `version` the request names any more
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PutImageSourceResponses = {
+    /**
+     * Image source saved
+     */
+    200: ImageSourceResponse;
+};
+
+export type PutImageSourceResponse = PutImageSourceResponses[keyof PutImageSourceResponses];
+
+export type SyncImageSourceData = {
+    body: SyncImageSourceRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source/sync';
+};
+
+export type SyncImageSourceErrors = {
+    /**
+     * No `version` was sent
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found, or it follows no image
+     */
+    404: unknown;
+    /**
+     * The image source is paused, or it is not the `version` the request names any more
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SyncImageSourceResponses = {
+    /**
+     * Scan scheduled
+     */
+    202: ImageSourceResponse;
+};
+
+export type SyncImageSourceResponse = SyncImageSourceResponses[keyof SyncImageSourceResponses];
+
 export type DeleteEnvironmentIpAccessData = {
     body?: never;
     path: {
@@ -106828,13 +107488,17 @@ export type UpdateGitSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again. Or another change to its git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -106880,6 +107544,10 @@ export type ReinstallGithubWebhookErrors = {
      */
     404: unknown;
     /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -106923,6 +107591,10 @@ export type ReinstallGitlabWebhookErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -112256,13 +112928,17 @@ export type UpdateProjectSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
+     * Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
@@ -116453,6 +117129,76 @@ export type ListSandboxInternalAddressesResponses = {
 };
 
 export type ListSandboxInternalAddressesResponse = ListSandboxInternalAddressesResponses[keyof ListSandboxInternalAddressesResponses];
+
+export type GetSecurityNotificationsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/security-notifications';
+};
+
+export type GetSecurityNotificationsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetSecurityNotificationsError = GetSecurityNotificationsErrors[keyof GetSecurityNotificationsErrors];
+
+export type GetSecurityNotificationsResponses = {
+    /**
+     * Security notifications, their settings and destinations
+     */
+    200: SecurityNotificationsResponse;
+};
+
+export type GetSecurityNotificationsResponse = GetSecurityNotificationsResponses[keyof GetSecurityNotificationsResponses];
+
+export type UpdateSecurityNotificationsData = {
+    body: UpdateSecurityNotificationsRequest;
+    path?: never;
+    query?: never;
+    url: '/security-notifications';
+};
+
+export type UpdateSecurityNotificationsErrors = {
+    /**
+     * Unknown or repeated notification or destination, a notification that cannot be turned off, or nothing to change
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type UpdateSecurityNotificationsError = UpdateSecurityNotificationsErrors[keyof UpdateSecurityNotificationsErrors];
+
+export type UpdateSecurityNotificationsResponses = {
+    /**
+     * The settings after the change
+     */
+    200: SecurityNotificationsResponse;
+};
+
+export type UpdateSecurityNotificationsResponse = UpdateSecurityNotificationsResponses[keyof UpdateSecurityNotificationsResponses];
 
 export type GeneralAccessCapabilityData = {
     body?: never;
@@ -122324,6 +123070,10 @@ export type DisableMfaErrors = {
      */
     403: unknown;
     /**
+     * The caller is an administrator who could not sign in again without a second factor
+     */
+    409: unknown;
+    /**
      * Second factor locked after repeated wrong codes
      */
     429: unknown;
@@ -122838,7 +123588,7 @@ export type ResetUserMfaErrors = {
      */
     404: unknown;
     /**
-     * User is deleted, or has no MFA enrolled
+     * User is deleted, has no MFA enrolled, or is the only administrator who can sign in
      */
     409: unknown;
     /**
