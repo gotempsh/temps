@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use super::*;
+use crate::services::tests::MockManagedNotificationSender;
+
+const SOON: Duration = Duration::from_millis(5);
+const WITHIN: Duration = Duration::from_secs(5);
+
+fn provider(cloud: &Arc<MockManagedNotificationSender>) -> TempsCloudProvider {
+    TempsCloudProvider {
+        cloud: cloud.clone(),
+    }
+}
+
+fn notice() -> Notification {
+    Notification::new(
+        "Administrator created or promoted",
+        "Ada gave a user a role.",
+    )
+}
+
+fn retries(later_attempts: usize) -> CloudRetries {
+    CloudRetries::new(vec![SOON; later_attempts], WITHIN, MAX_WAITING)
+}
+
+async fn approved() -> StillReceives {
+    StillReceives::Yes
+}
+
+/// Temps Cloud is away for one request more than its client makes by itself,
+/// then back: the notification is accepted once, under one source ID, and
+/// the attempt that started it does not wait for that.
+#[tokio::test]
+async fn a_copy_temps_cloud_could_not_take_is_delivered_once_when_it_is_back() {
+    let cloud = Arc::new(MockManagedNotificationSender::away_for(4));
+    let retries = retries(5);
+    let notification = notice();
+
+    let first = retries
+        .send(&provider(&cloud), &notification, WITHIN, approved)
+        .await;
+    assert_eq!(first, DeliveryOutcome::StillTrying);
+    assert_eq!(
+        cloud.calls.load(Ordering::SeqCst),
+        1,
+        "one request, not the client's three"
+    );
+
+    assert_eq!(retries.settled(&notification.id).await, Some(true));
+    assert_eq!(retries.settled(&notification.id).await, None);
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(cloud.requests.lock().unwrap().len(), 1);
+    let source_ids = cloud.pseudonym_inputs.lock().unwrap();
+    assert_eq!(source_ids.len(), 5);
+    assert!(
+        source_ids.iter().all(|id| *id == notification.id),
+        "every attempt must carry the notification's own ID: {source_ids:?}"
+    );
+}
+
+/// Accepted at once: nothing waits, nothing is sent again.
+#[tokio::test]
+async fn a_copy_temps_cloud_accepts_is_sent_once() {
+    let cloud = Arc::new(MockManagedNotificationSender::away_for(0));
+    let retries = retries(5);
+    let notification = notice();
+
+    let first = retries
+        .send(&provider(&cloud), &notification, WITHIN, approved)
+        .await;
+    assert_eq!(first, DeliveryOutcome::Accepted);
+    assert_eq!(retries.settled(&notification.id).await, None);
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A refusal will not pass by waiting.
+#[tokio::test]
+async fn a_refused_copy_is_not_sent_again() {
+    let cloud = Arc::new(MockManagedNotificationSender::failing());
+    let retries = retries(5);
+    let notification = notice();
+
+    let first = retries
+        .send(&provider(&cloud), &notification, WITHIN, approved)
+        .await;
+    assert_eq!(first, DeliveryOutcome::GaveUp);
+    assert_eq!(retries.settled(&notification.id).await, None);
+    assert!(cloud.requests.lock().unwrap().is_empty());
+    assert_eq!(cloud.pseudonym_inputs.lock().unwrap().len(), 1);
+}
+
+/// An outage that outlasts the attempts ends them.
+#[tokio::test]
+async fn the_attempts_end() {
+    let cloud = Arc::new(MockManagedNotificationSender::away_for(usize::MAX));
+    let retries = retries(3);
+    let notification = notice();
+
+    let first = retries
+        .send(&provider(&cloud), &notification, WITHIN, approved)
+        .await;
+    assert_eq!(first, DeliveryOutcome::StillTrying);
+    assert_eq!(retries.settled(&notification.id).await, Some(false));
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 4);
+    assert!(cloud.requests.lock().unwrap().is_empty());
+}
+
+/// An administrator who takes Temps Cloud away while a copy waits for it
+/// ends the attempts; a moment in which that cannot be read costs one.
+#[tokio::test]
+async fn nothing_is_sent_once_temps_cloud_no_longer_receives() {
+    for (answers, requests_made, delivered) in [
+        (vec![StillReceives::No], 1, 0),
+        (vec![StillReceives::Unknown, StillReceives::Yes], 2, 1),
+    ] {
+        let cloud = Arc::new(MockManagedNotificationSender::away_for(1));
+        let retries = retries(answers.len());
+        let answers = Arc::new(std::sync::Mutex::new(answers.into_iter()));
+        let still_receives = move || {
+            let answer = answers.lock().unwrap().next();
+            async move { answer.unwrap_or(StillReceives::No) }
+        };
+
+        let notification = notice();
+        let first = retries
+            .send(&provider(&cloud), &notification, WITHIN, still_receives)
+            .await;
+        assert_eq!(first, DeliveryOutcome::StillTrying);
+        assert_eq!(
+            retries.settled(&notification.id).await,
+            Some(delivered == 1)
+        );
+        assert_eq!(cloud.calls.load(Ordering::SeqCst), requests_made);
+        assert_eq!(cloud.requests.lock().unwrap().len(), delivered);
+    }
+}
+
+/// What waits is bounded: one more is given up at its first failure.
+#[tokio::test]
+async fn one_more_copy_than_may_wait_is_given_up() {
+    let cloud = Arc::new(MockManagedNotificationSender::away_for(usize::MAX));
+    let retries = CloudRetries::new(vec![Duration::from_secs(600)], WITHIN, 1);
+
+    let first = retries
+        .send(&provider(&cloud), &notice(), WITHIN, approved)
+        .await;
+    let second = retries
+        .send(&provider(&cloud), &notice(), WITHIN, approved)
+        .await;
+    assert_eq!(first, DeliveryOutcome::StillTrying);
+    assert_eq!(second, DeliveryOutcome::GaveUp);
+}
+
+/// The attempts span a short outage and stay within a couple of minutes.
+#[test]
+fn the_attempts_span_a_short_outage_and_no_more() {
+    let span: Duration = LATER_ATTEMPTS.iter().sum();
+    assert!(span >= Duration::from_secs(30), "{span:?}");
+    let longest = span + ATTEMPT_TIMEOUT * (LATER_ATTEMPTS.len() as u32 + 1);
+    assert!(longest <= Duration::from_secs(180), "{longest:?}");
+    assert!(LATER_ATTEMPTS.len() <= 6);
+}

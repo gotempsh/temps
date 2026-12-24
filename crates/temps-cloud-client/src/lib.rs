@@ -708,8 +708,26 @@ impl CloudClient {
         T: serde::Serialize + ?Sized,
         R: serde::de::DeserializeOwned,
     {
+        self.post_managed_json(path, token, body, 3).await
+    }
+
+    /// Post `body` up to `attempts` times, a short wait apart, while the
+    /// backend cannot be reached or answers that it is busy or failing. Any
+    /// other answer is final. Out of attempts it is
+    /// [`CloudError::Unreachable`], the one failure worth sending again.
+    async fn post_managed_json<T, R>(
+        &self,
+        path: &str,
+        token: &str,
+        body: &T,
+        attempts: u32,
+    ) -> Result<R, CloudError>
+    where
+        T: serde::Serialize + ?Sized,
+        R: serde::de::DeserializeOwned,
+    {
         let mut last_failure = None;
-        for attempt in 0..3 {
+        for attempt in 0..attempts {
             match self
                 .http
                 .post(self.backend.endpoint(path))
@@ -728,7 +746,7 @@ impl CloudClient {
                 }
                 Err(error) => last_failure = Some(error.without_url().to_string()),
             }
-            if attempt < 2 {
+            if attempt + 1 < attempts {
                 tokio::time::sleep(Duration::from_millis(100 * (1 << attempt))).await;
             }
         }
@@ -746,6 +764,19 @@ impl CloudClient {
         request: &ManagedNotificationRequest,
     ) -> Result<ManagedNotificationAccepted, CloudError> {
         self.retry_backup_json("/v1/notifications", token, request)
+            .await
+    }
+
+    /// [`Self::send_notification`] as one request, for a caller that makes
+    /// the later attempts itself: the two must not multiply. The backend
+    /// keeps one notification for each source id, so sending the same
+    /// request again after an answer that was lost does not repeat it.
+    pub async fn send_notification_once(
+        &self,
+        token: &str,
+        request: &ManagedNotificationRequest,
+    ) -> Result<ManagedNotificationAccepted, CloudError> {
+        self.post_managed_json("/v1/notifications", token, request, 1)
             .await
     }
 
@@ -1393,6 +1424,81 @@ mod tests {
                 .expect("notification source ids lock")
                 .as_slice(),
             [source_id, "stable-private-source-id".to_string()]
+        );
+    }
+
+    /// A client of a stub that answers its first notification request with a
+    /// temporary outage and accepts the ones after it. `None` where the
+    /// sandbox does not allow listening.
+    async fn client_of_notification_stub() -> Option<(CloudClient, Arc<NotificationStub>)> {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping notification stub test: sandbox denied TCP bind");
+                return None;
+            }
+            Err(error) => panic!("bind notification stub: {error}"),
+        };
+        let address = listener.local_addr().expect("notification stub address");
+        let state = Arc::new(NotificationStub {
+            calls: AtomicUsize::new(0),
+            source_ids: Mutex::new(Vec::new()),
+        });
+        let app = Router::new()
+            .route("/v1/notifications", post(notification_stub))
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve notification stub");
+        });
+        let client = CloudClient::new(
+            BackendUrl::loopback_development(&format!("http://{address}"))
+                .expect("loopback notification backend"),
+        )
+        .expect("cloud client");
+        Some((client, state))
+    }
+
+    fn security_notification() -> ManagedNotificationRequest {
+        ManagedNotificationRequest {
+            source_notification_id: "stable-private-source-id".into(),
+            title: "Administrator created".into(),
+            message: "A user was given an administrator role".into(),
+            severity: temps_cloud_protocol::ManagedNotificationSeverity::Critical,
+            metadata: Default::default(),
+        }
+    }
+
+    /// The single request a caller with attempts of its own asks for: one
+    /// call for one failure, reported as the failure worth sending again, and
+    /// the same source id accepted when that caller sends it again.
+    #[tokio::test]
+    async fn a_single_notification_request_is_not_repeated_by_the_client() {
+        let Some((client, state)) = client_of_notification_stub().await else {
+            return;
+        };
+        let request = security_notification();
+
+        let failed = client
+            .send_notification_once("instance-token", &request)
+            .await
+            .expect_err("the stub's first answer is a temporary outage");
+        assert!(matches!(failed, CloudError::Unreachable { .. }), "{failed}");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+
+        client
+            .send_notification_once("instance-token", &request)
+            .await
+            .expect("the same request is accepted once the backend is back");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state
+                .source_ids
+                .lock()
+                .expect("notification source ids lock")
+                .as_slice(),
+            ["stable-private-source-id", "stable-private-source-id"]
         );
     }
 

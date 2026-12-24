@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sea_orm::{DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement};
@@ -26,7 +26,7 @@ use temps_core::security_events::{
     ADMINISTRATOR_ROLES,
 };
 use temps_core::AuditedEvent;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, error, info, warn};
 
 use super::destinations::{SecurityDeliveryAttempt, SecurityDestinationId, SecurityEventDelivery};
@@ -62,12 +62,26 @@ pub enum DispatchOutcome {
     NoDestination,
     /// Sent, and no destination accepted it.
     Undelivered,
+    /// Not accepted by every approved destination yet, and the sender of one
+    /// goes on trying by itself. The event is counted and logged as one of
+    /// the four above once that sender is done; the events behind it do not
+    /// wait for that.
+    StillSending {
+        /// Whether another destination has accepted it already.
+        reached_someone: bool,
+    },
 }
 
 impl DispatchOutcome {
-    /// Whether somebody received the notification.
+    /// Whether somebody received the notification. A sign-in whose only
+    /// copy is still being sent has reached nobody yet, so its network is
+    /// not remembered and the next sign-in from it is reported again.
     fn reached_someone(self) -> bool {
-        matches!(self, Self::Delivered | Self::PartlyDelivered)
+        match self {
+            Self::Delivered | Self::PartlyDelivered => true,
+            Self::StillSending { reached_someone } => reached_someone,
+            _ => false,
+        }
     }
 }
 
@@ -95,6 +109,9 @@ struct SendProgress {
     /// attempts its own sender makes, or asking for a longer wait than one
     /// notification is given.
     gave_up: HashSet<SecurityDestinationId>,
+    /// Not delivered when their attempt returned, and still being tried by
+    /// their own sender, which reports what comes of it.
+    still_trying: HashSet<SecurityDestinationId>,
     /// Whether a destination that accepted it missed some of its recipients.
     missed_recipients: bool,
 }
@@ -112,6 +129,7 @@ impl SendProgress {
     fn skip(&self) -> HashSet<SecurityDestinationId> {
         let mut skip = self.accepted.clone();
         skip.extend(&self.gave_up);
+        skip.extend(&self.still_trying);
         if !self.accepted.is_empty() {
             skip.extend(&self.timed_out);
         }
@@ -134,6 +152,7 @@ impl SendProgress {
         self.missed_recipients |= !attempt.partly.is_empty();
         self.timed_out.extend(&attempt.timed_out);
         self.gave_up.extend(attempt.gave_up);
+        self.still_trying.extend(attempt.still_trying);
         let mut wait = Duration::ZERO;
         for (id, asked) in attempt.retry_after {
             if asked > longest_wait {
@@ -151,6 +170,38 @@ impl SendProgress {
             destinations.extend(attempt.timed_out);
         }
         (!destinations.is_empty()).then_some(NextAttempt { destinations, wait })
+    }
+
+    /// Add what became of the destinations whose sender went on trying:
+    /// delivered in the end or not, and not when nothing is said of one.
+    fn settle(&mut self, settled: Vec<(SecurityDestinationId, bool)>) {
+        for (id, delivered) in settled {
+            if !self.still_trying.remove(&id) {
+                continue;
+            }
+            if delivered {
+                self.accepted.insert(id);
+            } else {
+                self.gave_up.insert(id);
+            }
+        }
+        self.gave_up.extend(self.still_trying.drain());
+    }
+
+    /// What the attempts came to, once no sender is still trying.
+    /// `nothing_left` says whether the last attempt left no destination to
+    /// try again, or why it failed as a whole.
+    fn outcome<E>(&self, nothing_left: Result<bool, E>) -> Result<DispatchOutcome, E> {
+        let reached_someone = !self.accepted.is_empty();
+        let everyone =
+            self.timed_out.is_empty() && self.gave_up.is_empty() && !self.missed_recipients;
+        match nothing_left {
+            Ok(true) if reached_someone && everyone => Ok(DispatchOutcome::Delivered),
+            _ if reached_someone => Ok(DispatchOutcome::PartlyDelivered),
+            Ok(true) if everyone => Ok(DispatchOutcome::NoDestination),
+            Ok(_) => Ok(DispatchOutcome::Undelivered),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -196,6 +247,9 @@ pub struct SecurityEventDispatcher {
     stats: Arc<SecurityEventStats>,
     send_retry: RetryConfig,
     timeout: Duration,
+    /// The events waiting for a sender that went on trying, to be counted
+    /// when it is done. Dropped, and so stopped, with the dispatcher.
+    settling: Mutex<JoinSet<()>>,
 }
 
 impl SecurityEventDispatcher {
@@ -213,6 +267,7 @@ impl SecurityEventDispatcher {
             stats,
             send_retry: RetryConfig::new(3),
             timeout: DISPATCH_TIMEOUT,
+            settling: Mutex::new(JoinSet::new()),
         }
     }
 
@@ -232,14 +287,24 @@ impl SecurityEventDispatcher {
                 timeout_secs: self.timeout.as_secs(),
             }),
         };
+        Self::conclude(&self.stats, audit_log_id, &operation_type, result);
+    }
+
+    /// Count and log what became of one event.
+    fn conclude(
+        stats: &SecurityEventStats,
+        audit_log_id: i32,
+        operation_type: &str,
+        result: Result<DispatchOutcome, SecurityEventDispatchError>,
+    ) {
         match result {
             Ok(DispatchOutcome::Delivered) => {
-                self.stats.delivered.fetch_add(1, Ordering::Relaxed);
+                stats.delivered.fetch_add(1, Ordering::Relaxed);
                 info!(audit_log_id, %operation_type, "security notification delivered");
             }
             Ok(DispatchOutcome::PartlyDelivered) => {
-                self.stats.delivered.fetch_add(1, Ordering::Relaxed);
-                self.stats.partly_delivered.fetch_add(1, Ordering::Relaxed);
+                stats.delivered.fetch_add(1, Ordering::Relaxed);
+                stats.partly_delivered.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     audit_log_id,
                     %operation_type,
@@ -247,7 +312,7 @@ impl SecurityEventDispatcher {
                 );
             }
             Ok(DispatchOutcome::NoDestination) => {
-                self.stats.undelivered.fetch_add(1, Ordering::Relaxed);
+                stats.undelivered.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     audit_log_id,
                     %operation_type,
@@ -255,18 +320,27 @@ impl SecurityEventDispatcher {
                 );
             }
             Ok(DispatchOutcome::Undelivered) => {
-                self.stats.undelivered.fetch_add(1, Ordering::Relaxed);
+                stats.undelivered.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     audit_log_id,
                     %operation_type,
                     "security notification accepted by no destination; check the approved notification providers"
                 );
             }
+            // Counted by `conclude_when_settled`, as what it finally is.
+            Ok(DispatchOutcome::StillSending { reached_someone }) => {
+                info!(
+                    audit_log_id,
+                    %operation_type,
+                    reached_someone,
+                    "security notification still being sent to a destination that could not take it yet"
+                );
+            }
             Ok(outcome) => {
                 debug!(audit_log_id, %operation_type, ?outcome, "no security notification for this audit log entry");
             }
             Err(error) => {
-                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                stats.failed.fetch_add(1, Ordering::Relaxed);
                 error!(audit_log_id, %operation_type, %error, "security notification failed");
             }
         }
@@ -406,7 +480,10 @@ impl SecurityEventDispatcher {
     /// Send `notification` to every approved destination, trying again the
     /// ones worth it ([`super::destinations::DeliveryOutcome::TryAgain`]):
     /// this loop is the only one that does, so a destination whose sender
-    /// makes attempts of its own is not started again here. A destination
+    /// makes attempts of its own is not started again here, whether they are
+    /// used up or still going on. While one is still going on (Temps Cloud's
+    /// copy), the answer is [`DispatchOutcome::StillSending`] and the event is
+    /// counted when that sender is done. A destination
     /// that said how long to wait is not asked sooner, and is given up when
     /// that is longer than `send_retry.max_delay`. One that accepted it is
     /// never sent it twice. One that did not answer in time is tried again
@@ -458,21 +535,62 @@ impl SecurityEventDispatcher {
             }
             tokio::time::sleep(wait).await;
         }
-        let reached_someone = !progress.accepted.is_empty();
-        let everyone = progress.timed_out.is_empty()
-            && progress.gave_up.is_empty()
-            && !progress.missed_recipients;
-        match left {
-            Ok(None) if reached_someone && everyone => Ok(DispatchOutcome::Delivered),
-            _ if reached_someone => Ok(DispatchOutcome::PartlyDelivered),
-            Ok(None) if everyone => Ok(DispatchOutcome::NoDestination),
-            Ok(_) => Ok(DispatchOutcome::Undelivered),
-            Err(source) => Err(SecurityEventDispatchError::Send {
+        let nothing_left = left.map(|next| next.is_none());
+        if !progress.still_trying.is_empty() {
+            let reached_someone = !progress.accepted.is_empty();
+            self.conclude_when_settled(matched, audit_log_id, notification, progress, nothing_left);
+            return Ok(DispatchOutcome::StillSending { reached_someone });
+        }
+        progress
+            .outcome(nothing_left)
+            .map_err(|source| SecurityEventDispatchError::Send {
                 event_key: matched.rule.key,
                 audit_log_id,
                 source,
-            }),
-        }
+            })
+    }
+
+    /// Count and log the event once the senders that went on trying are
+    /// done, in a task of its own: the queue goes on with the next event.
+    /// One that does not settle within the time an event has is counted as
+    /// not delivered there.
+    fn conclude_when_settled(
+        &self,
+        matched: &SecurityEventMatch,
+        audit_log_id: i32,
+        notification: &NotificationData,
+        mut progress: SendProgress,
+        nothing_left: Result<bool, CoreNotificationError>,
+    ) {
+        let (delivery, stats, within) = (self.delivery.clone(), self.stats.clone(), self.timeout);
+        let (event_key, operation_type) = (matched.rule.key, matched.operation.audit_operation);
+        let notification = notification.clone();
+        let settle = async move {
+            let settled = tokio::time::timeout(within, delivery.settled(&notification))
+                .await
+                .unwrap_or_default();
+            progress.settle(settled);
+            let result =
+                progress
+                    .outcome(nothing_left)
+                    .map_err(|source| SecurityEventDispatchError::Send {
+                        event_key,
+                        audit_log_id,
+                        source,
+                    });
+            Self::conclude(&stats, audit_log_id, operation_type, result);
+        };
+        let mut settling = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
+        while settling.try_join_next().is_some() {}
+        settling.spawn(settle);
+    }
+
+    /// Wait until every event waiting for a sender has been counted.
+    #[cfg(test)]
+    async fn all_settled(&self) {
+        let mut settling =
+            std::mem::take(&mut *self.settling.lock().unwrap_or_else(PoisonError::into_inner));
+        while settling.join_next().await.is_some() {}
     }
 
     async fn load_actor(

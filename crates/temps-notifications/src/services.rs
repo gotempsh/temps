@@ -40,6 +40,7 @@ use temps_entities::{
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
+mod cloud_retry;
 mod delivery_failure;
 mod departures;
 pub use departures::{Departures, DestinationSnapshot};
@@ -1192,8 +1193,28 @@ const CLOUD_METADATA_ALLOWLIST: &[&str] = &["environment", "event_kind", "resour
 pub enum CloudNotificationError {
     #[error("Could not create a private identifier for the managed notification")]
     Pseudonymization,
+    /// It could not be reached, or it answered that it is busy or failing:
+    /// the one failure the same notification is worth sending again after.
+    #[error(
+        "The managed notification provider could not be reached or is not accepting notifications now"
+    )]
+    Unavailable,
     #[error("The managed notification provider could not accept the notification")]
     Delivery,
+}
+
+impl CloudNotificationError {
+    /// What a failed send to Temps Cloud means. Only a backend that could not
+    /// be reached or said it is busy or failing may accept the same request
+    /// later; a rejected credential, a switched-off feature, a missing link
+    /// and a refused payload stay as they are until somebody changes them.
+    fn of(error: &temps_cloud::CloudServiceError) -> Self {
+        if error.is_backend_unavailable() {
+            Self::Unavailable
+        } else {
+            Self::Delivery
+        }
+    }
 }
 
 #[async_trait]
@@ -1204,7 +1225,14 @@ trait ManagedNotificationSender: Send + Sync {
         &self,
         notification_id: &str,
     ) -> std::result::Result<String, CloudNotificationError>;
+    /// Send `request`, with the few quick attempts the client makes itself.
     async fn send_managed_notification(
+        &self,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError>;
+    /// Send `request` as one request, for a caller that makes the later
+    /// attempts itself ([`cloud_retry`]).
+    async fn send_managed_notification_once(
         &self,
         request: &ManagedNotificationRequest,
     ) -> std::result::Result<(), CloudNotificationError>;
@@ -1236,11 +1264,22 @@ impl ManagedNotificationSender for CloudService {
         self.send_notification(request)
             .await
             .map(|_| ())
-            .map_err(|_| CloudNotificationError::Delivery)
+            .map_err(|error| CloudNotificationError::of(&error))
+    }
+
+    async fn send_managed_notification_once(
+        &self,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError> {
+        self.send_notification_once(request)
+            .await
+            .map(|_| ())
+            .map_err(|error| CloudNotificationError::of(&error))
     }
 }
 
 /// The only managed provider exposed by OSS. Cloud owns all concrete sinks.
+#[derive(Clone)]
 pub struct TempsCloudProvider {
     cloud: Arc<dyn ManagedNotificationSender>,
 }
@@ -1399,13 +1438,16 @@ fn cloud_metadata(notification: &Notification) -> BTreeMap<String, String> {
         .collect()
 }
 
-#[async_trait]
-impl NotificationProvider for TempsCloudProvider {
-    async fn initialize(&mut self, _db: Arc<DatabaseConnection>) -> Result<()> {
-        Ok(())
-    }
-
-    async fn send(&self, notification: &Notification) -> Result<()> {
+impl TempsCloudProvider {
+    /// What Temps Cloud is sent for `notification`. Its
+    /// `source_notification_id` is the notification's ID keyed with the
+    /// link's credential: the same for every send of one notification through
+    /// one link, and Temps Cloud keeps one notification for each. That is
+    /// what makes sending it again safe.
+    fn request(
+        &self,
+        notification: &Notification,
+    ) -> std::result::Result<ManagedNotificationRequest, CloudNotificationError> {
         let severity = match notification.effective_severity() {
             NotificationSeverity::Debug => ManagedNotificationSeverity::Debug,
             NotificationSeverity::Info => ManagedNotificationSeverity::Info,
@@ -1414,15 +1456,41 @@ impl NotificationProvider for TempsCloudProvider {
             NotificationSeverity::Critical => ManagedNotificationSeverity::Critical,
             NotificationSeverity::Emergency => ManagedNotificationSeverity::Emergency,
         };
-        let source_notification_id = self.cloud.pseudonymize_notification_id(&notification.id)?;
+        Ok(ManagedNotificationRequest {
+            source_notification_id: self.cloud.pseudonymize_notification_id(&notification.id)?,
+            title: bound_cloud_text(&notification.title, CLOUD_TITLE_MAX_CHARS),
+            message: bound_cloud_text(notification.text_body(), CLOUD_MESSAGE_MAX_CHARS),
+            severity,
+            metadata: cloud_metadata(notification),
+        })
+    }
+
+    /// [`NotificationProvider::send`] as one request, for
+    /// [`cloud_retry`], which makes the later attempts.
+    async fn send_once(
+        &self,
+        notification: &Notification,
+    ) -> std::result::Result<(), CloudNotificationError> {
         self.cloud
-            .send_managed_notification(&ManagedNotificationRequest {
-                source_notification_id,
-                title: bound_cloud_text(&notification.title, CLOUD_TITLE_MAX_CHARS),
-                message: bound_cloud_text(notification.text_body(), CLOUD_MESSAGE_MAX_CHARS),
-                severity,
-                metadata: cloud_metadata(notification),
-            })
+            .send_managed_notification_once(&self.request(notification)?)
+            .await
+    }
+
+    /// Whether the instance is linked and its notifications are switched on.
+    fn can_send(&self) -> bool {
+        self.cloud.notifications_enabled() && self.cloud.notifications_available()
+    }
+}
+
+#[async_trait]
+impl NotificationProvider for TempsCloudProvider {
+    async fn initialize(&mut self, _db: Arc<DatabaseConnection>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send(&self, notification: &Notification) -> Result<()> {
+        self.cloud
+            .send_managed_notification(&self.request(notification)?)
             .await?;
         Ok(())
     }
@@ -2470,6 +2538,8 @@ pub struct NotificationService {
     /// snapshot of who receives security alerts to the comparison after it,
     /// so the two bracket exactly that change.
     channel_changes: Arc<tokio::sync::Mutex<()>>,
+    /// The security notifications still being sent to Temps Cloud.
+    cloud_retries: Arc<cloud_retry::CloudRetries>,
 }
 
 impl NotificationService {
@@ -2480,6 +2550,7 @@ impl NotificationService {
         Self {
             routing_service: NotificationRoutingService::new(db.clone()),
             channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service,
             cloud: None,
@@ -2494,6 +2565,7 @@ impl NotificationService {
         Self {
             routing_service: NotificationRoutingService::new(db.clone()),
             channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service,
             cloud: Some(cloud),
@@ -4437,7 +4509,12 @@ mod tests {
         enabled: bool,
         available: bool,
         fail_delivery: bool,
-        pseudonym_inputs: Mutex<Vec<String>>,
+        /// How many more requests find Temps Cloud away.
+        away_for: std::sync::atomic::AtomicUsize,
+        /// Every request made, the ones that found it away included.
+        pub(super) calls: std::sync::atomic::AtomicUsize,
+        pub(super) pseudonym_inputs: Mutex<Vec<String>>,
+        /// The requests it accepted.
         pub(super) requests: Mutex<Vec<ManagedNotificationRequest>>,
     }
 
@@ -4447,16 +4524,52 @@ mod tests {
                 enabled,
                 available,
                 fail_delivery: false,
+                away_for: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
                 pseudonym_inputs: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
             }
         }
 
-        fn failing() -> Self {
+        /// Refuses every notification for good.
+        pub(super) fn failing() -> Self {
             Self {
                 fail_delivery: true,
                 ..Self::new(true, true)
             }
+        }
+
+        /// Linked and switched on, and away for the next `requests` requests.
+        pub(super) fn away_for(requests: usize) -> Self {
+            Self {
+                away_for: std::sync::atomic::AtomicUsize::new(requests),
+                ..Self::new(true, true)
+            }
+        }
+
+        /// One request, as the backend answers it.
+        fn request(
+            &self,
+            request: &ManagedNotificationRequest,
+        ) -> std::result::Result<(), CloudNotificationError> {
+            use std::sync::atomic::Ordering;
+            if self.fail_delivery {
+                return Err(CloudNotificationError::Delivery);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let away = self
+                .away_for
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+            if away.is_ok() {
+                return Err(CloudNotificationError::Unavailable);
+            }
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request.clone());
+            Ok(())
         }
     }
 
@@ -4484,18 +4597,25 @@ mod tests {
             Ok("8f1d1f5408e49b72e91fe5f10f6c11075b0fd7806ab9c2f49625a4ec638c2ea9".to_string())
         }
 
+        /// Like the client: three requests at most, one after the other.
         async fn send_managed_notification(
             &self,
             request: &ManagedNotificationRequest,
         ) -> std::result::Result<(), CloudNotificationError> {
-            if self.fail_delivery {
-                return Err(CloudNotificationError::Delivery);
+            for _ in 0..3 {
+                match self.request(request) {
+                    Err(CloudNotificationError::Unavailable) => {}
+                    answered => return answered,
+                }
             }
-            self.requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request.clone());
-            Ok(())
+            Err(CloudNotificationError::Unavailable)
+        }
+
+        async fn send_managed_notification_once(
+            &self,
+            request: &ManagedNotificationRequest,
+        ) -> std::result::Result<(), CloudNotificationError> {
+            self.request(request)
         }
     }
 
@@ -4507,6 +4627,7 @@ mod tests {
         NotificationService {
             routing_service: NotificationRoutingService::new(db.clone()),
             channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service,
             cloud: Some(cloud),
@@ -4536,6 +4657,7 @@ mod tests {
         NotificationService {
             routing_service: NotificationRoutingService::new(db.clone()),
             channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service: Arc::new(temps_core::EncryptionService::new_from_password(
                 "notification-episode-test",

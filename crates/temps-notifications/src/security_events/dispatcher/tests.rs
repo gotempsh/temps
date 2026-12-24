@@ -54,6 +54,12 @@ enum Behaviour {
     GivesUp,
     /// Destination 1 accepts it and destination 2 is not to be tried again.
     SecondGivesUp,
+    /// The one approved destination has not accepted it and its sender goes
+    /// on trying by itself, and delivers it in the end or not.
+    StillTrying(bool),
+    /// Destination 1 accepts it and destination 2's sender goes on trying,
+    /// and delivers it in the end or not.
+    SecondStillTrying(bool),
     /// The one approved destination asks to wait this long, then accepts.
     AsksToWait(Duration),
     /// The send fails.
@@ -139,6 +145,11 @@ impl SecurityEventDelivery for RecordingNotifier {
                 answer(FIRST, true);
                 outcome.record(SECOND, DeliveryOutcome::GaveUp);
             }
+            Behaviour::StillTrying(_) => outcome.record(FIRST, DeliveryOutcome::StillTrying),
+            Behaviour::SecondStillTrying(_) => {
+                answer(FIRST, true);
+                outcome.record(SECOND, DeliveryOutcome::StillTrying);
+            }
             Behaviour::AsksToWait(wait) if attempt == 1 => {
                 outcome.record(FIRST, DeliveryOutcome::TryAgain { after: Some(wait) });
             }
@@ -151,6 +162,17 @@ impl SecurityEventDelivery for RecordingNotifier {
             Behaviour::Hang => std::future::pending().await,
         }
         Ok(outcome)
+    }
+
+    async fn settled(
+        &self,
+        _notification: &NotificationData,
+    ) -> Vec<(SecurityDestinationId, bool)> {
+        match self.behaviour {
+            Behaviour::StillTrying(delivers) => vec![(FIRST, delivers)],
+            Behaviour::SecondStillTrying(delivers) => vec![(SECOND, delivers)],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -1247,6 +1269,41 @@ async fn a_destination_that_gave_up_is_not_tried_again() {
             outcome
         );
         assert_eq!(notifier.attempts.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A destination whose sender goes on trying by itself is not started again
+/// here, and the event is counted as what it is once that sender is done:
+/// delivered when it got there, lost or partly delivered when it did not.
+#[tokio::test]
+async fn an_event_still_being_sent_is_counted_when_its_sender_is_done() {
+    // (behaviour, somebody reached at once, then delivered, partly, undelivered)
+    for (behaviour, reached_someone, counted) in [
+        (Behaviour::StillTrying(true), false, (1, 0, 0)),
+        (Behaviour::StillTrying(false), false, (0, 0, 1)),
+        (Behaviour::SecondStillTrying(true), true, (1, 0, 0)),
+        (Behaviour::SecondStillTrying(false), true, (1, 1, 0)),
+    ] {
+        let notifier = RecordingNotifier::new(behaviour);
+        let (dispatcher, stats) = dispatcher_over(
+            actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+            notifier.clone(),
+        );
+        assert_eq!(
+            dispatcher.dispatch(&role_assigned()).await.unwrap(),
+            DispatchOutcome::StillSending { reached_someone }
+        );
+        assert_eq!(notifier.attempts.load(Ordering::SeqCst), 1);
+
+        dispatcher.all_settled().await;
+        assert_eq!(
+            (
+                stats.delivered.load(Ordering::SeqCst),
+                stats.partly_delivered(),
+                stats.undelivered()
+            ),
+            counted
+        );
     }
 }
 

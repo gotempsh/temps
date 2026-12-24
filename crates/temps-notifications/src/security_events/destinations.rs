@@ -132,7 +132,8 @@ pub async fn is_approved<C: ConnectionTrait>(db: &C, provider_id: i32) -> Result
 /// What one attempt to deliver to one destination came to. It is the one
 /// place that says who tries again: the dispatcher does for
 /// [`Self::TryAgain`] alone, so a sender that makes attempts of its own
-/// reports [`Self::GaveUp`] when they are used up, and the two never multiply.
+/// reports [`Self::GaveUp`] when they are used up, or [`Self::StillTrying`]
+/// while it goes on making them, and the two never multiply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryOutcome {
     /// Accepted, for every recipient.
@@ -152,6 +153,9 @@ pub enum DeliveryOutcome {
     TimedOut,
     /// It has nobody to send to.
     NoRecipient,
+    /// Not delivered yet, and its sender goes on trying by itself after this
+    /// attempt returned, and logs what comes of it. Not started again here.
+    StillTrying,
 }
 
 /// What one attempt to deliver a security notification did at each approved
@@ -170,6 +174,8 @@ pub struct SecurityDeliveryAttempt {
     pub gave_up: Vec<SecurityDestinationId>,
     /// Did not answer in time. It may have received the notification.
     pub timed_out: Vec<SecurityDestinationId>,
+    /// Not delivered yet; their sender goes on trying by itself.
+    pub still_trying: Vec<SecurityDestinationId>,
 }
 
 impl SecurityDeliveryAttempt {
@@ -187,6 +193,7 @@ impl SecurityDeliveryAttempt {
             }
             DeliveryOutcome::GaveUp | DeliveryOutcome::NoRecipient => self.gave_up.push(id),
             DeliveryOutcome::TimedOut => self.timed_out.push(id),
+            DeliveryOutcome::StillTrying => self.still_trying.push(id),
         }
     }
 }
@@ -201,6 +208,17 @@ pub trait SecurityEventDelivery: Send + Sync {
         notification: &NotificationData,
         skip: &HashSet<SecurityDestinationId>,
     ) -> Result<SecurityDeliveryAttempt, CoreNotificationError>;
+
+    /// Wait for the senders that went on trying `notification` by themselves
+    /// ([`DeliveryOutcome::StillTrying`]), and answer for each destination
+    /// whether it was delivered in the end. One that is not answered for was
+    /// not.
+    async fn settled(
+        &self,
+        _notification: &NotificationData,
+    ) -> Vec<(SecurityDestinationId, bool)> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

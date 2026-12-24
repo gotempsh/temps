@@ -1580,6 +1580,25 @@ impl CloudLink {
         &self,
         request: &ManagedNotificationRequest,
     ) -> Result<ManagedNotificationAccepted, CloudError> {
+        let (client, token) = self.notification_client()?;
+        client.send_notification(&token, request).await
+    }
+
+    /// [`Self::send_notification`] as one request
+    /// ([`CloudClient::send_notification_once`]). The switch and the link
+    /// are read again for every call, so an attempt made later is not sent
+    /// once notifications are switched off or the instance is disconnected.
+    pub async fn send_notification_once(
+        &self,
+        request: &ManagedNotificationRequest,
+    ) -> Result<ManagedNotificationAccepted, CloudError> {
+        let (client, token) = self.notification_client()?;
+        client.send_notification_once(&token, request).await
+    }
+
+    /// The client and credential notifications are sent with, while they are
+    /// switched on and the instance is linked.
+    fn notification_client(&self) -> Result<(CloudClient, String), CloudError> {
         if !self.notifications_enabled.load(Ordering::Acquire) {
             return Err(CloudError::FeatureDisabled {
                 feature: "notifications",
@@ -1587,9 +1606,7 @@ impl CloudLink {
         }
         let (base_url, token) = self.linked_credential()?;
         let backend = self.parse_backend(&base_url)?;
-        CloudClient::new(backend)?
-            .send_notification(&token, request)
-            .await
+        Ok((CloudClient::new(backend)?, token))
     }
 
     /// The one place the instance credential is read. `pub(crate)` so

@@ -244,11 +244,17 @@ fn senders_without_attempts_of_their_own_leave_the_next_one_to_the_dispatcher() 
         outcome_of(&all_refused),
         DeliveryOutcome::TryAgain { after: None }
     );
-    // The Temps Cloud client makes its own attempts.
-    assert_eq!(
-        outcome_of(&NotificationError::Cloud(CloudNotificationError::Delivery)),
-        DeliveryOutcome::GaveUp
-    );
+    // The Temps Cloud client makes its own attempts, and a security
+    // notification's copy is sent again by `cloud_retry`, not from an error.
+    for failure in [
+        CloudNotificationError::Delivery,
+        CloudNotificationError::Unavailable,
+    ] {
+        assert_eq!(
+            outcome_of(&NotificationError::Cloud(failure)),
+            DeliveryOutcome::GaveUp
+        );
+    }
     assert_eq!(
         outcome_of(&NotificationError::ConfigDecryption {
             provider_id: Some(4),

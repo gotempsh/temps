@@ -513,7 +513,8 @@ impl NotificationService {
             Ok(
                 DeliveryOutcome::TimedOut
                 | DeliveryOutcome::TryAgain { .. }
-                | DeliveryOutcome::GaveUp,
+                | DeliveryOutcome::GaveUp
+                | DeliveryOutcome::StillTrying,
             ) => {
                 warn!(
                     provider_id = provider.id,
@@ -886,6 +887,13 @@ mod tests {
             self.accepted
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        }
+
+        async fn send_managed_notification_once(
+            &self,
+            request: &ManagedNotificationRequest,
+        ) -> std::result::Result<(), CloudNotificationError> {
+            self.send_managed_notification(request).await
         }
     }
 

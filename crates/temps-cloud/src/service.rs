@@ -60,6 +60,17 @@ pub enum CloudServiceError {
     ConsoleOidcUnavailable,
 }
 
+impl CloudServiceError {
+    /// Whether the backend could not be reached, or answered that it is busy
+    /// or failing: the one failure after which the same request may be
+    /// accepted later. A rejected credential, a switched-off feature, a
+    /// missing link and a refused payload stay as they are until somebody
+    /// changes them.
+    pub fn is_backend_unavailable(&self) -> bool {
+        matches!(self, Self::Client(CloudError::Unreachable { .. }))
+    }
+}
+
 /// Outcome of attempting to provision a Cloud-managed backup source as part
 /// of [`CloudService::enroll`]. Never turns enrollment itself into a failure
 /// — a tenant without managed backups, or a backend that is not ready yet,
@@ -1907,6 +1918,18 @@ impl CloudService {
     ) -> Result<ManagedNotificationAccepted, CloudServiceError> {
         self.link
             .send_notification(request)
+            .await
+            .map_err(CloudServiceError::Client)
+    }
+
+    /// [`Self::send_notification`] as one request, for a caller that makes
+    /// the later attempts itself.
+    pub async fn send_notification_once(
+        &self,
+        request: &ManagedNotificationRequest,
+    ) -> Result<ManagedNotificationAccepted, CloudServiceError> {
+        self.link
+            .send_notification_once(request)
             .await
             .map_err(CloudServiceError::Client)
     }

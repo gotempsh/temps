@@ -6,14 +6,16 @@
 //!
 //! One owner retries each kind of destination. Telegram and Temps Cloud make
 //! their own attempts with their own waits (Telegram's follow the
-//! `retry_after` it is given), so a failure of theirs is final for the
-//! notification and the dispatcher does not start them again. A webhook, a
-//! Slack webhook and a mail provider send once per attempt and leave the
-//! waiting to the dispatcher.
+//! `retry_after` it is given; Temps Cloud's copy of a security notification
+//! is sent again by [`super::cloud_retry`], which does not report through an
+//! error), so a failure of theirs is final for the notification and the
+//! dispatcher does not start them again. A webhook, a Slack webhook and a
+//! mail provider send once per attempt and leave the waiting to the
+//! dispatcher.
 
 use crate::error::{NotificationError, RequestFailure};
 use crate::security_events::destinations::DeliveryOutcome;
-use crate::services::{EmailDeliveryError, WebhookDeliveryError};
+use crate::services::{CloudNotificationError, EmailDeliveryError, WebhookDeliveryError};
 use crate::telegram::TelegramError;
 
 const TRY_AGAIN: DeliveryOutcome = DeliveryOutcome::TryAgain { after: None };
@@ -77,8 +79,13 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
             | TelegramError::Rejected { .. }
             | TelegramError::InvalidResponse { .. },
         ) => DeliveryOutcome::GaveUp,
-        // So did the Temps Cloud client.
-        NotificationError::Cloud(_) => DeliveryOutcome::GaveUp,
+        // So did the Temps Cloud client, for a message sent outside
+        // `cloud_retry`: whatever the failure, nobody here sends it again.
+        NotificationError::Cloud(
+            CloudNotificationError::Unavailable
+            | CloudNotificationError::Delivery
+            | CloudNotificationError::Pseudonymization,
+        ) => DeliveryOutcome::GaveUp,
 
         // The mail server took the message for nobody: it may be briefly
         // down, or over a limit that passes.

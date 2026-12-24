@@ -19,6 +19,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use sea_orm::sea_query::{Expr, Query};
 use temps_core::security_events::{CloudSecurityDestination, ADMINISTRATOR_ROLES};
 
+use super::cloud_retry::StillReceives;
 use super::delivery_failure::outcome_of;
 use super::*;
 use crate::security_events::departed::leaving_cloud_notice;
@@ -164,7 +165,7 @@ impl NotificationService {
                     self.send_through_provider(provider, &config, to, notification, within)
                         .await
                 }
-                (None, Some(cloud)) => Self::send_to_temps_cloud(cloud, notification, within).await,
+                (None, Some(cloud)) => Ok(self.send_cloud_copy(cloud, notification, within).await),
                 // Never listed without its sender.
                 (None, None) => Ok(DeliveryOutcome::GaveUp),
             }
@@ -223,12 +224,34 @@ impl NotificationService {
         }
     }
 
+    /// Send one message to Temps Cloud, `within` at most, with the few quick
+    /// attempts its client makes and nothing after them: the last notice
+    /// before it is switched off, which cannot be sent later.
     pub(super) async fn send_to_temps_cloud(
         cloud: &TempsCloudProvider,
         notification: &Notification,
         within: std::time::Duration,
     ) -> Result<DeliveryOutcome> {
         sent_within(within, cloud.send(notification)).await
+    }
+
+    /// Send Temps Cloud its copy of a security notification, and keep trying
+    /// for a while when it cannot take it now ([`cloud_retry`]), as long as
+    /// it is still approved, linked and switched on.
+    async fn send_cloud_copy(
+        &self,
+        cloud: &TempsCloudProvider,
+        notification: &Notification,
+        within: std::time::Duration,
+    ) -> DeliveryOutcome {
+        let (db, asked) = (self.db.clone(), cloud.clone());
+        let still_receives = move || {
+            let (db, cloud) = (db.clone(), asked.clone());
+            async move { cloud_still_receives(db.as_ref(), &cloud).await }
+        };
+        self.cloud_retries
+            .send(cloud, notification, within, still_receives)
+            .await
     }
 
     async fn deliver_security_event(
@@ -278,6 +301,30 @@ impl NotificationService {
     }
 }
 
+/// Whether Temps Cloud, approved when the notification was first sent, still
+/// receives security notifications.
+async fn cloud_still_receives(
+    db: &DatabaseConnection,
+    cloud: &TempsCloudProvider,
+) -> StillReceives {
+    if !cloud.can_send() {
+        return StillReceives::No;
+    }
+    match destinations::approvals(db).await {
+        Ok(approvals) if approvals.contains(&SecurityDestinationId::TempsCloud) => {
+            StillReceives::Yes
+        }
+        Ok(_) => StillReceives::No,
+        Err(error) => {
+            warn!(
+                %error,
+                "could not read whether Temps Cloud still receives security notifications; the one waiting for it is not sent now"
+            );
+            StillReceives::Unknown
+        }
+    }
+}
+
 /// What a send to destination `id` came to, logged: an error is read by its
 /// type ([`outcome_of`]), so a sender's own time limit is a destination that
 /// did not answer and a permanent rejection is not asked again.
@@ -292,7 +339,8 @@ pub(super) fn outcome_at(
     };
     let error = error.map(|error| error.to_string()).unwrap_or_default();
     match outcome {
-        DeliveryOutcome::Accepted | DeliveryOutcome::Partly => {}
+        // Its sender logged why and what it does next.
+        DeliveryOutcome::Accepted | DeliveryOutcome::Partly | DeliveryOutcome::StillTrying => {}
         DeliveryOutcome::TimedOut => warn!(
             destination = %id,
             timeout_secs = within.as_secs(),
@@ -577,6 +625,15 @@ impl SecurityEventDelivery for NotificationService {
             ))
         })
     }
+
+    async fn settled(&self, notification: &NotificationData) -> Vec<(SecurityDestinationId, bool)> {
+        self.cloud_retries
+            .settled(&notification.id)
+            .await
+            .map(|delivered| (SecurityDestinationId::TempsCloud, delivered))
+            .into_iter()
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -849,6 +906,7 @@ mod tests {
         assert_eq!(told, ["ada@example.test", "zoe@example.test"]);
     }
 
+    mod cloud_outage;
     mod same_mailbox;
 
     /// Send through one email provider to `recipients`, and return what the
