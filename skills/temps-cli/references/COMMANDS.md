@@ -119,6 +119,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`analytics`](#analytics-alias-stats) - View project analytics
 - [`funnels`](#funnels-alias-funnel) - Manage analytics funnels for projects
 - [`notification-preferences`](#notification-preferences-alias-notif-prefs) - Manage notification preferences
+- [`security-notifications`](#security-notifications-alias-security-alerts) - Notify administrators when security-relevant changes happen
 - [`skills`](#skills-alias-skill) - Manage AI skill definitions (global or project-scoped)
 - [`mcp-servers`](#mcp-servers) - Manage MCP server definitions (global or project-scoped)
 - [`mcp`](#mcp) - Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)
@@ -2237,6 +2238,7 @@ Manage environments and environment variables
 - `ingress` - Whether visitors must sign in to Temps to open an environment
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
+- `image-source` - The image an environment follows in a registry and redeploys when it changes
 - `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
@@ -2760,6 +2762,108 @@ List the outbound connections a recording environment's deployments made, newest
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments image-source`
+
+The image an environment follows in a registry and redeploys when it changes
+
+**Subcommands:**
+
+- `show` - Show what the environment follows and how its last scan went
+- `set` - Follow an image, or replace what the environment follows
+- `sync` - Scan the registry now instead of waiting for the next interval
+- `pause` - Keep the configuration and stop scanning
+- `resume` - Scan again after a pause
+- `remove` - Stop following the image; the environment keeps its current deployment
+
+#### `environments image-source show`
+
+Show what the environment follows and how its last scan went
+
+**Usage:** `environments image-source show <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source set`
+
+Follow an image, or replace what the environment follows
+
+**Usage:** `environments image-source set <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--image <image>` | Repository to follow, without a tag or digest (e.g. ghcr.io/org/app) | - | Yes |
+| `--policy <policy>` | Which tag to deploy: tag, semver, alphabetical, numerical (default: tag with --tag, semver with --semver-range) | - | No |
+| `--tag <tag>` | The tag to follow (policy tag) | - | No |
+| `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, <2.0.0" (policy semver) | - | No |
+| `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
+| `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
+| `--paused` | Save the configuration without scanning | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source sync`
+
+Scan the registry now instead of waiting for the next interval
+
+**Usage:** `environments image-source sync <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it and no other deployment is on its way | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source pause`
+
+Keep the configuration and stop scanning
+
+**Usage:** `environments image-source pause <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source resume`
+
+Scan again after a pause
+
+**Usage:** `environments image-source resume <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments image-source remove`
+
+Stop following the image; the environment keeps its current deployment
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `environments image-source remove <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments credential-delivery`
@@ -21819,6 +21923,54 @@ Reset notification preferences to defaults
 |------|-------------|---------|----------|
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+## `security-notifications` (alias: `security-alerts`)
+
+Notify administrators when security-relevant changes happen
+
+**Subcommands:**
+
+- `show` (`get`) - List security notifications, whether each is sent and which destinations receive them
+- `enable` - Send the given security notifications (keys from `show`)
+- `disable` - Stop sending the given security notifications (keys from `show`)
+- `approve` - Send security notifications to the given destinations (keys from `show`)
+- `remove` - Stop sending security notifications to the given destinations (keys from `show`)
+
+### `security-notifications show` (alias: `get`)
+
+List security notifications, whether each is sent and which destinations receive them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `security-notifications enable`
+
+Send the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications enable <keys...>`
+
+### `security-notifications disable`
+
+Stop sending the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications disable <keys...>`
+
+### `security-notifications approve`
+
+Send security notifications to the given destinations (keys from `show`)
+
+**Usage:** `security-notifications approve <destinations...>`
+
+### `security-notifications remove`
+
+Stop sending security notifications to the given destinations (keys from `show`)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `security-notifications remove <destinations...>`
 
 ## `skills` (alias: `skill`)
 

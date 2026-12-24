@@ -1161,6 +1161,7 @@ impl TemplateServiceCreator {
                 // with step-up, so the first deploy of a project that admin just
                 // created must not be refused by the planner.
                 docker_socket_authorized,
+                image_automation: None,
             });
         match self.project_service.queue_service.send(deploy_job).await {
             Ok(()) => {

@@ -73,6 +73,8 @@ url.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+# `test-support`: a test makes the server private for its own thread.
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 # `test-util` backs `#[tokio::test(start_paused = true)]`, used by
 # `console_proxy`'s idle-timer tests to advance virtual time instantly

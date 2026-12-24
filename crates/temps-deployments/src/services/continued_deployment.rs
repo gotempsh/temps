@@ -67,6 +67,7 @@ mod tests {
             health_check_path: None,
             command: None,
             recovery_of_deployment_id: None,
+            image_automation: None,
             continues_deployment_id: continues,
             docker_socket_authorized: false,
         }
