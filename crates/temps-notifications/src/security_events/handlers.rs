@@ -20,10 +20,10 @@ use temps_core::{AuditContext, RequestMetadata};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
-use super::changes::{log_operational, SecurityNotificationChangeService};
-use super::destinations::SecurityDestinationId;
+use super::changes::SecurityNotificationChangeService;
 use super::error::SecurityNotificationSettingsError;
 use super::networks::MAX_REMEMBERED_NETWORKS_PER_ACCOUNT;
+use super::overview::SecurityNotificationOverviewService;
 use super::queue::{SecurityEventStats, SECURITY_EVENT_QUEUE_CAPACITY};
 use super::settings::{
     SecurityDestinationChange, SecurityNotificationChange, SecurityNotificationSetting,
@@ -32,8 +32,7 @@ use super::settings::{
 use crate::services::{NotificationService, SecurityDestination};
 
 pub struct SecurityNotificationState {
-    settings: Arc<SecurityNotificationSettingsService>,
-    notifications: Arc<NotificationService>,
+    overview: SecurityNotificationOverviewService,
     stats: Arc<SecurityEventStats>,
     changes: Arc<SecurityNotificationChangeService>,
 }
@@ -51,8 +50,7 @@ impl SecurityNotificationState {
                 notifications.clone(),
                 audit_service,
             )),
-            settings,
-            notifications,
+            overview: SecurityNotificationOverviewService::new(settings, notifications),
             stats,
         }
     }
@@ -285,65 +283,18 @@ impl From<SecurityNotificationSettingsError> for Problem {
     }
 }
 
-/// Why no approved destination would receive a security notification, and the
-/// console path that fixes it. `None` when one would.
-fn delivery_gap(destinations: &[SecurityDestination]) -> Option<(&'static str, &'static str)> {
-    const SECURITY_TAB: &str = "/settings/notifications?tab=security";
-    const PROVIDERS: &str = "/settings/notifications";
-    const TEMPS_CLOUD: &str = "/settings/cloud";
-    if destinations
-        .iter()
-        .any(|destination| destination.approved && destination.enabled)
-    {
-        return None;
-    }
-    Some(if destinations.is_empty() {
-        (
-            "No notification provider is configured",
-            "/settings/notifications/new",
-        )
-    } else if destinations.iter().any(|destination| destination.approved) {
-        (
-            "Every destination approved for security notifications is disabled or not connected",
-            // Approving another one helps only when that one can be sent to.
-            if destinations.iter().any(|destination| destination.enabled) {
-                SECURITY_TAB
-            } else if destinations.iter().any(|destination| {
-                destination.approved && destination.id != SecurityDestinationId::TempsCloud
-            }) {
-                PROVIDERS
-            } else {
-                TEMPS_CLOUD
-            },
-        )
-    } else {
-        (
-            "No destination is approved to receive security notifications",
-            SECURITY_TAB,
-        )
-    })
-}
-
+/// The settings as the API shows them, with what the notifier has had to give
+/// up on since the server started.
 async fn load_response(
     state: &SecurityNotificationState,
 ) -> Result<SecurityNotificationsResponse, SecurityNotificationSettingsError> {
-    let load = async {
-        let events = state.settings.list().await?;
-        let destinations = state.notifications.security_destinations().await.map_err(
-            SecurityNotificationSettingsError::database("load the destinations of"),
-        )?;
-        Ok((events, destinations))
-    };
-    let (events, destinations) = load
-        .await
-        .inspect_err(|error| log_operational(error, None))?;
-    let gap = delivery_gap(&destinations);
+    let overview = state.overview.load().await?;
     Ok(SecurityNotificationsResponse {
-        configured: gap.is_none(),
-        reason: gap.map(|(reason, _)| reason.to_string()),
-        setup_path: gap.map(|(_, setup_path)| setup_path.to_string()),
-        events: events.into_iter().map(Into::into).collect(),
-        destinations: destinations.into_iter().map(Into::into).collect(),
+        configured: overview.gap.is_none(),
+        reason: overview.gap.map(|gap| gap.reason.to_string()),
+        setup_path: overview.gap.map(|gap| gap.setup_path.to_string()),
+        events: overview.events.into_iter().map(Into::into).collect(),
+        destinations: overview.destinations.into_iter().map(Into::into).collect(),
         dropped_events: state.stats.dropped(),
         undelivered_events: state.stats.undelivered(),
         partly_delivered_events: state.stats.partly_delivered(),

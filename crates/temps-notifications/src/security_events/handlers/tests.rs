@@ -535,52 +535,6 @@ async fn a_provider_receives_them_once_an_administrator_approves_it() {
     test.cleanup().await;
 }
 
-/// The link leads to what would help: enabling the approved provider,
-/// connecting Temps Cloud, or approving a destination that can be sent to.
-#[test]
-fn the_gap_links_to_the_page_that_closes_it() {
-    let destination =
-        |provider_id: Option<i32>, enabled: bool, approved: bool| SecurityDestination {
-            id: provider_id.map_or(
-                SecurityDestinationId::TempsCloud,
-                SecurityDestinationId::Provider,
-            ),
-            name: "A destination".to_string(),
-            destination_type: "email".to_string(),
-            enabled,
-            approved,
-        };
-    const SECURITY_TAB: &str = "/settings/notifications?tab=security";
-    for (destinations, setup_path) in [
-        (vec![], Some("/settings/notifications/new")),
-        (vec![destination(Some(1), true, false)], Some(SECURITY_TAB)),
-        (
-            vec![destination(Some(1), false, true)],
-            Some("/settings/notifications"),
-        ),
-        (
-            vec![destination(None, false, true)],
-            Some("/settings/cloud"),
-        ),
-        (
-            vec![
-                destination(Some(1), false, true),
-                destination(Some(2), true, false),
-            ],
-            Some(SECURITY_TAB),
-        ),
-        (
-            vec![
-                destination(Some(1), false, true),
-                destination(None, true, true),
-            ],
-            None,
-        ),
-    ] {
-        assert_eq!(delivery_gap(&destinations).map(|gap| gap.1), setup_path);
-    }
-}
-
 #[tokio::test]
 async fn turning_a_notification_off_stores_it_and_audits_who_did_it() {
     let Some(mut test) = test_db().await else {

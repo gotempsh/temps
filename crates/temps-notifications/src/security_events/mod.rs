@@ -29,6 +29,8 @@
 //!   hearing about it. A destination such a change takes away is told
 //!   directly ([`departed`]), since the change's own notification no longer
 //!   reaches it.
+//! - **What an administrator sees** ([`overview`]) is those settings with the
+//!   destinations, and what is missing for a notification to reach one.
 //! - **Sign-ins from a new network** ([`networks`]) remember a bounded number
 //!   of networks per administrator.
 //!
@@ -44,6 +46,7 @@ pub mod dispatcher;
 pub mod error;
 pub mod handlers;
 pub mod networks;
+pub mod overview;
 pub mod queue;
 pub mod settings;
 
