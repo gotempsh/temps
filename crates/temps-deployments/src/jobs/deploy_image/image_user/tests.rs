@@ -867,6 +867,7 @@ async fn a_workers_agent_answers_for_its_own_copy() {
             created: None,
             working_dir: None,
             config: Some(ImageConfig::from_raw(&[], Some(user), &[], &[])),
+            repo_digests: Vec::new(),
         })
         .expect("image info is JSON");
         let url = spawn_sequenced_agent(1, move |request| {
