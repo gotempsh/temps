@@ -4,12 +4,16 @@
 import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { describe, expect, it } from 'bun:test'
 import {
+  acceptRouteProjectEdits,
   applyDraftEdit,
   applyProviderToggles,
   applyRouteProjectEdits,
   applySourceToggles,
+  recordProviderToggle,
   recordSourceChange,
   routeFilterLifted,
+  routeProjectConflicts,
+  routeProjectFilter,
   cronAlarmCoverageQuery,
   providerAddedMessage,
   noRouteProjectEdits,
@@ -278,6 +282,29 @@ describe('saving a route another operator changed meanwhile', () => {
     ).toEqual({ provider_ids: [1, 3] })
   })
 
+  it('forgets a destination unticked and ticked again', () => {
+    // Saved with 1 and 2. Unticking 2 and ticking it back is no change, so a
+    // rename saved after another operator removed 2 does not put it back.
+    const chosen = [1, 2]
+    const unticked = recordProviderToggle(chosen, {}, 2, false)
+    expect(unticked).toEqual({ 2: false })
+    const undone = recordProviderToggle(chosen, unticked, 2, true)
+    expect(undone).toEqual({})
+    const refetched = { ...saved, provider_ids: [1] }
+    expect(
+      routeUpdateBody(refetched, {
+        ...refetched,
+        name: 'renamed',
+        provider_ids: applyProviderToggles(refetched.provider_ids, undone),
+      })
+    ).toEqual({ name: 'renamed' })
+    // A destination the route does not have is still added, and forgotten
+    // when unticked again.
+    const added = recordProviderToggle(chosen, {}, 3, true)
+    expect(added).toEqual({ 3: true })
+    expect(recordProviderToggle(chosen, added, 3, false)).toEqual({})
+  })
+
   it('treats the same destinations in another order as unchanged', () => {
     expect(routeUpdateBody(saved, { ...saved, provider_ids: [2, 1] })).toEqual(
       {}
@@ -368,8 +395,8 @@ describe('route project edits', () => {
 
   it('never forwards a project both whole and by environment after a refetch', () => {
     // The user added environment 11 to project 5 (saved with environment 10);
-    // another operator then made project 5 whole. The user's choice for
-    // project 5 (environments 10 and 11) wins.
+    // another operator then made project 5 whole. The form shows the user's
+    // choice for project 5 (environments 10 and 11) and asks before saving it.
     const saved = [p(5, 10)]
     const edits = recordRouteProjectChange(
       saved,
@@ -377,7 +404,9 @@ describe('route project edits', () => {
       saved,
       [p(5, 10), p(5, 11)]
     )
+    expect(routeProjectConflicts(saved, edits)).toEqual([])
     expect(applyRouteProjectEdits([p(5)], edits)).toEqual([p(5, 10), p(5, 11)])
+    expect(routeProjectConflicts([p(5)], edits)).toEqual([5])
     // A project the user did not touch keeps the server's whole-project row.
     expect(applyRouteProjectEdits([p(5), p(6)], edits)).toEqual([
       p(6),
@@ -392,6 +421,89 @@ describe('route project edits', () => {
       [p(5)]
     )
     expect(applyRouteProjectEdits([p(5, 10), p(5, 12)], whole)).toEqual([p(5)])
+    expect(routeProjectConflicts([p(5, 10), p(5, 12)], whole)).toEqual([5])
+    // Changing the choice again does not confirm it.
+    const again = recordRouteProjectChange(
+      [p(5)],
+      edits,
+      [p(5, 10), p(5, 11)],
+      [p(5, 10), p(5, 11), p(5, 12)]
+    )
+    expect(routeProjectConflicts([p(5)], again)).toEqual([5])
+    // Confirmed, it is the same rows, chosen on the route as saved now.
+    const accepted = acceptRouteProjectEdits([p(5)], edits)
+    expect(routeProjectConflicts([p(5)], accepted)).toEqual([])
+    expect(applyRouteProjectEdits([p(5)], accepted)).toEqual([
+      p(5, 10),
+      p(5, 11),
+    ])
+  })
+
+  it('replays an environment change on the environments saved now', () => {
+    // Saved with environments 1 and 2; the user adds 3 while another operator
+    // removes 2. The untouched 2 is not put back.
+    const saved = [p(1, 1), p(1, 2)]
+    const edits = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [p(1, 1), p(1, 2), p(1, 3)]
+    )
+    expect(applyRouteProjectEdits([p(1, 1)], edits)).toEqual([p(1, 1), p(1, 3)])
+    expect(routeProjectConflicts([p(1, 1)], edits)).toEqual([])
+    // One another operator added shows through, and the user's removal holds.
+    const removal = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [p(1, 2)]
+    )
+    expect(
+      applyRouteProjectEdits([p(1, 1), p(1, 2), p(1, 4)], removal)
+    ).toEqual([p(1, 2), p(1, 4)])
+    // The user removed 1 and another operator removed 2: the project has no
+    // environment left, and is not widened to the whole project.
+    expect(applyRouteProjectEdits([p(1, 1)], removal)).toEqual([])
+    // The project was removed by another operator: only what the user added
+    // comes back.
+    expect(applyRouteProjectEdits([], edits)).toEqual([p(1, 3)])
+  })
+
+  it('lifts a saved project filter only when the user chose All projects', () => {
+    // Saved [1, 2]; the user unticks 1, meaning to keep 2; project 2 is
+    // deleted meanwhile, which leaves the route's `updated_at` alone.
+    const saved = [p(1), p(2)]
+    const edits = recordRouteProjectChange(
+      saved,
+      noRouteProjectEdits(),
+      saved,
+      [p(2)]
+    )
+    const refetched = [p(1)]
+    const projects = applyRouteProjectEdits(refetched, edits)
+    expect(projects).toEqual([])
+    expect(routeProjectFilter(true, edits, projects)).toBe(true)
+    const savedRoute = {
+      project_filter: true,
+      projects: refetched,
+      sources: [],
+    }
+    const draft = { project_filter: true, projects, sources: [] }
+    // Held although the route itself was not saved by anyone.
+    expect(routeFilterLifted(false, savedRoute, draft)).toBe(true)
+    // Confirmed, it is the user's own "All projects".
+    const accepted = acceptRouteProjectEdits(refetched, edits)
+    expect(accepted).toEqual({ cleared: true, overrides: {} })
+    expect(routeProjectFilter(true, accepted, [])).toBe(false)
+    expect(
+      routeFilterLifted(false, savedRoute, { ...draft, project_filter: false })
+    ).toBe(false)
+    // A route whose projects were all deleted is not held by itself.
+    const emptied = { project_filter: true, projects: [], sources: [] }
+    expect(routeFilterLifted(false, emptied, emptied)).toBe(false)
+    // Without a saved filter, the rows alone decide.
+    expect(routeProjectFilter(false, noRouteProjectEdits(), [])).toBe(false)
+    expect(routeProjectFilter(false, edits, [p(3)])).toBe(true)
   })
 
   it('names the projects the user cannot see', () => {

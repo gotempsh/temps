@@ -220,6 +220,21 @@ export const applyProviderToggles = (
   return [...kept, ...added]
 }
 
+// Records a tick or untick of one destination. One that puts the destination back as it is saved
+// is forgotten, so unticking a destination and ticking it again changes nothing: a later save does
+// not put it back after another operator removed it meanwhile.
+export const recordProviderToggle = (
+  saved: readonly number[],
+  toggles: Readonly<Record<number, boolean>>,
+  providerId: number,
+  checked: boolean
+): Record<number, boolean> => {
+  const result = { ...toggles }
+  if (checked === saved.includes(providerId)) delete result[providerId]
+  else result[providerId] = checked
+  return result
+}
+
 // The notification types a form shows: the saved ones with the user's own ticks and unticks
 // applied, like the destinations. A type another operator removed meanwhile is not put back by a
 // save that changed a different type.
@@ -252,25 +267,48 @@ export const recordSourceChange = (
   return result
 }
 
-// Whether the draft forwards more than the saved route in a way the user may not have chosen:
-// the route was saved by someone else while they edited (`stale`), and their changes applied on
-// top of it leave no project, or no notification type, where the saved route has a filter. The
-// form then asks before it saves a route for every project or every type.
+// Whether the user's project changes, applied on the saved route, leave it without a project
+// although they never chose "All projects": the projects they kept were deleted, or removed by
+// someone else, meanwhile. Saving that would forward every project.
+export const routeProjectsLeftEmpty = (
+  saved: RouteFilterDraft,
+  draft: RouteFilterDraft
+) =>
+  saved.project_filter &&
+  draft.project_filter &&
+  saved.projects.length > 0 &&
+  draft.projects.length === 0
+
+// Whether the draft forwards more than the saved route in a way the user may not have chosen.
+// Either their changes leave no project without them choosing "All projects"
+// (`routeProjectsLeftEmpty`), whether or not the route itself was saved meanwhile: a deleted
+// project does not touch the route. Or the route was saved by someone else while they edited
+// (`stale`), and their changes applied on top of it leave every project, or no notification type,
+// where the saved route has a filter. The form then asks before it saves a route for every
+// project or every type.
 export const routeFilterLifted = (
   stale: boolean,
   saved: RouteFilterDraft,
   draft: RouteFilterDraft
 ) =>
-  stale &&
-  ((saved.project_filter && !draft.project_filter) ||
-    (saved.sources.length > 0 && draft.sources.length === 0))
+  routeProjectsLeftEmpty(saved, draft) ||
+  (stale &&
+    ((saved.project_filter && !draft.project_filter) ||
+      (saved.sources.length > 0 && draft.sources.length === 0)))
 
-// The user's own project changes on a route, per project: for each project they changed, the
-// rows they chose for it (none: removed), and whether they chose "All projects", which drops every
-// saved row. A project they did not touch keeps whatever the saved route has for it.
+// The user's own change to one project of a route: the rows they chose for it (none: removed),
+// and the saved rows of that project the choice was made on.
+export type RouteProjectEdit = {
+  rows: NotificationRouteProject[]
+  from: NotificationRouteProject[]
+}
+
+// The user's own project changes on a route, per project they changed, and whether they chose
+// "All projects", which drops every saved row. A project they did not touch keeps whatever the
+// saved route has for it.
 export type RouteProjectEdits = {
   cleared: boolean
-  overrides: Record<number, NotificationRouteProject[]>
+  overrides: Record<number, RouteProjectEdit>
 }
 
 export const noRouteProjectEdits = (): RouteProjectEdits => ({
@@ -278,11 +316,75 @@ export const noRouteProjectEdits = (): RouteProjectEdits => ({
   overrides: {},
 })
 
-// The projects a form shows: the saved ones (none after "All projects"), with each project the
-// user changed replaced by their choice for it. A refetch that adds or removes another operator's
-// project still shows through, a save does not put back one another operator removed meanwhile,
-// and a project is never forwarded both whole and by environment: the user's choice for a project
-// replaces the saved rows of that project entirely.
+const rowsOf = (rows: readonly NotificationRouteProject[], projectId: number) =>
+  rows.filter((row) => row.project_id === projectId)
+
+// Rows that name single environments, not the whole project.
+const byEnvironment = (rows: readonly NotificationRouteProject[]) =>
+  rows.length > 0 && rows.every((row) => row.environment_id != null)
+
+const environmentsOf = (rows: readonly NotificationRouteProject[]) =>
+  rows.map((row) => row.environment_id as number)
+
+// One project's rows: the user's change applied on the rows saved for it now.
+//
+// Saved as it was when they chose, or already as they chose: their choice. Removed by them: gone.
+// Otherwise the saved rows changed under their change. Where the rows they started from, their
+// choice and the rows saved now all name single environments (or none), the change is replayed
+// per environment: what they added is added, what they removed is removed, and an environment
+// they did not touch stays as it is saved now, so one another operator removed is not put back.
+// Where one names the whole project and another single environments there is no such replay:
+// `conflict` says so, the form shows the user's choice and asks before it saves it.
+const mergeProjectEdit = (
+  projectId: number,
+  saved: readonly NotificationRouteProject[],
+  edit: RouteProjectEdit
+): { rows: NotificationRouteProject[]; conflict: boolean } => {
+  if (
+    edit.rows.length === 0 ||
+    sameRouteProjects(saved, edit.from) ||
+    sameRouteProjects(saved, edit.rows)
+  ) {
+    return { rows: edit.rows, conflict: false }
+  }
+  const replayable =
+    byEnvironment(edit.rows) &&
+    (edit.from.length === 0 || byEnvironment(edit.from)) &&
+    (saved.length === 0 || byEnvironment(saved))
+  if (!replayable) return { rows: edit.rows, conflict: true }
+  const before = environmentsOf(edit.from)
+  const chosen = environmentsOf(edit.rows)
+  const kept = environmentsOf(saved).filter(
+    (id) => chosen.includes(id) || !before.includes(id)
+  )
+  const added = chosen.filter(
+    (id) => !before.includes(id) && !kept.includes(id)
+  )
+  return {
+    rows: [...kept, ...added].map((environment_id) => ({
+      project_id: projectId,
+      environment_id,
+    })),
+    conflict: false,
+  }
+}
+
+const mergedProjectEdits = (
+  saved: readonly NotificationRouteProject[],
+  edits: RouteProjectEdits
+) => {
+  const base = edits.cleared ? [] : saved
+  return Object.entries(edits.overrides).map(([id, edit]) => ({
+    projectId: Number(id),
+    ...mergeProjectEdit(Number(id), rowsOf(base, Number(id)), edit),
+  }))
+}
+
+// The projects a form shows: the saved ones (none after "All projects"), with the user's change
+// to each project they changed applied on the rows saved for it now (`mergeProjectEdit`). A
+// refetch that adds or removes another operator's project or environment still shows through, a
+// save does not put back one another operator removed meanwhile, and a project is never forwarded
+// both whole and by environment.
 export const applyRouteProjectEdits = (
   saved: readonly NotificationRouteProject[],
   edits: RouteProjectEdits
@@ -291,16 +393,35 @@ export const applyRouteProjectEdits = (
   const overridden = new Set(Object.keys(edits.overrides).map(Number))
   return [
     ...base.filter((row) => !overridden.has(row.project_id)),
-    ...Object.values(edits.overrides).flat(),
+    ...mergedProjectEdits(saved, edits).flatMap((merged) => merged.rows),
   ]
 }
 
-const rowsOf = (rows: readonly NotificationRouteProject[], projectId: number) =>
-  rows.filter((row) => row.project_id === projectId)
+// The projects whose saved rows changed under the user's change in a way that cannot be replayed
+// (one side names the whole project, the other single environments). The form shows the user's
+// choice for them and does not save it until they confirm.
+export const routeProjectConflicts = (
+  saved: readonly NotificationRouteProject[],
+  edits: RouteProjectEdits
+): number[] =>
+  mergedProjectEdits(saved, edits)
+    .filter((merged) => merged.conflict)
+    .map((merged) => merged.projectId)
+
+// Whether the route a draft is saved as is limited to projects. Only the user choosing "All
+// projects" lifts a saved filter: changes that leave no project otherwise keep it, and the form
+// asks (`routeProjectsLeftEmpty`).
+export const routeProjectFilter = (
+  savedFilter: boolean,
+  edits: RouteProjectEdits,
+  projects: readonly NotificationRouteProject[]
+) => (edits.cleared ? projects.length > 0 : savedFilter || projects.length > 0)
 
 // Records a change of the shown projects from `current` to `next`: each project whose rows changed
-// takes the rows `next` has for it. A choice that puts a project back as it is saved is forgotten,
-// so ticking a project and unticking it again changes nothing. An empty `next` is "All projects".
+// takes the rows `next` has for it, made on the rows saved for it now. A choice that puts a
+// project back as it is saved is forgotten, so ticking a project and unticking it again changes
+// nothing. A choice still waiting for confirmation (`routeProjectConflicts`) keeps the rows it
+// was first made on, so changing it again does not confirm it. An empty `next` is "All projects".
 export const recordRouteProjectChange = (
   saved: readonly NotificationRouteProject[],
   edits: RouteProjectEdits,
@@ -314,16 +435,44 @@ export const recordRouteProjectChange = (
   for (const projectId of projectIds) {
     const chosen = rowsOf(next, projectId)
     if (sameRouteProjects(rowsOf(current, projectId), chosen)) continue
-    if (sameRouteProjects(rowsOf(base, projectId), chosen))
+    const now = rowsOf(base, projectId)
+    const previous = overrides[projectId]
+    const from =
+      previous && mergeProjectEdit(projectId, now, previous).conflict
+        ? previous.from
+        : now
+    if (sameRouteProjects(now, chosen) || sameRouteProjects(from, chosen))
       delete overrides[projectId]
-    else overrides[projectId] = chosen
+    else overrides[projectId] = { rows: chosen, from }
+  }
+  return { cleared: edits.cleared, overrides }
+}
+
+// The user's project changes once they confirmed the form as it shows them ("Keep my changes"):
+// the same rows, recorded as chosen on the route as it is saved now. Changes that leave no
+// project become "All projects", which is what they confirmed.
+export const acceptRouteProjectEdits = (
+  saved: readonly NotificationRouteProject[],
+  edits: RouteProjectEdits
+): RouteProjectEdits => {
+  const shown = applyRouteProjectEdits(saved, edits)
+  if (shown.length === 0) {
+    return routeProjectsEdited(edits) ? { cleared: true, overrides: {} } : edits
+  }
+  const base = edits.cleared ? [] : saved
+  const overrides: Record<number, RouteProjectEdit> = {}
+  for (const projectId of Object.keys(edits.overrides).map(Number)) {
+    const from = rowsOf(base, projectId)
+    const rows = rowsOf(shown, projectId)
+    if (!sameRouteProjects(from, rows)) overrides[projectId] = { rows, from }
   }
   return { cleared: edits.cleared, overrides }
 }
 
 // Whether the user changed the projects at all, so the saved filter state stands otherwise.
-export const routeProjectsEdited = (edits: RouteProjectEdits) =>
-  edits.cleared || Object.keys(edits.overrides).length > 0
+export function routeProjectsEdited(edits: RouteProjectEdits) {
+  return edits.cleared || Object.keys(edits.overrides).length > 0
+}
 
 // Applies a form edit and keeps only the fields it actually changed. The form shows
 // `{ ...saved, ...changes }`, so a refetch of the saved route (another operator narrowed it
