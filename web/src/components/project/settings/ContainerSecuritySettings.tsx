@@ -26,6 +26,7 @@ import { ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { ReadOnlyRootSetting } from './ReadOnlyRootSetting'
+import { RefuseRootImagesSetting } from './RefuseRootImagesSetting'
 
 export const CONTAINER_SECURITY_SECTION_ID = 'container-security'
 
@@ -158,6 +159,7 @@ function ProjectContainerSecurity({ projectId }: { projectId: number }) {
             })}
           </div>
           <ReadOnlyRootSetting projectId={projectId} data={data} />
+          <RefuseRootImagesSetting projectId={projectId} data={data} />
           <div className="space-y-1">
             <p className="text-xs font-medium text-muted-foreground">
               Always enforced
