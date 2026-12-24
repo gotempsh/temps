@@ -92,8 +92,9 @@ _CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[
 def mask_source(text: str, keep_strings: bool = False) -> str:
     """Blank out comments, strings and char literals, keeping offsets.
 
-    `keep_strings` leaves string literals, for looking at the SQL in them. Only
-    SQL comments in them are blanked.
+    `keep_strings` leaves string literals, for looking at the SQL in them. SQL
+    comments stay too: telling them apart takes an SQL parser, and a mistake
+    would hide a statement.
 
     Every masked character becomes a space (newlines are kept), so brace
     matching and regexes on the result see only code while line numbers and
@@ -107,13 +108,6 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
         for k in range(start, min(end, n)):
             if out[k] != "\n":
                 out[k] = " "
-
-    def blank_string(start: int, content: slice, end: int, raw: bool = False) -> None:
-        if not keep_strings:
-            blank(start, end)
-            return
-        for comment in sql_comments(text[content], raw):
-            blank(content.start + comment.start, content.start + comment.stop)
 
     while i < n:
         c = text[i]
@@ -144,19 +138,20 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
                 continue
             hashes = m.group(1)
             close = '"' + hashes
-            opened = i + len(m.group(0))
-            closed = text.find(close, opened)
-            closed = n if closed == -1 else closed
-            j = min(closed + len(close), n)
-            blank_string(i + 1, slice(opened, closed), j, raw=True)
+            j = text.find(close, i + len(m.group(0)))
+            j = n if j == -1 else j + len(close)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == "b" and nxt == '"' and not _is_ident_char(text, i - 1):
             j = _end_of_string(text, i + 1)
-            blank_string(i + 1, slice(i + 2, j - 1), j)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == '"':
             j = _end_of_string(text, i)
-            blank_string(i, slice(i + 1, j - 1), j)
+            if not keep_strings:
+                blank(i, j)
             i = j
         elif c == "'":
             m = _CHAR_LITERAL.match(text, i)
@@ -168,54 +163,6 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
         else:
             i += 1
     return "".join(out)
-
-
-_SQL_COMMENT_EDGE = re.compile(r"/\*|\*/")
-
-
-def sql_comments(literal: str, raw: bool) -> list[slice]:
-    """Where the SQL comments are in the content of one Rust string literal.
-
-    Text in quotes is no comment, block comments nest, and only a string that is
-    not raw can write a line break or a quote as an escape. A block comment
-    without an end is left in: rather a false report than a hidden write.
-    """
-    line_end = re.compile(r"\n" if raw else r"\n|\\n")
-    quoted = "\"" if raw else "\\\""
-    # Delimiters without an end. Looking for it again each time would take
-    # forever in a string full of them.
-    open_ended: set[str] = set()
-    comments: list[slice] = []
-    i = 0
-    while i < len(literal):
-        delimiter = next(
-            (d for d in ("'", quoted, "--", "/*") if d not in open_ended and literal.startswith(d, i)),
-            None,
-        )
-        if delimiter is None:
-            i += 2 if literal[i] == "\\" and not raw else 1
-        elif delimiter == "--":
-            m = line_end.search(literal, i)
-            end = m.start() if m else len(literal)
-            comments.append(slice(i, end))
-            i = end
-        elif delimiter == "/*":
-            depth = 0
-            for edge in _SQL_COMMENT_EDGE.finditer(literal, i):
-                depth += 1 if edge.group() == "/*" else -1
-                if depth == 0:
-                    comments.append(slice(i, edge.end()))
-                    i = edge.end()
-                    break
-            else:
-                open_ended.add(delimiter)
-        else:
-            close = literal.find(delimiter, i + len(delimiter))
-            if close == -1:
-                open_ended.add(delimiter)
-            else:
-                i = close + len(delimiter)
-    return comments
 
 
 def _is_ident_char(text: str, index: int) -> bool:
@@ -480,9 +427,9 @@ _SETTINGS_ROW_WRITE_SQL = re.compile(
     r"(?:\(|SET\b|(?:AS\s+)?\w+\s+SET\s+(?:\\?\"?\w+\\?\"?|\([^()]*\))\s*=)"
     # Without a word that only SQL has, `DELETE` counts where a statement starts:
     # "Failed to delete from settings" is a message. The first alternatives are
-    # the start of the string, the end of another statement or of a CTE, and a
-    # line break written as an escape.
-    r"|(?:(?:(?<=[\"');])|\\[nrt])\s*|^[ \t]*)DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
+    # the start of the string, the end of another statement, of a CTE or of a
+    # comment, and a line break written as an escape.
+    r"|(?:(?:(?<=[\"');])|(?<=\*/)|\\[nrt])\s*|^[ \t]*)DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 

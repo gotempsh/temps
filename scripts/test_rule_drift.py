@@ -378,6 +378,11 @@ class ProviderBoundaryTests(unittest.TestCase):
             "db.execute(\"WITH m AS (SELECT '/*') UPDATE settings SET data = '*/'\");",
             'db.execute("SELECT 1 AS \\"--\\"; DELETE FROM settings");',
             "db.execute(r#\"WITH m AS (SELECT '--') UPDATE settings SET data = $1\"#);",
+            'db.execute("-- why\\r UPDATE settings SET data = $1");',
+            'db.execute("SELECT $$ -- $$; UPDATE settings SET data = $1");',
+            "db.execute(\"SELECT E'it\\\\'s -- x'; UPDATE settings SET data = $1\");",
+            # A comment counts too. What is one is not worth a parser here.
+            'db.execute("SELECT 1 -- UPDATE settings SET data = 1");',
         ]
         others = [
             "project_settings::ActiveModel { id: Set(1) };",
@@ -389,10 +394,6 @@ class ProviderBoundaryTests(unittest.TestCase):
             'db.execute("INSERT INTO settings_history VALUES (1)");',
             "// UPDATE settings SET data = $1 WHERE id = 1",
             "/* DELETE FROM settings */",
-            'db.execute("SELECT 1 /* UPDATE settings SET data = 1 */");',
-            'db.execute("SELECT 1 -- UPDATE settings SET data = 1");',
-            'db.execute("SELECT 1 /* a /* b */ UPDATE settings SET data = 1 */");',
-            'db.execute(r#"-- why\\nUPDATE settings SET data = $1"#);',
             'error!("Could not update settings and set up the server");',
             'error!("Could not update settings and set (the defaults)");',
             'error!("Could not update settings values");',
@@ -414,12 +415,6 @@ class ProviderBoundaryTests(unittest.TestCase):
         started = time.perf_counter()
         self.assertIsNone(rule_drift._SETTINGS_ROW_WRITE_SQL.search("\n" * 40_000))
         self.assertLess(time.perf_counter() - started, 1)
-
-    def test_comments_without_an_end_do_not_slow_the_settings_check_down(self) -> None:
-        started = time.perf_counter()
-        for part in ["/*x", "'x /*", "/*x*/ /*", "'"]:
-            rule_drift.sql_comments(part * 20_000 + "x", raw=False)
-        self.assertLess(time.perf_counter() - started, 2)
 
 
 class BaselineTests(unittest.TestCase):
