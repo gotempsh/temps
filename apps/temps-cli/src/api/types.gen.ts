@@ -4013,6 +4013,27 @@ export type ApplyDomainDeliveryBindingRequest = {
 };
 
 /**
+ * The destinations to allow, picked from a proposal.
+ */
+export type ApplyEgressProposalRequest = {
+    /**
+     * 1 to 200.
+     */
+    destinations: Array<DestinationToAllow>;
+};
+
+export type ApplyEgressProposalResponse = {
+    /**
+     * How many of the destinations a rule already allowed.
+     */
+    already_allowed: number;
+    /**
+     * The rules this created.
+     */
+    created: Array<NetworkPolicyRuleResponse>;
+};
+
+/**
  * Request to apply a hostname mode (recompute + optional DNS sync).
  */
 export type ApplyHostnameModeRequest = {
@@ -14513,6 +14534,18 @@ export type DeploymentWithoutResolver = {
 };
 
 /**
+ * A destination to allow, as the proposal listed it.
+ */
+export type DestinationToAllow = {
+    address: string;
+    /**
+     * Kept as the rule's description. Does not decide what is allowed.
+     */
+    host?: string | null;
+    port: number;
+};
+
+/**
  * The typed detector definition stored (as jsonb) in
  * `metric_alert_rules.detection_config`.
  *
@@ -16852,6 +16885,41 @@ export type EgressMode = 'internet' | 'restricted';
  * Only the connections that ended this way.
  */
 export type EgressOutcomeFilter = 'allowed' | 'refused' | 'failed';
+
+/**
+ * What a workload was recorded connecting to, as an allow-list to review.
+ */
+export type EgressProposal = {
+    /**
+     * Most used first.
+     */
+    destinations: Array<ProposedDestination>;
+    /**
+     * The workload's egress profile now: `open`, `restricted` or `none`.
+     * Allow rules matter only once it is `restricted`.
+     */
+    egress_profile: string;
+    project_id?: number | null;
+    /**
+     * Recording is on now.
+     */
+    recording: boolean;
+    /**
+     * Since when, when known.
+     */
+    recording_since?: string | null;
+    subject_id: number;
+    subject_kind: string;
+    /**
+     * More destinations were recorded than are listed.
+     */
+    truncated: boolean;
+    warnings: Array<ProposalWarning>;
+    /**
+     * Only connections after this are listed.
+     */
+    window_start: string;
+};
 
 /**
  * Whether one node the workload runs on can record.
@@ -35178,6 +35246,52 @@ export type PropertyTimelineResponse = {
     bucket_size: string;
     items: Array<PropertyTimelineItem>;
     property: string;
+};
+
+/**
+ * Something the operator must know before relying on a proposal.
+ */
+export type ProposalWarning = {
+    /**
+     * `recording_off`, `recording_not_working`, `recording_short`,
+     * `recording_start_unknown`, `node_not_recording`, `storage_full`,
+     * `list_truncated`, `changing_addresses`, `denied_by_rules`,
+     * `not_enforced`, `https_only` or `recording_and_restricting`.
+     */
+    code: string;
+    message: string;
+};
+
+/**
+ * One destination the workload connected to.
+ */
+export type ProposedDestination = {
+    /**
+     * The address it connected to. Null when the record carries none: the
+     * destination is listed, and cannot be applied.
+     */
+    address?: string | null;
+    /**
+     * An allow rule of the workload already covers it.
+     */
+    already_allowed: boolean;
+    connections: number;
+    first_seen: string;
+    /**
+     * The host it asked for. Null when it connected to an address directly.
+     */
+    host?: string | null;
+    /**
+     * How many addresses `host` was seen at in this window. More than one
+     * usually means the address will change again.
+     */
+    host_addresses: number;
+    last_seen: string;
+    /**
+     * The port. Null when the record carries none: the destination cannot
+     * be applied.
+     */
+    port?: number | null;
 };
 
 /**
@@ -82538,6 +82652,124 @@ export type GetEffectivePolicyResponses = {
 };
 
 export type GetEffectivePolicyResponse = GetEffectivePolicyResponses[keyof GetEffectivePolicyResponses];
+
+export type GetEgressProposalData = {
+    body?: never;
+    path: {
+        /**
+         * `deployment` (an environment)
+         */
+        subject_kind: string;
+        /**
+         * Environment id
+         */
+        subject_id: number;
+    };
+    query?: {
+        /**
+         * How many days of recorded connections to look at. Default and
+         * maximum 30.
+         */
+        days?: number;
+    };
+    url: '/network-policy/subjects/{subject_kind}/{subject_id}/egress-proposal';
+};
+
+export type GetEgressProposalErrors = {
+    /**
+     * Unknown workload kind
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * No such workload
+     */
+    404: ProblemDetails;
+    /**
+     * Address rules do not decide what this kind reaches
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+    /**
+     * The recorded connections cannot be read, or this kind is not recorded
+     */
+    503: ProblemDetails;
+};
+
+export type GetEgressProposalError = GetEgressProposalErrors[keyof GetEgressProposalErrors];
+
+export type GetEgressProposalResponses = {
+    /**
+     * The proposed allow-list
+     */
+    200: EgressProposal;
+};
+
+export type GetEgressProposalResponse = GetEgressProposalResponses[keyof GetEgressProposalResponses];
+
+export type ApplyEgressProposalData = {
+    body: ApplyEgressProposalRequest;
+    path: {
+        /**
+         * `deployment` (an environment)
+         */
+        subject_kind: string;
+        /**
+         * Environment id
+         */
+        subject_id: number;
+    };
+    query?: never;
+    url: '/network-policy/subjects/{subject_kind}/{subject_id}/egress-proposal';
+};
+
+export type ApplyEgressProposalErrors = {
+    /**
+     * Invalid destination, or none or too many
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * No such workload
+     */
+    404: ProblemDetails;
+    /**
+     * Address rules do not decide what this kind reaches
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type ApplyEgressProposalError = ApplyEgressProposalErrors[keyof ApplyEgressProposalErrors];
+
+export type ApplyEgressProposalResponses = {
+    /**
+     * What was added
+     */
+    200: ApplyEgressProposalResponse;
+};
+
+export type ApplyEgressProposalResponse2 = ApplyEgressProposalResponses[keyof ApplyEgressProposalResponses];
 
 export type SetProfileData = {
     body: SetProfileRequest;
