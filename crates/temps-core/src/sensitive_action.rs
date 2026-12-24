@@ -94,6 +94,16 @@ pub enum SensitiveAction {
     ResetUserMfa {
         user_id: i32,
     },
+    /// Remove the identities another user signs in with through single
+    /// sign-on, revoking all of their sessions, so their next sign-in links
+    /// an identity again.
+    ResetUserSsoLink {
+        user_id: i32,
+    },
+    /// Let the caller's own next single sign-on link an identity to their
+    /// account, which a sign-in alone does not do for a privileged account
+    /// on a provider that confirms privileged access.
+    AllowOwnSsoLink,
     UpdateAccountEmail,
     RotateClusterCa,
     RestoreExternalService {
@@ -220,6 +230,8 @@ impl SensitiveAction {
             Self::AssignRole { .. } => "assign_role",
             Self::ResetUserPassword { .. } => "reset_user_password",
             Self::ResetUserMfa { .. } => "reset_user_mfa",
+            Self::ResetUserSsoLink { .. } => "reset_user_sso_link",
+            Self::AllowOwnSsoLink => "allow_own_sso_link",
             Self::UpdateAccountEmail => "update_account_email",
             Self::RotateClusterCa => "rotate_cluster_ca",
             Self::RestoreExternalService { .. } => "restore_external_service",
@@ -373,6 +385,14 @@ mod tests {
         assert_eq!(
             SensitiveAction::ResetUserMfa { user_id: 1 }.as_str(),
             "reset_user_mfa"
+        );
+        assert_eq!(
+            SensitiveAction::ResetUserSsoLink { user_id: 1 }.as_str(),
+            "reset_user_sso_link"
+        );
+        assert_eq!(
+            SensitiveAction::AllowOwnSsoLink.as_str(),
+            "allow_own_sso_link"
         );
         assert_eq!(
             SensitiveAction::UpdateAccountEmail.as_str(),

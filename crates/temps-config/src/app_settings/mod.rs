@@ -17,6 +17,8 @@ mod error_ingest;
 mod ip_names;
 mod on_demand_zone;
 mod otel_backup;
+mod session_lifetime;
+mod shield;
 #[cfg(test)]
 mod tests;
 mod unrouted_hosts;
@@ -35,6 +37,11 @@ pub use otel_backup::{
     DEFAULT_OTEL_RATE_LIMIT_WINDOW_SECS, DEFAULT_OTEL_S3_ARCHIVE_PREFIX,
     MAX_BACKUP_EXECUTOR_MAX_CONCURRENT,
 };
+use session_lifetime::default_session_lifetime_hours;
+pub use session_lifetime::{
+    DEFAULT_SESSION_LIFETIME_HOURS, SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
+};
+pub use shield::ShieldSettings;
 pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
 
 /// Application settings stored in the database
@@ -345,18 +352,27 @@ pub struct AppSettings {
     pub setup_complete: bool,
 
     /// When `true`, any user holding the `Admin` role must have MFA enrolled
-    /// (`users.mfa_enabled = true`) to complete a **password** login. Users
-    /// without MFA enrolled are rejected with a typed error instructing them
-    /// to enroll before retrying. This only gates the password-login path
-    /// (`AuthService::login`) -- SSO/OIDC logins are handled by a separate
-    /// code path (`OidcService::resolve_user` + `oidc_handler`) and are
-    /// intentionally unaffected, since federating identity to a
-    /// properly-hardened IdP is itself an acceptable alternative to local
-    /// TOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so
-    /// an operator can flip it at runtime via the Settings API without
+    /// (`users.mfa_enabled = true`) to sign in. A **password** login without
+    /// it is refused (enrolment there would let a stolen password claim the
+    /// second factor). An **SSO/OIDC** login without it does not get a
+    /// session: the callback opens a pending challenge from which the
+    /// administrator enrols (`POST /auth/mfa-enrollment`) and confirms with a
+    /// code (`POST /auth/verify-mfa`) before the session is issued, so the
+    /// sign-in can be used for nothing else until then. Defaults to off.
+    /// Modeled as a settings row (not an env var) per CLAUDE.md so an
+    /// operator can flip it at runtime via the Settings API without
     /// restarting the binary.
     #[serde(default)]
     pub require_mfa_for_admins: bool,
+
+    /// How long a console session lasts after sign-in, in hours. Applies to
+    /// sessions issued after a change; existing sessions keep the expiry
+    /// they were issued with. Defaults to 168 (7 days). Values outside
+    /// [`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are
+    /// refused by the settings API and clamped on read
+    /// ([`AppSettings::effective_session_lifetime_hours`]).
+    #[serde(default = "default_session_lifetime_hours")]
+    pub session_lifetime_hours: u32,
 
     /// Share verified external-plugin installation counts with the official
     /// registry. Defaults to off; each plugin receives an unlinkable ID.
@@ -2661,6 +2677,7 @@ impl Default for MonitoringSettings {
 }
 
 const DEFAULT_LOCAL_DOMAIN: &str = "localho.st";
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -2729,6 +2746,7 @@ impl Default for AppSettings {
             shield: ShieldSettings::default(),
             setup_complete: false,
             require_mfa_for_admins: false,
+            session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
             private_server: PrivateServerSettings::default(),
@@ -3004,6 +3022,12 @@ impl AppSettings {
                     serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            let session_lifetime_hours = session_lifetime::stored_hours(&value);
+            // Nor may an unrelated bad section switch off the admin MFA rule.
+            let require_mfa_for_admins = value
+                .get("require_mfa_for_admins")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_default();
             // An unrelated bad section must not reopen or move a public
             // listener an administrator configured.
             let vault_agent_proxy = value
@@ -3017,6 +3041,8 @@ impl AppSettings {
             let private_server = PrivateServerSettings::from_document(&value);
             Self {
                 anonymous_telemetry_enabled,
+                session_lifetime_hours,
+                require_mfa_for_admins,
                 private_server,
                 expose_platform_identity,
                 clickhouse,
@@ -3387,24 +3413,5 @@ mod cloudflare_new_project_tests {
         let restored = AppSettings::from_json(settings.to_json());
         assert!(restored.bunny_new_projects);
         assert!(!restored.cloudflare_new_projects);
-    }
-}
-
-/// Platform-wide Shield settings (ADR 066, I10).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
-pub struct ShieldSettings {
-    /// Whether what one environment's visitors did counts for every
-    /// environment (D9): addresses and fingerprints learned from events are
-    /// proposed, and an approved proposal applies fleet-wide. Nothing
-    /// applies without an approval. Off, nothing is proposed or applied.
-    pub share_observations: bool,
-}
-
-impl Default for ShieldSettings {
-    fn default() -> Self {
-        Self {
-            share_observations: true,
-        }
     }
 }
