@@ -40288,22 +40288,57 @@ export type ScalewayCredentialsRequest = {
     project_id: string;
 };
 
+/**
+ * One page of a project's scans, newest first.
+ */
+export type ScanListResponse = {
+    data: Array<ScanResponse>;
+    page: number;
+    /**
+     * The page size that was served, after the limits were applied.
+     */
+    page_size: number;
+    /**
+     * Scans of the project, on every page.
+     */
+    total: number;
+};
+
 export type ScanResponse = {
     branch?: string | null;
     commit_hash?: string | null;
     completed_at?: string | null;
     created_at: string;
     critical_count: number;
+    /**
+     * Why a database of the scanner could not be refreshed, when the scan
+     * ran with the one it already had. Such a scan completes, but it misses
+     * what was added to that database since, so a scan with no findings is
+     * not a clean result. `stale_database` says which database it is. Absent
+     * when the databases were refreshed, or when that is not known.
+     */
+    database_refresh_error?: string | null;
+    /**
+     * When the vulnerability database the scan used was published. Absent
+     * when the scanner could not tell.
+     */
+    database_updated_at?: string | null;
     deployment_id?: number | null;
     environment_id?: number | null;
     error_message?: string | null;
     high_count: number;
     id: number;
+    /**
+     * When the index of Java libraries the scan used was published. Present
+     * when that index could not be refreshed and its date is known.
+     */
+    java_database_updated_at?: string | null;
     low_count: number;
     medium_count: number;
     project_id: number;
     scanner_type: string;
     scanner_version?: string | null;
+    stale_database?: StaleDatabase | null;
     started_at: string;
     status: string;
     total_count: number;
@@ -44226,6 +44261,12 @@ export type SsoWithheldLink = {
     provider_id: number;
     provider_name: string;
 };
+
+/**
+ * What a scanner could not refresh of the databases it keeps, each on its own
+ * schedule.
+ */
+export type StaleDatabase = 'vulnerability' | 'java' | 'both';
 
 export type StaleSlot = {
     active: boolean;
@@ -114257,9 +114298,9 @@ export type ListProjectScansError = ListProjectScansErrors[keyof ListProjectScan
 
 export type ListProjectScansResponses = {
     /**
-     * List of vulnerability scans
+     * One page of the project's vulnerability scans
      */
-    200: Array<ScanResponse>;
+    200: ScanListResponse;
 };
 
 export type ListProjectScansResponse = ListProjectScansResponses[keyof ListProjectScansResponses];
