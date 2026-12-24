@@ -31154,7 +31154,7 @@
         "type": "object"
       },
       "DnsRecordSetupResult": {
-        "description": "Result of a single DNS record creation",
+        "description": "What setup did with a single DNS record",
         "properties": {
           "automatic": {
             "description": "Whether the operation was automatic or manual",
@@ -31173,7 +31173,7 @@
             "type": "string"
           },
           "success": {
-            "description": "Whether the record was created successfully",
+            "description": "Whether the record is in place: created now, or already there. A record\nthat is there without its effect (another value conflicts with it, or\nit is disabled or proxied) is not in place; `message` says why",
             "type": "boolean"
           }
         },
@@ -89030,7 +89030,7 @@
             "type": "string"
           },
           "records_created": {
-            "description": "Number of records that were successfully created",
+            "description": "Number of records created now, without those already in place",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -89043,7 +89043,7 @@
             "type": "array"
           },
           "success": {
-            "description": "Overall success status",
+            "description": "Whether every record is in place",
             "type": "boolean"
           },
           "total_records": {
