@@ -598,3 +598,43 @@ async fn apply_and_wait_times_out_with_the_condition_reason() {
         "{error}"
     );
 }
+
+/// `delete` reads the status, writes it and records the event in one
+/// transaction. Its last write is held up here: until it can finish, nothing
+/// of the deletion is visible, so the row is still locked against the
+/// reconciler writing how the run ended.
+#[tokio::test]
+async fn a_delete_shows_nothing_until_all_of_it_is_written() {
+    use sea_orm::TransactionTrait;
+    let Some(db) = test_db().await else { return };
+    let (plane, _driver, _audit) = plane_with(&db);
+    let id = plane
+        .apply(apply_request(72, "run-a", job_spec("app:1")))
+        .await
+        .expect("applied");
+    let deleted_at = || async {
+        workloads::Entity::find_by_id(id)
+            .one(db.db.as_ref())
+            .await
+            .expect("query")
+            .expect("workload")
+            .deleted_at
+    };
+
+    let holding = db.db.begin().await.expect("a transaction");
+    holding
+        .execute_unprepared("LOCK TABLE workload_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("locked");
+    let deleting = {
+        let plane = plane.clone();
+        tokio::spawn(async move { plane.delete(id, "Test", "deleted by the test").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!deleting.is_finished(), "it waits to record its event");
+    assert_eq!(deleted_at().await, None, "half a deletion is visible");
+
+    holding.commit().await.expect("released");
+    deleting.await.expect("joined").expect("deleted");
+    assert!(deleted_at().await.is_some());
+}

@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Statement,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
 };
 use temps_core::AuditLogger;
 use temps_entities::{workload_instances, workloads};
@@ -1545,10 +1545,19 @@ impl WorkloadPlane {
     /// finalizers run, then the row goes. An unfinished workload fails
     /// with `reason`. Deleting a deleted workload is a no-op.
     pub async fn delete(&self, id: i64, reason: &str, message: &str) -> Result<(), PlaneError> {
-        if self
-            .delete_on(self.db.as_ref(), id, reason, message, false)
-            .await?
-        {
+        // One transaction, so that the row stays locked between reading its
+        // status and writing it: a run the reconciler finishes in between
+        // keeps how it ended.
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(PlaneError::db("starting to delete the workload", id))?;
+        let deleted = self.delete_on(&txn, id, reason, message, false).await?;
+        txn.commit()
+            .await
+            .map_err(PlaneError::db("committing the deleted workload", id))?;
+        if deleted {
             self.committed();
         }
         Ok(())
@@ -1587,8 +1596,8 @@ impl WorkloadPlane {
         message: &str,
         unfinished: bool,
     ) -> Result<bool, PlaneError> {
-        // Locked, where `db` is a transaction: the status written below is
-        // the one read here.
+        // `db` is a transaction, so the row stays locked: the status written
+        // below is the one read here.
         let row = workloads::Entity::find_by_id(id)
             .lock_exclusive()
             .one(db)
