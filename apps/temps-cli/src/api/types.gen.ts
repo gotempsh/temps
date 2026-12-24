@@ -17915,6 +17915,19 @@ export type EnvironmentLiveStatus = {
 };
 
 /**
+ * Which PostgreSQL login the environment's next deployment uses.
+ */
+export type EnvironmentPostgresLoginResponse = {
+    enabled: boolean;
+    /**
+     * Services where the previous login still has access, until a new
+     * deployment has replaced the containers using it.
+     */
+    handing_over_service_ids: Array<number>;
+    login: PostgresLoginKind;
+};
+
+/**
  * Everything about one environment's addresses.
  */
 export type EnvironmentReachability = {
@@ -33207,6 +33220,8 @@ export type PostgresLoginDatabasePreview = {
     service_id: number;
     service_name: string;
 };
+
+export type PostgresLoginKind = 'administrator' | 'project' | 'environment';
 
 export type PostgresLoginPreviewOutcome = 'new' | 'ready' | 'already_scoped' | 'unsupported' | 'blocked' | 'unknown';
 
@@ -48584,6 +48599,14 @@ export type UpdateEmailProviderRequest = {
      * Omit to preserve it, send `null` to clear it, or send a string to set it.
      */
     sns_topic_arn?: string | null;
+};
+
+export type UpdateEnvironmentPostgresLoginRequest = {
+    /**
+     * Give the environment a login that opens its own databases only. Off
+     * follows the project's setting.
+     */
+    enabled: boolean;
 };
 
 export type UpdateEnvironmentSettingsRequest = {
@@ -102593,6 +102616,142 @@ export type GetEnvironmentNetworkPolicyResponses = {
 };
 
 export type GetEnvironmentNetworkPolicyResponse = GetEnvironmentNetworkPolicyResponses[keyof GetEnvironmentNetworkPolicyResponses];
+
+export type GetEnvironmentPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login';
+};
+
+export type GetEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetEnvironmentPostgresLoginResponses = {
+    /**
+     * The login of the next deployment
+     */
+    200: EnvironmentPostgresLoginResponse;
+};
+
+export type GetEnvironmentPostgresLoginResponse = GetEnvironmentPostgresLoginResponses[keyof GetEnvironmentPostgresLoginResponses];
+
+export type SetEnvironmentPostgresLoginData = {
+    body: UpdateEnvironmentPostgresLoginRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login';
+};
+
+export type SetEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * A linked database is shared with another environment or project
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SetEnvironmentPostgresLoginResponses = {
+    /**
+     * Setting saved for the next deployment
+     */
+    200: EnvironmentPostgresLoginResponse;
+};
+
+export type SetEnvironmentPostgresLoginResponse = SetEnvironmentPostgresLoginResponses[keyof SetEnvironmentPostgresLoginResponses];
+
+export type PreviewEnvironmentPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login/preview';
+};
+
+export type PreviewEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PreviewEnvironmentPostgresLoginResponses = {
+    /**
+     * What the next deployment would do to each linked database
+     */
+    200: ProjectPostgresLoginPreview;
+};
+
+export type PreviewEnvironmentPostgresLoginResponse = PreviewEnvironmentPostgresLoginResponses[keyof PreviewEnvironmentPostgresLoginResponses];
 
 export type GetEnvironmentReachabilityData = {
     body?: never;
