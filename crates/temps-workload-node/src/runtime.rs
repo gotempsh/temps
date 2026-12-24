@@ -1350,6 +1350,7 @@ mod tests {
         for (own, asked) in [
             ("temps-app-network", "temps-docker-workloads"),
             ("temps-docker-workloads", "temps-app-network"),
+            ("temps-app-network", "temps-local"),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let (runtime, docker, _) = runtime(dir.path(), true);

@@ -317,7 +317,8 @@ anywhere else.
 
 The control plane names the app network as it calls its own, and a worker
 installed another way calls its own differently: a Compose install's is
-`temps-docker-workloads`, a standalone worker's `temps-app-network`. Before
+`temps-docker-workloads`, a local `temps start` server's `temps-local`, a
+standalone worker's `temps-app-network`. Before
 this check the worker handed that name to Docker and created only a network
 of its own name, so such a create worked only where a bridge of the control
 plane's name happened to exist on the worker, and failed with Docker's
@@ -325,8 +326,8 @@ plane's name happened to exist on the worker, and failed with Docker's
 under any name Temps ships for it (`APP_NETWORK_NAMES`) as a request for this
 machine's own app network, and joins that one. The requested name is never
 what is joined, and a name that is neither one of this machine's networks nor
-one Temps ships is refused, whoever sent it; a test fails when a Compose file
-ships a default the list does not have. No message changed, so a worker and a
+one Temps ships is refused, whoever sent it; tests fail when a Compose file,
+the local installer or `.env.example` ships a name the list does not have. No message changed, so a worker and a
 control plane of different versions keep working together. An operator who
 gives the app network a name of their own (`TEMPS_NETWORK_NAME`) sets the same
 name on every machine: a custom name that differs between the two is refused

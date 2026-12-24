@@ -22,10 +22,12 @@
 
 use crate::{Attachments, SecurityProfile};
 
-/// Every name Temps ships for the app network: the binary's default and the
-/// Compose files' (`TEMPS_NETWORK_NAME`). A worker reads any of them as "the
+/// Every name Temps ships for the app network: the binary's default, the
+/// Compose files' and the one `temps start` gives a local server
+/// (`TEMPS_NETWORK_NAME`). A worker reads any of them as "the
 /// app network" and joins its own, whatever that one is called here.
-pub const APP_NETWORK_NAMES: [&str; 2] = ["temps-app-network", "temps-docker-workloads"];
+pub const APP_NETWORK_NAMES: [&str; 3] =
+    ["temps-app-network", "temps-docker-workloads", "temps-local"];
 
 /// The Docker networks Temps manages on one machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -413,6 +415,30 @@ mod tests {
             }
         }
         assert!(shipped >= 2, "the Compose files no longer name the network");
+    }
+
+    /// So does the server `temps start` sets up, and one configured from the
+    /// example environment file.
+    #[test]
+    fn the_app_network_name_the_local_installer_ships_is_known() {
+        for (file, before, after) in [
+            (
+                include_str!("../../../apps/temps-cli/src/commands/start/runtime.ts"),
+                "export const DOCKER_NETWORK = '",
+                '\'',
+            ),
+            (
+                include_str!("../../../.env.example"),
+                "\nTEMPS_NETWORK_NAME=",
+                '\n',
+            ),
+        ] {
+            let name = file
+                .split_once(before)
+                .and_then(|(_, rest)| rest.split(after).next())
+                .unwrap_or_else(|| panic!("no app network name after {before:?}"));
+            assert!(APP_NETWORK_NAMES.contains(&name), "{name}");
+        }
     }
 
     #[test]
