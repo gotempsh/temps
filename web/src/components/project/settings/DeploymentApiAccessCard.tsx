@@ -22,6 +22,7 @@ import {
   featuresCutOff,
   type ApiAccessForm,
 } from '@/lib/deployment-api-access'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
@@ -73,6 +74,8 @@ function AccessForm({
     reset(apiAccessForm(access), { keepDirtyValues: true, keepDirty: true })
   }, [access, reset])
 
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
   const save = useMutation({
     ...setDeploymentApiAccessMutation(),
     onSuccess: (saved) => {
@@ -88,7 +91,9 @@ function AccessForm({
       reset(apiAccessForm(saved))
       toast.success('API access saved')
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if (handleSensitiveActionError(error, () => save.mutate(variables)))
+        return
       const problem = error as { detail?: string; message?: string }
       toast.error(
         problem.detail || problem.message || 'Failed to save API access'
@@ -99,118 +104,126 @@ function AccessForm({
   const cutOff = featuresCutOff({ mode, features }, access.used_features)
 
   return (
-    <form
-      className="space-y-4"
-      onSubmit={form.handleSubmit((values) =>
-        save.mutate({
-          path: { project_id: projectId },
-          body: apiAccessRequest(values),
-        })
-      )}
-    >
-      {access.mode === 'full' && !formState.isDirty && (
-        <p className="text-sm text-amber-700 dark:text-amber-300">
-          This project&apos;s apps hold a token with full access. Choose the
-          features they use to limit what a leaked token could do.
-        </p>
-      )}
-      <RadioGroup
-        aria-label="Access to the Temps API"
-        value={mode}
-        onValueChange={(value) =>
-          setValue('mode', value as ApiAccessForm['mode'], {
-            shouldDirty: true,
-            shouldValidate: formState.isSubmitted,
+    <>
+      <form
+        className="space-y-4"
+        onSubmit={form.handleSubmit((values) =>
+          save.mutate({
+            path: { project_id: projectId },
+            body: apiAccessRequest(values),
           })
-        }
-        disabled={save.isPending}
-        className="gap-3"
+        )}
       >
-        {API_ACCESS_MODES.map((option) => (
-          <div key={option.value} className="flex items-start gap-3">
-            <RadioGroupItem
-              id={`api-access-${option.value}`}
-              value={option.value}
-              className="mt-0.5"
-            />
-            <div className="min-w-0 space-y-0.5">
-              <Label htmlFor={`api-access-${option.value}`}>
-                {option.label}
-              </Label>
-              <p className="text-sm text-muted-foreground">
-                {option.description}
-              </p>
-            </div>
-          </div>
-        ))}
-      </RadioGroup>
-
-      {mode === 'features' && (
-        <fieldset
-          className="grid gap-3 pl-7 @lg:grid-cols-2"
+        {access.mode === 'full' && !formState.isDirty && (
+          <p className="text-sm text-amber-700 dark:text-amber-300">
+            This project&apos;s apps hold a token with full access. Choose the
+            features they use to limit what a leaked token could do.
+          </p>
+        )}
+        <RadioGroup
+          aria-label="Access to the Temps API"
+          value={mode}
+          onValueChange={(value) =>
+            setValue('mode', value as ApiAccessForm['mode'], {
+              shouldDirty: true,
+              shouldValidate: formState.isSubmitted,
+            })
+          }
           disabled={save.isPending}
+          className="gap-3"
         >
-          <legend className="sr-only">Features</legend>
-          {access.available_features.map(({ feature }) => (
-            <div key={feature} className="flex items-start gap-2">
-              <Checkbox
-                id={`api-feature-${feature}`}
-                checked={features.includes(feature)}
-                onCheckedChange={(checked) =>
-                  setValue(
-                    'features',
-                    checked === true
-                      ? [...features, feature]
-                      : features.filter((name) => name !== feature),
-                    {
-                      shouldDirty: true,
-                      shouldValidate: formState.isSubmitted,
-                    }
-                  )
-                }
+          {API_ACCESS_MODES.map((option) => (
+            <div key={option.value} className="flex items-start gap-3">
+              <RadioGroupItem
+                id={`api-access-${option.value}`}
+                value={option.value}
+                className="mt-0.5"
               />
-              <div className="min-w-0">
-                <Label htmlFor={`api-feature-${feature}`}>
-                  {API_FEATURES[feature].label}
-                  {access.used_features.includes(feature) && (
-                    <span className="ml-2 text-xs font-normal text-muted-foreground">
-                      In use
-                    </span>
-                  )}
+              <div className="min-w-0 space-y-0.5">
+                <Label htmlFor={`api-access-${option.value}`}>
+                  {option.label}
                 </Label>
-                <p className="text-xs text-muted-foreground">
-                  {API_FEATURES[feature].description}
+                <p className="text-sm text-muted-foreground">
+                  {option.description}
                 </p>
               </div>
             </div>
           ))}
-        </fieldset>
-      )}
-      {formState.errors.features && (
-        <p role="alert" className="text-sm text-destructive">
-          {formState.errors.features.message}
-        </p>
-      )}
-      {formState.isDirty && cutOff.length > 0 && (
-        <p role="status" className="text-sm text-amber-700 dark:text-amber-300">
-          This project uses{' '}
-          {cutOff.map((feature) => API_FEATURES[feature].label).join(', ')},
-          which would stop working.
-        </p>
-      )}
-      <div className="flex flex-wrap items-center gap-3">
-        <Button
-          type="submit"
-          disabled={save.isPending || (access.chosen && !formState.isDirty)}
-        >
-          {save.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-          Save access
-        </Button>
-        <p className="text-sm text-muted-foreground">
-          Applies to running apps at once.
-        </p>
-      </div>
-    </form>
+        </RadioGroup>
+
+        {mode === 'features' && (
+          <fieldset
+            className="grid gap-3 pl-7 @lg:grid-cols-2"
+            disabled={save.isPending}
+          >
+            <legend className="sr-only">Features</legend>
+            {access.available_features.map(({ feature }) => (
+              <div key={feature} className="flex items-start gap-2">
+                <Checkbox
+                  id={`api-feature-${feature}`}
+                  checked={features.includes(feature)}
+                  onCheckedChange={(checked) =>
+                    setValue(
+                      'features',
+                      checked === true
+                        ? [...features, feature]
+                        : features.filter((name) => name !== feature),
+                      {
+                        shouldDirty: true,
+                        shouldValidate: formState.isSubmitted,
+                      }
+                    )
+                  }
+                />
+                <div className="min-w-0">
+                  <Label htmlFor={`api-feature-${feature}`}>
+                    {API_FEATURES[feature].label}
+                    {access.used_features.includes(feature) && (
+                      <span className="ml-2 text-xs font-normal text-muted-foreground">
+                        In use
+                      </span>
+                    )}
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    {API_FEATURES[feature].description}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </fieldset>
+        )}
+        {formState.errors.features && (
+          <p role="alert" className="text-sm text-destructive">
+            {formState.errors.features.message}
+          </p>
+        )}
+        {formState.isDirty && cutOff.length > 0 && (
+          <p
+            role="status"
+            className="text-sm text-amber-700 dark:text-amber-300"
+          >
+            This project uses{' '}
+            {cutOff.map((feature) => API_FEATURES[feature].label).join(', ')},
+            which would stop working.
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            type="submit"
+            disabled={save.isPending || (access.chosen && !formState.isDirty)}
+          >
+            {save.isPending && (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            )}
+            Save access
+          </Button>
+          <p className="text-sm text-muted-foreground">
+            Applies to running apps at once.
+          </p>
+        </div>
+      </form>
+      {verificationDialog}
+    </>
   )
 }
 

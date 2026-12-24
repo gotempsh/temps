@@ -11,10 +11,11 @@ use axum::{
     response::IntoResponse,
     Extension, Json,
 };
-use temps_auth::{permission_guard, project_access_guard, RequireAuth};
+use temps_auth::{permission_guard, project_access_guard, require_sensitive_action, RequireAuth};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, RequestMetadata};
+use temps_core::{AuditContext, RequestMetadata, SensitiveAction};
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use tracing::error;
 
 use super::audit::DeploymentApiAccessChangedAudit;
@@ -73,6 +74,7 @@ pub(super) async fn get_deployment_api_access(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or the choice gives more than the caller holds"),
         (status = 404, description = "Project not found"),
+        (status = 428, description = "This installation asks for the second factor before deployments are given access; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -89,6 +91,15 @@ pub(super) async fn set_deployment_api_access(
     // Held to the whole choice, not to what it adds: a token may have been
     // narrowed by hand since, and storing the same choice again widens it.
     enforce_permission_ceiling(&auth, &permissions_for(request.mode, &request.features))?;
+    // For the same reason this asks whenever the choice gives anything.
+    if request.mode != DeploymentApiAccess::NoToken {
+        require_sensitive_action(
+            app_state.sensitive_action_authorizer.as_ref(),
+            &auth,
+            SensitiveAction::AllowDeploymentApiAccess { project_id },
+        )
+        .await?;
+    }
 
     let context = AuditContext {
         user_id: auth.user_id(),
@@ -160,21 +171,28 @@ mod tests {
     use crate::handlers::deployment_tokens::configure_routes;
     use crate::services::deployment_token_service::DeploymentTokenService;
 
-    struct Allow;
+    /// Answers every sensitive action the same way.
+    struct Decide(temps_core::SensitiveActionDecision);
 
     #[async_trait::async_trait]
-    impl temps_core::SensitiveActionAuthorizer for Allow {
+    impl temps_core::SensitiveActionAuthorizer for Decide {
         async fn authorize(
             &self,
-            _: &temps_core::SensitiveAction,
+            action: &SensitiveAction,
             _: &temps_core::SensitiveActionPrincipal,
         ) -> Result<
             temps_core::SensitiveActionDecision,
             temps_core::SensitiveActionAuthorizationError,
         > {
-            Ok(temps_core::SensitiveActionDecision::Allow)
+            assert!(
+                matches!(action, SensitiveAction::AllowDeploymentApiAccess { .. }),
+                "{action:?}"
+            );
+            Ok(self.0.clone())
         }
     }
+
+    const ALLOW: temps_core::SensitiveActionDecision = temps_core::SensitiveActionDecision::Allow;
 
     struct NoAudit;
 
@@ -218,18 +236,28 @@ mod tests {
     /// The status of a request, over a database that answers nothing: a
     /// request that gets past the guards ends in a 500.
     async fn status(auth: Option<AuthContext>, method: &str, body: &str) -> StatusCode {
+        status_when(ALLOW, auth, method, body).await
+    }
+
+    async fn status_when(
+        decision: temps_core::SensitiveActionDecision,
+        auth: Option<AuthContext>,
+        method: &str,
+        body: &str,
+    ) -> StatusCode {
         let service = DeploymentTokenService::new(
             Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
             Arc::new(temps_core::EncryptionService::new_from_password(
                 "test-only-key",
             )),
         );
-        send(service, Arc::new(NoAudit), 5, auth, method, body).await
+        send(service, Arc::new(NoAudit), decision, 5, auth, method, body).await
     }
 
     async fn send(
         service: DeploymentTokenService,
         audit_service: Arc<dyn temps_core::AuditLogger>,
+        decision: temps_core::SensitiveActionDecision,
         project_id: i32,
         auth: Option<AuthContext>,
         method: &str,
@@ -239,7 +267,7 @@ mod tests {
             deployment_token_service: Arc::new(service),
             audit_service,
             project_access_checker: None,
-            sensitive_action_authorizer: Arc::new(Allow),
+            sensitive_action_authorizer: Arc::new(Decide(decision)),
         });
         let mut request = Request::builder()
             .method(method)
@@ -304,6 +332,29 @@ mod tests {
         );
     }
 
+    /// Giving access waits for the second factor. Taking it away does not, and
+    /// reaches the service.
+    #[tokio::test]
+    async fn giving_access_waits_for_the_second_factor() {
+        let ask = || temps_core::SensitiveActionDecision::RequireVerification {
+            mfa_setup_required: false,
+        };
+        for (body, expected) in [
+            (FULL, StatusCode::PRECONDITION_REQUIRED),
+            (
+                r#"{"mode":"features","features":["analytics"]}"#,
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+            (r#"{"mode":"none"}"#, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            assert_eq!(
+                status_when(ask(), Some(session(Role::Admin)), "PUT", body).await,
+                expected,
+                "{body}"
+            );
+        }
+    }
+
     /// An app cannot widen what it may do with the token it was given.
     #[tokio::test]
     async fn a_deployment_token_cannot_change_or_read_it() {
@@ -357,6 +408,7 @@ mod tests {
         let request = tokio::spawn(send(
             service,
             audit.clone(),
+            ALLOW,
             project.id,
             Some(session(Role::Admin)),
             "PUT",
