@@ -480,7 +480,9 @@ describe('notification routes against a server without route filters', () => {
   const withoutFilters = { severity: 'info', configured: false, route_ids: [], provider_ids: [], cloud_delivery: false }
   const cannotRead = () => problem(403, { type: 'https://temps.sh/probs/permission-denied', title: 'Forbidden' })
   const sentBodies = (run: { bodies: Array<{ request: string; body: unknown }> }, request: string) =>
-    run.bodies.filter((entry) => entry.request === request).map((entry) => entry.body as { enabled?: boolean })
+    run.bodies
+      .filter((entry) => entry.request === request)
+      .map((entry) => entry.body as { enabled?: boolean; expected_updated_at?: string })
 
   test('the probe asks coverage about a source no server accepts', async () => {
     const run = await runWithApi(registerNotificationsCommands, createArgs, {
