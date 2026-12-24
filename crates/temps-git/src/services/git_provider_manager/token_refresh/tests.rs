@@ -1200,6 +1200,33 @@ async fn an_app_given_a_token_belongs_to_whoever_entered_it() {
     assert_eq!(row.owner_id(), Some(replacer), "a rotation keeps the owner");
 }
 
+/// An upgrade leaves a token whose owner was never recorded personal, so nobody
+/// may use it. Whoever enters a token on it takes it over, as with an App.
+#[tokio::test]
+async fn a_connection_nobody_owns_is_taken_over_by_entering_a_token() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    let person = h.row().await.user_id.expect("the fixture has an owner");
+    for scope in [GitConnectionScope::Personal, GitConnectionScope::Team] {
+        let mut ownerless: git_provider_connections::ActiveModel = h.row().await.into();
+        ownerless.user_id = Set(None);
+        ownerless.scope = Set(scope);
+        ownerless.update(h.db.as_ref()).await.unwrap();
+
+        let replaced = h
+            .manager
+            .update_connection_token(person, CONNECTION_ID, "my-token".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(replaced.previous_scope, scope);
+        assert_eq!(replaced.scope, GitConnectionScope::Personal);
+        let row = h.row().await;
+        assert_eq!(row.owner_id(), Some(person));
+        assert_eq!(row.scope, GitConnectionScope::Personal);
+    }
+}
+
 /// The connection is shared while a new token for it is being validated. The
 /// scope reported as the one before, which the audit log records, is the one
 /// the write found and not the one read before the validation.

@@ -15635,7 +15635,7 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
 
 /// Existing connections get a scope from what they are: a GitHub App
 /// installation or an ownerless connection is shared with the team, a token is
-/// personal. A row inserted without a scope (the previous binary after a
+/// personal, also when nobody is recorded as its owner. A row inserted without a scope (the previous binary after a
 /// rollback) is personal, and `down` removes both columns.
 #[tokio::test]
 async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()> {
@@ -15688,7 +15688,11 @@ async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()
          (8002, 8001, 8001, 'token', 'User', NULL, true, now(), now()), \
          (8003, 8001, NULL, 'ownerless', 'Organization', NULL, true, now(), now()), \
          (8004, 8001, 8001, 'blank-installation', 'User', '  ', true, now(), now()), \
-         (8006, 8001, 0, 'internal-user', 'User', NULL, true, now(), now())",
+         (8006, 8001, 0, 'internal-user', 'User', NULL, true, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, access_token, refresh_token, is_active, created_at, updated_at) VALUES \
+         (8007, 8001, 0, 'app-given-a-token', 'Organization', NULL, 'encrypted', NULL, true, now(), now()), \
+         (8008, 8001, NULL, 'ownerless-grant', 'User', NULL, NULL, 'encrypted', true, now(), now()), \
+         (8009, 8001, 0, 'app-with-a-cached-token', 'Organization', '4244', 'encrypted', NULL, true, now(), now())",
     )
     .await?;
 
@@ -15717,6 +15721,21 @@ async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()
         connection_scope(&db, 8006).await?,
         "team",
         "the internal user is nobody, so its connection is ownerless"
+    );
+    assert_eq!(
+        connection_scope(&db, 8007).await?,
+        "personal",
+        "someone's token entered on an App installation is not shared for them"
+    );
+    assert_eq!(
+        connection_scope(&db, 8008).await?,
+        "personal",
+        "nor is a grant whose owner is not recorded"
+    );
+    assert_eq!(
+        connection_scope(&db, 8009).await?,
+        "team",
+        "an App installation that caches its minted token is still shared"
     );
 
     db.execute_unprepared(

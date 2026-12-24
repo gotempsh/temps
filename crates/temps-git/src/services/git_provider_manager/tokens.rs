@@ -868,7 +868,8 @@ impl GitProviderManager {
     /// Validates the new token before updating the database
     ///
     /// An App installation given a token becomes that token's connection:
-    /// `replaced_by` owns it, and it is personal until they share it.
+    /// `replaced_by` owns it, and it is personal until they share it. So does
+    /// a connection nobody owns, which is how one is taken over.
     pub async fn update_connection_token(
         &self,
         replaced_by: i32,
@@ -920,13 +921,14 @@ impl GitProviderManager {
                             connection_id
                         );
                         // Continue to save the token
-                        // Keeps installation_id, so also the scope and owner
+                        // Keeps installation_id
                         return self
                             .save_updated_connection_token(
                                 new_access_token,
                                 new_refresh_token,
                                 connection_id,
-                                None,
+                                replaced_by,
+                                false,
                             )
                             .await;
                     }
@@ -1026,7 +1028,8 @@ impl GitProviderManager {
             new_access_token,
             new_refresh_token,
             connection_id,
-            clear_installation_id.then_some(replaced_by),
+            replaced_by,
+            clear_installation_id,
         )
         .await
     }
@@ -1038,7 +1041,8 @@ impl GitProviderManager {
         new_access_token: String,
         new_refresh_token: Option<String>,
         connection_id: i32,
-        app_replaced_by: Option<i32>,
+        replaced_by: i32,
+        clear_installation_id: bool,
     ) -> Result<TokenReplacement, GitProviderManagerError> {
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
@@ -1060,16 +1064,6 @@ impl GitProviderManager {
             update.refresh_token = Set(encrypted_refresh);
         }
 
-        // Clear installation_id if switching from GitHub App to PAT
-        if let Some(owner) = app_replaced_by {
-            update.installation_id = Set(None);
-            // The App was the organisation's and shared. The token is the
-            // person's who entered it, so sharing it again is their choice.
-            // Without an owner nobody could use or share it.
-            update.user_id = Set(Some(owner));
-            update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
-        }
-
         // The caller's read is older than the validation request. The scope
         // the connection had is read from the row as locked by this write, so
         // a change made meanwhile is not misreported in the audit log.
@@ -1084,6 +1078,24 @@ impl GitProviderManager {
             .one(&txn)
             .await?
             .ok_or_else(not_found)?;
+
+        // Clear installation_id if switching from GitHub App to PAT
+        if clear_installation_id {
+            update.installation_id = Set(None);
+        }
+        let app_stays = !clear_installation_id
+            && locked
+                .installation_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        let takes_over = clear_installation_id || (locked.owner_id().is_none() && !app_stays);
+        if takes_over {
+            // The connection was the organisation's or nobody's. The token is
+            // the person's who entered it, so sharing it is their choice.
+            // Without an owner nobody could use or share it.
+            update.user_id = Set(Some(replaced_by));
+            update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
+        }
 
         // A token entered by the user replaces the grant, so a refresh still in
         // flight must not overwrite it. The increment happens in the write: the
@@ -1110,7 +1122,7 @@ impl GitProviderManager {
         );
         Ok(TokenReplacement {
             previous_scope: locked.scope,
-            scope: if app_replaced_by.is_some() {
+            scope: if takes_over {
                 git_provider_connections::GitConnectionScope::Personal
             } else {
                 locked.scope

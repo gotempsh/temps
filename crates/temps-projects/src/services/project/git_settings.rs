@@ -82,7 +82,10 @@ impl ProjectService {
 
     /// [`Self::update_git_settings`] on behalf of a request, holding the
     /// project to what the request was authorized for.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "takes what `update_git_settings` takes, whose many callers name every argument, plus the grant"
+    )]
     pub async fn update_git_settings_as(
         &self,
         project_id: i32,

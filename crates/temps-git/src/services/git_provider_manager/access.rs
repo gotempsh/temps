@@ -123,9 +123,11 @@ pub enum ConnectionAccessError {
     },
 
     #[error(
-        "Git connection {connection_id} ('{account_name}') is {}'s and is not shared. Ask {} to share it with the team from the connection's settings, or use a connection of your own.",
-        owner.as_deref().unwrap_or("not anyone"),
-        owner.as_deref().unwrap_or("an administrator")
+        "Git connection {connection_id} ('{account_name}') is {}",
+        match owner {
+            Some(owner) => format!("{owner}'s and is not shared. Ask {owner} to share it with the team from the connection's settings, or use a connection of your own."),
+            None => "not anyone's and is not shared. Enter its token again to make it yours, or use a connection of your own.".to_string(),
+        }
     )]
     NotShared {
         connection_id: i32,
@@ -582,6 +584,17 @@ pub(super) mod tests {
         assert!(message.contains("connection 9"), "{message}");
         assert!(message.contains("'example-account'"), "{message}");
         assert!(message.contains("Ask Ana to share it"), "{message}");
+
+        let ownerless = ConnectionAccessError::NotShared {
+            connection_id: 9,
+            account_name: "example-account".to_string(),
+            owner: None,
+        }
+        .to_string();
+        assert!(
+            ownerless.contains("is not anyone's and is not shared. Enter its token again"),
+            "{ownerless}"
+        );
     }
 
     #[test]
