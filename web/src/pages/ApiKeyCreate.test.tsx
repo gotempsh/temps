@@ -602,7 +602,7 @@ test('the longest lifetime allowed stays a choice after picking a shorter one', 
   )
   await view.findByLabelText('Name')
   const select = () => view.getByRole('combobox', { name: 'Expires in' })
-  // The form starts on a year, which this server does not allow.
+  // The form starts on 90 days, which this server does not allow.
   await waitFor(() =>
     expect(select().textContent).toContain('45 days (longest allowed)')
   )

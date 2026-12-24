@@ -15,8 +15,11 @@ import { withinLifetime } from '@/lib/credential-limits'
 import {
   API_KEY_EXPIRY_DAYS,
   API_KEY_EXPIRY_PRESETS,
+  DEFAULT_API_KEY_EXPIRY,
   type ApiKeyExpiryPreset,
 } from './api-key-link'
+
+const DAY_MS = 24 * 60 * 60 * 1000
 
 export const CUSTOM_DATE = 'custom'
 /** The server's longest lifetime, when it is shorter than a preset. */
@@ -80,6 +83,24 @@ export function linkExpiryPreset(
   if (choice === LONGEST_ALLOWED)
     return API_KEY_EXPIRY_PRESETS[API_KEY_EXPIRY_PRESETS.length - 1]
   return choice
+}
+
+/**
+ * The expiry to send for "longest allowed". Left out while the limit is
+ * within the lifetime the server gives a key created without one: the key
+ * then gets exactly the limit, by the server's own clock. Named when the
+ * limit is longer, or the key would get only that default lifetime.
+ */
+export function longestAllowedExpiry(
+  longestDays: number | null,
+  now: Date = new Date()
+): string | undefined {
+  if (
+    longestDays === null ||
+    longestDays <= API_KEY_EXPIRY_DAYS[DEFAULT_API_KEY_EXPIRY]
+  )
+    return undefined
+  return new Date(now.getTime() + longestDays * DAY_MS).toISOString()
 }
 
 /** The UTC calendar date of `date`, as a date input's value. */

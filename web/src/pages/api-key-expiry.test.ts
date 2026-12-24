@@ -12,6 +12,7 @@ import {
   expiryForUpdate,
   expiryFromDateInput,
   linkExpiryPreset,
+  longestAllowedExpiry,
 } from './api-key-expiry'
 
 // A key created by `temps login` expires 90 days after sign-in, at that time.
@@ -88,5 +89,26 @@ describe('the expiry choices under a longest lifetime', () => {
     expect(effectiveExpiryChoice(carried ?? '1d', limit(45))).toBe(
       LONGEST_ALLOWED
     )
+  })
+})
+
+describe('the expiry sent for "longest allowed"', () => {
+  const NOW = new Date('2026-06-01T10:00:00Z')
+
+  test('is left to the server while its default lifetime reaches the limit', () => {
+    // Without an expiry a key gets 90 days or the limit, whichever is
+    // shorter, so up to 90 days the server's answer is the limit itself.
+    expect(longestAllowedExpiry(45, NOW)).toBeUndefined()
+    expect(longestAllowedExpiry(90, NOW)).toBeUndefined()
+  })
+
+  test('is named when the limit is longer than the default lifetime', () => {
+    // Left out, a 200-day limit would give a 90-day key.
+    expect(longestAllowedExpiry(200, NOW)).toBe('2026-12-18T10:00:00.000Z')
+    expect(longestAllowedExpiry(91, NOW)).toBe('2026-08-31T10:00:00.000Z')
+  })
+
+  test('is left out when no limit cuts a preset off', () => {
+    expect(longestAllowedExpiry(null, NOW)).toBeUndefined()
   })
 })

@@ -65,6 +65,7 @@ import {
   expiryChoices,
   expiryFromDateInput,
   linkExpiryPreset,
+  longestAllowedExpiry,
   type ApiKeyExpiryChoice,
 } from './api-key-expiry'
 import { dayCount, latestExpiryDate } from '@/lib/credential-limits'
@@ -408,8 +409,9 @@ function ApiKeyCreateForm({
         expiry === CUSTOM_DATE
           ? (expiryFromDateInput(customDate) ?? undefined)
           : expiry === LONGEST_ALLOWED
-            ? // Left to the server, which gives the longest it allows.
-              undefined
+            ? // Left to the server while its default lifetime reaches the
+              // limit, and named when the limit is longer than that.
+              longestAllowedExpiry(longestDays)
             : expiryFromPreset(expiry),
       // Left out for an empty field: the key works from any address.
       allowed_cidrs: allowed.length > 0 ? allowed : undefined,
