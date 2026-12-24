@@ -9243,6 +9243,7 @@ mod tests {
     /// and saving anything else needs none.
     #[tokio::test]
     async fn requiring_a_second_factor_from_everybody_needs_ones_own_first() {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
         use tower::ServiceExt;
         if !temps_test_utils::docker_available().await {
             eprintln!("Skipping second factor settings test: Docker unavailable");
@@ -9251,6 +9252,16 @@ mod tests {
         let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .expect("test database");
+        // Changing the rule is stored with an audit record, which names an
+        // account that exists. This one has no second factor.
+        sea_orm::ActiveModelTrait::insert(
+            sea_orm::IntoActiveModel::<temps_entities::users::ActiveModel>::into_active_model(
+                rotation_test_user(false),
+            ),
+            test_db.connection_arc().as_ref(),
+        )
+        .await
+        .expect("the administrator who saves");
         let audit = Arc::new(IdentityAudit::default());
         let state = settings_test_state(test_db.connection_arc(), audit.clone());
         let rule_changes = || -> Vec<serde_json::Value> {
@@ -9351,6 +9362,30 @@ mod tests {
             changes,
             [(false.into(), true.into()), (true.into(), false.into())],
             "one record per change, none for the unrelated save"
+        );
+
+        // The records the security notifications announce, stored with each
+        // change of the rule.
+        let announced: Vec<serde_json::Value> = temps_entities::audit_logs::Entity::find()
+            .filter(
+                temps_entities::audit_logs::Column::OperationType
+                    .eq(temps_core::security_events::SECURITY_SETTINGS_OPERATION),
+            )
+            .order_by_asc(temps_entities::audit_logs::Column::Id)
+            .all(test_db.connection_arc().as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str::<serde_json::Value>(&row.data).unwrap()["changes"].take()
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            [
+                serde_json::json!({"require_mfa_for_all_users": {"from": false, "to": true}}),
+                serde_json::json!({"require_mfa_for_all_users": {"from": true, "to": false}}),
+            ]
         );
     }
 
