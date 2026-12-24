@@ -37,7 +37,7 @@ use temps_entities::{
     notification_preferences, notification_providers, notification_route_providers,
     notification_routes, notifications, roles, user_roles, users,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use utoipa::ToSchema;
 
 #[derive(Debug, thiserror::Error)]
@@ -317,6 +317,45 @@ const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
     "cloudflare",
     TELEGRAM_PROVIDER_TYPE,
 ];
+
+/// The channel a notification provider delivers on: what an operator's
+/// "Email notifications" or "Slack notifications" switch turns off, whatever
+/// service carries the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationChannel {
+    /// A message to a mailbox: SMTP (`email`) and Cloudflare Email Sending
+    /// (`cloudflare`).
+    Email,
+    Slack,
+    Webhook,
+    Telegram,
+}
+
+/// The channel a provider of `provider_type` delivers on, `None` for a type
+/// that is not one of [`SUPPORTED_PROVIDER_TYPES`]. A provider type added
+/// there gets its channel here: this is the one place that says which
+/// providers send email, and a test holds the two lists together.
+pub fn notification_channel_of(provider_type: &str) -> Option<NotificationChannel> {
+    match provider_type {
+        "email" | "cloudflare" => Some(NotificationChannel::Email),
+        "slack" => Some(NotificationChannel::Slack),
+        "webhook" => Some(NotificationChannel::Webhook),
+        TELEGRAM_PROVIDER_TYPE => Some(NotificationChannel::Telegram),
+        _ => None,
+    }
+}
+
+/// Every provider type that delivers on `channel`: the kinds a sender leaves
+/// out of a notification
+/// ([`temps_core::notifications::NotificationService::send_notification_excluding`])
+/// while the operator has that channel turned off.
+pub fn provider_types_on(channel: NotificationChannel) -> Vec<&'static str> {
+    SUPPORTED_PROVIDER_TYPES
+        .iter()
+        .copied()
+        .filter(|provider_type| notification_channel_of(provider_type) == Some(channel))
+        .collect()
+}
 
 /// The sender as delivery parses it: a bare address, the display name lives
 /// in `from_name`.
@@ -2449,9 +2488,14 @@ impl NotificationService {
         )
     }
 
+    /// The providers `notification` goes to: the enabled ones its routes
+    /// select, without the kinds in `excluded_provider_kinds` (a sender
+    /// whose operator turned those channels off), plus Temps Cloud when it
+    /// delivers.
     async fn get_enabled_providers(
         &self,
         notification: &Notification,
+        excluded_provider_kinds: &[&str],
     ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
         let db_providers = self
             .routing_service
@@ -2462,6 +2506,15 @@ impl NotificationService {
             .await?;
         let mut providers = vec![];
         for db_provider in db_providers {
+            if excluded_provider_kinds.contains(&db_provider.provider_type.as_str()) {
+                debug!(
+                    provider_id = db_provider.id,
+                    provider_type = %db_provider.provider_type,
+                    title = %notification.title,
+                    "Notification provider left out: its channel is turned off for this notification"
+                );
+                continue;
+            }
             match self.load_provider(&db_provider).await {
                 Ok(provider) => {
                     providers.push(provider);
@@ -2697,6 +2750,18 @@ impl NotificationService {
         notification: Notification,
         batch_key_str: String,
     ) -> Result<Delivery> {
+        self.deliver_with_batch_key_excluding(notification, batch_key_str, &[])
+            .await
+    }
+
+    /// [`Self::deliver_with_batch_key`] without the providers of the kinds
+    /// in `excluded_provider_kinds`.
+    async fn deliver_with_batch_key_excluding(
+        &self,
+        notification: Notification,
+        batch_key_str: String,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<Delivery> {
         let now = Utc::now();
 
         // Check for existing similar notifications
@@ -2800,7 +2865,7 @@ impl NotificationService {
 
         // Resolve routes and deliver once to each matching provider.
         let providers = self
-            .get_enabled_providers(&notification)
+            .get_enabled_providers(&notification, excluded_provider_kinds)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
         let mut accepted = 0;
@@ -4033,6 +4098,19 @@ impl CoreNotificationService for NotificationService {
         }
     }
 
+    async fn send_notification_excluding(
+        &self,
+        notification_data: NotificationData,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<(), CoreNotificationError> {
+        let notification = notification_from_core(notification_data);
+        let batch_key = Self::get_batch_key(&notification);
+        self.deliver_with_batch_key_excluding(notification, batch_key, excluded_provider_kinds)
+            .await
+            .map(|_| ())
+            .map_err(|e| CoreNotificationError::SendError(e.to_string()))
+    }
+
     async fn send_notification_confirmed(
         &self,
         notification_data: NotificationData,
@@ -4292,7 +4370,11 @@ impl Default for NotificationPreferences {
     fn default() -> Self {
         Self {
             email_enabled: true,
-            slack_enabled: false,
+            // On, like email: a Slack provider has always been sent to
+            // whatever this said, and what reads it (failed deployment
+            // alerts) must not skip one the operator set up and never
+            // turned off.
+            slack_enabled: true,
             batch_similar_notifications: true,
             minimum_severity: "warning".to_string(),
 
@@ -4526,6 +4608,9 @@ impl NotificationPreferencesService {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod provider_channel_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5097,7 +5182,7 @@ mod tests {
             let service = service_with_managed_sender(db.clone(), encryption, cloud);
 
             let providers = service
-                .get_enabled_providers(&create_test_notification())
+                .get_enabled_providers(&create_test_notification(), &[])
                 .await
                 .unwrap();
             assert_eq!(providers.len(), expected_count);
@@ -5138,7 +5223,7 @@ mod tests {
         let service = service_with_managed_sender(db, encryption, cloud);
 
         let providers = service
-            .get_enabled_providers(&create_test_notification())
+            .get_enabled_providers(&create_test_notification(), &[])
             .await
             .unwrap();
         assert_eq!(providers.len(), 1, "opted-in Cloud must not disappear");
@@ -5976,7 +6061,7 @@ mod tests {
 
         // Channel defaults
         assert!(prefs.email_enabled);
-        assert!(!prefs.slack_enabled);
+        assert!(prefs.slack_enabled);
         assert!(prefs.batch_similar_notifications);
         assert_eq!(prefs.minimum_severity, "warning");
 
@@ -6041,7 +6126,7 @@ mod tests {
 
         // Verify defaults
         assert!(prefs.email_enabled);
-        assert!(!prefs.slack_enabled);
+        assert!(prefs.slack_enabled);
         assert_eq!(prefs.minimum_severity, "warning");
 
         // Cleanup
@@ -6172,7 +6257,7 @@ mod tests {
             .await
             .expect("Failed to get preferences");
         assert!(after_delete.email_enabled); // Should still be true from defaults
-        assert!(!after_delete.slack_enabled); // Should be false from defaults
+        assert!(after_delete.slack_enabled); // Back to the default
 
         // Cleanup
         test_db
@@ -7707,6 +7792,69 @@ mod tests {
             0,
             "a route filtered on another source is not a destination of this notification"
         );
+    }
+
+    /// A sender whose operator turned a channel off leaves that kind of
+    /// provider out, and only that kind: the others its routes select still
+    /// receive the notification.
+    #[tokio::test]
+    async fn excluded_provider_kinds_are_left_out_of_a_notification() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-excluded-kind-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        service
+            .add_provider(
+                "Team Slack".to_string(),
+                "slack".to_string(),
+                serde_json::json!({
+                    "webhook_url": "https://hooks.slack.com/services/TEST/TEST/TEST",
+                    "channel": "#alerts"
+                }),
+                true,
+            )
+            .await
+            .expect("the Slack provider is added");
+        service
+            .add_provider(
+                "Incident email".to_string(),
+                "email".to_string(),
+                serde_json::json!({
+                    "smtp_host": "smtp.example.com",
+                    "smtp_port": 587,
+                    "username": "mailer",
+                    "password": "smtp-secret",
+                    "from_name": null,
+                    "from_address": "alerts@example.com",
+                    "to_addresses": ["ops@example.com"],
+                    "tls_mode": "Starttls",
+                    "starttls_required": true,
+                    "accept_invalid_certs": false
+                }),
+                true,
+            )
+            .await
+            .expect("the email provider is added");
+        let notification = Notification::new("Deployment failed", "body")
+            .with_priority(NotificationPriority::Normal);
+
+        let reached = |excluded: &'static [&'static str]| {
+            let service = &service;
+            let notification = &notification;
+            async move {
+                service
+                    .get_enabled_providers(notification, excluded)
+                    .await
+                    .expect("providers resolve")
+                    .len()
+            }
+        };
+        assert_eq!(reached(&[]).await, 2, "both routed providers by default");
+        assert_eq!(reached(&["slack"]).await, 1, "only Slack is left out");
+        assert_eq!(reached(&["email"]).await, 1, "only email is left out");
+        assert_eq!(reached(&["webhook"]).await, 2, "no webhook to leave out");
+        assert_eq!(reached(&["slack", "email"]).await, 0);
     }
 
     #[tokio::test]

@@ -970,6 +970,16 @@ fn classification_head(lower: &str) -> &str {
         .map_or(lower, |idx| &lower[..idx])
 }
 
+/// What a failed `docker compose build` says.
+const COMPOSE_BUILD_FAILED: &str = "docker compose build failed";
+
+/// Whether `reason` reports a failed `docker compose build`. The log tail
+/// of a service that did not start is not part of the report: a container
+/// can print anything, the Compose diagnostic included.
+pub(crate) fn is_compose_build_failure(reason: &str) -> bool {
+    classification_head(&reason.to_lowercase()).contains(COMPOSE_BUILD_FAILED)
+}
+
 /// The executor's error body after its own wrappers, not arbitrary build
 /// diagnostics that happen to contain an executor-shaped message.
 fn workflow_error_body(mut reason: &str) -> &str {
@@ -1823,7 +1833,7 @@ fn classify_lowercase(raw: &str) -> DeploymentFailureClassification {
     {
         return make(S::Configuration, C::DockerfileInvalid);
     }
-    if r.contains("docker compose build failed") {
+    if r.contains(COMPOSE_BUILD_FAILED) {
         return make(S::Build, C::ComposeBuildFailed);
     }
     if contains_any(

@@ -28,6 +28,10 @@ impl SettingsWriteGuard for RefusesEverything {
             reason: "Not on this instance.".to_string(),
         })
     }
+
+    fn uses_transaction(&self) -> bool {
+        false
+    }
 }
 
 /// Comes after the config plugin, as every plugin with a guard does.

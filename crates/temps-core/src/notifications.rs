@@ -39,6 +39,29 @@ pub trait NotificationService: Send + Sync {
         self.send_notification(notification).await.map(|()| true)
     }
 
+    /// [`send_notification`](Self::send_notification) without the providers
+    /// of the kinds in `excluded_provider_kinds` (a provider's type, such as
+    /// `"email"` or `"slack"`), for a sender whose operator turned those
+    /// channels off. Every other destination the routes select still gets
+    /// it. With no kind excluded this is `send_notification`.
+    ///
+    /// Default impl refuses to leave a kind out: a service that cannot tell
+    /// its providers apart must not send to a channel that was turned off.
+    async fn send_notification_excluding(
+        &self,
+        notification: NotificationData,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<(), NotificationError> {
+        if excluded_provider_kinds.is_empty() {
+            return self.send_notification(notification).await;
+        }
+        Err(NotificationError::ServiceUnavailable(format!(
+            "This notification service cannot leave out the {} provider(s), so '{}' was not sent",
+            excluded_provider_kinds.join(", "),
+            notification.title
+        )))
+    }
+
     /// Send a one-to-one transactional email to the exact recipients in
     /// `message.to`.
     ///
@@ -462,7 +485,8 @@ pub type DynNotificationService = Arc<dyn NotificationService>;
 
 #[cfg(test)]
 mod tests {
-    use super::NotificationSource;
+    use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn notification_sources_round_trip_through_their_names() {
@@ -478,5 +502,67 @@ mod tests {
             Some(NotificationSource::ErrorTracking)
         );
         assert_eq!(NotificationSource::parse("backup"), None);
+    }
+
+    /// A service that only knows how to send to everybody.
+    #[derive(Default)]
+    struct SendsToEverybody(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl NotificationService for SendsToEverybody {
+        async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(
+            &self,
+            notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            self.0.lock().expect("sent lock").push(notification.title);
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+    }
+
+    fn notification(title: &str) -> NotificationData {
+        NotificationData {
+            id: "notification-1".to_string(),
+            title: title.to_string(),
+            message: String::new(),
+            notification_type: NotificationType::Warning,
+            priority: NotificationPriority::Normal,
+            severity: None,
+            timestamp: Utc::now(),
+            metadata: Default::default(),
+            bypass_throttling: false,
+            project_id: None,
+            environment_id: None,
+            source: None,
+            extra_sources: Vec::new(),
+        }
+    }
+
+    /// A service that cannot leave a provider kind out must not send to it
+    /// anyway: the operator turned that channel off.
+    #[tokio::test]
+    async fn a_service_that_cannot_exclude_a_provider_kind_sends_nothing() {
+        let service = SendsToEverybody::default();
+
+        service
+            .send_notification_excluding(notification("everybody"), &[])
+            .await
+            .expect("nothing excluded is an ordinary send");
+        let refused = service
+            .send_notification_excluding(notification("without slack"), &["slack"])
+            .await
+            .expect_err("the default cannot exclude");
+
+        assert!(
+            matches!(&refused, NotificationError::ServiceUnavailable(reason)
+                if reason.contains("slack") && reason.contains("without slack")),
+            "{refused}"
+        );
+        assert_eq!(*service.0.lock().expect("sent lock"), ["everybody"]);
     }
 }
