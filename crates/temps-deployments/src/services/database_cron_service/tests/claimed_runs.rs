@@ -140,6 +140,14 @@ async fn finished(runs: &mut CronRuns) {
     .expect("the scheduler's runs ended");
 }
 
+/// One sweep of `server` at `now`, as a scheduler that holds no run makes
+/// it, and every run it started to its end.
+async fn swept(server: &Arc<DatabaseCronConfigService>, now: DateTime<Utc>) {
+    let mut runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
+    server.run_due_crons(&mut runs, now).await;
+    finished(&mut runs).await;
+}
+
 /// The runs of `cron` the plane has, finished or not.
 async fn runs_of(plane: &WorkloadPlane, cron: &crons::Model) -> Vec<String> {
     plane
@@ -151,12 +159,74 @@ async fn runs_of(plane: &WorkloadPlane, cron: &crons::Model) -> Vec<String> {
         .collect()
 }
 
-/// A sweep that comes once a claim made now is older than any live server
-/// leaves one.
-fn once_stale() -> DateTime<Utc> {
-    Utc::now()
-        + chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).expect("a few minutes")
-        + chrono::Duration::minutes(1)
+/// A job cron due every minute, whose occurrence of a minute ago is due:
+/// the cron and that occurrence. Its runs may overlap, and start however
+/// late.
+async fn due_every_minute(db: &Arc<DatabaseConnection>) -> (crons::Model, DateTime<Utc>) {
+    let cron = job_cron_fixture(db, CronConcurrencyPolicy::Allow).await;
+    let due = (Utc::now() - chrono::Duration::minutes(1))
+        .with_second(0)
+        .and_then(|at| at.with_nanosecond(0))
+        .expect("a whole minute");
+    crons::Entity::update_many()
+        .col_expr(crons::Column::Schedule, Expr::value("* * * * *"))
+        .col_expr(crons::Column::NextRun, Expr::value(due))
+        .col_expr(
+            crons::Column::StartingDeadlineSeconds,
+            Expr::value(Option::<i32>::None),
+        )
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("made due");
+    let cron = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("the cron");
+    (cron, due)
+}
+
+/// Make the claim recorded in `execution` older than a server that is
+/// still running leaves one undecided.
+async fn claimed_long_ago(db: &DatabaseConnection, execution: &cron_executions::Model) {
+    let long_ago = Utc::now()
+        - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).expect("a few minutes")
+        - chrono::Duration::minutes(1);
+    cron_executions::Entity::update_many()
+        .col_expr(cron_executions::Column::ExecutedAt, Expr::value(long_ago))
+        .filter(cron_executions::Column::Id.eq(execution.id))
+        .exec(db)
+        .await
+        .expect("aged");
+}
+
+/// The record of the first occurrence of `cron` that was claimed.
+async fn the_first_claim(db: &DatabaseConnection, cron: &crons::Model) -> cron_executions::Model {
+    executions_of(db, cron.id)
+        .await
+        .into_iter()
+        .next()
+        .expect("a claimed occurrence")
+}
+
+/// Whether `claim` is still as it was claimed: running, with no run yet.
+fn is_undecided(claim: &cron_executions::Model) -> bool {
+    claim.state.as_deref() == Some(cron_executions::STATE_RUNNING)
+        && claim.workload_id.is_none()
+        && claim.error_message.is_none()
+}
+
+/// Whether `claim` says that its server stopped before starting the run.
+fn is_interrupted(claim: &cron_executions::Model) -> bool {
+    claim.state.as_deref() == Some(cron_executions::STATE_FAILED)
+        && claim.workload_id.is_none()
+        && claim.finished_at.is_some()
+        && claim.headers == "{}"
+        && claim
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("Interrupted: the run was not started"))
 }
 
 /// The one record of `cron`, which says that its run started.
@@ -395,16 +465,16 @@ async fn a_failure_the_database_cannot_record_is_written_by_a_later_sweep() {
 }
 
 /// A server stops while the image of a claimed run is checked. The
-/// scheduler started after it finds the occurrence, which is still one the
-/// cron has and may still start, checks its image again and runs it: once,
-/// however many sweeps follow.
+/// occurrence is not run again: the cron's next claim, on any server,
+/// records it as failed once it is older than a running server leaves one,
+/// and not before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_run_whose_server_stopped_during_the_check_is_run_once_by_the_next_scheduler() {
+async fn an_occurrence_whose_server_stopped_is_recorded_as_interrupted_and_not_run_again() {
     let Some(test_db) = database_or_skip().await else {
         return;
     };
     let db = test_db.connection_arc();
-    let (cron, due) = a_due_job(&db, CronConcurrencyPolicy::Forbid).await;
+    let (cron, due) = due_every_minute(&db).await;
 
     let (_stopped_pool, stopped, plane) = a_server_with(&test_db, 3).await;
     let check = Held::new();
@@ -416,119 +486,43 @@ async fn a_run_whose_server_stopped_during_the_check_is_run_once_by_the_next_sch
     check.asked().await;
     // The server stops: its runs end where they are.
     drop(stopped_runs);
-    assert!(runs_of(&plane, &cron).await.is_empty());
 
     let (_pool, restarted, _) = a_server_with(&test_db, 3).await;
     restarted.set_image_check(Arc::new(Passes));
     let restarted = Arc::new(restarted);
-    let mut runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-    let later = once_stale();
-    for sweep in 0..3 {
-        restarted
-            .run_due_crons(&mut runs, later + chrono::Duration::minutes(sweep))
-            .await;
-        finished(&mut runs).await;
+    // The cron's next occurrence is claimed while the first server could
+    // still be checking, for all another server knows.
+    let a_minute_later = Utc::now() + chrono::Duration::minutes(1);
+    swept(&restarted, a_minute_later).await;
+    let claimed = the_first_claim(db.as_ref(), &cron).await;
+    assert!(is_undecided(&claimed), "{claimed:?}");
+
+    claimed_long_ago(db.as_ref(), &claimed).await;
+    for sweep in 1..=2 {
+        swept(
+            &restarted,
+            a_minute_later + chrono::Duration::minutes(sweep),
+        )
+        .await;
     }
 
-    assert_eq!(runs_of(&plane, &cron).await, [run_name(cron.id, due)]);
-    the_started_run(db.as_ref(), &cron).await;
-}
-
-/// Two servers find the same interrupted occurrence in the same minute:
-/// one of them runs it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_servers_finding_an_interrupted_run_start_it_once() {
-    let Some(test_db) = database_or_skip().await else {
-        return;
-    };
-    let db = test_db.connection_arc();
-    let (cron, due) = a_due_job(&db, CronConcurrencyPolicy::Allow).await;
-
-    let (_stopped_pool, stopped, plane) = a_server_with(&test_db, 3).await;
-    let check = Held::new();
-    stopped.set_image_check(check.clone());
-    let mut stopped_runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-    Arc::new(stopped)
-        .run_due_crons(&mut stopped_runs, Utc::now())
-        .await;
-    check.asked().await;
-    drop(stopped_runs);
-
-    let (_pool_a, server_a, _) = a_server_with(&test_db, 3).await;
-    let (_pool_b, server_b, _) = a_server_with(&test_db, 3).await;
-    server_a.set_image_check(Arc::new(Passes));
-    server_b.set_image_check(Arc::new(Passes));
-    let (server_a, server_b) = (Arc::new(server_a), Arc::new(server_b));
-    let mut runs_a = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-    let mut runs_b = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-    let later = once_stale();
-    tokio::join!(
-        server_a.run_due_crons(&mut runs_a, later),
-        server_b.run_due_crons(&mut runs_b, later),
-    );
-    finished(&mut runs_a).await;
-    finished(&mut runs_b).await;
-
-    assert_eq!(runs_of(&plane, &cron).await, [run_name(cron.id, due)]);
-    the_started_run(db.as_ref(), &cron).await;
-}
-
-/// An interrupted occurrence that can no longer start in time is not
-/// started late: it is recorded as failed, with why.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_interrupted_run_past_its_starting_deadline_is_recorded_as_failed() {
-    let Some(test_db) = database_or_skip().await else {
-        return;
-    };
-    let db = test_db.connection_arc();
-    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
-    let (cron, due) = due_once(db.as_ref(), &cron, chrono::Duration::minutes(1), Some(600)).await;
-
-    let (_stopped_pool, stopped, plane) = a_server_with(&test_db, 3).await;
-    let check = Held::new();
-    stopped.set_image_check(check.clone());
-    let mut stopped_runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-    Arc::new(stopped)
-        .run_due_crons(&mut stopped_runs, Utc::now())
-        .await;
-    check.asked().await;
-    drop(stopped_runs);
-
-    let (_pool, restarted, _) = a_server_with(&test_db, 3).await;
-    restarted.set_image_check(Arc::new(Passes));
-    let mut runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-    Arc::new(restarted)
-        .run_due_crons(&mut runs, once_stale())
-        .await;
-    finished(&mut runs).await;
-
-    assert!(runs_of(&plane, &cron).await.is_empty());
-    let history = executions_of(db.as_ref(), cron.id).await;
-    let [interrupted] = history.as_slice() else {
-        panic!("the occurrence is recorded once: {history:?}");
-    };
-    assert_eq!(
-        interrupted.state.as_deref(),
-        Some(cron_executions::STATE_FAILED),
-        "{interrupted:?}"
-    );
-    let message = interrupted.error_message.as_deref().unwrap_or_default();
-    assert!(
-        message.starts_with("Interrupted: ") && message.contains(&due.to_rfc3339()),
-        "{message}"
-    );
+    let interrupted = the_first_claim(db.as_ref(), &cron).await;
+    assert!(is_interrupted(&interrupted), "{interrupted:?}");
+    let started = runs_of(&plane, &cron).await;
+    assert_eq!(started.len(), 3, "one run for each later occurrence");
+    assert!(!started.contains(&run_name(cron.id, due)), "{started:?}");
 }
 
 /// A server that is still checking the image of its run keeps that run:
-/// another server's sweeps leave the occurrence alone, and it starts once
-/// the check answers.
+/// other servers claim the cron's later occurrences and leave this one
+/// alone, and it starts once the check answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_still_checking_keeps_its_run() {
     let Some(test_db) = database_or_skip().await else {
         return;
     };
     let db = test_db.connection_arc();
-    let (cron, due) = a_due_job(&db, CronConcurrencyPolicy::Forbid).await;
+    let (cron, due) = due_every_minute(&db).await;
 
     let (_checking_pool, checking, plane) = a_server_with(&test_db, 3).await;
     let check = Held::new();
@@ -542,38 +536,43 @@ async fn a_server_still_checking_keeps_its_run() {
     let (_pool, other, _) = a_server_with(&test_db, 3).await;
     other.set_image_check(Arc::new(Passes));
     let other = Arc::new(other);
-    let mut other_runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
     for sweep in 1..=3 {
-        other
-            .run_due_crons(
-                &mut other_runs,
-                Utc::now() + chrono::Duration::minutes(sweep),
-            )
-            .await;
-        finished(&mut other_runs).await;
+        swept(&other, Utc::now() + chrono::Duration::minutes(sweep)).await;
     }
+    let claimed = the_first_claim(db.as_ref(), &cron).await;
+    assert!(is_undecided(&claimed), "{claimed:?}");
+    let started = runs_of(&plane, &cron).await;
+    assert_eq!(started.len(), 3, "one run for each later occurrence");
     assert!(
-        runs_of(&plane, &cron).await.is_empty(),
-        "the run is the checking server's to start"
+        !started.contains(&run_name(cron.id, due)),
+        "the run is the checking server's to start: {started:?}"
     );
 
     check.answer.add_permits(1);
     finished(&mut checking_runs).await;
 
-    assert_eq!(runs_of(&plane, &cron).await, [run_name(cron.id, due)]);
-    the_started_run(db.as_ref(), &cron).await;
+    assert!(runs_of(&plane, &cron)
+        .await
+        .contains(&run_name(cron.id, due)));
+    let started = the_first_claim(db.as_ref(), &cron).await;
+    assert_eq!(
+        started.state.as_deref(),
+        Some(cron_executions::STATE_RUNNING),
+        "{started:?}"
+    );
+    assert!(started.workload_id.is_some(), "{started:?}");
 }
 
-/// An occurrence never runs twice. A server whose check outlasted every
-/// limit finds, when the answer finally comes, that another server took the
-/// occurrence over, and starts nothing.
+/// A record says one thing. A server that was only slow finds, when its
+/// check finally answers, that its occurrence was recorded as interrupted
+/// meanwhile: it starts nothing, and the record stays as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_run_taken_over_from_a_server_that_was_only_slow_still_starts_once() {
+async fn a_slow_server_does_not_start_a_run_already_recorded_as_interrupted() {
     let Some(test_db) = database_or_skip().await else {
         return;
     };
     let db = test_db.connection_arc();
-    let (cron, due) = a_due_job(&db, CronConcurrencyPolicy::Allow).await;
+    let (cron, due) = due_every_minute(&db).await;
 
     let (_slow_pool, slow, plane) = a_server_with(&test_db, 3).await;
     let check = Held::new();
@@ -583,65 +582,19 @@ async fn a_run_taken_over_from_a_server_that_was_only_slow_still_starts_once() {
         .run_due_crons(&mut slow_runs, Utc::now())
         .await;
     check.asked().await;
+    claimed_long_ago(db.as_ref(), &the_first_claim(db.as_ref(), &cron).await).await;
 
     let (_pool, other, _) = a_server_with(&test_db, 3).await;
     other.set_image_check(Arc::new(Passes));
-    let mut other_runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-    Arc::new(other)
-        .run_due_crons(&mut other_runs, once_stale())
-        .await;
-    finished(&mut other_runs).await;
+    swept(&Arc::new(other), Utc::now() + chrono::Duration::minutes(1)).await;
+    let interrupted = the_first_claim(db.as_ref(), &cron).await;
+    assert!(is_interrupted(&interrupted), "{interrupted:?}");
 
     check.answer.add_permits(1);
     finished(&mut slow_runs).await;
 
-    assert_eq!(runs_of(&plane, &cron).await, [run_name(cron.id, due)]);
-    the_started_run(db.as_ref(), &cron).await;
-}
-
-/// The sweep that settles interrupted `job` runs leaves an `http` call
-/// alone: one recorded as running for too long is still closed by its
-/// cron's next claim, as before.
-#[tokio::test]
-async fn an_interrupted_http_call_is_left_to_its_cron() {
-    let Some(test_db) = database_or_skip().await else {
-        return;
-    };
-    let db = test_db.connection_arc();
-    let (project, environment) = create_test_project_and_environment(db.as_ref())
-        .await
-        .expect("fixtures");
-    let cron = crons::ActiveModel {
-        project_id: Set(project.id),
-        environment_id: Set(environment.id),
-        path: Set("/nightly".to_string()),
-        schedule: Set("0 3 * * *".to_string()),
-        next_run: Set(Some(Utc::now() + chrono::Duration::hours(1))),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
-        ..Default::default()
-    }
-    .insert(db.as_ref())
-    .await
-    .expect("an http cron");
-    let call = cron_executions::ActiveModel {
-        cron_id: Set(cron.id),
-        executed_at: Set(Utc::now() - chrono::Duration::hours(1)),
-        url: Set(cron.path.clone()),
-        status_code: Set(0),
-        headers: Set("{}".to_string()),
-        response_time_ms: Set(0),
-        state: Set(Some(cron_executions::STATE_RUNNING.to_string())),
-        ..Default::default()
-    }
-    .insert(db.as_ref())
-    .await
-    .expect("a call left running");
-    let (_pool, server, _) = a_server_with(&test_db, 3).await;
-    let mut runs = CronRuns::new(MAX_CONCURRENT_CRON_RUNS);
-
-    Arc::new(server).run_due_crons(&mut runs, Utc::now()).await;
-    finished(&mut runs).await;
-
-    assert_eq!(executions_of(db.as_ref(), cron.id).await, [call]);
+    let started = runs_of(&plane, &cron).await;
+    assert_eq!(started.len(), 1, "the later occurrence's: {started:?}");
+    assert!(!started.contains(&run_name(cron.id, due)), "{started:?}");
+    assert_eq!(the_first_claim(db.as_ref(), &cron).await, interrupted);
 }

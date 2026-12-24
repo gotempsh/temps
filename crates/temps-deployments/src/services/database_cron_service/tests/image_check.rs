@@ -83,6 +83,24 @@ async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
     );
 }
 
+/// Counts the questions a check is asked.
+struct Asked<C> {
+    check: C,
+    times: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl<C: ImageCheck> ImageCheck for Asked<C> {
+    async fn check(
+        &self,
+        image: &str,
+        image_use: ImageUse,
+    ) -> Result<Option<String>, ImageCheckError> {
+        self.times.fetch_add(1, Ordering::SeqCst);
+        self.check.check(image, image_use).await
+    }
+}
+
 /// What happens to a cron while its image is being checked.
 enum Meanwhile {
     /// Another server starts the run of it due at this time.
@@ -138,20 +156,22 @@ async fn a_run_does_not_start_on_what_was_true_before_its_image_was_checked() {
     let plane = nodeless_plane(&db);
     let another_server = cron_service(&db);
     another_server.set_workload_plane(plane.clone());
-    // Due exactly as long ago as the starting deadline allows.
+    // Due two seconds less long ago than the starting deadline allows: in
+    // time when its image is first asked about.
     let now = Utc::now();
     let deadline = cron.starting_deadline_seconds.expect("a starting deadline");
-    let due = now - chrono::Duration::seconds(i64::from(deadline));
+    let due = now - chrono::Duration::seconds(i64::from(deadline) - 2);
 
     let mut recorded = 0;
     for (meanwhile, active_after, reason) in [
+        // The check alone takes longer than the two seconds that are left.
         (
-            Meanwhile::Time(Duration::from_millis(10)),
+            Meanwhile::Time(Duration::from_millis(2500)),
             0,
             Some("MissedStartingDeadline"),
         ),
         (
-            Meanwhile::BusyDatabase(db.clone(), Duration::from_millis(1500)),
+            Meanwhile::BusyDatabase(db.clone(), Duration::from_millis(2500)),
             0,
             Some("MissedStartingDeadline"),
         ),
@@ -174,18 +194,27 @@ async fn a_run_does_not_start_on_what_was_true_before_its_image_was_checked() {
                 .expect("deleted");
         }
         let due = match meanwhile {
-            Meanwhile::Time(_) => due,
-            // A second to spare, which only the wait for the table uses up.
-            Meanwhile::BusyDatabase(..) => due + chrono::Duration::seconds(1),
+            // The time to spare goes to the check, or to the wait for the
+            // table after it.
+            Meanwhile::Time(_) | Meanwhile::BusyDatabase(..) => due,
             _ => now,
         };
         let service = cron_service(&db);
         service.set_workload_plane(plane.clone());
-        service.set_image_check(Arc::new(meanwhile));
+        let check = Arc::new(Asked {
+            check: meanwhile,
+            times: std::sync::atomic::AtomicUsize::new(0),
+        });
+        service.set_image_check(check.clone());
         service
             .dispatch_job(&cron, due, now)
             .await
             .expect("decided");
+        assert_eq!(
+            check.times.load(Ordering::SeqCst),
+            1,
+            "what happened did so during the check: {reason:?}"
+        );
 
         let active = plane.list_active(&owner).await.expect("active");
         assert_eq!(active.len(), active_after, "{reason:?}");

@@ -12,34 +12,30 @@
 //!   `running`, with no workload yet and the time it was due in `headers`
 //!   ([`pending_run_headers`]). From then on the occurrence is in the
 //!   database, not only in this server's memory.
-//! - Whatever is decided about it is written to that row, once: the
-//!   workload it runs as, or `skipped` / `failed` with why. A failure that
-//!   cannot be written because the database does not answer is kept and
-//!   written by a later sweep ([`super::pending_completions`]).
-//! - Whether the run starts depends on the cron's other runs, and several
-//!   servers sharing the database can each hold an occurrence of it. That
-//!   decision and what follows from it are one server's at a time per cron
-//!   ([`DatabaseCronConfigService::lock_job_decision`]), and all of it is
-//!   read and written on the transaction that holds the turn: a turn needs
-//!   one connection, never a second one while it keeps the first.
-//! - The check on the run's image, which can take minutes, comes before and
-//!   outside the turn, with no connection held.
-//! - A server that stops in between leaves the row as it was claimed. A
-//!   later sweep, on any server, finds it once it is older than a live
-//!   server ever leaves one ([`JOB_CLAIM_STALE_AFTER`]) and takes it over:
-//!   the run is checked and started if it still can be, and recorded as
-//!   failed with the reason if not
-//!   ([`DatabaseCronConfigService::settle_interrupted_job_runs`]).
-//!
-//! A row is written only by the server that holds it ([`JobClaim`]), so an
-//! occurrence taken over from a server that was merely slow is not started
-//! by both.
+//! - Its outcome is written to that row once, and only while the row is
+//!   still undecided ([`write_undecided`]): the workload it runs as, or
+//!   `skipped` / `failed` with why. An outcome that cannot be written
+//!   because the database does not answer is kept and written by a later
+//!   sweep, however late ([`super::pending_completions`]).
+//! - Whether the run starts depends on the cron and on its other runs, and
+//!   several servers sharing the database can each hold an occurrence of
+//!   it. A run is decided and stored in one transaction, the cron's turn
+//!   ([`DatabaseCronConfigService::take_turn`]), which holds the cron's
+//!   row: neither another turn nor a redeploy changes what it read before
+//!   the run is committed. Only a run that starts is committed. Any other
+//!   turn is rolled back, and why the run did not start is written after.
+//! - The check on the run's image, which can take minutes, comes between
+//!   two turns, with no connection held.
+//! - A server that stops in between leaves the row as it was claimed. The
+//!   occurrence is not run again: the cron's next claim, on any server,
+//!   records it as failed once it is older than a live server leaves one
+//!   ([`close_interrupted`]), and until then the API reports it so.
 
 use std::str::FromStr;
-use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use cron::Schedule;
+use sea_orm::sea_query::LockType;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
     DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
@@ -55,48 +51,41 @@ use tracing::{debug, error, info, warn};
 
 use super::pending_completions::PendingCompletion;
 use super::{
-    answer_write_retry, check_job_image, is_lock_timeout, is_transient_db_error, CronRuns,
-    CronServiceError, DatabaseCronConfigService, HTTP_CALL_STALE_AFTER, JOB_DECISION_LOCK,
-    JOB_IMAGE_CHECK_TIMEOUT,
+    answer_write_retry, interrupted_run_message, is_lock_timeout, is_transient_db_error,
+    CronServiceError, DatabaseCronConfigService, CRON_REQUEST_TIMEOUT, HTTP_CALL_STALE_AFTER,
 };
 use crate::services::cron_jobs::{
-    deployment_container_import, is_due_after, job_dispatch_decision, job_spec, pending_run_due_at,
+    deployment_container_import, is_due_after, job_dispatch_decision, job_spec,
     pending_run_headers, run_name, JobDispatch, CRON_OWNER_KIND, PENDING_RUN_HEADERS_LIKE,
     RECORD_RUN_FINALIZER,
 };
-use crate::services::image_check::{ImageCheck, ImageCheckError, ImageUse};
+use crate::services::image_check::{explained_when_slow, ImageCheck, ImageCheckError, ImageUse};
 
-/// How long a claimed occurrence may stay undecided before another sweep
-/// takes it for interrupted. A live server decides well within it: the
-/// check on the image is given up after [`JOB_IMAGE_CHECK_TIMEOUT`], and
-/// the wait for the cron's turn after
-/// [`super::JOB_DECISION_LOCK_TIMEOUT`]. The same margin as an `http`
-/// call's.
-pub(super) const JOB_CLAIM_STALE_AFTER: Duration = HTTP_CALL_STALE_AFTER;
+/// Upper bound on checking the image of one `job` run. The run waits for the
+/// answer in one of the [`super::MAX_CONCURRENT_CRON_RUNS`] slots, so it may
+/// hold it no longer than an HTTP call can.
+pub(super) const JOB_IMAGE_CHECK_TIMEOUT: Duration = CRON_REQUEST_TIMEOUT;
 
-/// Most interrupted occurrences one sweep takes over. The rest wait for the
-/// next sweep, a minute later.
-const INTERRUPTED_RUNS_PER_SWEEP: u64 = 100;
+/// Longest a `job` run waits for its cron's turn
+/// ([`DatabaseCronConfigService::lock_job_decision`]). Whoever has the turn
+/// reads the cron's active runs and stores one: a few statements. A wait
+/// this long means it is stuck, and the run fails with
+/// [`CronServiceError::JobDecisionLockTimeout`] instead of waiting on in one
+/// of the [`super::MAX_CONCURRENT_CRON_RUNS`] slots.
+pub(super) const JOB_DECISION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `at` as the database stores it, to the microsecond: what a row is
-/// compared with must be what was written to it.
-fn to_the_microsecond(at: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp_micros(at.timestamp_micros()).unwrap_or(at)
-}
+/// Takes the turn of the cron `$1` until the transaction ends: an advisory
+/// lock on that row of this database's `crons` table, which no statement
+/// on the table itself waits for.
+const JOB_DECISION_LOCK: &str = "SELECT pg_advisory_xact_lock('crons'::regclass::oid::integer, $1)";
 
-/// This server's hold on a claimed occurrence: its row in
-/// `cron_executions`, and the `executed_at` this server wrote there.
-///
-/// The row is this server's to write only while it is undecided and still
-/// carries that time. A server that takes an interrupted occurrence over
-/// writes its own time, after which the first one's writes change nothing.
+/// This server's claim of an occurrence: its row in `cron_executions`, and
+/// when it was claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct JobClaim {
     pub(super) execution_id: i32,
-    pub(super) held_since: DateTime<Utc>,
-    /// When this server began to take the hold, on its own clock: what
-    /// has passed since is time the run did not start in, the write of
-    /// the hold included.
+    at: DateTime<Utc>,
+    /// When this server began to write the claim, on its own clock.
     taken: time::Instant,
 }
 
@@ -112,7 +101,7 @@ impl JobClaim {
         let taken = time::Instant::now();
         let row = cron_executions::ActiveModel {
             cron_id: Set(cron.id),
-            executed_at: Set(to_the_microsecond(at)),
+            executed_at: Set(at),
             url: Set(cron.path.clone()),
             status_code: Set(0),
             headers: Set(pending_run_headers(due_at)),
@@ -124,63 +113,17 @@ impl JobClaim {
         .await?;
         Ok(Self {
             execution_id: row.id,
-            held_since: row.executed_at,
+            at,
             taken,
         })
     }
 
-    /// The hold the row of execution `execution_id` says it is under.
-    pub(super) fn of_row(execution_id: i32, held_since: DateTime<Utc>) -> Self {
-        Self {
-            execution_id,
-            held_since,
-            taken: time::Instant::now(),
-        }
-    }
-
-    /// The row, while it is this server's to write.
-    fn held(&self) -> Condition {
-        Condition::all()
-            .add(cron_executions::Column::Id.eq(self.execution_id))
-            .add(cron_executions::Column::ExecutedAt.eq(self.held_since))
-            .add(undecided())
-    }
-
-    /// Hold the row from `at` on, if it is still held as `self` says: by
-    /// the server that stopped, when an interrupted occurrence is taken
-    /// over, or by this one, when an occurrence waited before its dispatch
-    /// (the wait is not time a live server spent deciding). `None`: the row
-    /// is another server's by now, or decided.
-    async fn renewed<C: ConnectionTrait>(
-        &self,
-        db: &C,
-        at: DateTime<Utc>,
-    ) -> Result<Option<Self>, sea_orm::DbErr> {
-        let renewed = Self::of_row(
-            self.execution_id,
-            // Later than the time it replaces, whatever the clocks say.
-            to_the_microsecond(at).max(self.held_since + chrono::Duration::microseconds(1)),
-        );
-        let taken = cron_executions::ActiveModel {
-            executed_at: Set(renewed.held_since),
-            ..Default::default()
-        };
-        Ok(self.write(db, taken).await?.then_some(renewed))
-    }
-
-    /// Write `changes` to the row if it is still this server's. `false`:
-    /// it is not, and nothing was written.
-    pub(super) async fn write<C: ConnectionTrait>(
-        &self,
-        db: &C,
-        changes: cron_executions::ActiveModel,
-    ) -> Result<bool, sea_orm::DbErr> {
-        let written = cron_executions::Entity::update_many()
-            .set(changes)
-            .filter(self.held())
-            .exec(db)
-            .await?;
-        Ok(written.rows_affected > 0)
+    /// The time the run would start at: when it was claimed, plus what has
+    /// passed since on this server, whether that went to the write of the
+    /// claim, to the check on the image, to the wait for the cron's turn
+    /// or to the database. All of it counts towards the starting deadline.
+    fn clock(&self) -> DateTime<Utc> {
+        self.at + chrono::Duration::from_std(self.taken.elapsed()).unwrap_or_default()
     }
 }
 
@@ -191,6 +134,58 @@ fn undecided() -> Condition {
         .add(cron_executions::Column::WorkloadId.is_null())
         .add(cron_executions::Column::WorkflowRunId.is_null())
         .add(cron_executions::Column::Headers.like(PENDING_RUN_HEADERS_LIKE))
+}
+
+/// Write `changes` to the row of execution `execution_id` if it is a
+/// claimed occurrence nobody has decided. `false`: it is decided, or gone,
+/// and nothing was written. Every outcome is written through here, so an
+/// occurrence gets one.
+pub(super) async fn write_undecided<C: ConnectionTrait>(
+    db: &C,
+    execution_id: i32,
+    changes: cron_executions::ActiveModel,
+) -> Result<bool, sea_orm::DbErr> {
+    let written = cron_executions::Entity::update_many()
+        .set(changes)
+        .filter(cron_executions::Column::Id.eq(execution_id))
+        .filter(undecided())
+        .exec(db)
+        .await?;
+    Ok(written.rows_affected > 0)
+}
+
+/// Record as failed the occurrences of cron `cron_id` that were claimed
+/// before `stale_before` and are still undecided: the server that claimed
+/// them stopped before starting them. A live server decides well within
+/// [`HTTP_CALL_STALE_AFTER`] of its claim: the check on the image is given
+/// up [`JOB_IMAGE_CHECK_TIMEOUT`] after it, and each wait of a turn after
+/// [`JOB_DECISION_LOCK_TIMEOUT`].
+///
+/// Called in the transaction of the cron's next claim, as an `http` call
+/// left running is closed there: found by the cron's own index, with the
+/// cron's row held, which a turn that could still start one of them holds
+/// too.
+pub(super) async fn close_interrupted<C: ConnectionTrait>(
+    db: &C,
+    cron_id: i32,
+    stale_before: DateTime<Utc>,
+    at: DateTime<Utc>,
+) -> Result<(), sea_orm::DbErr> {
+    cron_executions::Entity::update_many()
+        .set(cron_executions::ActiveModel {
+            state: Set(Some(cron_executions::STATE_FAILED.to_string())),
+            status_code: Set(500),
+            headers: Set("{}".to_string()),
+            error_message: Set(Some(interrupted_run_message())),
+            finished_at: Set(Some(at)),
+            ..Default::default()
+        })
+        .filter(cron_executions::Column::CronId.eq(cron_id))
+        .filter(undecided())
+        .filter(cron_executions::Column::ExecutedAt.lte(stale_before))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// Why a claimed occurrence does not become a run: what its row says.
@@ -219,10 +214,10 @@ impl NotRun {
         }
     }
 
-    /// The row of an occurrence that ends here. `executed_at` stays when
+    /// The row of an occurrence that ends at `at`. `executed_at` stays when
     /// the occurrence was claimed; what decided that it would not run (the
     /// check on its image, above all) can end minutes later.
-    fn closing(&self, claim: JobClaim) -> cron_executions::ActiveModel {
+    fn closing(&self, at: DateTime<Utc>) -> cron_executions::ActiveModel {
         let status_code = if self.state == cron_executions::STATE_SKIPPED {
             0
         } else {
@@ -233,7 +228,7 @@ impl NotRun {
             status_code: Set(status_code),
             headers: Set("{}".to_string()),
             error_message: Set(Some(format!("{}: {}", self.reason, self.message))),
-            finished_at: Set(Some(claim.held_since.max(Utc::now()))),
+            finished_at: Set(Some(at)),
             ..Default::default()
         }
     }
@@ -340,20 +335,10 @@ struct ClaimedRun<'a> {
     /// The cron as it was claimed.
     cron: &'a crons::Model,
     due_at: DateTime<Utc>,
-    /// When the occurrence was claimed (or taken over). What has passed
-    /// since on this server's clock ([`JobClaim`]) counts towards the
-    /// starting deadline, whether it went to the check on the image, to
-    /// the wait for the cron's turn or to the database.
-    now: DateTime<Utc>,
     claim: JobClaim,
 }
 
 impl ClaimedRun<'_> {
-    /// The time the run would start at.
-    fn clock(&self) -> DateTime<Utc> {
-        self.now + chrono::Duration::from_std(self.claim.taken.elapsed()).unwrap_or_default()
-    }
-
     /// The error of a database step of this run.
     fn step(&self, operation: &'static str) -> impl Fn(sea_orm::DbErr) -> CronServiceError {
         let (cron_id, due_at) = (self.cron.id, self.due_at);
@@ -368,10 +353,10 @@ impl ClaimedRun<'_> {
     /// The error of a step in the plane's tables.
     fn plane(&self, operation: &'static str) -> impl Fn(PlaneError) -> CronServiceError {
         let cron_id = self.cron.id;
-        move |e| CronServiceError::WorkloadPlane {
+        move |source| CronServiceError::WorkloadPlane {
             cron_id,
             operation,
-            message: e.to_string(),
+            source,
         }
     }
 
@@ -462,12 +447,11 @@ impl ClaimedRun<'_> {
             };
         }
         let active: Vec<i64> = active.iter().map(|run| run.id).collect();
-        // The clock is read last, so that the wait for the database counts.
         job_dispatch_decision(
             policy,
             cron.starting_deadline_seconds,
             self.due_at,
-            self.clock(),
+            self.claim.clock(),
             &active,
         )
     }
@@ -483,43 +467,54 @@ struct CheckedRun {
 
 /// How a turn ended.
 enum Turn {
-    /// The occurrence's row is written: the run is stored, or the row says
-    /// why there is none.
-    Settled,
-    /// Another server holds the occurrence now. Nothing was written.
-    Elsewhere,
-    /// The deployment the image was checked for is no longer the current
-    /// one. Nothing was written: the current one's image is checked first.
-    CheckAgain,
-}
-
-/// What a turn did, to act on once its transaction has ended.
-struct Decided {
-    turn: Turn,
-    /// It wrote to the plane's tables: the reconciler is told once that is
-    /// committed.
-    plane_changed: bool,
-    /// The refusal of the run at admission, to audit-log.
-    refusal: Option<PlaneError>,
-}
-
-impl Decided {
-    fn nothing(turn: Turn) -> Self {
-        Self {
-            turn,
-            plane_changed: false,
-            refusal: None,
-        }
-    }
+    /// The run is stored as this workload and its row says so.
+    Started { workload_id: i64 },
+    /// The occurrence's row is no longer undecided: it was recorded as
+    /// interrupted, which this server was too slow to prevent.
+    Closed,
+    /// The run may start once the image of this deployment is checked.
+    Check(JobTarget),
+    /// The run does not start, and its row is still to say why.
+    NotRun(NotRun),
 }
 
 /// Whether deciding again can succeed where `error` failed.
 fn is_transient_failure(error: &CronServiceError) -> bool {
     match error {
         CronServiceError::DatabaseError(source)
-        | CronServiceError::JobRunDatabase { source, .. } => is_transient_db_error(source),
+        | CronServiceError::JobRunDatabase { source, .. }
+        | CronServiceError::WorkloadPlane {
+            source: PlaneError::Database { source, .. },
+            ..
+        } => is_transient_db_error(source),
         _ => false,
     }
+}
+
+/// Ask about the image of one `job` run until `deadline`, which is
+/// [`JOB_IMAGE_CHECK_TIMEOUT`] after the run was claimed.
+pub(super) async fn check_job_image(
+    check: &dyn ImageCheck,
+    image: &str,
+    image_use: ImageUse,
+    deadline: time::Instant,
+) -> Result<Option<String>, ImageCheckError> {
+    let explained = explained_when_slow(check.check(image, image_use), async {
+        info!(
+            environment_id = image_use.environment_id,
+            deployment_id = image_use.deployment_id,
+            image,
+            "a job cron run is waiting for the check on its image"
+        );
+    });
+    time::timeout_at(deadline, explained)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ImageCheckError::TooSlow {
+                image: image.to_string(),
+                minutes: JOB_IMAGE_CHECK_TIMEOUT.as_secs() / 60,
+            })
+        })
 }
 
 /// What the row of an occurrence that could not be decided says.
@@ -538,82 +533,24 @@ fn not_started(error: &CronServiceError, due_at: DateTime<Utc>) -> NotRun {
     }
 }
 
-/// What becomes of an occurrence whose server stopped before deciding it.
-#[derive(Debug)]
-enum Settlement {
-    /// It is still a run of `cron` and may still start: decide it again.
-    DecideAgain {
-        cron: Box<crons::Model>,
-        due_at: DateTime<Utc>,
-    },
-    /// It can no longer start: its row says why.
-    Record(NotRun),
-}
-
-/// Decide what becomes of the interrupted occurrence whose row holds
-/// `headers`, of the cron that is now `cron`, at `now`.
-fn settlement(headers: &str, cron: crons::Model, now: DateTime<Utc>) -> Settlement {
-    let interrupted = |due: &str, why: String| {
-        Settlement::Record(NotRun::failed(
-            "Interrupted",
-            format!(
-                "the Temps server that claimed the run due at {due} stopped (a restart, say) \
-                 before starting it, and {why}"
-            ),
-        ))
-    };
-    let Some(due_at) = pending_run_due_at(headers) else {
-        return interrupted(
-            "an unknown time",
-            "when it was due can no longer be read from its record".to_string(),
-        );
-    };
-    let due = due_at.to_rfc3339();
-    if cron.deleted_at.is_some() {
-        return interrupted(&due, "the cron has been removed since".to_string());
-    }
-    if cron.mode != crons::MODE_JOB {
-        return interrupted(
-            &due,
-            format!(
-                "the cron has become a `{}` cron since, which runs no job",
-                cron.mode
-            ),
-        );
-    }
-    let scheduled = Schedule::from_str(&DatabaseCronConfigService::normalize_schedule(
-        &cron.schedule,
-    ))
-    .is_ok_and(|schedule| schedule.includes(due_at));
-    if !scheduled {
-        return interrupted(
-            &due,
-            format!(
-                "the cron's schedule is now '{}', which has no occurrence at that time",
-                cron.schedule
-            ),
-        );
-    }
-    if let Some(deadline) = cron.starting_deadline_seconds {
-        let late = now.signed_duration_since(due_at);
-        if late > chrono::Duration::seconds(i64::from(deadline.max(0))) {
-            return interrupted(
-                &due,
-                format!(
-                    "by the time that was found it could no longer start within its starting \
-                     deadline of {deadline}s (it was {}s late)",
-                    late.num_seconds()
-                ),
-            );
-        }
-    }
-    Settlement::DecideAgain {
-        cron: Box::new(cron),
-        due_at,
-    }
-}
-
 impl DatabaseCronConfigService {
+    /// Whether the occurrence due at `due_at`, claimed when the cron was on
+    /// `claimed_schedule`, is still one the cron has now that it is on
+    /// `current_schedule`. Schedules are in UTC, as `next_run` is.
+    pub(super) fn occurrence_is_still_scheduled(
+        claimed_schedule: &str,
+        current_schedule: &str,
+        due_at: DateTime<Utc>,
+    ) -> bool {
+        if current_schedule == claimed_schedule {
+            return true;
+        }
+        // A stored schedule always parses; one that does not has no
+        // occurrence to speak of.
+        Schedule::from_str(&Self::normalize_schedule(current_schedule))
+            .is_ok_and(|schedule| schedule.includes(due_at))
+    }
+
     /// Dispatch the occurrence of `job` cron `cron` due at `due_at`, which
     /// `claim` holds, to the workload plane, with Kubernetes CronJob
     /// semantics (ADR-055 §14).
@@ -627,13 +564,11 @@ impl DatabaseCronConfigService {
         &self,
         cron: &crons::Model,
         due_at: DateTime<Utc>,
-        now: DateTime<Utc>,
         claim: JobClaim,
     ) -> Result<(), CronServiceError> {
         let run = ClaimedRun {
             cron,
             due_at,
-            now,
             claim,
         };
         let (not_run, decided) = match self.run_claimed_job(&run).await {
@@ -657,45 +592,6 @@ impl DatabaseCronConfigService {
         decided.and(recorded)
     }
 
-    /// [`Self::dispatch_claimed_job`] for an occurrence that waited since
-    /// `claim` was taken: behind the occurrence it was claimed with, or for
-    /// a slot. That wait is not time spent deciding, and a hold that looked
-    /// its age would be taken for a stopped server's while this one is
-    /// still checking the run's image: the hold is taken afresh first.
-    /// Nothing is dispatched if the occurrence is another server's by then.
-    pub(super) async fn dispatch_waiting_job(
-        &self,
-        cron: &crons::Model,
-        due_at: DateTime<Utc>,
-        now: DateTime<Utc>,
-        claim: JobClaim,
-    ) -> Result<(), CronServiceError> {
-        let now = now.max(Utc::now());
-        let claim = match claim.renewed(self.db.as_ref(), now).await {
-            Ok(Some(claim)) => claim,
-            Ok(None) => {
-                info!(
-                    cron_id = cron.id,
-                    due_at = %due_at.to_rfc3339(),
-                    execution_id = claim.execution_id,
-                    "job cron run left to the Temps server that took it over while it waited \
-                     to be dispatched here"
-                );
-                return Ok(());
-            }
-            Err(e) => {
-                warn!(
-                    cron_id = cron.id,
-                    execution_id = claim.execution_id,
-                    "Could not renew the hold on a job cron run that waited to be dispatched; \
-                     deciding about it on the hold it has: {e}"
-                );
-                claim
-            }
-        };
-        self.dispatch_claimed_job(cron, due_at, now, claim).await
-    }
-
     /// [`Self::dispatch_claimed_job`] for an occurrence claimed here, at
     /// `now`, rather than by [`Self::claim_occurrence`].
     #[cfg(test)]
@@ -706,12 +602,14 @@ impl DatabaseCronConfigService {
         now: DateTime<Utc>,
     ) -> Result<(), CronServiceError> {
         let claim = JobClaim::insert(self.db.as_ref(), cron, due_at, now).await?;
-        self.dispatch_claimed_job(cron, due_at, now, claim).await
+        self.dispatch_claimed_job(cron, due_at, claim).await
     }
 
-    /// Check, decide and store `run`. `None`: its row is written, in the
-    /// cron's turn. Otherwise why it does not start, which the caller
-    /// writes.
+    /// Decide about `run` in its cron's turn, as often as it takes: a turn
+    /// may ask for the image it would start from to be checked first, and
+    /// it is asked again once that is done. `None`: the run is stored, or
+    /// its row is no longer this server's to write. Otherwise why it does
+    /// not start, which the caller writes.
     async fn run_claimed_job(
         &self,
         run: &ClaimedRun<'_>,
@@ -725,31 +623,13 @@ impl DatabaseCronConfigService {
                     .to_string(),
             )));
         };
-        let check = self.image_check.get();
-        if check.is_some() {
-            // A run that would not start anyway is not checked. Nothing is
-            // stopped or created on this answer: once the image is checked
-            // the question is asked again, in the cron's turn.
-            let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
-            let active = plane
-                .list_active(&owner)
-                .await
-                .map_err(run.plane("listing active runs"))?;
-            if let JobDispatch::Skip { reason, message } = run.decision(cron, &active) {
-                return Ok(Some(NotRun::skipped(reason, message)));
-            }
-        }
         // One limit for every check of this run, however many deployments
-        // replace each other meanwhile.
-        let deadline = tokio::time::Instant::now() + JOB_IMAGE_CHECK_TIMEOUT;
+        // replace each other meanwhile, counted from its claim: a server
+        // that is running is never as long about an occurrence as it takes
+        // for the occurrence to be recorded as interrupted.
+        let deadline = run.claim.taken + JOB_IMAGE_CHECK_TIMEOUT;
+        let mut checked = None;
         loop {
-            let checked = match check {
-                Some(check) => match self.checked_run(check.as_ref(), run, deadline).await? {
-                    Ok(checked) => Some(checked),
-                    Err(not_run) => return Ok(Some(not_run)),
-                },
-                None => None,
-            };
             // A turn that fails wrote nothing, so one that failed for a
             // reason that clears by itself is taken again.
             let turn = answer_write_retry()
@@ -758,63 +638,63 @@ impl DatabaseCronConfigService {
                     is_transient_failure,
                 )
                 .await?;
-            match turn {
-                Turn::Settled => return Ok(None),
-                Turn::Elsewhere => {
+            let target = match turn {
+                Turn::Started { .. } => return Ok(None),
+                Turn::Closed => {
                     info!(
                         cron_id = cron.id,
                         due_at = %run.due_at.to_rfc3339(),
                         execution_id = run.claim.execution_id,
-                        "job cron run left to the Temps server that took it over: this one \
-                         took longer than {}s to decide about it",
-                        JOB_CLAIM_STALE_AFTER.as_secs()
+                        "job cron run not started: this server took longer than {}s to decide \
+                         about it, and it was recorded as interrupted meanwhile",
+                        HTTP_CALL_STALE_AFTER.as_secs()
                     );
                     return Ok(None);
                 }
-                Turn::CheckAgain => info!(
-                    cron_id = cron.id,
-                    due_at = %run.due_at.to_rfc3339(),
-                    "a deployment replaced the one whose image was checked for a job cron \
-                     run; checking its image"
-                ),
-            }
+                Turn::NotRun(not_run) => return Ok(Some(not_run)),
+                Turn::Check(target) => target,
+            };
+            checked = match self.checked_run(run, target, deadline).await {
+                Ok(checked) => Some(checked),
+                Err(not_run) => return Ok(Some(not_run)),
+            };
         }
     }
 
-    /// What `run` starts from once `check` let its image through, or why it
-    /// does not start. Nothing has been stopped or created yet, and no
-    /// connection is held while the check is asked.
+    /// What `run` starts from once the check let the image of `target`
+    /// through, or why it does not start. Nothing has been stopped or
+    /// created yet, and no connection is held while the check is asked.
     ///
     /// The run is a new container, made from a tag that may have moved
     /// since the deployment: what the check lets through is run by its
     /// image ID. An answer is about one image in one deployment. Whether
-    /// that deployment is still the current one, and the cron still has
-    /// this occurrence, is read in the cron's turn ([`Self::take_turn`]),
-    /// where it can no longer change before the run is stored.
+    /// that deployment is still the current one is read in the cron's next
+    /// turn ([`Self::decide_in_turn`]).
     async fn checked_run(
         &self,
-        check: &dyn ImageCheck,
         run: &ClaimedRun<'_>,
-        deadline: tokio::time::Instant,
-    ) -> Result<Result<CheckedRun, NotRun>, CronServiceError> {
-        let target = match run.target(self.db.as_ref(), run.cron).await? {
-            Ok(target) => target,
-            Err(not_run) => return Ok(Err(not_run)),
-        };
-        if tokio::time::Instant::now() >= deadline {
-            let too_slow = ImageCheckError::TooSlow {
+        target: JobTarget,
+        deadline: time::Instant,
+    ) -> Result<CheckedRun, NotRun> {
+        let answer = match self.image_check.get() {
+            // Asked only while there is time left, so that deployments
+            // replacing each other cannot keep a run being checked for ever.
+            Some(_) if time::Instant::now() >= deadline => Err(ImageCheckError::TooSlow {
                 image: target.image.clone(),
                 minutes: JOB_IMAGE_CHECK_TIMEOUT.as_secs() / 60,
-            };
-            return Ok(Err(NotRun::failed("ImageRefused", too_slow.to_string())));
-        }
-        let image_use = target.image_use(run.cron);
-        match check_job_image(check, &target.image, image_use, deadline).await {
-            Ok(image_id) => Ok(Ok(CheckedRun {
+            }),
+            Some(check) => {
+                let image_use = target.image_use(run.cron);
+                check_job_image(check.as_ref(), &target.image, image_use, deadline).await
+            }
+            None => Ok(None),
+        };
+        match answer {
+            Ok(image_id) => Ok(CheckedRun {
                 image: image_id.unwrap_or_else(|| target.image.clone()),
                 target,
-            })),
-            Err(refused) => Ok(Err(NotRun::failed("ImageRefused", refused.to_string()))),
+            }),
+            Err(refused) => Err(NotRun::failed("ImageRefused", refused.to_string())),
         }
     }
 
@@ -825,7 +705,7 @@ impl DatabaseCronConfigService {
     ///
     /// The turn is a transaction-scoped advisory lock, so it ends with the
     /// transaction however that ends, the server stopping included. The
-    /// wait for it is bounded by [`super::JOB_DECISION_LOCK_TIMEOUT`] and
+    /// wait for it is bounded by [`JOB_DECISION_LOCK_TIMEOUT`] and
     /// fails with [`CronServiceError::JobDecisionLockTimeout`]. The limit
     /// stays on the transaction, so a wait for a row another transaction
     /// has locked is bounded by it too.
@@ -876,9 +756,11 @@ impl DatabaseCronConfigService {
         })
     }
 
-    /// Decide about `run` in its cron's turn and act on it, then tell the
-    /// plane. Everything the turn writes commits together; a turn that
-    /// fails leaves nothing behind.
+    /// Decide about `run` in its cron's turn. Only a run that starts is
+    /// committed, with all it took: the runs it replaces are stopped, it is
+    /// stored and its row names it, together. Any other turn is rolled
+    /// back and leaves nothing, a refusal at admission included: `replace`
+    /// stops a run to make room for the next one, not for none.
     async fn take_turn(
         &self,
         plane: &WorkloadPlane,
@@ -886,33 +768,43 @@ impl DatabaseCronConfigService {
         checked: Option<&CheckedRun>,
     ) -> Result<Turn, CronServiceError> {
         let turn = self.lock_job_decision(run.cron.id, run.due_at).await?;
-        let decided = match self.decide_in_turn(&turn, plane, run, checked).await {
-            Ok(decided) => decided,
-            Err(failed) => {
-                // Ended here: dropping a transaction only queues its
-                // rollback, and the turn would be kept until that is sent.
-                if let Err(rollback) = turn.rollback().await {
-                    debug!(
-                        cron_id = run.cron.id,
-                        %rollback,
-                        "the turn of a job cron was not given back cleanly; the database ends \
-                         it with the connection"
-                    );
-                }
-                return Err(failed);
+        let decided = self.decide_in_turn(&turn, plane, run, checked).await;
+        let Ok(Turn::Started { workload_id }) = decided else {
+            // Ended here: dropping a transaction only queues its rollback,
+            // and the turn would be kept until that is sent.
+            if let Err(rollback) = turn.rollback().await {
+                debug!(
+                    cron_id = run.cron.id,
+                    %rollback,
+                    "the turn of a job cron was not given back cleanly; the database ends it \
+                     with the connection"
+                );
             }
+            return match decided {
+                // Audit-logged here, whatever becomes of the run's record.
+                Err(CronServiceError::WorkloadPlane {
+                    source: refusal @ PlaneError::Admission(_),
+                    ..
+                }) => {
+                    plane.audit_refusal(&refusal).await;
+                    let not_admitted = NotRun::failed("NotAdmitted", refusal.to_string());
+                    Ok(Turn::NotRun(not_admitted))
+                }
+                decided => decided,
+            };
         };
         turn.commit()
             .await
             .map_err(run.step("committing what was decided"))?;
-        // Outside the transaction: neither waits on anything in it.
-        if decided.plane_changed {
-            plane.committed();
-        }
-        if let Some(refusal) = &decided.refusal {
-            plane.audit_refusal(refusal).await;
-        }
-        Ok(decided.turn)
+        // Only now is the run there, for the reconciler and for the log.
+        plane.committed();
+        info!(
+            cron_id = run.cron.id,
+            workload_id,
+            due_at = %run.due_at.to_rfc3339(),
+            "job cron run dispatched"
+        );
+        Ok(Turn::Started { workload_id })
     }
 
     /// The turn itself, all of it on `turn`: read what `run` is now, decide
@@ -920,102 +812,82 @@ impl DatabaseCronConfigService {
     /// row. The caller holds the cron's turn, so the runs read here are
     /// every run there is until the new one is committed.
     ///
-    /// Nothing slow happens here: the check on the image is over, the
-    /// plane only reads and writes its tables (its reconciler stops and
-    /// starts containers later, once told), and a refusal is audit-logged
-    /// after the turn.
+    /// Nothing slow happens here: the check on the image is not asked in a
+    /// turn, and the plane only reads and writes its tables (its reconciler
+    /// stops and starts containers later, once told). What can wait is the
+    /// database, so everything is read before the decision, and the clock
+    /// is read once more after the last write.
     async fn decide_in_turn(
         &self,
         turn: &DatabaseTransaction,
         plane: &WorkloadPlane,
         run: &ClaimedRun<'_>,
         checked: Option<&CheckedRun>,
-    ) -> Result<Decided, CronServiceError> {
-        // The row first, and locked: from here on the occurrence is
-        // decided once, by this server or not at all.
-        let held = cron_executions::Entity::find()
-            .filter(run.claim.held())
-            .lock_exclusive()
-            .one(turn)
-            .await
-            .map_err(run.step("reading the run's record"))?;
-        if held.is_none() {
-            return Ok(Decided::nothing(Turn::Elsewhere));
-        }
-        // What is decided is about the cron the run is made from.
+    ) -> Result<Turn, CronServiceError> {
+        // The cron first, and held until the turn ends: a redeploy that
+        // reschedules, changes or removes it
+        // ([`super::CronConfigService::configure_crons`]) waits for the
+        // run to be committed or given up, and applies to what comes
+        // after. The claim of an occurrence takes the cron's row before it
+        // writes to `cron_executions`, and so does a turn; the rows that
+        // reference the cron (a run's record, written by its finalizer)
+        // are not kept waiting by this lock.
         let current = crons::Entity::find_by_id(run.cron.id)
+            .lock(LockType::NoKeyUpdate)
             .one(turn)
             .await
-            .map_err(run.step("reading the cron again"))?;
+            .map_err(run.step("reading the cron"))?;
         let cron = match run.still_a_run_of(current) {
             Ok(cron) => cron,
-            Err(not_run) => return self.close_in_turn(turn, run, &not_run).await,
+            Err(not_run) => return Ok(Turn::NotRun(not_run)),
         };
         let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
         let active = plane
             .list_active_in(turn, &owner)
             .await
             .map_err(run.plane("listing active runs"))?;
+        let target = run.target(turn, &cron).await?;
+        // Decided once all of it is read, however long the reads waited.
         let replaced = match run.decision(&cron, &active) {
             JobDispatch::Run => Vec::new(),
             JobDispatch::Skip { reason, message } => {
-                return self
-                    .close_in_turn(turn, run, &NotRun::skipped(reason, message))
-                    .await;
+                return Ok(Turn::NotRun(NotRun::skipped(reason, message)));
             }
             JobDispatch::Replace { active } => active,
         };
-
-        // Before anything is stopped: a run that cannot be stored replaces
-        // nothing.
-        let target = match run.target(turn, &cron).await? {
+        let target = match target {
             Ok(target) => target,
-            Err(not_run) => return self.close_in_turn(turn, run, &not_run).await,
+            Err(not_run) => return Ok(Turn::NotRun(not_run)),
         };
         let image = match checked {
-            // The answer was about another deployment, or another image.
+            // An answer is about one image in one deployment.
             Some(checked)
-                if checked.target.image != target.image
-                    || checked.target.image_use(&cron) != target.image_use(&cron) =>
+                if checked.target.image == target.image
+                    && checked.target.image_use(&cron) == target.image_use(&cron) =>
             {
-                return Ok(Decided::nothing(Turn::CheckAgain));
+                checked.image.clone()
             }
-            Some(checked) => checked.image.clone(),
-            None => target.image.clone(),
+            _ if self.image_check.get().is_some() => return Ok(Turn::Check(target)),
+            _ => target.image.clone(),
         };
         let import =
             deployment_container_import(cron.project_id, cron.environment_id, &target.container_id);
-        let spec = match job_spec(&cron, &image, import, target.container_node_id) {
-            Ok(mut spec) => {
-                spec.process.read_only_root = target.read_only_root;
-                spec
-            }
-            Err(e) => {
-                return self
-                    .close_in_turn(turn, run, &NotRun::failed("InvalidJob", e.to_string()))
-                    .await;
-            }
+        let mut spec = match job_spec(&cron, &image, import, target.container_node_id) {
+            Ok(spec) => spec,
+            Err(e) => return Ok(Turn::NotRun(NotRun::failed("InvalidJob", e.to_string()))),
         };
+        spec.process.read_only_root = target.read_only_root;
 
-        let mut plane_changed = false;
+        // A run that ended since it was read is nothing to replace.
         for workload_id in replaced {
-            info!(
-                cron_id = cron.id,
-                workload_id, "replacing the active run of a job cron"
+            let message = format!(
+                "concurrency_policy is replace: stopped for the run due at {}",
+                run.due_at.to_rfc3339()
             );
             plane
-                .delete_in(
-                    turn,
-                    workload_id,
-                    "Replaced",
-                    &format!(
-                        "concurrency_policy is replace: stopped for the run due at {}",
-                        run.due_at.to_rfc3339()
-                    ),
-                )
+                .delete_in(turn, workload_id, "Replaced", &message)
                 .await
                 .map_err(run.plane("replacing an active run"))?;
-            plane_changed = true;
         }
         let request = ApplyRequest {
             owner,
@@ -1024,80 +896,45 @@ impl DatabaseCronConfigService {
             project_slug: Some(target.project_slug),
             finalizers: vec![RECORD_RUN_FINALIZER.to_string()],
         };
-        let workload_id = match plane.apply_in(turn, request).await {
-            Ok(workload_id) => workload_id,
-            // Refused at admission: this occurrence did not run. The runs
-            // it replaced stay stopped, as the policy says.
-            Err(refusal @ PlaneError::Admission(_)) => {
-                let not_admitted = NotRun::failed("NotAdmitted", refusal.to_string());
-                let mut decided = self.close_in_turn(turn, run, &not_admitted).await?;
-                decided.plane_changed = plane_changed;
-                decided.refusal = Some(refusal);
-                return Ok(decided);
-            }
-            Err(e) => return Err(run.plane("storing the run")(e)),
-        };
+        let workload_id = plane
+            .apply_in(turn, request)
+            .await
+            .map_err(run.plane("storing the run"))?;
         let started = cron_executions::ActiveModel {
             workload_id: Set(Some(workload_id)),
             headers: Set("{}".to_string()),
             ..Default::default()
         };
-        let recorded = run
-            .claim
-            .write(turn, started)
+        let recorded = write_undecided(turn, run.claim.execution_id, started)
             .await
             .map_err(run.step("recording the started run"))?;
         if !recorded {
-            // The row is locked by this turn, so it cannot have changed.
-            // Were it to, the run must not be stored without its record.
-            return Err(run.step("recording the started run")(
-                sea_orm::DbErr::RecordNotUpdated,
-            ));
+            return Ok(Turn::Closed);
         }
-        info!(
-            cron_id = cron.id,
-            workload_id,
-            image = %target.image,
-            due_at = %run.due_at.to_rfc3339(),
-            "job cron run dispatched"
-        );
-        Ok(Decided {
-            turn: Turn::Settled,
-            plane_changed: true,
-            refusal: None,
-        })
+        // Nothing follows but the commit, so this is the guarantee that a
+        // run is not started past its starting deadline, whatever waited
+        // on the way here.
+        if let JobDispatch::Skip { reason, message } = run.decision(&cron, &[]) {
+            return Ok(Turn::NotRun(NotRun::skipped(reason, message)));
+        }
+        Ok(Turn::Started { workload_id })
     }
 
-    /// Write, in its cron's turn, why `run` does not start.
-    async fn close_in_turn(
-        &self,
-        turn: &DatabaseTransaction,
-        run: &ClaimedRun<'_>,
-        not_run: &NotRun,
-    ) -> Result<Decided, CronServiceError> {
-        not_run.log(run.cron, run.due_at);
-        run.claim
-            .write(turn, not_run.closing(run.claim))
-            .await
-            .map_err(run.step("recording why the run did not start"))?;
-        Ok(Decided::nothing(Turn::Settled))
-    }
-
-    /// Write, outside a turn, why `run` does not start, trying again while
-    /// the database fails in a way that clears by itself. If it still
-    /// cannot be written it is kept, and written by the next sweeps
-    /// ([`super::pending_completions::flush`]) for as long as the
-    /// occurrence is this server's.
+    /// Write why `run` does not start, trying again while the database
+    /// fails in a way that clears by itself. If it still cannot be written
+    /// it is kept, and written by the next sweeps
+    /// ([`super::pending_completions::flush`]).
     async fn close_claim(
         &self,
         run: &ClaimedRun<'_>,
         not_run: &NotRun,
     ) -> Result<(), CronServiceError> {
         not_run.log(run.cron, run.due_at);
-        let closed = not_run.closing(run.claim);
+        let execution_id = run.claim.execution_id;
+        let closed = not_run.closing(run.claim.clock());
         let written = answer_write_retry()
             .retry_if(
-                || run.claim.write(self.db.as_ref(), closed.clone()),
+                || write_undecided(self.db.as_ref(), execution_id, closed.clone()),
                 is_transient_db_error,
             )
             .await;
@@ -1106,8 +943,7 @@ impl DatabaseCronConfigService {
             Ok(false) => {
                 debug!(
                     cron_id = run.cron.id,
-                    execution_id = run.claim.execution_id,
-                    "the record of a job cron run is no longer this server's to write"
+                    execution_id, "the record of a job cron run was written already, or is gone"
                 );
                 Ok(())
             }
@@ -1115,260 +951,24 @@ impl DatabaseCronConfigService {
                 error!(
                     cron_id = run.cron.id,
                     project_id = run.cron.project_id,
-                    execution_id = run.claim.execution_id,
+                    execution_id,
                     due_at = %run.due_at.to_rfc3339(),
-                    "Could not record why the run of cron {} (execution {}) did not start; \
-                     it is written again on the next sweep: {unwritten}",
-                    run.cron.id,
-                    run.claim.execution_id
+                    "Could not record why the run of cron {} (execution {execution_id}) did not \
+                     start; it is written again on the next sweep: {unwritten}",
+                    run.cron.id
                 );
                 self.pending.keep(
-                    run.claim.execution_id,
+                    execution_id,
                     PendingCompletion {
                         cron_id: run.cron.id,
                         execution: Some(closed),
                         alarm: None,
-                        at: run.claim.held_since,
-                        held_since: Some(run.claim.held_since),
+                        at: run.claim.at,
+                        job: true,
                     },
                 );
                 Err(run.step("recording why the run did not start")(unwritten))
             }
         }
-    }
-
-    /// Take over the occurrences of `job` crons that were claimed and not
-    /// decided within [`JOB_CLAIM_STALE_AFTER`]: the server that claimed
-    /// them stopped. Each is decided again in a task of `runs` if it is
-    /// still a run of its cron and may still start, and recorded as failed
-    /// with the reason otherwise.
-    ///
-    /// Several servers may find the same occurrence: it goes to the one
-    /// whose write to its row lands first, and the row is that server's
-    /// from then on ([`JobClaim`]).
-    ///
-    /// The first sweep of a scheduler reads every undecided row older than
-    /// the limit. Later ones read only those that came of age since the
-    /// sweep before, by the index on a cron's executions and their time.
-    pub(super) async fn settle_interrupted_job_runs(
-        self: &Arc<Self>,
-        runs: &mut CronRuns,
-        now: DateTime<Utc>,
-    ) {
-        let stale_before = now
-            - chrono::Duration::from_std(JOB_CLAIM_STALE_AFTER).unwrap_or(chrono::Duration::MAX);
-        let mut interrupted = cron_executions::Entity::find()
-            .inner_join(crons::Entity)
-            .select_also(crons::Entity)
-            .filter(undecided())
-            .filter(cron_executions::Column::ExecutedAt.lte(stale_before));
-        if let Some(settled_until) = runs.job_claims_settled_until {
-            interrupted = interrupted.filter(cron_executions::Column::ExecutedAt.gt(settled_until));
-        }
-        let interrupted = match interrupted
-            .order_by_asc(cron_executions::Column::ExecutedAt)
-            .limit(INTERRUPTED_RUNS_PER_SWEEP)
-            .all(self.db.as_ref())
-            .await
-        {
-            Ok(interrupted) => interrupted,
-            Err(e) => {
-                error!("Failed to read the job cron runs a stopped server left undecided: {e}");
-                return;
-            }
-        };
-        let mut all_taken =
-            u64::try_from(interrupted.len()).is_ok_and(|found| found < INTERRUPTED_RUNS_PER_SWEEP);
-
-        for (execution, cron) in interrupted {
-            let Some(cron) = cron else { continue };
-            let left = JobClaim::of_row(execution.id, execution.executed_at);
-            let claim = match left.renewed(self.db.as_ref(), now.max(Utc::now())).await {
-                Ok(Some(claim)) => claim,
-                // Another server took it first.
-                Ok(None) => continue,
-                Err(e) => {
-                    warn!(
-                        cron_id = cron.id,
-                        execution_id = execution.id,
-                        "Could not take over a job cron run a stopped server left undecided; \
-                         the next sweep tries again: {e}"
-                    );
-                    all_taken = false;
-                    continue;
-                }
-            };
-            let (cron, due_at) = match settlement(&execution.headers, cron.clone(), now) {
-                Settlement::DecideAgain { cron, due_at } => (cron, due_at),
-                Settlement::Record(not_run) => {
-                    let run = ClaimedRun {
-                        cron: &cron,
-                        due_at: pending_run_due_at(&execution.headers).unwrap_or(now),
-                        now,
-                        claim,
-                    };
-                    // Logged, and kept to be written again, by `close_claim`.
-                    let _ = self.close_claim(&run, &not_run).await;
-                    continue;
-                }
-            };
-            info!(
-                cron_id = cron.id,
-                project_id = cron.project_id,
-                execution_id = claim.execution_id,
-                due_at = %due_at.to_rfc3339(),
-                "the Temps server that claimed a job cron run stopped before starting it; \
-                 deciding about it again"
-            );
-            let service = Arc::clone(self);
-            let permits = Arc::clone(&runs.permits);
-            runs.tasks.spawn(async move {
-                // The semaphore is never closed, so this only waits.
-                let Ok(_permit) = permits.acquire_owned().await else {
-                    return;
-                };
-                let now = now.max(Utc::now());
-                // Recorded in the run's row, and logged, by the dispatch.
-                let _ = service
-                    .dispatch_waiting_job(&cron, due_at, now, claim)
-                    .await;
-            });
-        }
-        if all_taken {
-            runs.job_claims_settled_until = Some(stale_before);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone as _;
-
-    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2030, 3, 4, hour, minute, 0)
-            .single()
-            .expect("a time")
-    }
-
-    /// A job cron that runs every day at noon, however late.
-    fn a_daily_job() -> crons::Model {
-        crons::Model {
-            id: 7,
-            project_id: 1,
-            environment_id: 2,
-            path: "job:nightly-report".to_string(),
-            schedule: "0 12 * * *".to_string(),
-            created_at: at(0, 0),
-            updated_at: at(0, 0),
-            next_run: None,
-            deleted_at: None,
-            mode: crons::MODE_JOB.to_string(),
-            command: None,
-            concurrency_policy: "forbid".to_string(),
-            starting_deadline_seconds: None,
-            retry_limit: 0,
-            timeout_seconds: None,
-            ttl_seconds_after_finished: None,
-            workflow_name: None,
-            workflow_input: None,
-        }
-    }
-
-    /// Why an interrupted occurrence was recorded instead of decided again.
-    fn recorded(settled: Settlement) -> String {
-        match settled {
-            Settlement::Record(not_run) => {
-                assert_eq!(not_run.state, cron_executions::STATE_FAILED);
-                assert_eq!(not_run.reason, "Interrupted");
-                not_run.message
-            }
-            decided_again @ Settlement::DecideAgain { .. } => {
-                panic!("expected a record, got {decided_again:?}")
-            }
-        }
-    }
-
-    /// Noon's run, found half an hour after its server stopped: the cron
-    /// still has it and nothing limits how late it may start.
-    #[test]
-    fn an_interrupted_occurrence_its_cron_still_has_is_decided_again() {
-        let noon = at(12, 0);
-        let settled = settlement(&pending_run_headers(noon), a_daily_job(), at(12, 30));
-        match settled {
-            Settlement::DecideAgain { cron, due_at } => {
-                assert_eq!(due_at, noon);
-                assert_eq!(cron.id, 7);
-            }
-            recorded @ Settlement::Record(_) => panic!("expected a run, got {recorded:?}"),
-        }
-    }
-
-    /// The starting deadline decides between running late and recording:
-    /// inside it the occurrence is decided again, past it it is not.
-    #[test]
-    fn an_interrupted_occurrence_is_decided_again_only_within_its_starting_deadline() {
-        let noon = at(12, 0);
-        let mut cron = a_daily_job();
-        cron.starting_deadline_seconds = Some(3600);
-
-        let in_time = settlement(&pending_run_headers(noon), cron.clone(), at(12, 30));
-        assert!(
-            matches!(in_time, Settlement::DecideAgain { due_at, .. } if due_at == noon),
-            "{in_time:?}"
-        );
-
-        let too_late = recorded(settlement(&pending_run_headers(noon), cron, at(13, 1)));
-        assert!(
-            too_late.contains(&noon.to_rfc3339())
-                && too_late.contains("starting deadline of 3600s"),
-            "{too_late}"
-        );
-    }
-
-    /// An occurrence that is no longer a run of its cron is recorded, with
-    /// what changed: the cron was removed, runs no job any more, or is on a
-    /// schedule that does not have it.
-    #[test]
-    fn an_interrupted_occurrence_its_cron_no_longer_has_is_recorded_with_why() {
-        let noon = at(12, 0);
-        let headers = pending_run_headers(noon);
-
-        let mut removed = a_daily_job();
-        removed.deleted_at = Some(at(12, 5));
-        let why = recorded(settlement(&headers, removed, at(12, 30)));
-        assert!(why.contains("has been removed"), "{why}");
-
-        let mut called = a_daily_job();
-        called.mode = crons::MODE_HTTP.to_string();
-        let why = recorded(settlement(&headers, called, at(12, 30)));
-        assert!(why.contains("`http` cron"), "{why}");
-
-        let mut rescheduled = a_daily_job();
-        rescheduled.schedule = "0 18 * * *".to_string();
-        let why = recorded(settlement(&headers, rescheduled, at(12, 30)));
-        assert!(
-            why.contains("'0 18 * * *'") && why.contains("no occurrence at that time"),
-            "{why}"
-        );
-    }
-
-    /// A row that does not say when its occurrence was due cannot be run:
-    /// it is closed rather than left undecided for ever.
-    #[test]
-    fn an_interrupted_occurrence_with_no_due_time_is_recorded() {
-        let why = recorded(settlement("{}", a_daily_job(), at(12, 30)));
-        assert!(why.contains("can no longer be read"), "{why}");
-    }
-
-    /// What is compared with a stored time has the precision it is stored
-    /// with.
-    #[test]
-    fn a_hold_is_kept_to_the_microsecond() {
-        let written = at(12, 0) + chrono::Duration::nanoseconds(1_234_567);
-        assert_eq!(
-            to_the_microsecond(written),
-            at(12, 0) + chrono::Duration::microseconds(1_234)
-        );
     }
 }

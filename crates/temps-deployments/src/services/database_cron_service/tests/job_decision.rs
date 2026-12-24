@@ -6,6 +6,8 @@
 
 use super::*;
 
+use sea_orm::ConnectionTrait;
+
 /// Holds each check until both schedulers wait in theirs, then answers them
 /// at the same instant: what two servers waiting for one scan see.
 struct ReleasedTogether(tokio::sync::Barrier);
@@ -288,8 +290,8 @@ async fn a_run_that_cannot_have_its_turn_fails_with_the_reason_and_is_recorded()
     assert_eq!(active[0].name, run_name(cron.id, next));
 }
 
-/// A run that waits for another server's turn, on a server that checks no
-/// image, and whose `tokio::spawn`ed dispatch is returned.
+/// The dispatch of `cron`'s run due at `due` on `server`, in a task of its
+/// own: it may have to wait, for another server's turn or for the database.
 fn dispatched_behind_a_turn(
     server: DatabaseCronConfigService,
     cron: &crons::Model,
@@ -402,17 +404,16 @@ async fn a_cron_removed_while_its_run_waited_for_the_turn_does_not_start() {
 }
 
 /// The answer of a check is about one image in one deployment. A deployment
-/// that replaces it while the run waits for the turn is not run on that
-/// answer: nothing is stopped, its image is checked, and the run starts
-/// from it.
+/// that replaces it before the answer comes is not run on that answer:
+/// nothing is stopped, its image is checked, and the run starts from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_deployment_that_replaced_the_checked_one_before_the_turn_is_checked_too() {
-    /// Lets every image run, by an ID made from its name, and keeps what
-    /// it was asked.
-    #[derive(Default)]
+async fn a_deployment_that_replaced_the_checked_one_before_its_answer_is_checked_too() {
+    /// Lets every image run, by an ID made from its name, once it is let
+    /// answer, and keeps what it was asked.
     struct Remembers {
         asked: std::sync::Mutex<Vec<String>>,
         first: tokio::sync::Notify,
+        answer: tokio::sync::Semaphore,
     }
     #[async_trait]
     impl ImageCheck for Remembers {
@@ -422,6 +423,7 @@ async fn a_deployment_that_replaced_the_checked_one_before_the_turn_is_checked_t
                 .expect("not poisoned")
                 .push(image.to_string());
             self.first.notify_one();
+            let _answer = self.answer.acquire().await;
             Ok(Some(format!("sha256:id-of-{image}")))
         }
     }
@@ -433,7 +435,11 @@ async fn a_deployment_that_replaced_the_checked_one_before_the_turn_is_checked_t
     let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
     let (_other_db, other_server, _) = a_server(&test_db).await;
     let (_this_db, this_server, plane) = a_server(&test_db).await;
-    let check = Arc::new(Remembers::default());
+    let check = Arc::new(Remembers {
+        asked: std::sync::Mutex::new(Vec::new()),
+        first: tokio::sync::Notify::new(),
+        answer: tokio::sync::Semaphore::new(0),
+    });
     this_server.set_image_check(check.clone());
     // An earlier run is active: `replace` would stop it.
     let earlier = Utc::now() - chrono::Duration::minutes(1);
@@ -442,16 +448,12 @@ async fn a_deployment_that_replaced_the_checked_one_before_the_turn_is_checked_t
         .await
         .expect("the earlier run");
     let due = Utc::now();
-    let turn = other_server
-        .lock_job_decision(cron.id, due)
-        .await
-        .expect("the turn");
 
     let waiting = dispatched_behind_a_turn(this_server, &cron, due);
     tokio::time::timeout(Duration::from_secs(60), check.first.notified())
         .await
         .expect("the first deployment's image was checked");
-    // The check answered and the run waits for the turn: a redeploy.
+    // The check has not answered yet: a redeploy.
     let deployment = deployments::ActiveModel {
         project_id: Set(cron.project_id),
         environment_id: Set(cron.environment_id),
@@ -487,7 +489,7 @@ async fn a_deployment_that_replaced_the_checked_one_before_the_turn_is_checked_t
         .exec(db.as_ref())
         .await
         .expect("current deployment set");
-    turn.commit().await.expect("the turn ended");
+    check.answer.add_permits(2);
     waiting.await.expect("joined").expect("decided");
 
     assert_eq!(
@@ -506,4 +508,384 @@ async fn a_deployment_that_replaced_the_checked_one_before_the_turn_is_checked_t
         run.spec.artifact,
         temps_workload::Artifact::oci("sha256:id-of-registry.example.test/shop:42")
     );
+}
+
+/// Keep `table` from being read or written, as a database that is busy
+/// there does, until the returned transaction ends.
+async fn busy(db: &DatabaseConnection, table: &str) -> sea_orm::DatabaseTransaction {
+    let busy = db.begin().await.expect("begun");
+    busy.execute_unprepared(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+        .await
+        .expect("locked");
+    busy
+}
+
+/// Wait until a statement waits for `table`, and return the backend that
+/// runs it.
+async fn waiting_for(db: &DatabaseConnection, table: &str) -> i32 {
+    let waiting = sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT l.pid FROM pg_locks l \
+         JOIN pg_class c ON c.oid = l.relation \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_database d ON d.oid = l.database \
+         WHERE NOT l.granted AND c.relname = $1 \
+           AND n.nspname = current_schema() AND d.datname = current_database() \
+         LIMIT 1",
+        [table.into()],
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(row) = db.query_one(waiting.clone()).await.expect("locks") {
+                return row.try_get::<i32>("", "pid").expect("a backend");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a statement waits for the table")
+}
+
+/// `cron` as it is stored now.
+async fn stored(db: &DatabaseConnection, cron: &crons::Model) -> crons::Model {
+    crons::Entity::find_by_id(cron.id)
+        .one(db)
+        .await
+        .expect("query")
+        .expect("the cron")
+}
+
+/// The names of the runs of `cron` that are active.
+async fn active_runs(plane: &WorkloadPlane, cron: &crons::Model) -> Vec<String> {
+    plane
+        .list_active(&Owner::new(CRON_OWNER_KIND, i64::from(cron.id)))
+        .await
+        .expect("active")
+        .into_iter()
+        .map(|run| run.name)
+        .collect()
+}
+
+/// A redeploy reaches the cron while a run of it is in its turn, between
+/// the read of the cron and the store of the run: here the turn waits to
+/// read the deployment. The redeploy waits for the turn, so the run that is
+/// stored is one the cron has as it is committed, and the redeploy applies
+/// to what comes after.
+async fn redeployed_during_the_turn(policy: CronConcurrencyPolicy, redeployed: Vec<CronConfig>) {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, policy).await;
+    let (_other_db, other_server, _) = a_server(&test_db).await;
+    let (_this_db, this_server, plane) = a_server(&test_db).await;
+    // An earlier run is active: `replace` stops it for the next one.
+    let earlier = Utc::now() - chrono::Duration::minutes(1);
+    other_server
+        .dispatch_job(&cron, earlier, earlier)
+        .await
+        .expect("the earlier run");
+    let due = Utc::now();
+    let removed = redeployed.is_empty();
+
+    let held = busy(db.as_ref(), "deployment_containers").await;
+    let deciding = dispatched_behind_a_turn(this_server, &cron, due);
+    waiting_for(db.as_ref(), "deployment_containers").await;
+    let mut redeploy = {
+        let (db, cron) = (db.clone(), cron.clone());
+        tokio::spawn(async move {
+            cron_service(&db)
+                .configure_crons(cron.project_id, cron.environment_id, redeployed)
+                .await
+        })
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut redeploy)
+            .await
+            .is_err(),
+        "the cron was changed between the turn's read of it and the store of its run"
+    );
+    assert_eq!(stored(db.as_ref(), &cron).await, cron);
+    held.commit().await.expect("released");
+    deciding.await.expect("joined").expect("decided");
+    redeploy.await.expect("joined").expect("redeployed");
+
+    let expected = match policy {
+        CronConcurrencyPolicy::Replace => vec![run_name(cron.id, due)],
+        _ => vec![run_name(cron.id, earlier), run_name(cron.id, due)],
+    };
+    assert_eq!(active_runs(&plane, &cron).await, expected);
+    let after = stored(db.as_ref(), &cron).await;
+    assert_eq!(after.deleted_at.is_some(), removed, "{after:?}");
+    assert_eq!(after.schedule != cron.schedule, !removed, "{after:?}");
+}
+
+/// A `replace` job rescheduled while its run is in its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reschedule_waits_for_the_turn_of_a_replace_job() {
+    let mut rescheduled = job_config(0, CronConcurrencyPolicy::Replace);
+    rescheduled.schedule = "0 18 * * *".to_string();
+    redeployed_during_the_turn(CronConcurrencyPolicy::Replace, vec![rescheduled]).await;
+}
+
+/// A job removed by a redeploy while its run is in its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_waits_for_the_turn_of_the_job() {
+    redeployed_during_the_turn(CronConcurrencyPolicy::Allow, Vec::new()).await;
+}
+
+/// The run of a `replace` job with one second to start in, whose turn
+/// cannot reach `table` until that second has long passed: it does not
+/// start, and the run it would have replaced is not stopped for it.
+async fn kept_from_a_table_past_its_deadline(table: &str) {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Replace).await;
+    let (_other_db, other_server, _) = a_server(&test_db).await;
+    let (_this_db, this_server, plane) = a_server(&test_db).await;
+    let earlier = Utc::now() - chrono::Duration::minutes(1);
+    other_server
+        .dispatch_job(&cron, earlier, earlier)
+        .await
+        .expect("the earlier run");
+    crons::Entity::update_many()
+        .col_expr(crons::Column::StartingDeadlineSeconds, Expr::value(1))
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("a deadline of one second");
+    let cron = stored(db.as_ref(), &cron).await;
+
+    let held = busy(db.as_ref(), table).await;
+    let due = Utc::now();
+    let deciding = dispatched_behind_a_turn(this_server, &cron, due);
+    waiting_for(db.as_ref(), table).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    held.commit().await.expect("released");
+    deciding.await.expect("joined").expect("decided");
+
+    assert_eq!(
+        active_runs(&plane, &cron).await,
+        [run_name(cron.id, earlier)],
+        "{table}"
+    );
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [_, missed] = history.as_slice() else {
+        panic!("each occurrence is recorded once: {history:?}");
+    };
+    assert_eq!(
+        missed.state.as_deref(),
+        Some(cron_executions::STATE_SKIPPED),
+        "{missed:?}"
+    );
+    assert!(
+        missed
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("MissedStartingDeadline")),
+        "{missed:?}"
+    );
+}
+
+/// Whether a run may still start is decided once everything it starts from
+/// has been read, however long the reads waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_that_outlasts_the_starting_deadline_starts_nothing() {
+    kept_from_a_table_past_its_deadline("deployment_containers").await;
+}
+
+/// And asked once more just before the run is committed: a write that
+/// waited past the deadline is not committed, nor is what it replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_outlasts_the_starting_deadline_is_not_committed() {
+    kept_from_a_table_past_its_deadline("workload_events").await;
+}
+
+/// The connection of a turn is lost while it reads the cron's runs from
+/// the plane's tables, and the database answers again at once: the turn is
+/// taken again and the run starts, with an image check (whose first
+/// question is asked in a turn too) or without.
+async fn a_turn_that_lost_its_connection_is_taken_again(checked: bool) {
+    struct Passes;
+    #[async_trait]
+    impl ImageCheck for Passes {
+        async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+            Ok(None)
+        }
+    }
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let (this_db, this_server, plane) = a_server(&test_db).await;
+    if checked {
+        this_server.set_image_check(Arc::new(Passes));
+    }
+    let due = Utc::now();
+    let claim = JobClaim::insert(this_db.as_ref(), &cron, due, due)
+        .await
+        .expect("claimed");
+
+    let held = busy(db.as_ref(), "workloads").await;
+    let deciding = {
+        let cron = cron.clone();
+        tokio::spawn(async move { this_server.dispatch_claimed_job(&cron, due, claim).await })
+    };
+    let backend = waiting_for(db.as_ref(), "workloads").await;
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT pg_terminate_backend($1)",
+        [backend.into()],
+    ))
+    .await
+    .expect("the connection is lost");
+    held.commit().await.expect("released");
+    deciding
+        .await
+        .expect("joined")
+        .expect("decided on a second try");
+
+    assert_eq!(active_runs(&plane, &cron).await, [run_name(cron.id, due)]);
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [started] = history.as_slice() else {
+        panic!("the occurrence is recorded once: {history:?}");
+    };
+    assert_eq!(
+        started.state.as_deref(),
+        Some(cron_executions::STATE_RUNNING),
+        "{started:?}"
+    );
+    assert!(started.workload_id.is_some(), "{started:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_connection_in_the_planes_tables_is_retried() {
+    a_turn_that_lost_its_connection_is_taken_again(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_connection_before_the_image_check_is_retried() {
+    a_turn_that_lost_its_connection_is_taken_again(true).await;
+}
+
+/// Keeps what is audit-logged.
+#[derive(Default)]
+struct RecordingAudit(std::sync::Mutex<Vec<String>>);
+
+#[async_trait]
+impl temps_core::AuditLogger for RecordingAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn temps_core::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        self.0
+            .lock()
+            .expect("not poisoned")
+            .push(operation.operation_type());
+        Ok(())
+    }
+}
+
+/// `replace` stops a run to make room for the next one, not for none: a
+/// next run the plane refuses at admission leaves the active one running.
+/// The refusal is in the cron's history and in the audit log.
+#[tokio::test]
+async fn a_replacement_refused_at_admission_leaves_the_active_run() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Replace).await;
+    let audit = Arc::new(RecordingAudit::default());
+    let plane = Arc::new(WorkloadPlane::new(
+        db.clone(),
+        temps_workload_plane::NodeDriver(None),
+        Arc::new(temps_workload_plane::NoEnvSource),
+        audit.clone(),
+        temps_workload_plane::PlaneConfig::new("cron-admission-test"),
+    ));
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+    let earlier = Utc::now() - chrono::Duration::minutes(1);
+    service
+        .dispatch_job(&cron, earlier, earlier)
+        .await
+        .expect("the earlier run");
+    // A redeploy gave the job more time than the plane admits.
+    crons::Entity::update_many()
+        .col_expr(crons::Column::TimeoutSeconds, Expr::value(90_000))
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("a timeout over the plane's limit");
+    let cron = stored(db.as_ref(), &cron).await;
+
+    let due = Utc::now();
+    service
+        .dispatch_job(&cron, due, due)
+        .await
+        .expect("recorded");
+
+    assert_eq!(
+        active_runs(&plane, &cron).await,
+        [run_name(cron.id, earlier)]
+    );
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [_, refused] = history.as_slice() else {
+        panic!("each occurrence is recorded once: {history:?}");
+    };
+    assert_eq!(
+        refused.state.as_deref(),
+        Some(cron_executions::STATE_FAILED),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("NotAdmitted")),
+        "{refused:?}"
+    );
+    let audited = audit.0.lock().expect("not poisoned").clone();
+    assert_eq!(audited, ["WORKLOAD_ADMISSION_REFUSED"]);
+}
+
+/// The run a `replace` job was to stop finished, and was removed, while the
+/// next one was in its turn: there is nothing left to replace, and the next
+/// run starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_ended_during_the_turn_is_nothing_to_replace() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Replace).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let (_other_db, other_server, _) = a_server(&test_db).await;
+    let (_this_db, this_server, plane) = a_server(&test_db).await;
+    let earlier = Utc::now() - chrono::Duration::minutes(1);
+    other_server
+        .dispatch_job(&cron, earlier, earlier)
+        .await
+        .expect("the earlier run");
+    let ended = plane.list_active(&owner).await.expect("active")[0].id;
+    let due = Utc::now();
+
+    let held = busy(db.as_ref(), "deployment_containers").await;
+    let deciding = dispatched_behind_a_turn(this_server, &cron, due);
+    waiting_for(db.as_ref(), "deployment_containers").await;
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "DELETE FROM workloads WHERE id = $1",
+        [ended.into()],
+    ))
+    .await
+    .expect("the earlier run is removed");
+    held.commit().await.expect("released");
+    deciding.await.expect("joined").expect("decided");
+
+    assert_eq!(active_runs(&plane, &cron).await, [run_name(cron.id, due)]);
 }

@@ -30,7 +30,7 @@ use tracing::{debug, error, info, warn};
 use crate::jobs::configure_crons::{CronConfig, CronConfigError, CronConfigService};
 use crate::services::cron_jobs::CronJobColumns;
 use crate::services::deployment_token_service::{DeploymentTokenForDeploy, DeploymentTokenService};
-use crate::services::image_check::{explained_when_slow, ImageCheck, ImageCheckError, ImageUse};
+use crate::services::image_check::ImageCheck;
 use crate::services::sensitive_envelope::{read_sealed_optional, SensitiveEnvelopeError};
 use temps_core::CronConcurrencyPolicy;
 use temps_entities::{environments, nodes};
@@ -38,7 +38,7 @@ use temps_workload_plane::WorkloadPlane;
 
 mod job_dispatch;
 mod pending_completions;
-use job_dispatch::JobClaim;
+use job_dispatch::{JobClaim, JOB_DECISION_LOCK_TIMEOUT};
 use pending_completions::{PendingCompletion, PendingCompletions};
 
 #[derive(Error, Debug)]
@@ -117,11 +117,12 @@ pub enum CronServiceError {
     #[error("Failed to notify about cron error: {0}")]
     NotificationError(String),
 
-    #[error("Workload plane {operation} for job cron {cron_id} failed: {message}")]
+    #[error("Workload plane {operation} for job cron {cron_id} failed: {source}")]
     WorkloadPlane {
         cron_id: i32,
         operation: &'static str,
-        message: String,
+        #[source]
+        source: temps_workload_plane::PlaneError,
     },
 
     #[error(
@@ -181,24 +182,6 @@ const CRON_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// node that died) holds only its own cron and one of the
 /// [`MAX_CONCURRENT_CRON_RUNS`] slots, until this expires.
 const CRON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-
-/// Upper bound on checking the image of one `job` run. The run waits for the
-/// answer in one of the [`MAX_CONCURRENT_CRON_RUNS`] slots, so it may hold it
-/// no longer than an HTTP call can.
-const JOB_IMAGE_CHECK_TIMEOUT: Duration = CRON_REQUEST_TIMEOUT;
-
-/// Longest a `job` run waits for its cron's turn
-/// ([`DatabaseCronConfigService::lock_job_decision`]). Whoever has the turn
-/// reads the cron's active runs and stores one: a few statements. A wait
-/// this long means it is stuck, and the run fails with
-/// [`CronServiceError::JobDecisionLockTimeout`] instead of waiting on in one
-/// of the [`MAX_CONCURRENT_CRON_RUNS`] slots.
-const JOB_DECISION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Takes the turn of the cron `$1` until the transaction ends: an advisory
-/// lock on that row of this database's `crons` table, which no statement
-/// on the table itself waits for.
-const JOB_DECISION_LOCK: &str = "SELECT pg_advisory_xact_lock('crons'::regclass::oid::integer, $1)";
 
 /// Age past which an HTTP call still recorded as `running` no longer stops
 /// the cron's next occurrence: the server making it stopped before it could
@@ -351,6 +334,17 @@ pub(crate) fn interrupted_call_message() -> String {
     )
 }
 
+/// Why a `job` occurrence claimed longer ago than [`HTTP_CALL_STALE_AFTER`]
+/// and still undecided is reported as failed.
+pub(crate) fn interrupted_run_message() -> String {
+    format!(
+        "Interrupted: the run was not started within {}s of being claimed; the Temps server \
+         that claimed it stopped (a restart, say) before it could, and the run is not started \
+         again",
+        HTTP_CALL_STALE_AFTER.as_secs()
+    )
+}
+
 /// What [`DatabaseCronConfigService::claim_occurrence`] did.
 enum Claim {
     /// Claimed at `at`; for an `http` cron, the call's `running` row, and
@@ -409,9 +403,8 @@ struct HeldRun {
 /// aborts them.
 ///
 /// Bounded: at most one task per cron (a cron still in flight is skipped,
-/// not queued again), plus one per occurrence taken over from a stopped
-/// server (a bounded number per sweep), and at most
-/// [`MAX_CONCURRENT_CRON_RUNS`] of them past the semaphore at once.
+/// not queued again), and at most [`MAX_CONCURRENT_CRON_RUNS`] of them past
+/// the semaphore at once.
 struct CronRuns {
     tasks: JoinSet<()>,
     /// The cron each task runs, so a finished (or panicked) task frees it.
@@ -422,11 +415,6 @@ struct CronRuns {
     /// occurrence, with the due time of that occurrence.
     finished: HashMap<i32, Option<UtcDateTime>>,
     permits: Arc<Semaphore>,
-    /// Up to when the occurrences of `job` crons a stopped server left
-    /// undecided have been taken over: the next sweep reads on from there
-    /// ([`DatabaseCronConfigService::settle_interrupted_job_runs`]). `None`
-    /// until this scheduler's first sweep, which reads them all.
-    job_claims_settled_until: Option<DateTime<Utc>>,
 }
 
 impl CronRuns {
@@ -437,7 +425,6 @@ impl CronRuns {
             in_flight: HashMap::new(),
             finished: HashMap::new(),
             permits: Arc::new(Semaphore::new(max_concurrent)),
-            job_claims_settled_until: None,
         }
     }
 
@@ -576,7 +563,7 @@ impl DatabaseCronConfigService {
                         execution: Some(completed),
                         alarm: None,
                         at,
-                        held_since: None,
+                        job: false,
                     },
                 );
                 Err(CronServiceError::DatabaseError(e))
@@ -1035,7 +1022,9 @@ impl DatabaseCronConfigService {
     ///
     /// A `job` cron's occurrence gets its row in the same commit too, and
     /// so does the one it catches up: claimed and not decided yet
-    /// ([`job_dispatch`]).
+    /// ([`job_dispatch`]). An earlier one that a server left undecided when
+    /// it stopped is recorded as failed there, as an `http` call left
+    /// running is.
     async fn claim_occurrence(
         &self,
         cron: &crons::Model,
@@ -1067,6 +1056,8 @@ impl DatabaseCronConfigService {
             cron.starting_deadline_seconds
         };
         let after = after_due(schedule, due_at, now.max(at), deadline);
+        let stale_before =
+            at - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).unwrap_or(chrono::Duration::MAX);
         crons::Entity::update_many()
             .col_expr(
                 crons::Column::NextRun,
@@ -1077,9 +1068,6 @@ impl DatabaseCronConfigService {
             .await?;
         let mut http_call = None;
         if cron.mode == crons::MODE_HTTP {
-            let stale_before = at
-                - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER)
-                    .unwrap_or(chrono::Duration::MAX);
             // A call whose server stopped before recording its answer is
             // recorded as failed, not left running in the history.
             cron_executions::Entity::update_many()
@@ -1149,6 +1137,7 @@ impl DatabaseCronConfigService {
         // becomes of this server before it is decided.
         let (mut job, mut catch_up) = (None, after.catch_up.map(|at| (at, None)));
         if cron.mode == crons::MODE_JOB {
+            job_dispatch::close_interrupted(&txn, cron.id, stale_before, at).await?;
             let claimed_at = now.max(at);
             job = Some(JobClaim::insert(&txn, cron, due_at, claimed_at).await?);
             if let Some((caught_up, claim)) = catch_up.as_mut() {
@@ -1228,7 +1217,6 @@ impl DatabaseCronConfigService {
         // Before any claim, and whether or not the cron is due now: a row
         // left `running` skips the cron's next occurrence on every server.
         self.flush_pending_completions(None).await;
-        self.settle_interrupted_job_runs(runs, now).await;
 
         let crons_list = match Self::due_crons_query(now).all(self.db.as_ref()).await {
             Ok(crons_list) => crons_list,
@@ -1537,9 +1525,9 @@ impl DatabaseCronConfigService {
             // A run that waited into its next occurrence must not discard
             // that one while it can still start in time: the claim takes it
             // too, and it is started below ([`after_due`]).
-            if cron.mode == crons::MODE_HTTP {
-                self.flush_pending_completions(Some(cron.id)).await;
-            }
+            // What this server still has to write about the cron's earlier
+            // occurrences comes first: the claim closes what is left.
+            self.flush_pending_completions(Some(cron.id)).await;
             let (claimed_at, http_call, job, catch_up) =
                 match self.claim_occurrence(cron, due_at, &schedule, now).await? {
                     Claim::Claimed {
@@ -1582,11 +1570,9 @@ impl DatabaseCronConfigService {
                      can still start within its starting deadline"
                 );
                 let later = now.max(Utc::now());
-                let caught_up = match caught_up_job {
-                    // Its hold waited for the run before it.
-                    Some(held) => self.dispatch_waiting_job(cron, catch_up, later, held).await,
-                    None => self.dispatch_occurrence(cron, catch_up, later, None).await,
-                };
+                let caught_up = self
+                    .dispatch_occurrence(cron, catch_up, later, caught_up_job)
+                    .await;
                 return dispatched.and(caught_up);
             }
 
@@ -1762,8 +1748,8 @@ impl DatabaseCronConfigService {
     }
 
     /// Dispatch the claimed occurrence of `workflow` or `job` cron `cron`
-    /// due at `due_at`, at `now`. `job` is the hold on a `job` cron's
-    /// occurrence, which its claim always gives.
+    /// due at `due_at`, at `now`. `job` is the claim of a `job` cron's
+    /// occurrence, which carries its own clock.
     async fn dispatch_occurrence(
         &self,
         cron: &crons::Model,
@@ -1772,7 +1758,7 @@ impl DatabaseCronConfigService {
         job: Option<JobClaim>,
     ) -> Result<(), CronServiceError> {
         if let Some(claim) = job {
-            return self.dispatch_claimed_job(cron, due_at, now, claim).await;
+            return self.dispatch_claimed_job(cron, due_at, claim).await;
         }
         super::cron_workflows::dispatch_workflow(
             self.db.as_ref(),
@@ -1783,29 +1769,6 @@ impl DatabaseCronConfigService {
         )
         .await
         .map_err(CronServiceError::from)
-    }
-
-    /// Whether the occurrence due at `due_at`, claimed when the cron was on
-    /// `claimed_schedule`, is still one the cron has now that it is on
-    /// `current_schedule`.
-    ///
-    /// A redeploy that keeps a cron's name updates its row in place
-    /// ([`CronConfigService::configure_crons`]): with a new schedule the row
-    /// also moves to that schedule's next occurrence, and an occurrence
-    /// claimed before, which the new schedule does not have, is no longer a
-    /// run of this cron. Schedules are in UTC, as `next_run` is.
-    fn occurrence_is_still_scheduled(
-        claimed_schedule: &str,
-        current_schedule: &str,
-        due_at: DateTime<Utc>,
-    ) -> bool {
-        if current_schedule == claimed_schedule {
-            return true;
-        }
-        // A stored schedule always parses; one that does not has no
-        // occurrence to speak of.
-        Schedule::from_str(&Self::normalize_schedule(current_schedule))
-            .is_ok_and(|schedule| schedule.includes(due_at))
     }
 
     /// The execution row recording a run that did not call anything: skipped,
@@ -2305,40 +2268,16 @@ pub(crate) fn after_due(
     }
 }
 
-/// Ask about the image of one `job` run until `deadline`, which is
-/// [`JOB_IMAGE_CHECK_TIMEOUT`] after the first question about that run.
-async fn check_job_image(
-    check: &dyn ImageCheck,
-    image: &str,
-    image_use: ImageUse,
-    deadline: tokio::time::Instant,
-) -> Result<Option<String>, ImageCheckError> {
-    let explained = explained_when_slow(check.check(image, image_use), async {
-        info!(
-            environment_id = image_use.environment_id,
-            deployment_id = image_use.deployment_id,
-            image,
-            "a job cron run is waiting for the check on its image"
-        );
-    });
-    tokio::time::timeout_at(deadline, explained)
-        .await
-        .unwrap_or_else(|_| {
-            Err(ImageCheckError::TooSlow {
-                image: image.to_string(),
-                minutes: JOB_IMAGE_CHECK_TIMEOUT.as_secs() / 60,
-            })
-        })
-}
-
 #[cfg(test)]
 mod tests {
     mod image_check;
 
+    use super::job_dispatch::{check_job_image, JOB_IMAGE_CHECK_TIMEOUT};
     use super::*;
     use crate::services::cron_jobs::{
         deployment_container_import, run_name, CRON_OWNER_KIND, RECORD_RUN_FINALIZER,
     };
+    use crate::services::image_check::{ImageCheckError, ImageUse};
     use temps_entities::projects;
     use temps_workload_plane::Owner;
 
