@@ -2485,6 +2485,56 @@ impl OtelStorage for TimescaleDbStorage {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
+    async fn log_destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> StorageResult<Vec<LogDestination>> {
+        // A busy workload has many records behind few destinations: the
+        // read is bounded in time here and in rows by the limit.
+        let tx = self.db.begin().await?;
+        tx.execute_unprepared(&format!(
+            "SET LOCAL statement_timeout = '{LOG_DESTINATIONS_TIMEOUT_SECS}s'"
+        ))
+        .await?;
+        let rows = tx
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT host, port, address, count(*) AS connections, \
+                        min(timestamp) AS first_seen, max(timestamp) AS last_seen \
+                 FROM (SELECT attributes->>'server.address' AS host, \
+                              attributes->>'server.port' AS port, \
+                              attributes->>'network.peer.address' AS address, \
+                              timestamp \
+                       FROM otel_log_events \
+                       WHERE workload_kind = $1 AND workload_id = $2 AND timestamp >= $3 \
+                         AND attributes->>'temps.egress.outcome' = 'allowed' \
+                         AND attributes->>'temps.egress.kind' IS DISTINCT FROM 'relay') c \
+                 GROUP BY host, port, address \
+                 ORDER BY connections DESC, host, port, address \
+                 LIMIT $4",
+                [
+                    query.workload.kind.as_str().into(),
+                    query.workload.id.into(),
+                    query.start_time.into(),
+                    i64::from(query.limit).into(),
+                ],
+            ))
+            .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|row| {
+                Ok(LogDestination {
+                    host: row.try_get("", "host")?,
+                    port: row.try_get("", "port")?,
+                    address: row.try_get("", "address")?,
+                    connections: u64::try_from(row.try_get::<i64>("", "connections")?).unwrap_or(0),
+                    first_seen: row.try_get("", "first_seen")?,
+                    last_seen: row.try_get("", "last_seen")?,
+                })
+            })
+            .collect()
+    }
+
     // ── Cross-project trace refs (ADR-027 Phase 0) ──────────────────────────
 
     /// Single multi-row `INSERT … ON CONFLICT DO NOTHING` into the
@@ -4501,6 +4551,9 @@ fn parse_span_row(row: &sea_orm::QueryResult) -> Result<SpanRecord, OtelError> {
         events,
     })
 }
+
+/// How long grouping one workload's destinations may take.
+const LOG_DESTINATIONS_TIMEOUT_SECS: u32 = 10;
 
 /// The `WHERE` clause of a log query, its bound values, and the next free
 /// parameter index. Shared by the query and its count so both always apply

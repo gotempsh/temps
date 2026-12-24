@@ -199,6 +199,19 @@ impl ParsedRule {
         Ok(parsed)
     }
 
+    /// Whether this rule lets its subject open a TCP connection to `address`
+    /// on `port`. Only address rules answer: a service or workload peer has
+    /// no fixed address.
+    pub fn allows_egress(&self, address: std::net::IpAddr, port: u16) -> bool {
+        self.direction == Direction::Egress
+            && self.action == Action::Allow
+            && matches!(self.protocol, L4Protocol::Tcp | L4Protocol::Any)
+            && matches!(&self.peer, PeerSpec::Cidr(block) if block.contains(address))
+            && self
+                .ports
+                .is_none_or(|ports| (ports.start..=ports.end).contains(&port))
+    }
+
     /// The nftables rule, for every peer except a hostname (which only the
     /// egress proxy can match).
     fn nft_rule(&self) -> Option<Rule> {

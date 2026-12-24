@@ -63,6 +63,8 @@ pub(crate) struct FakeAdapter {
     pub changed: Mutex<Vec<(i64, bool)>>,
     /// What `changed` and `not_applied` answer.
     pub not_applied: Mutex<Option<String>>,
+    /// Pretend address rules do not decide what a box reaches.
+    pub no_address_rules: Mutex<bool>,
 }
 
 impl FakeAdapter {
@@ -114,6 +116,18 @@ impl WorkloadEgressAdapter for FakeAdapter {
 
     fn not_applied(&self, _workload: &RecordedWorkload) -> Option<String> {
         self.not_applied.lock().unwrap().clone()
+    }
+
+    fn allow_list_notes(
+        &self,
+        _workload: &RecordedWorkload,
+    ) -> Option<Vec<crate::proposal::ProposalWarning>> {
+        (!*self.no_address_rules.lock().unwrap()).then(|| {
+            vec![crate::proposal::ProposalWarning::new(
+                "box_note",
+                "what this kind's records miss",
+            )]
+        })
     }
 }
 
@@ -241,6 +255,13 @@ impl EgressLogStore for CollectStore {
 
     async fn count(&self, query: LogQuery) -> Result<u64, OtelError> {
         Ok(self.query(query).await?.len() as u64)
+    }
+
+    async fn destinations(
+        &self,
+        _: temps_otel::types::LogDestinationQuery,
+    ) -> Result<Vec<temps_otel::types::LogDestination>, OtelError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1190,6 +1211,13 @@ impl EgressLogStore for OverQuota {
 
     async fn count(&self, query: LogQuery) -> Result<u64, OtelError> {
         self.inner.count(query).await
+    }
+
+    async fn destinations(
+        &self,
+        _: temps_otel::types::LogDestinationQuery,
+    ) -> Result<Vec<temps_otel::types::LogDestination>, OtelError> {
+        Ok(Vec::new())
     }
 
     fn try_acquire_ingest_permit(

@@ -111,6 +111,32 @@ On a self-hosted install you may want some of those features to reach your own n
 
 ---
 
+## Restrict what an app can reach {{ anchor: true, id: 'app-egress' }}
+
+By default an app can open connections to anything. To hold an environment to a list:
+
+1. Turn on **Record outbound connections** in the environment and leave it on for at least a week, so weekly jobs are included. Recording starts with the environment's next deployment.
+2. As an instance administrator, choose **Build allow-list** under **Outbound activity**. It lists every destination that was recorded, most used first, with warnings about what may be missing.
+3. Pick the destinations the app needs and choose **Allow**. This adds one allow rule per address and port. Nothing is picked for you, and nothing is restricted yet.
+4. Turn recording off and redeploy. While it is on, HTTPS leaves through a recorder on the host, which a restricted environment cannot rely on reaching.
+5. Set the environment's egress profile to **Restricted**. It applies on nodes whose network policy mode is **Enforce**.
+
+To undo it, set the egress profile back to **Open**.
+
+What the list cannot tell you:
+
+- Only HTTPS from clients that use the standard proxy variables is recorded. Plain HTTP, external databases and other direct connections are not: add rules for those yourself. Linked services are always allowed.
+- Rules match addresses, not names. A host marked with several addresses, such as one behind a CDN, can stop working when its addresses change. Allow the provider's published address blocks instead.
+- A destination without a name was reached by its address directly.
+
+From the CLI:
+
+```bash
+temps network-policy recorded 7
+temps network-policy allow 7 --destination api.example.com
+temps network-policy profile set deployment 7 --egress restricted
+```
+
 ## Protect the encryption key {{ anchor: true, id: 'encryption-key' }}
 
 Temps encrypts stored secrets (environment variables, provider credentials, managed-service passwords, tokens) with a key kept in the data directory:
