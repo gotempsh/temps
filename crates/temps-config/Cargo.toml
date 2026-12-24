@@ -13,6 +13,7 @@ homepage.workspace = true
 
 [dependencies]
 arc-swap = { workspace = true }
+async-trait = { workspace = true }
 temps-entities = { path = "../temps-entities" }
 temps-database = { path = "../temps-database" }
 temps-core = { path = "../temps-core" }
@@ -43,6 +44,9 @@ rustls-pemfile = { workspace = true }
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
 tempfile = { workspace = true }
+futures = { workspace = true }
+# `test-util` gives the paused clock that lets a settings guard time out at once.
+tokio = { workspace = true, features = ["test-util"] }
 x509-parser = { workspace = true }
 
 [lints]
