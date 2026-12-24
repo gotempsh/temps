@@ -399,7 +399,11 @@ export function NotificationRouteForm() {
     onSuccess: () => onSaved('Notification route updated'),
     // A refused save may mean someone else saved the route meanwhile (409):
     // read it again, so the form shows it with this user's changes on top.
-    onError: () => refetchRoute(),
+    // In `onSettled`, not `onError`: an `onError` here would replace the
+    // app's own, which is what tells the user the save failed and why.
+    onSettled: (_saved, error) => {
+      if (error) void refetchRoute()
+    },
   })
 
   const toggleProvider = (providerId: number, checked: boolean) => {
