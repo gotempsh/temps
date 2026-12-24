@@ -163,8 +163,12 @@ struct Term<'a> {
 /// The terms of `policy` that are applied: those before its first `all`,
 /// which matches every sender (§5.1). `redirect` does nothing in a policy
 /// that has an `all`. A term that refuses a whole address family ends the
-/// list too: senders of that family never get past it.
+/// list too: senders of that family never get past it. So does the eleventh
+/// term that needs a DNS lookup, where receivers give up (§4.6.4); the lookups
+/// inside an included policy are not known here.
 fn applied_terms(policy: &str) -> Vec<Term<'_>> {
+    const MAX_LOOKUPS: usize = 10;
+    let mut lookups = 0;
     let mut terms = Vec::new();
     for text in policy.split(' ').filter(|term| !term.is_empty()).skip(1) {
         let (qualifier, name) = split_qualifier(text);
@@ -172,6 +176,13 @@ fn applied_terms(policy: &str) -> Vec<Term<'_>> {
         if key == "all" {
             terms.retain(|term: &Term<'_>| !term.key.starts_with("redirect="));
             break;
+        }
+        let mechanism = key.split([':', '/']).next().unwrap_or_default();
+        if matches!(mechanism, "include" | "a" | "mx" | "ptr" | "exists") {
+            lookups += 1;
+            if lookups > MAX_LOOKUPS {
+                break;
+            }
         }
         terms.push(Term {
             text,
@@ -255,6 +266,19 @@ mod tests {
             ),
             ["redirect=_spf.example.net"]
         );
+    }
+
+    /// Receivers stop with an error at the eleventh term that needs a lookup.
+    #[test]
+    fn a_term_past_the_lookup_limit_is_missing() {
+        let policy = |lookups: usize| {
+            let hosts: String = (0..lookups)
+                .map(|n| format!("a:h{n}.example.org "))
+                .collect();
+            format!("v=spf1 ip4:192.0.2.1 {hosts}include:mail.example.net ~all")
+        };
+        assert!(authorizes([policy(9).as_str()], WANTED));
+        assert!(!authorizes([policy(10).as_str()], WANTED));
     }
 
     #[test]
