@@ -244,6 +244,7 @@ impl DeploymentService {
                     // ADR 045: carried on the job because the consumer plans
                     // the deployment with no request to re-derive it from.
                     docker_socket_authorized: caller.may_deploy_granted_project(),
+                    image_automation: None,
                 },
             ))
             .await

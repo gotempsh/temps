@@ -256,6 +256,75 @@ pub async fn legacy_migration_pending(
     )
 }
 
+/// A project's Compose security policy, for the routes that read and change
+/// it. It holds only what those routes need, so they do not depend on the
+/// whole project service.
+pub struct ComposeSecurityService {
+    db: std::sync::Arc<temps_database::DbConnection>,
+    /// The control plane's own host policy file (ADR-135). Required, so a
+    /// wiring mistake cannot read as "no restrictions".
+    host_policy: temps_host_policy::LocalHostPolicy,
+}
+
+impl ComposeSecurityService {
+    pub fn new(
+        db: std::sync::Arc<temps_database::DbConnection>,
+        host_policy: temps_host_policy::LocalHostPolicy,
+    ) -> Self {
+        Self { db, host_policy }
+    }
+
+    /// What this server's host policy does to `stored`: the checks it pins
+    /// and the stored exceptions that stopped applying.
+    pub fn host_policy_report(
+        &self,
+        stored: &ComposeSecurityPolicy,
+        catalog: impl IntoIterator<Item = ComposeSecurityCheck>,
+    ) -> ComposeHostPolicyReport {
+        host_policy_report(&self.host_policy, stored, catalog)
+    }
+
+    /// The policy in force for `project_id`: the default when none was saved.
+    pub async fn policy(
+        &self,
+        project_id: i32,
+    ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+        read(self.db.as_ref(), project_id).await
+    }
+
+    /// Whether the project still has grants from before per-check policies
+    /// that nobody has reviewed.
+    pub async fn legacy_migration_pending(
+        &self,
+        project_id: i32,
+    ) -> Result<bool, ComposeSecurityError> {
+        legacy_migration_pending(self.db.as_ref(), project_id).await
+    }
+
+    /// Saves `policy` and returns the one it replaced.
+    pub async fn update(
+        &self,
+        project_id: i32,
+        actor: i32,
+        policy: ComposeSecurityPolicy,
+        acknowledged: bool,
+        expected_policy: ComposeSecurityPolicy,
+        acknowledge_legacy_migration: bool,
+    ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+        update(
+            self.db.as_ref(),
+            project_id,
+            actor,
+            policy,
+            acknowledged,
+            expected_policy,
+            acknowledge_legacy_migration,
+            &self.host_policy,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

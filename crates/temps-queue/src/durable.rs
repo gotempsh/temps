@@ -436,6 +436,7 @@ mod tests {
             command: None,
             recovery_of_deployment_id: None,
             docker_socket_authorized: false,
+            image_automation: None,
         });
         assert_eq!(
             DurableBroadcastQueue::consumers(&image),
@@ -475,6 +476,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 docker_socket_authorized: false,
+                image_automation: None,
             }))
             .await
             .expect("persist image deployment");
@@ -526,6 +528,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 docker_socket_authorized: false,
+                image_automation: None,
             }))
             .await
             .expect("enqueue durable command");
@@ -595,6 +598,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 docker_socket_authorized: false,
+                image_automation: None,
             }))
             .await
             .expect("terminal history must not reject new work");
@@ -666,6 +670,7 @@ mod tests {
                 command: None,
                 recovery_of_deployment_id: None,
                 docker_socket_authorized: false,
+                image_automation: None,
             }))
             .await
             .expect("enqueue valid command");

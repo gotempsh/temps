@@ -3976,11 +3976,15 @@ mod tests {
             users::Entity::find().count(db.db.as_ref()).await.unwrap(),
             0
         );
-        let user = service
+        let created = service
             .resolve_user(provider.id, &claims(Some(true)), &owner)
             .await
-            .unwrap()
-            .user;
+            .unwrap();
+        // Created by this sign-in, with its role: the caller audits both.
+        assert_eq!(created.resolution, OidcResolution::Provisioned);
+        assert_eq!(created.granted_role, Some(RoleType::Admin));
+        assert!(created.removed_roles.is_empty());
+        let user = created.user;
         assert!(user.email_verified);
         // Simulate a row written by an older binary before it reconnects.
         let mut legacy: oidc_providers::ActiveModel = provider.clone().into();
@@ -4021,6 +4025,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(returning.user.id, user.id);
+        // Already held, so nothing was granted.
+        assert_eq!(returning.resolution, OidcResolution::Returning);
+        assert_eq!(returning.granted_role, None);
+
+        // Another administrator, so this one is not the last, whose role is
+        // never taken away.
+        service
+            .user_service
+            .create_user(
+                "Other".to_string(),
+                "other-admin@example.test".to_string(),
+                None,
+                vec![RoleType::Admin],
+                false,
+            )
+            .await
+            .unwrap();
+        // Lowered locally; the next sign-in's role mapping raises it back,
+        // and says so.
+        service
+            .user_service
+            .remove_role_from_user(user.id, RoleType::Admin)
+            .await
+            .unwrap();
+        let raised = service
+            .resolve_user(provider.id, &claims(Some(true)), &owner)
+            .await
+            .unwrap();
+        assert_eq!(raised.resolution, OidcResolution::Returning);
+        assert_eq!(raised.granted_role, Some(RoleType::Admin));
+        assert!(raised.removed_roles.is_empty());
+
+        // A role the mapping does not give is taken away, and reported.
+        service
+            .user_service
+            .assign_role_by_type(user.id, RoleType::User)
+            .await
+            .unwrap();
+        let narrowed = service
+            .resolve_user(provider.id, &claims(Some(true)), &owner)
+            .await
+            .unwrap();
+        assert_eq!(narrowed.granted_role, None);
+        assert_eq!(narrowed.removed_roles, vec![RoleType::User]);
+        // An administrator mapped to a lower role loses the administrator one.
+        let lowered =
+            role_elevation::apply_sso_role_on(db.db.as_ref(), &provider, user.id, RoleType::User)
+                .await
+                .unwrap();
+        assert_eq!(lowered.granted, Some(RoleType::User));
+        assert_eq!(lowered.removed, vec![RoleType::Admin]);
         println!("PASS: real Postgres managed Cloud identity requires verified email for new/returning subjects, rejects viewer roles, reuses stable identity and removes the legacy trust exception on reconnect");
     }
     #[tokio::test]

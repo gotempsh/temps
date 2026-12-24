@@ -80,7 +80,7 @@ mod templates;
 mod variables;
 mod webhooks;
 
-use super::{compose_security, data_purge, types};
+use super::{data_purge, types};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
 pub use git_connection_access::{GitSourceGrant, RequestedGitSource};
 use git_settings::would_desync_git_url;
@@ -185,10 +185,6 @@ pub struct ProjectService {
     /// tests exercise the claim rule against an explicit grant without
     /// mutating process-global environment state.
     docker_socket_grant: temps_core::docker_socket_grant::DockerSocketGrant,
-    /// This control plane's own host policy file (ADR-135), loaded once at
-    /// startup. Unrestricted until [`Self::with_host_policy`] is called, which
-    /// the plugin always does.
-    host_policy: temps_host_policy::LocalHostPolicy,
     /// ADR 068 D5: the reachability warning on the project response
     /// (late-bound, optional: empty without the ingress plugin).
     environment_addresses:
@@ -220,7 +216,6 @@ impl ProjectService {
             environment_service,
             encryption_service,
             docker_socket_grant: temps_core::docker_socket_grant::process_grant().clone(),
-            host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
             environment_addresses: std::sync::OnceLock::new(),
         }
     }

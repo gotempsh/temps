@@ -15,6 +15,7 @@ homepage.workspace = true
 temps-config = { path = "../temps-config" }
 temps-auth = { path = "../temps-auth" }
 temps-core = { path = "../temps-core" }
+temps-audit = { path = "../temps-audit" }
 temps-entities = { path = "../temps-entities" }
 # This server's host policy (ADR-135): refuses `self_update` when it is denied.
 temps-host-policy = { path = "../temps-host-policy" }
@@ -35,6 +36,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
+temps-geo = { path = "../temps-geo" }
 tower = { workspace = true }
 async-trait = { workspace = true }
 

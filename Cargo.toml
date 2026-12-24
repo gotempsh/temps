@@ -103,6 +103,7 @@ members = [
     "crates/temps-kv",
     "crates/temps-flags",
     "crates/temps-host-policy",
+    "crates/temps-image-automation",
     "crates/temps-surveys",
     "crates/temps-insights",
     "crates/temps-workflows",
