@@ -1252,6 +1252,25 @@ impl DeployComposeJob {
         }
     }
 
+    /// The host to prepare the stack on. A worker that merges files this
+    /// server could not is not sent the exceptions through which those files
+    /// could bring in what this server's host policy refuses.
+    async fn prepare_host(&self, resolution: &ResolvedComposeConfiguration) -> ComposeStackHost {
+        if self.host.is_control_plane() {
+            return self.host.clone();
+        }
+        let withheld = self.compose_executor.exceptions_to_withhold(resolution);
+        if withheld.is_empty() {
+            return self.host.clone();
+        }
+        if let Some(ref log_id) = self.log_id {
+            let message =
+                ComposeExecutor::withheld_exceptions_message(&withheld, &self.host.describe());
+            let _ = self.log_service.log_warning(log_id, &message).await;
+        }
+        self.host.withholding(&withheld)
+    }
+
     /// Report every setting Temps narrowed so the file could deploy. A
     /// warning, not an info line: the stack runs, but it does not run exactly
     /// as the file asks — a fixed host port is gone, a container name is now
@@ -1781,6 +1800,7 @@ impl DeployComposeJob {
         };
         self.log_compose_resolution(&checked.resolution).await;
         self.log_compose_rewrites(&checked.rewrites).await;
+        let prepare_host = self.prepare_host(&checked.resolution).await;
 
         // Full service list, *before* exclusion stripping — so excluded
         // services still show up as re-includable options in the
@@ -2056,8 +2076,7 @@ impl DeployComposeJob {
                 .await;
         }
         let secret_generation = self.secret_generation.clone();
-        let prepared = match self
-            .host
+        let prepared = match prepare_host
             .prepare(&self.compose_executor, &request, &secret_generation)
             .await
         {

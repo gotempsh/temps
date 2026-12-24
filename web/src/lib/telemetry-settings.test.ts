@@ -154,7 +154,7 @@ describe('event properties', () => {
     ).toBe('a number')
   })
 
-  it('tells an uncatalogued event apart from one with no properties', () => {
+  it('tells an uncataloged event apart from one with no properties', () => {
     expect(
       summarizeEventProperties(event('deploy_failed', 'deployments'))
     ).toBe('Properties not listed yet')

@@ -172,6 +172,10 @@ pub struct DeploymentService {
     docker_handle: Arc<temps_core::DockerHandle>,
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
     encryption_service: Arc<temps_core::EncryptionService>,
+    /// This control plane's host policy (ADR-135). Every exec session and
+    /// terminal is opened through this service, locally or by asking a
+    /// worker, so a control plane that denies `container_exec` opens none.
+    host_policy: temps_host_policy::LocalHostPolicy,
     /// The logins that pull private images for a rollback or promotion.
     registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     /// Anonymous product telemetry reporter (late-bound, optional). Set via
@@ -240,10 +244,12 @@ impl DeploymentService {
         deployer: Arc<dyn temps_deployer::ContainerDeployer>,
         image_builder: Arc<dyn temps_deployer::ImageBuilder>,
         encryption_service: Arc<temps_core::EncryptionService>,
+        host_policy: temps_host_policy::LocalHostPolicy,
         registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     ) -> Self {
         DeploymentService {
             db,
+            host_policy,
             log_service,
             config_service,
             queue_service,

@@ -660,6 +660,9 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
+    /// Set when the worker's own host policy refused the request (ADR-135).
+    #[serde(default)]
+    host_policy_denied: Option<temps_host_policy::HostPolicyDenialBody>,
 }
 
 /// Deploys containers to a remote node by calling its agent HTTP API.
@@ -1086,6 +1089,16 @@ impl RemoteNodeDeployer {
             ))
         })?;
 
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
+
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {
                 return Err(DeployerError::ContainerNotFound(format!(
@@ -1218,6 +1231,16 @@ impl RemoteNodeDeployer {
                 self.node_name, url, e
             ))
         })?;
+
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
 
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {
@@ -5176,5 +5199,40 @@ mod tests {
             Err(DeployerError::ExecTimeout { .. })
         ));
         server.abort();
+    }
+
+    /// ADR-135: a worker that denies `container_exec` refuses exec health
+    /// probes too. The probe fails with the typed refusal naming the worker
+    /// and the capability, not a generic exec error.
+    #[tokio::test]
+    async fn an_exec_health_probe_refused_by_the_workers_host_policy_says_why() {
+        let (url, server) = spawn_one_shot_agent(
+            "403 Forbidden",
+            "application/json",
+            br#"{"success":false,"data":null,"error":"refused","host_policy_denied":{"capability":"container_exec","node":"worker-1"}}"#,
+        )
+        .await;
+        let remote = RemoteNodeDeployer::new(url, "token".into(), "worker-1".into())
+            .unwrap()
+            .with_sealing(test_node_key().1);
+        let result = remote
+            .exec_in_container(
+                "worker-container",
+                vec!["check".into()],
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+        match result {
+            Err(DeployerError::HostPolicyDenied { source }) => {
+                assert_eq!(
+                    source.capability,
+                    temps_host_policy::HostCapability::ContainerExec
+                );
+                assert_eq!(source.node, "worker-1");
+            }
+            other => panic!("expected the worker's host policy refusal, got {other:?}"),
+        }
+        let request = server.await.unwrap();
+        assert!(request.contains("/agent/containers/worker-container/health-exec"));
     }
 }

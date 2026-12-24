@@ -529,10 +529,15 @@ impl ExternalServiceManager {
         // 24h uptime percentage based on stored history.
         let uptime_24h_percent = compute_uptime_percent(&recent_checks, 24);
 
-        let down_alarm = if service.consecutive_health_failures
-            >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT
-        {
+        let reached_threshold = service.consecutive_health_failures
+            >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT;
+        let down_alarm = if reached_threshold {
             self.open_down_alarm(service_id).await?
+        } else {
+            None
+        };
+        let alarm_project_id = if reached_threshold {
+            crate::health_monitor::alarm_project_id(self.db.as_ref(), service_id).await?
         } else {
             None
         };
@@ -547,6 +552,7 @@ impl ExternalServiceManager {
             uptime_24h_percent,
             recent_checks,
             down_alarm,
+            alarm_project_id,
         })
     }
 

@@ -418,6 +418,9 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         temps_deployer::DeployerError::ClusterDnsUnavailable { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
         }
+        // Only the control plane's client builds this, from a worker's
+        // refusal; the agent's own refusals come from its host policy gate.
+        temps_deployer::DeployerError::HostPolicyDenied { .. } => StatusCode::FORBIDDEN,
     }
 }
 
@@ -1295,6 +1298,7 @@ enum ContainerExecCaptureError {
         (status = 200, description = "Exec result", body = AgentResponse<AgentExecResponse>),
         (status = 400, description = "Invalid command"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "This worker's host policy denies container_exec; the body carries `host_policy_denied`"),
         (status = 404, description = "Container not found"),
         (status = 409, description = "Container identity changed before exec start"),
         (status = 429, description = "Exec or capture capacity exhausted"),
@@ -1326,7 +1330,11 @@ pub async fn exec_container(
     tag = "Containers", post, path = "/agent/containers/{id}/health-exec",
     params(("id" = String, Path, description = "Candidate container ID")),
     request_body = AgentExecRequest,
-    responses((status = 200, body = AgentResponse<AgentExecResponse>), (status = 504, description = "Probe timed out; candidate stopped")),
+    responses(
+        (status = 200, body = AgentResponse<AgentExecResponse>),
+        (status = 403, description = "This worker's host policy denies container_exec, exec health checks included; the body carries `host_policy_denied`"),
+        (status = 504, description = "Probe timed out; candidate stopped")
+    ),
     security(("bearer_auth" = []))
 )]
 pub async fn exec_health_probe(

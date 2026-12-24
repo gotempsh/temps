@@ -6,7 +6,7 @@ import { Command } from 'commander'
 import { registerImportDataCommands } from '../src/commands/services/import-data.js'
 import { registerEnvironmentWorkloadCommands } from '../src/commands/environments/workload.js'
 import { registerUsersCommands } from '../src/commands/users/index.js'
-import { extractCommandInfo, generateMarkdown } from './generate-docs.js'
+import { escapeForMdx, extractCommandInfo, generateMarkdown } from './generate-docs.js'
 
 function fixtureCommand(): Command {
   return new Command('fixture')
@@ -110,4 +110,43 @@ test('a pipe in an option flag is escaped so it does not split the table row', (
     expect(row).toContain('`--consent <accept\\|refuse>`')
     expect(row.replace(/\\\|/g, '').split('|')).toHaveLength(6)
   }
+})
+
+test('placeholders in mdx text are escaped outside code spans, so they do not open JSX tags', () => {
+  expect(escapeForMdx('narrowed as <project_id>:<environment_id>')).toBe(
+    'narrowed as \\<project_id>:\\<environment_id>'
+  )
+  expect(escapeForMdx('run `temps data info <service>` first')).toBe(
+    'run `temps data info <service>` first'
+  )
+  const command = fixtureCommand()
+    .description('Files land in /run/secrets/<KEY>')
+    .option('--projects <projects>', 'IDs, each as <project_id>:<environment_id>')
+  const root = fixtureCommand().name('root')
+  root.addCommand(command)
+  const info = extractCommandInfo(root)
+  const mdx = generateMarkdown([info], 2, 'mdx')
+  const markdown = generateMarkdown([info], 2, 'markdown')
+  const outsideCode = mdx.replace(/`[^`]*`/g, '')
+  expect(outsideCode).not.toMatch(/(^|[^\\])<[A-Za-z_]/)
+  expect(mdx).toContain('`--projects <projects>`')
+  expect(markdown).toContain('each as <project_id>:<environment_id>')
+})
+
+test('placeholders and braces in descriptions are literal text in MDX', () => {
+  const parent = new Command('fixture').description('Make <member> the hub')
+  parent
+    .command('join')
+    .description('Named worker-<random>, see `temps join <node>`')
+    .option('--config <json>', 'Settings, e.g. {"path":"/healthz"} (<=1 MiB)')
+  const info = extractCommandInfo(parent)
+
+  const mdx = generateMarkdown([info], 2, 'mdx')
+  expect(mdx).toContain('Make \\<member> the hub')
+  expect(mdx).toContain('- `join` - Named worker-\\<random>, see `temps join <node>`')
+  expect(mdx).toContain('Settings, e.g. \\{"path":"/healthz"} (\\<=1 MiB)')
+
+  const markdown = generateMarkdown([info])
+  expect(markdown).toContain('Make <member> the hub')
+  expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
 })

@@ -56,6 +56,7 @@ temps-file-store = { path = "../temps-file-store" }
 # Traefik label discovery persists its routes as `traefik_discovered_routes`
 # rows so the existing route-table NOTIFY machinery propagates them.
 temps-entities = { path = "../temps-entities" }
+temps-host-policy = { path = "../temps-host-policy" }
 temps-presets = { path = "../temps-presets" }
 temps-network = { path = "../temps-network", features = ["control_plane"] }
 ipnet = "2.10"

@@ -98,8 +98,16 @@ impl TempsPlugin for ProjectsPlugin {
             context.register_service(container_security_service);
 
             // Which Compose security checks a project switched off
+            // ADR-135: the host policy file is loaded before any plugin runs,
+            // so a missing registration is a wiring bug, not "no restrictions".
+            let host_policy = temps_host_policy::LocalHostPolicy::control_plane(
+                context.require_service::<temps_host_policy::HostPolicy>(),
+            );
             context.register_service(Arc::new(
-                crate::services::compose_security::ComposeSecurityService::new(db.clone()),
+                crate::services::compose_security::ComposeSecurityService::new(
+                    db.clone(),
+                    host_policy,
+                ),
             ));
 
             // How a project's builds coordinate with identical builds (ADR 114)

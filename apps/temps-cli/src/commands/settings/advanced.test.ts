@@ -336,4 +336,20 @@ describe('temps settings (advanced)', () => {
       expect(run.requests).toEqual([request])
     }
   })
+
+  test('weekly-digest says who received it, and fails when nobody did', async () => {
+    const answer = (success: boolean, message: string) => ({ 'POST /weekly-digest/trigger': { success, message } })
+    const sent = await runWithApi(registerSettingsCommands, ['settings', 'weekly-digest'], answer(true, 'Weekly digest generated and sent to 2 destinations'))
+    expect(sent.error).toBeUndefined()
+    expect(sent.stdout).toContain('sent to 2 destinations')
+
+    const undelivered = answer(false, 'no destination received it')
+    for (const flags of [[], ['--json']]) {
+      const run = await runWithApi(registerSettingsCommands, ['settings', 'weekly-digest', ...flags], undelivered)
+      expect(run.error?.message).toBe('The weekly digest was not sent: no destination received it')
+      expect(run.stdout).not.toContain('Weekly digest triggered')
+    }
+    const asJson = await runWithApi(registerSettingsCommands, ['settings', 'weekly-digest', '--json'], undelivered)
+    expect(asJson.stdout).toContain('"success": false')
+  })
 })
