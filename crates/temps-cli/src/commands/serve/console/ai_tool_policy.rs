@@ -430,6 +430,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "revoke_shield_token",
             "rotate_api_key",
             "rotate_deployment_token",
+            "set_deployment_api_access",
             "setup_mfa",
             "start_managed_cloud_login",
             "start_oidc_login_by_slug",

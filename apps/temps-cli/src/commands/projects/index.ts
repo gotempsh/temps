@@ -10,6 +10,7 @@ import { updateProjectAction, updateSettingsAction, updateGitAction, updateConfi
 import { projectSourceAction } from './source.js'
 import { projectHostingAction } from './hosting.js'
 import { projectContainerSecurityAction } from './container-security.js'
+import { projectDeploymentAccessAction } from './deployment-access.js'
 import { projectIdenticalBuildsAction } from './identical-builds.js'
 import { projectGroupAction } from './group.js'
 import { registerProjectSecretsCommands } from './secrets.js'
@@ -178,6 +179,18 @@ export function registerProjectsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .option('-y, --yes', 'Skip the confirmation (for automation)')
     .action(projectContainerSecurityAction)
+
+  projects
+    .command('deployment-access')
+    .description(
+      'Show or change what the project\'s apps may do in the Temps API with the TEMPS_API_TOKEN deploys give them: nothing, only the features they use, or everything. Their telemetry keeps arriving either way'
+    )
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--mode <mode>', 'none, features or full (the default for existing projects)')
+    .option('--features <list>', 'Comma-separated features the apps use: visitors, analytics, errors, email, ai, flags, kv, blob')
+    .option('--json', 'Output in JSON format')
+    .option('-y, --yes', 'Skip the confirmation (for automation)')
+    .action(projectDeploymentAccessAction)
 
   projects
     .command('identical-builds')

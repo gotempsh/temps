@@ -8,6 +8,7 @@ use temps_core::{
     ClickHouseCompression, EncryptionService, ObservabilityRetentionSettings,
     MAX_ANALYTICS_RETENTION_DAYS, MIN_ANALYTICS_RETENTION_DAYS,
 };
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use utoipa::ToSchema;
 
 use crate::private_server::PrivateServerSettings;
@@ -385,6 +386,13 @@ pub struct AppSettings {
     #[serde(default)]
     pub require_mfa_for_all_users: bool,
 
+    /// What the deployments of a project created from now on may do in the
+    /// Temps API, until the project chooses for itself. `full`, the default,
+    /// is what every project had before the choice existed. A trigger on
+    /// `projects` reads it from the stored settings row, by this name.
+    /// Projects that exist are not changed.
+    #[serde(default)]
+    pub default_deployment_api_access: DeploymentApiAccess,
     /// How long a console session lasts after sign-in, in hours. Applies to
     /// sessions issued after a change; existing sessions keep the expiry
     /// they were issued with. Defaults to 168 (7 days). Values outside
@@ -2730,6 +2738,7 @@ impl Default for AppSettings {
             setup_complete: false,
             require_mfa_for_admins: false,
             require_mfa_for_all_users: false,
+            default_deployment_api_access: DeploymentApiAccess::Full,
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             session_idle_minutes: None,
             require_mfa_for_sensitive_actions: false,

@@ -931,6 +931,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // ── Deployment tokens (masked prefix only) ──
     // `DeploymentTokenResponse` exposes only `token_prefix` (first few chars),
     // not the full token — same masking class as `get_api_key` (already listed).
+    "get_deployment_api_access",
     "get_deployment_token",
     "list_deployment_tokens",
     // ── Backup metadata ──

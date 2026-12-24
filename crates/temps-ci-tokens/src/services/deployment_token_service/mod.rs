@@ -10,7 +10,7 @@
 use axum::http::StatusCode;
 use chrono::Utc;
 use rand::RngExt;
-use sea_orm::sea_query::NullOrdering;
+use sea_orm::sea_query::{LockType, NullOrdering};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
@@ -28,11 +28,19 @@ use temps_entities::deployment_tokens::{
     ActiveModel as DeploymentTokenActiveModel, DeploymentTokenPermission,
     Entity as DeploymentTokenEntity, Model as DeploymentTokenModel,
 };
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use thiserror::Error;
 use tracing::warn;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+mod api_access;
+
+pub use api_access::{
+    permissions_for, DeploymentApiAccessChange, DeploymentApiAccessResponse, DeploymentApiFeature,
+    DeploymentApiFeatureInfo, SetDeploymentApiAccessRequest,
+};
 
 // Response DTOs
 
@@ -54,8 +62,8 @@ pub struct DeploymentTokenResponse {
     pub created_at: UtcDateTime,
     pub created_by: Option<i32>,
     /// Whether this is the token Temps minted and injects into this
-    /// project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
-    /// credential). Its state is respected on every deploy:
+    /// project's deployments as `TEMPS_API_TOKEN`. Its state is respected on
+    /// every deploy:
     /// narrowed permissions are kept, and while it is deactivated or expired
     /// Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
     /// itself is left as it is). An environment's own injected token is used
@@ -63,10 +71,15 @@ pub struct DeploymentTokenResponse {
     /// one does not affect an environment that has its own. When a deploy finds
     /// neither (the environment's was deleted and there is no project-wide
     /// one, or the project-wide one was deleted and the environment has none
-    /// of its own), it mints a new full-access token for the environment. At
-    /// most one token per project and environment (or project-wide) carries
-    /// it.
+    /// of its own), it mints a new token for the environment, with what the
+    /// project's deployments may do. At most one token per project and
+    /// environment (or project-wide) carries it.
     pub auto_injected: bool,
+    /// `telemetry` for the token Temps minted for the environment's OTLP
+    /// exporter: it can only send telemetry. Deactivated or expired, the
+    /// exporter gets no token; deleted, the next deploy mints a new one.
+    /// `null` for every other token.
+    pub managed_purpose: Option<String>,
     /// Somebody made this token, it works, and it was not used for the
     /// `unused_warning_days` of `GET /api-keys/limits`. One never used
     /// counts from when its secret was made: its last rotation, else its
@@ -118,6 +131,7 @@ impl From<DeploymentTokenModel> for DeploymentTokenResponse {
             created_by: model.created_by,
             auto_injected: model.auto_injected,
             unused: false,
+            managed_purpose: model.managed_purpose,
         }
     }
 }
@@ -358,6 +372,24 @@ pub enum DeploymentTokenServiceError {
         sandbox_public_id: String,
         status: Option<String>,
     },
+
+    #[error(
+        "No feature was chosen for project {project_id}; list the features its applications \
+         use, or choose 'none' to give them no API token"
+    )]
+    NoApiFeatureChosen { project_id: i32 },
+
+    #[error(
+        "Features were listed for project {project_id} with API access '{mode}'; they apply only \
+         to 'features'"
+    )]
+    ApiFeaturesWithoutFeatureAccess { project_id: i32, mode: &'static str },
+
+    #[error(
+        "Token {token_id} of project {project_id} carries its telemetry and can only send that; \
+         create another token for other permissions"
+    )]
+    ManagedTokenPermissions { project_id: i32, token_id: i32 },
 }
 
 impl DeploymentTokenServiceError {
@@ -474,7 +506,10 @@ impl DeploymentTokenServiceError {
             DeploymentTokenServiceError::DeploymentNotInEnvironment { .. }
             | DeploymentTokenServiceError::InvalidName { .. }
             | DeploymentTokenServiceError::ExpiryInPast { .. }
-            | DeploymentTokenServiceError::EmptyPermissions { .. } => {
+            | DeploymentTokenServiceError::EmptyPermissions { .. }
+            | DeploymentTokenServiceError::NoApiFeatureChosen { .. }
+            | DeploymentTokenServiceError::ApiFeaturesWithoutFeatureAccess { .. }
+            | DeploymentTokenServiceError::ManagedTokenPermissions { .. } => {
                 ErrorBuilder::new(StatusCode::BAD_REQUEST)
                     .type_("https://temps.sh/probs/validation-error")
                     .title("Validation Error")
@@ -627,6 +662,8 @@ pub enum DeploymentTokenForDeploy {
         token_id: i32,
         reason: WithheldDeploymentTokenReason,
     },
+    /// The project gives its deployments no API token.
+    TurnedOff,
 }
 
 impl DeploymentTokenForDeploy {
@@ -634,7 +671,7 @@ impl DeploymentTokenForDeploy {
     pub fn into_token(self) -> Option<String> {
         match self {
             DeploymentTokenForDeploy::Issued(issued) => Some(issued.token),
-            DeploymentTokenForDeploy::Withheld { .. } => None,
+            DeploymentTokenForDeploy::Withheld { .. } | DeploymentTokenForDeploy::TurnedOff => None,
         }
     }
 }
@@ -1042,6 +1079,7 @@ impl DeploymentTokenService {
         }
         if let Some(ref perms) = request.permissions {
             require_permissions(project_id, perms)?;
+            api_access::require_managed_permissions(&token, perms)?;
         }
 
         // Check if new name conflicts
@@ -1356,7 +1394,10 @@ impl DeploymentTokenService {
     /// narrowed permissions are kept, and a deactivated or expired token is
     /// [withheld](DeploymentTokenForDeploy::Withheld) instead of replaced.
     /// Only when the scope has no injected token at all (none yet, or it was
-    /// deleted) is a new full-access one minted.
+    /// deleted) is a new one minted, with the permissions the project gives
+    /// its deployments: full access unless it chose otherwise. A project that
+    /// gives them no token gets
+    /// [`TurnedOff`](DeploymentTokenForDeploy::TurnedOff).
     pub async fn get_or_create_deployment_token(
         &self,
         project_id: i32,
@@ -1474,6 +1515,13 @@ impl DeploymentTokenService {
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
     ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
+        if api_access::api_access_choice(self.db.as_ref(), project_id)
+            .await?
+            .mode
+            == DeploymentApiAccess::NoToken
+        {
+            return Ok(DeploymentTokenForDeploy::TurnedOff);
+        }
         let existing_token = self.injected_token(project_id, environment_id).await?;
 
         if let Some(withheld) = existing_token.as_ref().and_then(withheld) {
@@ -1539,20 +1587,18 @@ impl DeploymentTokenService {
         } else {
             "Auto-generated project token".to_string()
         };
-        // A user's token may already hold the default name, and names are
-        // unique per project. Leave it untouched and take the first free name
-        // instead, so the deployment still gets a token.
-        let taken_names: std::collections::HashSet<String> = DeploymentTokenEntity::find()
-            .select_only()
-            .column(temps_entities::deployment_tokens::Column::Name)
-            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .filter(temps_entities::deployment_tokens::Column::Name.starts_with(&base_name))
-            .into_tuple::<String>()
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .collect();
-        let default_name = first_free_token_name(&base_name, &taken_names);
+        let default_name = self.free_token_name(project_id, &base_name).await?;
+
+        // The project's choice is read again under a lock a change of it
+        // takes, so the token is not minted with permissions just withdrawn.
+        let txn = self.db.begin().await?;
+        api_access::lock_project(&txn, project_id, LockType::Share).await?;
+        let choice = api_access::api_access_choice(&txn, project_id).await?;
+        if choice.mode == DeploymentApiAccess::NoToken {
+            return Ok(DeploymentTokenForDeploy::TurnedOff);
+        }
+        let permissions = serde_json::Value::from(choice.permissions());
+        let can_upload_source_maps = token_grants_full_access(Some(&permissions));
 
         let new_token = DeploymentTokenActiveModel {
             project_id: Set(project_id),
@@ -1562,7 +1608,7 @@ impl DeploymentTokenService {
             token_hash: Set(token_hash),
             token_prefix: Set(token_prefix),
             encrypted_token: Set(Some(encrypted_token)),
-            permissions: Set(Some(serde_json::json!(["*"]))), // Full access by default
+            permissions: Set(Some(permissions)),
             is_active: Set(true),
             expires_at: Set(None), // Never expires
             last_used_at: Set(None),
@@ -1573,14 +1619,36 @@ impl DeploymentTokenService {
             ..Default::default()
         };
 
-        let inserted = new_token.insert(self.db.as_ref()).await?;
+        let inserted = new_token.insert(&txn).await?;
+        txn.commit().await?;
 
         Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
             token,
             token_id: inserted.id,
             can_write_telemetry: true,
-            can_upload_source_maps: true,
+            can_upload_source_maps,
         }))
+    }
+
+    /// `base`, or the first free `base (n)`. A user's token may already hold
+    /// the name, and names are unique per project: that token is left alone
+    /// and the deployment still gets one.
+    async fn free_token_name(
+        &self,
+        project_id: i32,
+        base: &str,
+    ) -> Result<String, DeploymentTokenServiceError> {
+        let taken: std::collections::HashSet<String> = DeploymentTokenEntity::find()
+            .select_only()
+            .column(temps_entities::deployment_tokens::Column::Name)
+            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
+            .filter(temps_entities::deployment_tokens::Column::Name.starts_with(base))
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .collect();
+        Ok(first_free_token_name(base, &taken))
     }
 
     /// Give injected token `token_id`, stored by an older release without its
@@ -1793,4 +1861,6 @@ impl temps_core::SandboxApiTokenIssuer for DeploymentTokenService {
 }
 
 #[cfg(test)]
-mod tests;
+mod api_access_tests;
+#[cfg(test)]
+pub(crate) mod tests;
