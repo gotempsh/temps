@@ -312,7 +312,9 @@ async function main() {
     await Bun.write(args.output, output)
     console.error(`Documentation written to ${args.output}`)
   } else {
-    console.log(output)
+    // Awaited: the whole reference is far larger than a pipe's buffer, and
+    // console.log leaves what does not fit unwritten when the script ends.
+    await Bun.write(Bun.stdout, `${output}\n`)
   }
 }
 
