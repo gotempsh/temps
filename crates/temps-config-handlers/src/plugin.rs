@@ -84,6 +84,13 @@ impl TempsPlugin for ConfigPlugin {
 
             context.register_service(config_service);
 
+            // Before any plugin added from outside, which reports here.
+            let enforced = Arc::new(temps_config::plugin_rules::EnforcedPluginRules::default());
+            context.register_service(Arc::new(
+                temps_config::plugin_rules::PluginRulesService::new(db, enforced.clone()),
+            ));
+            context.register_service(enforced);
+
             tracing::debug!("Config plugin services registered successfully");
             Ok(())
         })
@@ -186,6 +193,11 @@ impl TempsPlugin for ConfigPlugin {
             ),
             audit_service: audit_service.clone(),
         });
+        let plugin_rules_state = Arc::new(crate::plugin_rules::PluginRulesHandlerState {
+            plugin_rules: context
+                .require_service::<temps_config::plugin_rules::PluginRulesService>(),
+            audit_service: audit_service.clone(),
+        });
         let outbound_state = Arc::new(crate::outbound::OutboundHandlerState {
             config_service: config_service.clone(),
             audit_service: audit_service.clone(),
@@ -212,7 +224,10 @@ impl TempsPlugin for ConfigPlugin {
                 crate::private_ingress::configure_private_ingress_routes()
                     .with_state(private_ingress_state),
             )
-            .merge(crate::outbound::configure_outbound_routes().with_state(outbound_state));
+            .merge(crate::outbound::configure_outbound_routes().with_state(outbound_state))
+            .merge(
+                crate::plugin_rules::configure_plugin_rules_routes().with_state(plugin_rules_state),
+            );
 
         Some(PluginRoutes::new(routes))
     }
@@ -222,6 +237,7 @@ impl TempsPlugin for ConfigPlugin {
         doc.merge(crate::onboarding::OnboardingApiDoc::openapi());
         doc.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
         doc.merge(crate::outbound::OutboundApiDoc::openapi());
+        doc.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
         Some(doc)
     }
 }
@@ -264,6 +280,7 @@ mod tests {
         expected.merge(crate::onboarding::OnboardingApiDoc::openapi());
         expected.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
         expected.merge(crate::outbound::OutboundApiDoc::openapi());
+        expected.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
         assert_eq!(
             schema.paths.paths.keys().collect::<Vec<_>>(),
             expected.paths.paths.keys().collect::<Vec<_>>()
@@ -276,6 +293,10 @@ mod tests {
             .paths
             .contains_key("/settings/outbound-connections"));
         assert!(schema.paths.paths.contains_key("/settings/private-server"));
+        assert!(schema
+            .paths
+            .paths
+            .contains_key("/settings/unenforced-rules"));
         assert!(schema
             .paths
             .paths
