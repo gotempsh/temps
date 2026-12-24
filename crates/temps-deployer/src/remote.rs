@@ -2356,6 +2356,9 @@ impl ImageBuilder for RemoteNodeDeployer {
             .json(&ImageScanRequest {
                 image: image_name.to_string(),
                 expected_image_id: expected_image_id.map(str::to_string),
+                // This control plane stores and shows such a scan as what it
+                // is (`vulnerability_scans.database_refresh_error`).
+                accepts_stale_database: true,
             })
             .send()
             .await
@@ -2441,6 +2444,17 @@ impl ImageBuilder for RemoteNodeDeployer {
         Err(BuilderError::Other(
             "Remove image not supported on remote nodes".into(),
         ))
+    }
+
+    async fn image_identity(
+        &self,
+        image_name: &str,
+    ) -> Result<crate::LocalImageIdentity, BuilderError> {
+        let info = self.inspect_image(image_name).await?;
+        Ok(crate::LocalImageIdentity {
+            id: info.id,
+            repo_digests: info.repo_digests,
+        })
     }
 
     async fn inspect_image(&self, image_name: &str) -> Result<ImageInfo, BuilderError> {
@@ -3509,6 +3523,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_carries_the_registry_digests_the_node_reports() {
+        for (body, digests) in [
+            (
+                br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":[],"created":null,"working_dir":null,"repo_digests":["registry.example.test/app@sha256:abc"]}"#.as_slice(),
+                vec!["registry.example.test/app@sha256:abc".to_string()],
+            ),
+            // An agent that predates the field.
+            (
+                br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":[],"created":null,"working_dir":null}"#.as_slice(),
+                Vec::new(),
+            ),
+        ] {
+            let (url, _server) = spawn_one_shot_agent("200 OK", "application/json", body).await;
+            let remote = RemoteNodeDeployer::new(url, "test-token".into(), "worker".into()).unwrap();
+            let identity = remote.image_identity("app:1").await.unwrap();
+            assert_eq!(identity.id, "sha256:test");
+            assert_eq!(identity.repo_digests, digests);
+        }
+    }
+
+    #[tokio::test]
     async fn inspection_carries_the_image_config_the_node_reports() {
         let (url, _server) = spawn_one_shot_agent("200 OK", "application/json", br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":["app:1"],"created":null,"working_dir":"/app","config":{"exposed_ports":[8080],"user":"app","env":["A=1"],"entrypoint":["/app/server"]}}"#).await;
         let remote = RemoteNodeDeployer::new(url, "test-token".into(), "builder".into()).unwrap();
@@ -3525,6 +3560,10 @@ mod tests {
             image_id: "sha256:built".into(),
             scanner: "trivy".into(),
             scanner_version: Some("0.58.1".into()),
+            database_updated_at: None,
+            database_refresh_error: None,
+            stale_database: None,
+            java_database_updated_at: None,
             findings: Vec::new(),
         })
         .unwrap();
@@ -3548,6 +3587,11 @@ mod tests {
         assert!(
             request.contains(r#""expected_image_id":"sha256:built""#),
             "{request}"
+        );
+        assert!(
+            request.contains(r#""accepts_stale_database":true"#),
+            "the node fails a scan made with an old database for a caller that does not say \
+             it can record one: {request}"
         );
     }
 

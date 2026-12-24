@@ -2090,19 +2090,19 @@ impl AutofixService {
                 connection_id,
                 ..
             } => {
-                let connection = git_provider_connections::Entity::find_by_id(*connection_id)
-                    .one(self.db.as_ref())
+                // The clone acts as the incident's owner, through a connection
+                // they connected or one shared with the team. Checked here so
+                // a refusal is the incident's error, before a sandbox exists.
+                let git = self.git.as_ref().ok_or_else(|| AutofixError::Unavailable {
+                    project_id: project.id,
+                    reason: "Git integration is not available on this server".into(),
+                })?;
+                let caller = temps_git::ConnectionCaller::from_auth(
+                    &self.owner_authorization(project.id, owner).await?,
+                );
+                git.authorize(&caller, *connection_id, temps_git::ConnectionAccess::Read)
                     .await
-                    .map_err(AutofixError::db("reading the Git connection"))?;
-                if connection.as_ref().and_then(|c| c.user_id) != Some(owner) {
-                    return Err(AutofixError::step(
-                        id,
-                        "clone the repository",
-                        format!(
-                            "Git connection {connection_id} belongs to another user; the incident owner (user {owner}) must own the project's Git connection to clone it and open the pull request"
-                        ),
-                    ));
-                }
+                    .map_err(|error| AutofixError::step(id, "clone the repository", error))?;
                 (
                     Some(SandboxSource::Git {
                         url: clone_url.clone(),
@@ -2984,6 +2984,12 @@ impl AutofixService {
                 )
                 .await;
         };
+        // The push and the pull request act as the owner, with the owner's
+        // current permissions, through a connection they connected or one
+        // shared with the team.
+        let caller = temps_git::ConnectionCaller::from_auth(
+            &self.owner_authorization(incident.project_id, owner).await?,
+        );
         if !collected.deleted.is_empty() {
             return self
                 .fall_back_to_patch(
@@ -3038,7 +3044,7 @@ impl AutofixService {
         let pushed = git
             .commit_files_for_user(
                 target.connection_id,
-                owner,
+                &caller,
                 target.repo_owner,
                 target.repo_name,
                 Some(&branch),
@@ -3078,7 +3084,7 @@ impl AutofixService {
         let pull_request = git
             .open_pull_request_for_user(
                 target.connection_id,
-                owner,
+                &caller,
                 target.repo_owner,
                 target.repo_name,
                 &title,
@@ -3086,8 +3092,26 @@ impl AutofixService {
                 &branch,
                 Some(target.main_branch),
             )
-            .await
-            .map_err(|error| AutofixError::step(id, "open the pull request", error))?;
+            .await;
+        let pull_request = match pull_request {
+            Ok(pull_request) => pull_request,
+            // The connection can stop being usable between the push and this
+            // step. The branch is already there, so the incident keeps it.
+            Err(error) => match pull_request_refusal(&error, target.main_branch) {
+                Some(reason) => {
+                    let (pushed_branch, pushed_sha) = (branch.clone(), sha.clone());
+                    self.update_working(incident, |active| {
+                        active.branch = Set(Some(pushed_branch));
+                        active.head_revision = Set(Some(pushed_sha));
+                    })
+                    .await?;
+                    return self
+                        .fall_back_to_patch(incident, &collected.patch, &reason)
+                        .await;
+                }
+                None => return Err(AutofixError::step(id, "open the pull request", error)),
+            },
+        };
         let url = pull_request.url.clone();
         let number = Some(pull_request.number);
         let branch_stored = branch.clone();
@@ -3303,6 +3327,10 @@ impl PatchFile {
 /// that should fail the push.
 fn pull_request_refusal(error: &GitProviderManagerError, main_branch: &str) -> Option<String> {
     match error {
+        // The project's connection is someone else's and not shared, or the
+        // owner lost the permission: the patch is still useful, and the
+        // reason says who can share the connection.
+        GitProviderManagerError::ConnectionAccess(error) => Some(error.to_string()),
         GitProviderManagerError::FilesChangedSince { paths, .. } => Some(format!(
             "{} changed on {main_branch} since the crashing commit, so pushing the fixed files would undo those edits",
             paths.join(", ")
@@ -4105,6 +4133,19 @@ mod tests {
             status: "protected".into(),
         };
         assert_eq!(pull_request_refusal(&rejected, "main"), None);
+    }
+
+    #[test]
+    fn a_connection_the_owner_may_not_use_sends_the_fix_out_as_a_patch() {
+        let not_shared = GitProviderManagerError::ConnectionAccess(
+            temps_git::ConnectionAccessError::NotShared {
+                connection_id: 3,
+                account_name: "example-account".into(),
+                owner: Some("Ana".into()),
+            },
+        );
+        let reason = pull_request_refusal(&not_shared, "main").expect("falls back to a patch");
+        assert!(reason.contains("Ask Ana to share it"), "{reason}");
     }
 
     #[test]

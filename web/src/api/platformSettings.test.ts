@@ -188,4 +188,20 @@ describe('buildPlatformSettingsUpdateBody', () => {
       ).session_lifetime_hours
     ).toBe(12)
   })
+
+  test('sends the second-factor rules from the save that edits them', () => {
+    const stored = {
+      require_mfa_for_all_users: false,
+      require_mfa_for_admins: true,
+    } as PlatformSettings
+    const untouched = buildPlatformSettingsUpdateBody(stored, {})
+    expect(untouched.require_mfa_for_all_users).toBeUndefined()
+    expect(untouched.require_mfa_for_admins).toBeUndefined()
+    expect(
+      buildPlatformSettingsUpdateBody(
+        { ...stored, require_mfa_for_all_users: true },
+        { require_mfa_for_all_users: true }
+      ).require_mfa_for_all_users
+    ).toBe(true)
+  })
 })

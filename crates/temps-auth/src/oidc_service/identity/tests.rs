@@ -882,6 +882,10 @@ async fn a_provisioned_account_does_not_get_a_privileged_role_by_itself() {
             granted_role: RoleType::User,
         })
     );
+    // The role reported for the audit record is the one it has, not the one
+    // it asked for.
+    assert_eq!(resolved.granted_role, Some(RoleType::User));
+    assert!(resolved.removed_roles.is_empty());
     let request = open_elevation(&fx, resolved.user.id)
         .await
         .expect("a request");
@@ -938,6 +942,7 @@ async fn role_sync_does_not_raise_an_existing_user_until_an_admin_confirms() {
     assert_eq!(first.user.id, account.id);
     assert_eq!(fx.role_names(account.id).await, vec!["user".to_string()]);
     assert!(first.pending_elevation.is_some());
+    assert_eq!(first.granted_role, None);
     assert!(open_elevation(&fx, account.id).await.is_some());
 
     // The session the sign-in issued without the role (it passed the sign-in
@@ -1031,6 +1036,7 @@ async fn the_legacy_default_grants_claimed_roles_as_before() {
         vec!["admin".to_string()]
     );
     assert!(provisioned.pending_elevation.is_none());
+    assert_eq!(provisioned.granted_role, Some(RoleType::Admin));
     assert!(open_elevation(&fx, provisioned.user.id).await.is_none());
 
     let existing = fx.user("person@example.test", RoleType::User).await;

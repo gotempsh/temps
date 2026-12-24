@@ -3999,6 +3999,7 @@ pub(crate) mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
         async fn save_image(

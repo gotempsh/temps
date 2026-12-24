@@ -136,7 +136,7 @@ Control-plane features: a service layer plus HTTP handlers for one product area.
 | Crate | Description | Consumers | Binaries |
 |---|---|---|---|
 | [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **7**: backup, git, ingress, monitoring, otel, providers, service-access |  |
-| [`temps-audit`](../../crates/temps-audit) | Audit log service and HTTP handlers for recording and querying audited write operations | **1**: cli |  |
+| [`temps-audit`](../../crates/temps-audit) | Audit log service and HTTP handlers for recording and querying audited write operations | **3**: cli, config-handlers, notifications |  |
 | [`temps-backup`](../../crates/temps-backup) | Backups and restores: per-engine backup engines (Postgres, MariaDB, MongoDB, Redis, S3), schedules, S3 storage and HTTP handlers | **1**: cli |  |
 | [`temps-blob`](../../crates/temps-blob) | Project-isolated S3-compatible blob storage service and HTTP API backed by RustFS | **2**: cli, deployments |  |
 | [`temps-ci-tokens`](../../crates/temps-ci-tokens) | Deployment tokens and one-build CI runner dispatch: token issuing and rotation, runner identity checks and their HTTP handlers | **1**: deployments |  |
@@ -159,7 +159,7 @@ Control-plane features: a service layer plus HTTP handlers for one product area.
 | [`temps-kv`](../../crates/temps-kv) | Project-isolated key-value store service and HTTP API backed by on-demand Redis containers | **1**: cli |  |
 | [`temps-monitoring`](../../crates/temps-monitoring) | Monitoring: alarm API, container health, disk space, outage detection, metric alerts, cron monitors and HTTP checks | **5**: cli, deployments, domains, error-tracking, nodes |  |
 | [`temps-nodes`](../../crates/temps-nodes) | Worker nodes: registration, scheduling and placement, SSH enrollment, pairing, the WireGuard mesh and their HTTP handlers | **1**: deployments |  |
-| [`temps-notifications`](../../crates/temps-notifications) | Notification providers (email, Slack, webhook), alert routing, weekly digests and vulnerability notifications | **4**: ai-agents, cli, domains, error-tracking |  |
+| [`temps-notifications`](../../crates/temps-notifications) | Notification providers (email, Slack, webhook), alert routing, weekly digests and vulnerability notifications | **5**: ai-agents, cli, deployments, domains, error-tracking |  |
 | [`temps-product-telemetry`](../../crates/temps-product-telemetry) | Anonymous product usage telemetry reporter (not OpenTelemetry), with its admin on/off setting and HTTP handlers | **1**: cli |  |
 | [`temps-project-groups`](../../crates/temps-project-groups) | Project groups: an optional parent that gathers several projects into one unit | **1**: cli |  |
 | [`temps-projects`](../../crates/temps-projects) | Projects: project CRUD, environment variables, custom domains, template-based creation, data purge and their HTTP handlers | **12**: ai-chat, cli, import, import-caprover, import-coolify, import-docker, import-dokploy, import-kamal, import-kubernetes, import-portainer, ingress, project-groups |  |
@@ -272,6 +272,7 @@ cut them rather than adding more.
 
 | Crate | Depends on |
 |---|---|
+| `temps-config-handlers` (foundation) | `temps-audit` (domain) |
 | `temps-entities` (foundation) | `temps-workload-ingress` (runtime) |
 | `temps-node-agent` (runtime) | `temps-agent-core` (ai) |
 | `temps-node-agent` (runtime) | `temps-metrics` (observability) |

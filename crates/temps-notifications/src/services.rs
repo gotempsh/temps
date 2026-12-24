@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::error::{config_parse_reason, webhook_url_display, NotificationError, Result};
+use crate::error::{
+    config_parse_reason, retry_after, webhook_url_display, NotificationError, RequestFailure,
+    Result,
+};
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
 use crate::types::{Notification, NotificationPriority, NotificationSeverity, NotificationType};
 use crate::{
@@ -34,8 +37,21 @@ use temps_entities::{
     notification_preferences, notification_providers, notification_route_providers,
     notification_routes, notifications, roles, user_roles, users,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use utoipa::ToSchema;
+
+mod account_notice;
+mod cloud_retry;
+mod delivery_failure;
+mod departures;
+pub use departures::{Departures, DestinationSnapshot};
+mod provider_changes;
+pub use provider_changes::{
+    ChangedProvider, DeletedProvider, ProviderChangeError, ProviderEditor,
+    PROVIDER_DELETED_OPERATION, PROVIDER_UPDATED_OPERATION,
+};
+mod security_delivery;
+pub use security_delivery::SecurityDestination;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NotificationProviderRevealError {
@@ -315,6 +331,45 @@ const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
     TELEGRAM_PROVIDER_TYPE,
 ];
 
+/// The channel a notification provider delivers on: what an operator's
+/// "Email notifications" or "Slack notifications" switch turns off, whatever
+/// service carries the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationChannel {
+    /// A message to a mailbox: SMTP (`email`) and Cloudflare Email Sending
+    /// (`cloudflare`).
+    Email,
+    Slack,
+    Webhook,
+    Telegram,
+}
+
+/// The channel a provider of `provider_type` delivers on, `None` for a type
+/// that is not one of [`SUPPORTED_PROVIDER_TYPES`]. A provider type added
+/// there gets its channel here: this is the one place that says which
+/// providers send email, and a test holds the two lists together.
+pub fn notification_channel_of(provider_type: &str) -> Option<NotificationChannel> {
+    match provider_type {
+        "email" | "cloudflare" => Some(NotificationChannel::Email),
+        "slack" => Some(NotificationChannel::Slack),
+        "webhook" => Some(NotificationChannel::Webhook),
+        TELEGRAM_PROVIDER_TYPE => Some(NotificationChannel::Telegram),
+        _ => None,
+    }
+}
+
+/// Every provider type that delivers on `channel`: the kinds a sender leaves
+/// out of a notification
+/// ([`temps_core::notifications::NotificationService::send_notification_excluding`])
+/// while the operator has that channel turned off.
+pub fn provider_types_on(channel: NotificationChannel) -> Vec<&'static str> {
+    SUPPORTED_PROVIDER_TYPES
+        .iter()
+        .copied()
+        .filter(|provider_type| notification_channel_of(provider_type) == Some(channel))
+        .collect()
+}
+
 /// The sender as delivery parses it: a bare address, the display name lives
 /// in `from_name`.
 fn validate_sender_address(address: &str) -> std::result::Result<(), String> {
@@ -334,6 +389,9 @@ fn validate_recipient_addresses(addresses: &[String]) -> std::result::Result<(),
     Ok(())
 }
 
+/// Longest a webhook provider's host is looked up when the provider is saved.
+const DESTINATION_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The part of delivery's URL check that needs DNS: a webhook host that
 /// resolves to a loopback, private, link-local or metadata address is refused
 /// when it is saved, as project webhooks are, instead of only failing later at
@@ -341,11 +399,20 @@ fn validate_recipient_addresses(addresses: &[String]) -> std::result::Result<(),
 ///
 /// A name that does not resolve right now is accepted: DNS may be published
 /// after the provider is configured, and every delivery resolves and checks
-/// it again, so `POST /notification-providers/{id}/test` reports it.
+/// it again, so `POST /notification-providers/{id}/test` reports it. So is
+/// one whose lookup takes longer than [`DESTINATION_LOOKUP_TIMEOUT`].
 /// Call after [`validate_provider_config`], which has checked the URL's shape.
 pub async fn validate_provider_destination(
     provider_type: &str,
     config: &serde_json::Value,
+) -> std::result::Result<(), NotificationProviderConfigError> {
+    validate_provider_destination_within(provider_type, config, DESTINATION_LOOKUP_TIMEOUT).await
+}
+
+async fn validate_provider_destination_within(
+    provider_type: &str,
+    config: &serde_json::Value,
+    within: std::time::Duration,
 ) -> std::result::Result<(), NotificationProviderConfigError> {
     if provider_type != "webhook" {
         // Slack only accepts hooks.slack.com, a public host; the other types
@@ -369,7 +436,17 @@ pub async fn validate_provider_destination(
     let Some(port) = parsed.port_or_known_default() else {
         return Ok(());
     };
-    match resolve_and_validate_domain(domain, port).await {
+    let Ok(resolved) =
+        tokio::time::timeout(within, resolve_and_validate_domain(domain, port)).await
+    else {
+        tracing::warn!(
+            host = %domain,
+            timeout_secs = within.as_secs(),
+            "looking up a webhook provider's host timed out; delivery will check it again"
+        );
+        return Ok(());
+    };
+    match resolved {
         Ok(_) => Ok(()),
         Err(temps_core::url_validation::UrlValidationError::DnsResolutionFailed(reason)) => {
             tracing::debug!(
@@ -386,7 +463,7 @@ pub async fn validate_provider_destination(
     }
 }
 
-/// Every check a config must pass before it is stored.
+/// Every check a new provider's config must pass before it is stored.
 async fn validate_provider_config_for_storage(
     provider_type: &str,
     config: &serde_json::Value,
@@ -498,6 +575,40 @@ pub struct UpdateProviderRequest {
     pub enabled: Option<bool>,
 }
 
+impl UpdateProviderRequest {
+    /// Look up the host a webhook is given, the one check of an update that
+    /// needs the network. It is a step of its own, which
+    /// [`NotificationService::update_provider`] requires, because provider
+    /// changes are made under [`NotificationService::lock_channel_changes`]:
+    /// whoever may edit any provider chooses the host, and a slow name server
+    /// must not hold up everybody's changes. Call it before taking that lock.
+    ///
+    /// A URL sent masked is the stored one, which was checked when it was
+    /// stored and is checked again by every delivery.
+    pub async fn check_destination(self) -> CheckedProviderUpdate {
+        let destination = match &self.config {
+            // The provider's type is not known yet; only a webhook has a
+            // `url`, and only a webhook's update reads the result.
+            Some(config) => validate_provider_destination("webhook", config).await,
+            None => Ok(()),
+        };
+        CheckedProviderUpdate {
+            update: self,
+            destination,
+        }
+    }
+}
+
+/// An update from [`UpdateProviderRequest::check_destination`]. What that
+/// found is reported by the update itself, after the checks that come first
+/// (the provider exists, is of the expected type and has a valid
+/// configuration).
+#[derive(Debug)]
+pub struct CheckedProviderUpdate {
+    update: UpdateProviderRequest,
+    destination: std::result::Result<(), NotificationProviderConfigError>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub enum TlsMode {
     None,     // No encryption
@@ -549,6 +660,11 @@ pub enum EmailDeliveryError {
         tls_mode: String,
         attempted: usize,
         failures: String,
+        /// Whether the same message may be accepted later: false when every
+        /// failure was an address that is not one or a refusal the server
+        /// called permanent (no such mailbox, a rejected sign-in, a refused
+        /// sender), which sending again does not change.
+        may_pass: bool,
     },
 
     #[error(
@@ -571,6 +687,8 @@ struct EmailDeliveryReport {
     accepted: usize,
     invalid: usize,
     refused: usize,
+    /// How many of `refused` the server refused for good (a 5xx reply).
+    refused_for_good: usize,
 }
 
 impl EmailDeliveryReport {
@@ -710,7 +828,22 @@ pub enum WebhookDeliveryError {
         stage: &'static str,
         url: String,
         reason: String,
+        /// How far the request got; see [`RequestFailure`].
+        failure: RequestFailure,
     },
+}
+
+/// Longest a connection to a destination may take to be made.
+const DESTINATION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A client for a destination whose requests take `timeout` at most.
+/// Connecting has a shorter limit of its own, so that a destination that was
+/// never connected to is told from one that has the request and did not
+/// answer ([`RequestFailure::NotSent`]).
+fn destination_client_builder(timeout: std::time::Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout((timeout / 2).min(DESTINATION_CONNECT_TIMEOUT))
 }
 
 /// Build the hardened outbound client for `url`: SSRF-validated, DNS-pinned
@@ -728,8 +861,7 @@ async fn pinned_webhook_http_client(
         url: display.to_string(),
         reason: error.to_string(),
     })?;
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+    let mut builder = destination_client_builder(std::time::Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(domain) = parsed
@@ -782,8 +914,10 @@ pub struct CloudflareProvider {
     pub to_addresses: Vec<String>,
     /// Override for the Cloudflare API base URL. Never serialized into stored
     /// config — it exists only so integration tests can point the provider at a
-    /// local mock server. Production always uses [`Self::API_BASE`].
-    #[serde(skip)]
+    /// local mock server. Production always uses [`Self::API_BASE`]; only this
+    /// crate's own unit tests read it from a configuration.
+    #[cfg_attr(not(test), serde(skip))]
+    #[cfg_attr(test, serde(default, skip_serializing))]
     pub api_base: Option<String>,
 }
 
@@ -866,16 +1000,19 @@ impl CloudflareProvider {
             .await
             .map_err(|e| NotificationError::CloudflareRequest {
                 to: to.to_string(),
+                failure: RequestFailure::of(&e),
                 reason: e.without_url().to_string(),
             })?;
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = retry_after(response.headers());
             let body = response.text().await.unwrap_or_default();
             return Err(NotificationError::CloudflareRejected {
                 to: to.to_string(),
                 status: status.as_u16(),
                 body,
+                retry_after,
             });
         }
 
@@ -913,8 +1050,7 @@ impl NotificationProvider for CloudflareProvider {
     }
 
     async fn send(&self, notification: &Notification) -> Result<()> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+        let client = destination_client_builder(std::time::Duration::from_secs(30))
             .build()
             .map_err(cloudflare_client_error)?;
 
@@ -1073,6 +1209,7 @@ fn webhook_request_error(
     WebhookDeliveryError::Request {
         stage,
         url: webhook_url_display(url),
+        failure: RequestFailure::of(&error),
         reason: error.without_url().to_string(),
     }
 }
@@ -1116,8 +1253,34 @@ const CLOUD_METADATA_ALLOWLIST: &[&str] = &["environment", "event_kind", "resour
 pub enum CloudNotificationError {
     #[error("Could not create a private identifier for the managed notification")]
     Pseudonymization,
+    /// It could not be reached, or it answered that it is busy or failing:
+    /// the one failure the same notification is worth sending again after.
+    #[error(
+        "The managed notification provider could not be reached or is not accepting notifications now"
+    )]
+    Unavailable,
     #[error("The managed notification provider could not accept the notification")]
     Delivery,
+    /// The notification was prepared for a link that is gone. The next one
+    /// may be another account's, which it is not for.
+    #[error("The instance was linked to Temps Cloud again since the notification was prepared")]
+    LinkReplaced,
+}
+
+impl CloudNotificationError {
+    /// What a failed send to Temps Cloud means. Only a backend that could not
+    /// be reached or said it is busy or failing may accept the same request
+    /// later; a rejected credential, a switched-off feature, a missing link
+    /// and a refused payload stay as they are until somebody changes them.
+    fn of(error: &temps_cloud::CloudServiceError) -> Self {
+        if error.is_backend_unavailable() {
+            Self::Unavailable
+        } else if error.is_link_replaced() {
+            Self::LinkReplaced
+        } else {
+            Self::Delivery
+        }
+    }
 }
 
 #[async_trait]
@@ -1128,8 +1291,17 @@ trait ManagedNotificationSender: Send + Sync {
         &self,
         notification_id: &str,
     ) -> std::result::Result<String, CloudNotificationError>;
+    /// Send `request`, with the few quick attempts the client makes itself.
     async fn send_managed_notification(
         &self,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError>;
+    /// Send `request` as one request, for a caller that makes the later
+    /// attempts itself ([`cloud_retry`]). `request` was prepared for
+    /// notification `notification_id`; a link made since does not take it.
+    async fn send_managed_notification_once(
+        &self,
+        notification_id: &str,
         request: &ManagedNotificationRequest,
     ) -> std::result::Result<(), CloudNotificationError>;
 }
@@ -1160,11 +1332,23 @@ impl ManagedNotificationSender for CloudService {
         self.send_notification(request)
             .await
             .map(|_| ())
-            .map_err(|_| CloudNotificationError::Delivery)
+            .map_err(|error| CloudNotificationError::of(&error))
+    }
+
+    async fn send_managed_notification_once(
+        &self,
+        notification_id: &str,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError> {
+        self.send_notification_once(notification_id, request)
+            .await
+            .map(|_| ())
+            .map_err(|error| CloudNotificationError::of(&error))
     }
 }
 
 /// The only managed provider exposed by OSS. Cloud owns all concrete sinks.
+#[derive(Clone)]
 pub struct TempsCloudProvider {
     cloud: Arc<dyn ManagedNotificationSender>,
 }
@@ -1323,13 +1507,16 @@ fn cloud_metadata(notification: &Notification) -> BTreeMap<String, String> {
         .collect()
 }
 
-#[async_trait]
-impl NotificationProvider for TempsCloudProvider {
-    async fn initialize(&mut self, _db: Arc<DatabaseConnection>) -> Result<()> {
-        Ok(())
-    }
-
-    async fn send(&self, notification: &Notification) -> Result<()> {
+impl TempsCloudProvider {
+    /// What Temps Cloud is sent for `notification`. Its
+    /// `source_notification_id` is the notification's ID keyed with the
+    /// link's credential: the same for every send of one notification through
+    /// one link, and Temps Cloud keeps one notification for each. That is
+    /// what makes sending it again safe.
+    fn request(
+        &self,
+        notification: &Notification,
+    ) -> std::result::Result<ManagedNotificationRequest, CloudNotificationError> {
         let severity = match notification.effective_severity() {
             NotificationSeverity::Debug => ManagedNotificationSeverity::Debug,
             NotificationSeverity::Info => ManagedNotificationSeverity::Info,
@@ -1338,15 +1525,43 @@ impl NotificationProvider for TempsCloudProvider {
             NotificationSeverity::Critical => ManagedNotificationSeverity::Critical,
             NotificationSeverity::Emergency => ManagedNotificationSeverity::Emergency,
         };
-        let source_notification_id = self.cloud.pseudonymize_notification_id(&notification.id)?;
+        Ok(ManagedNotificationRequest {
+            source_notification_id: self.cloud.pseudonymize_notification_id(&notification.id)?,
+            title: bound_cloud_text(&notification.title, CLOUD_TITLE_MAX_CHARS),
+            message: bound_cloud_text(notification.text_body(), CLOUD_MESSAGE_MAX_CHARS),
+            severity,
+            metadata: cloud_metadata(notification),
+        })
+    }
+
+    /// Send `request`, prepared by [`Self::request`] for notification
+    /// `notification_id`, as one request: for [`cloud_retry`], which makes
+    /// the later attempts with the same one.
+    async fn send_once(
+        &self,
+        notification_id: &str,
+        request: &ManagedNotificationRequest,
+    ) -> std::result::Result<(), CloudNotificationError> {
         self.cloud
-            .send_managed_notification(&ManagedNotificationRequest {
-                source_notification_id,
-                title: bound_cloud_text(&notification.title, CLOUD_TITLE_MAX_CHARS),
-                message: bound_cloud_text(notification.text_body(), CLOUD_MESSAGE_MAX_CHARS),
-                severity,
-                metadata: cloud_metadata(notification),
-            })
+            .send_managed_notification_once(notification_id, request)
+            .await
+    }
+
+    /// Whether the instance is linked and its notifications are switched on.
+    fn can_send(&self) -> bool {
+        self.cloud.notifications_enabled() && self.cloud.notifications_available()
+    }
+}
+
+#[async_trait]
+impl NotificationProvider for TempsCloudProvider {
+    async fn initialize(&mut self, _db: Arc<DatabaseConnection>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send(&self, notification: &Notification) -> Result<()> {
+        self.cloud
+            .send_managed_notification(&self.request(notification)?)
             .await?;
         Ok(())
     }
@@ -1356,34 +1571,31 @@ impl NotificationProvider for TempsCloudProvider {
     }
 }
 
-impl EmailProvider {
-    async fn get_admin_users(&self) -> Result<Vec<users::Model>> {
-        let db = self.db.as_ref();
+/// The users with the administrator role.
+async fn admin_users(db: &DatabaseConnection) -> Result<Vec<users::Model>> {
+    // First get the admin role
+    let admin_role = roles::Entity::find()
+        .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .one(db)
+        .await
+        .map_err(|e| {
+            error!("Failed to get admin role: {}", e);
+            NotificationError::database("get admin role")(e)
+        })?
+        .ok_or(NotificationError::AdminRoleNotFound)?;
 
-        // First get the admin role
-        let admin_role = roles::Entity::find()
-            .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
-            .one(db)
-            .await
-            .map_err(|e| {
-                error!("Failed to get admin role: {}", e);
-                NotificationError::database("get admin role")(e)
-            })?
-            .ok_or(NotificationError::AdminRoleNotFound)?;
+    // Then get all users with admin role through user_roles join
+    let admin_users = users::Entity::find()
+        .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
+        .filter(user_roles::Column::RoleId.eq(admin_role.id))
+        .all(db)
+        .await
+        .map_err(|e| {
+            error!("Failed to get admin users: {}", e);
+            NotificationError::database("get admin users")(e)
+        })?;
 
-        // Then get all users with admin role through user_roles join
-        let admin_users = users::Entity::find()
-            .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
-            .filter(user_roles::Column::RoleId.eq(admin_role.id))
-            .all(db)
-            .await
-            .map_err(|e| {
-                error!("Failed to get admin users: {}", e);
-                NotificationError::database("get admin users")(e)
-            })?;
-
-        Ok(admin_users)
-    }
+    Ok(admin_users)
 }
 
 impl EmailProvider {
@@ -1507,6 +1719,31 @@ impl EmailProvider {
     /// Sends one message per recipient and records which ones the SMTP
     /// server accepted. Per-recipient failures are collected, not returned.
     async fn deliver(&self, notification: &Notification) -> Result<EmailDeliveryReport> {
+        // Combine configured addresses and admin emails into a single list
+        let mut all_recipients = self.to_addresses.clone();
+        all_recipients.extend(admin_addresses(&self.db).await);
+        self.deliver_to(notification, all_recipients).await
+    }
+
+    /// Send `notification` to exactly `recipients`: not the configured
+    /// `to_addresses` and not the administrators unless they are listed.
+    /// Used to tell the recipients a channel change took away without
+    /// telling the ones it kept.
+    async fn send_only_to(
+        &self,
+        notification: &Notification,
+        recipients: Vec<String>,
+    ) -> Result<()> {
+        let report = self.deliver_to(notification, recipients).await?;
+        self.delivery_result(&report, false)?;
+        Ok(())
+    }
+
+    async fn deliver_to(
+        &self,
+        notification: &Notification,
+        mut all_recipients: Vec<String>,
+    ) -> Result<EmailDeliveryReport> {
         let mailer = self
             .mailer
             .as_ref()
@@ -1534,17 +1771,6 @@ impl EmailProvider {
             Self::render_notification_email(notification)
         };
 
-        // Combine configured addresses and admin emails into a single list
-        let mut all_recipients = self.to_addresses.clone();
-        if let Ok(admin_users) = self.get_admin_users().await {
-            all_recipients.extend(admin_users.into_iter().filter_map(|user| {
-                if !user.email.trim().is_empty() {
-                    Some(user.email)
-                } else {
-                    None
-                }
-            }));
-        }
         // Remove duplicates
         all_recipients.sort();
         all_recipients.dedup();
@@ -1567,7 +1793,12 @@ impl EmailProvider {
 
                     match mailer.send(email_msg).await {
                         Ok(_) => report.accepted += 1,
-                        Err(_) => report.refused += 1,
+                        Err(error) => {
+                            report.refused += 1;
+                            if error.is_permanent() {
+                                report.refused_for_good += 1;
+                            }
+                        }
                     }
                 }
                 Err(_) => report.invalid += 1,
@@ -1598,6 +1829,7 @@ impl EmailProvider {
                 tls_mode: self.tls_mode.to_string(),
                 attempted: report.attempted(),
                 failures: report.describe_failures(),
+                may_pass: report.refused > report.refused_for_good,
             });
         }
         if report.accepted < report.attempted() {
@@ -2102,11 +2334,16 @@ const SLACK_WEBHOOK_DISPLAY: &str = "https://hooks.slack.com/services/***";
 
 /// Typed counterpart of [`webhook_request_error`] for Slack: the URL is
 /// stripped from the reqwest error and replaced by the redacted display form.
-fn slack_request_error(stage: &'static str, error: reqwest::Error) -> WebhookDeliveryError {
+fn slack_request_error(
+    stage: &'static str,
+    error: reqwest::Error,
+    failure: RequestFailure,
+) -> WebhookDeliveryError {
     WebhookDeliveryError::Request {
         stage,
         url: SLACK_WEBHOOK_DISPLAY.to_string(),
         reason: error.without_url().to_string(),
+        failure,
     }
 }
 
@@ -2169,14 +2406,22 @@ impl SlackProvider {
                 "footer": format!("Priority: {:?} | Type: {:?}", notification.priority, notification.notification_type)
             }]
         });
-        client
+        let response = client
             .post(&self.webhook_url)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| slack_request_error("Slack webhook request failed", e))?
+            .map_err(|e| {
+                let failure = RequestFailure::of(&e);
+                slack_request_error("Slack webhook request failed", e, failure)
+            })?;
+        let answered = RequestFailure::Answered {
+            status: response.status().as_u16(),
+            retry_after: retry_after(response.headers()),
+        };
+        response
             .error_for_status()
-            .map_err(|e| slack_request_error("Slack webhook rejected the request", e))?;
+            .map_err(|e| slack_request_error("Slack webhook rejected the request", e, answered))?;
 
         Ok(())
     }
@@ -2274,11 +2519,13 @@ impl WebhookProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = retry_after(response.headers());
             let body = response.text().await.unwrap_or_default();
             error!("Webhook request failed with status {}: {}", status, body);
             return Err(NotificationError::WebhookRejected {
                 status: status.as_u16(),
                 body,
+                retry_after,
             });
         }
 
@@ -2346,11 +2593,30 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
+/// The email addresses of the administrators, which every email provider
+/// also writes ordinary notifications to. Empty when they cannot be read.
+async fn admin_addresses(db: &DatabaseConnection) -> Vec<String> {
+    match admin_users(db).await {
+        Ok(admin_users) => admin_users
+            .into_iter()
+            .map(|user| user.email)
+            .filter(|email| !email.trim().is_empty())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub struct NotificationService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
     cloud: Option<Arc<dyn ManagedNotificationSender>>,
     routing_service: NotificationRoutingService,
+    /// Held across a notification provider or route change, from the
+    /// snapshot of who receives security alerts to the comparison after it,
+    /// so the two bracket exactly that change.
+    channel_changes: Arc<tokio::sync::Mutex<()>>,
+    /// The security notifications still being sent to Temps Cloud.
+    cloud_retries: Arc<cloud_retry::CloudRetries>,
 }
 
 impl NotificationService {
@@ -2360,6 +2626,8 @@ impl NotificationService {
     ) -> Self {
         Self {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service,
             cloud: None,
@@ -2373,6 +2641,8 @@ impl NotificationService {
     ) -> Self {
         Self {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service,
             cloud: Some(cloud),
@@ -2406,9 +2676,14 @@ impl NotificationService {
         }
     }
 
+    /// The providers `notification` goes to: the enabled ones its routes
+    /// select, without the kinds in `excluded_provider_kinds` (a sender
+    /// whose operator turned those channels off), plus Temps Cloud when it
+    /// delivers.
     async fn get_enabled_providers(
         &self,
         notification: &Notification,
+        excluded_provider_kinds: &[&str],
     ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
         let db_providers = self
             .routing_service
@@ -2416,6 +2691,15 @@ impl NotificationService {
             .await?;
         let mut providers = vec![];
         for db_provider in db_providers {
+            if excluded_provider_kinds.contains(&db_provider.provider_type.as_str()) {
+                debug!(
+                    provider_id = db_provider.id,
+                    provider_type = %db_provider.provider_type,
+                    title = %notification.title,
+                    "Notification provider left out: its channel is turned off for this notification"
+                );
+                continue;
+            }
             match self.load_provider(&db_provider).await {
                 Ok(provider) => {
                     providers.push(provider);
@@ -2425,14 +2709,8 @@ impl NotificationService {
                 }
             }
         }
-        if let Some(cloud) = self
-            .cloud
-            .as_ref()
-            .filter(|cloud| cloud.notifications_enabled())
-        {
-            providers.push(Box::new(TempsCloudProvider {
-                cloud: cloud.clone(),
-            }));
+        if let Some(cloud) = self.temps_cloud_provider() {
+            providers.push(Box::new(cloud));
         }
         Ok(providers)
     }
@@ -2651,6 +2929,18 @@ impl NotificationService {
         notification: Notification,
         batch_key_str: String,
     ) -> Result<Delivery> {
+        self.deliver_with_batch_key_excluding(notification, batch_key_str, &[])
+            .await
+    }
+
+    /// [`Self::deliver_with_batch_key`] without the providers of the kinds
+    /// in `excluded_provider_kinds`.
+    async fn deliver_with_batch_key_excluding(
+        &self,
+        notification: Notification,
+        batch_key_str: String,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<Delivery> {
         let now = Utc::now();
 
         // Check for existing similar notifications
@@ -2728,11 +3018,13 @@ impl NotificationService {
             .await
             .map_err(NotificationError::database("record the notification"))?;
 
-        // Get the occurrence count for the message modification
-        let occurrence_count_val = if let Some(existing) = existing {
-            existing.occurrence_count + 1
-        } else {
-            1
+        // Get the occurrence count for the message modification. A send that
+        // bypasses throttling was never held back, so nothing was batched
+        // behind it: it reports only its own event, never the previous row's
+        // count (a security alert must not claim events that did not happen).
+        let occurrence_count_val = match existing {
+            Some(existing) if !notification.bypass_throttling => existing.occurrence_count + 1,
+            _ => 1,
         };
 
         // Modify the notification message if there were batched occurrences
@@ -2754,7 +3046,7 @@ impl NotificationService {
 
         // Resolve routes and deliver once to each matching provider.
         let providers = self
-            .get_enabled_providers(&notification)
+            .get_enabled_providers(&notification, excluded_provider_kinds)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
         let mut accepted = 0;
@@ -3227,10 +3519,13 @@ impl NotificationService {
         Ok(provider)
     }
 
-    pub async fn update_provider(
+    /// The write alone: [`Self::change_provider`] also decides whether the
+    /// caller may change this provider, and tells the destinations it takes
+    /// away.
+    pub(crate) async fn update_provider(
         &self,
         provider_id: i32,
-        update: UpdateProviderRequest,
+        update: CheckedProviderUpdate,
     ) -> Result<Option<notification_providers::Model>> {
         self.update_provider_checked(provider_id, None, update)
             .await
@@ -3240,11 +3535,11 @@ impl NotificationService {
     /// writing anything, a provider whose stored type is not `expected_type`.
     /// The provider type never changes after creation, so the check made on
     /// the row loaded here holds for the write that follows.
-    pub async fn update_provider_of_type(
+    pub(crate) async fn update_provider_of_type(
         &self,
         provider_id: i32,
         expected_type: &'static str,
-        update: UpdateProviderRequest,
+        update: CheckedProviderUpdate,
     ) -> Result<Option<notification_providers::Model>> {
         self.update_provider_checked(provider_id, Some(expected_type), update)
             .await
@@ -3254,8 +3549,12 @@ impl NotificationService {
         &self,
         provider_id: i32,
         expected_type: Option<&'static str>,
-        update: UpdateProviderRequest,
+        update: CheckedProviderUpdate,
     ) -> Result<Option<notification_providers::Model>> {
+        let CheckedProviderUpdate {
+            update,
+            destination,
+        } = update;
         // First check if the provider exists
         let provider = notification_providers::Entity::find_by_id(provider_id)
             .one(self.db.as_ref())
@@ -3300,7 +3599,10 @@ impl NotificationService {
                 Self::merge_masked_values(&decrypted_existing, &mut new_config, "")?;
                 // Validate after the merge, so an unchanged masked secret is
                 // checked as the stored value it stands for.
-                validate_provider_config_for_storage(&provider_type, &new_config).await?;
+                validate_provider_config(&provider_type, &new_config)?;
+                if provider_type == "webhook" {
+                    destination?;
+                }
                 let config_json = serde_json::to_string(&new_config).map_err(|e| {
                     NotificationError::ConfigSerialization {
                         provider_id,
@@ -3387,7 +3689,11 @@ impl NotificationService {
     /// assigned to it concurrently waits (its `notification_route_providers`
     /// insert needs the row) and then fails on the deleted provider instead of
     /// slipping in between.
-    pub async fn delete_provider(&self, provider_id: i32) -> Result<bool> {
+    ///
+    /// The write alone: [`Self::remove_provider`] also decides whether the
+    /// caller may delete this provider, and tells the destinations it takes
+    /// away.
+    pub(crate) async fn delete_provider(&self, provider_id: i32) -> Result<bool> {
         let transaction = self
             .db
             .begin()
@@ -3596,6 +3902,14 @@ impl NotificationService {
             .is_some_and(|cloud| cloud.notifications_enabled())
     }
 
+    /// Whether a notification can reach Temps Cloud now. Disconnecting the
+    /// instance leaves [`Self::cloud_notifications_enabled`] as it was.
+    pub(crate) fn cloud_notifications_available(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|cloud| cloud.notifications_available())
+    }
+
     /// Sends a sample notification through one route: once to each provider
     /// assigned to it, at the lowest severity the route matches. Per-provider
     /// failures are reported in the result rather than failing the call, so
@@ -3769,6 +4083,13 @@ impl CoreNotificationService for NotificationService {
         ))
     }
 
+    async fn send_account_notice(
+        &self,
+        message: EmailMessage,
+    ) -> Result<bool, CoreNotificationError> {
+        self.send_through_any_email_provider(message).await
+    }
+
     async fn is_email_provider_configured(&self) -> Result<bool, CoreNotificationError> {
         let count = notification_providers::Entity::find()
             .filter(notification_providers::Column::Enabled.eq(true))
@@ -3788,6 +4109,19 @@ impl CoreNotificationService for NotificationService {
             Ok(_) => Ok(()),
             Err(e) => Err(CoreNotificationError::SendError(e.to_string())),
         }
+    }
+
+    async fn send_notification_excluding(
+        &self,
+        notification_data: NotificationData,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<(), CoreNotificationError> {
+        let notification = notification_from_core(notification_data);
+        let batch_key = Self::get_batch_key(&notification);
+        self.deliver_with_batch_key_excluding(notification, batch_key, excluded_provider_kinds)
+            .await
+            .map(|_| ())
+            .map_err(|e| CoreNotificationError::SendError(e.to_string()))
     }
 
     async fn send_notification_confirmed(
@@ -4017,7 +4351,11 @@ impl Default for NotificationPreferences {
     fn default() -> Self {
         Self {
             email_enabled: true,
-            slack_enabled: false,
+            // On, like email: a Slack provider has always been sent to
+            // whatever this said, and what reads it (failed deployment
+            // alerts) must not skip one the operator set up and never
+            // turned off.
+            slack_enabled: true,
             batch_similar_notifications: true,
             minimum_severity: "warning".to_string(),
 
@@ -4253,6 +4591,9 @@ impl NotificationPreferencesService {
 }
 
 #[cfg(test)]
+mod provider_channel_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sea_orm::MockDatabase;
@@ -4294,30 +4635,82 @@ mod tests {
         }
     }
 
-    struct MockManagedNotificationSender {
+    pub(super) struct MockManagedNotificationSender {
         enabled: bool,
         available: bool,
         fail_delivery: bool,
-        pseudonym_inputs: Mutex<Vec<String>>,
-        requests: Mutex<Vec<ManagedNotificationRequest>>,
+        /// How many more requests find Temps Cloud away.
+        away_for: std::sync::atomic::AtomicUsize,
+        /// What identifiers are keyed with; another link has another.
+        link: Mutex<&'static str>,
+        /// Every request made, the ones that found it away included.
+        pub(super) calls: std::sync::atomic::AtomicUsize,
+        pub(super) pseudonym_inputs: Mutex<Vec<String>>,
+        /// The requests it accepted.
+        pub(super) requests: Mutex<Vec<ManagedNotificationRequest>>,
     }
 
     impl MockManagedNotificationSender {
-        fn new(enabled: bool, available: bool) -> Self {
+        pub(super) fn new(enabled: bool, available: bool) -> Self {
             Self {
                 enabled,
                 available,
                 fail_delivery: false,
+                away_for: std::sync::atomic::AtomicUsize::new(0),
+                link: Mutex::new(
+                    "8f1d1f5408e49b72e91fe5f10f6c11075b0fd7806ab9c2f49625a4ec638c2ea9",
+                ),
+                calls: std::sync::atomic::AtomicUsize::new(0),
                 pseudonym_inputs: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
             }
         }
 
-        fn failing() -> Self {
+        /// Refuses every notification for good.
+        pub(super) fn failing() -> Self {
             Self {
                 fail_delivery: true,
                 ..Self::new(true, true)
             }
+        }
+
+        /// Linked and switched on, and away for the next `requests` requests.
+        pub(super) fn away_for(requests: usize) -> Self {
+            Self {
+                away_for: std::sync::atomic::AtomicUsize::new(requests),
+                ..Self::new(true, true)
+            }
+        }
+
+        /// The instance is linked again, to another account.
+        pub(super) fn link_again(&self) {
+            *self.link.lock().unwrap() =
+                "1b0c7d3e5f92a4866bd0e1f7a3c5928d4e6f708192a3b4c5d6e7f8091a2b3c4d";
+        }
+
+        /// One request, as the backend answers it.
+        fn request(
+            &self,
+            request: &ManagedNotificationRequest,
+        ) -> std::result::Result<(), CloudNotificationError> {
+            use std::sync::atomic::Ordering;
+            if self.fail_delivery {
+                return Err(CloudNotificationError::Delivery);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let away = self
+                .away_for
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+            if away.is_ok() {
+                return Err(CloudNotificationError::Unavailable);
+            }
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request.clone());
+            Ok(())
         }
     }
 
@@ -4342,31 +4735,44 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(notification_id.to_string());
-            Ok("8f1d1f5408e49b72e91fe5f10f6c11075b0fd7806ab9c2f49625a4ec638c2ea9".to_string())
+            Ok(self.link.lock().unwrap().to_string())
         }
 
+        /// Like the client: three requests at most, one after the other.
         async fn send_managed_notification(
             &self,
             request: &ManagedNotificationRequest,
         ) -> std::result::Result<(), CloudNotificationError> {
-            if self.fail_delivery {
-                return Err(CloudNotificationError::Delivery);
+            for _ in 0..3 {
+                match self.request(request) {
+                    Err(CloudNotificationError::Unavailable) => {}
+                    answered => return answered,
+                }
             }
-            self.requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request.clone());
-            Ok(())
+            Err(CloudNotificationError::Unavailable)
+        }
+
+        async fn send_managed_notification_once(
+            &self,
+            _notification_id: &str,
+            request: &ManagedNotificationRequest,
+        ) -> std::result::Result<(), CloudNotificationError> {
+            if request.source_notification_id != *self.link.lock().unwrap() {
+                return Err(CloudNotificationError::LinkReplaced);
+            }
+            self.request(request)
         }
     }
 
-    fn service_with_managed_sender(
+    pub(super) fn service_with_managed_sender(
         db: Arc<DatabaseConnection>,
         encryption_service: Arc<temps_core::EncryptionService>,
         cloud: Arc<dyn ManagedNotificationSender>,
     ) -> NotificationService {
         NotificationService {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service,
             cloud: Some(cloud),
@@ -4395,6 +4801,8 @@ mod tests {
     fn episode_service(db: Arc<DatabaseConnection>) -> NotificationService {
         NotificationService {
             routing_service: NotificationRoutingService::new(db.clone()),
+            channel_changes: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_retries: Arc::default(),
             db,
             encryption_service: Arc::new(temps_core::EncryptionService::new_from_password(
                 "notification-episode-test",
@@ -4755,6 +5163,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_send_that_bypasses_throttling_does_not_claim_batched_occurrences() {
+        // The previous send of the same kind is still on record, as it is for
+        // every second security alert of one rule.
+        let mut previous = episode_row("{}");
+        previous.occurrence_count = 1;
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![previous]])
+                .append_query_results([vec![episode_row("{}")]])
+                .append_query_results([Vec::<notification_routes::Model>::new()])
+                .append_query_results([vec![episode_row("{}")]])
+                .into_connection(),
+        );
+        let cloud = Arc::new(MockManagedNotificationSender::new(true, true));
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "bypass-occurrence-test",
+        ));
+        let service = service_with_managed_sender(db, encryption, cloud.clone());
+        let mut notification = Notification::new("Administrator created", "Second event");
+        notification.bypass_throttling = true;
+        service.send_notification(notification).await.unwrap();
+        let requests = cloud.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].message, "Second event");
+    }
+
+    #[tokio::test]
     async fn webhook_payload_selects_text_and_preserves_ordinary_metadata() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -4819,7 +5254,7 @@ mod tests {
             let service = service_with_managed_sender(db.clone(), encryption, cloud);
 
             let providers = service
-                .get_enabled_providers(&create_test_notification())
+                .get_enabled_providers(&create_test_notification(), &[])
                 .await
                 .unwrap();
             assert_eq!(providers.len(), expected_count);
@@ -4852,7 +5287,7 @@ mod tests {
         let service = service_with_managed_sender(db, encryption, cloud);
 
         let providers = service
-            .get_enabled_providers(&create_test_notification())
+            .get_enabled_providers(&create_test_notification(), &[])
             .await
             .unwrap();
         assert_eq!(providers.len(), 1, "opted-in Cloud must not disappear");
@@ -5008,32 +5443,96 @@ mod tests {
         assert!(!error.contains("token"));
     }
 
+    pub(super) fn user_with_email(email: &str) -> users::Model {
+        let now = Utc::now();
+        users::Model {
+            id: 7,
+            name: "Lead".to_string(),
+            email: email.to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
     /// Minimal plaintext SMTP server: accepts every recipient except those
     /// starting with `reject`, which get a permanent 550.
     async fn start_fake_smtp_server() -> u16 {
+        start_recording_smtp_server().await.0
+    }
+
+    /// [`start_fake_smtp_server`], also recording every accepted recipient
+    /// of a delivered message, lowercased. A recipient starting with `stall`
+    /// is never answered.
+    pub(super) async fn start_recording_smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+        start_smtp_server_allowing(usize::MAX).await
+    }
+
+    /// [`start_recording_smtp_server`], refusing with a 432 every connection
+    /// past `allowed` open at once.
+    pub(super) async fn start_smtp_server_allowing(
+        allowed: usize,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let log = delivered.clone();
+        let open = Arc::new(());
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                // This function holds one of the references.
+                if Arc::strong_count(&open) > allowed {
+                    let _ = stream
+                        .write_all(b"432 4.3.2 Concurrent connections limit exceeded\r\n")
+                        .await;
+                    continue;
+                }
+                let log = log.clone();
+                let connection = open.clone();
                 tokio::spawn(async move {
+                    let _connection = connection;
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
                     let _ = write.write_all(b"220 fake ESMTP\r\n").await;
                     let mut in_data = false;
+                    let mut recipients = Vec::new();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let reply: &[u8] = if in_data {
                             if line == "." {
                                 in_data = false;
+                                log.lock().unwrap().append(&mut recipients);
                                 b"250 queued\r\n"
                             } else {
                                 continue;
                             }
                         } else {
                             let upper = line.to_ascii_uppercase();
-                            if upper.starts_with("RCPT TO:<REJECT") {
+                            if upper.starts_with("RCPT TO:<STALL") {
+                                std::future::pending::<&[u8]>().await
+                            } else if upper.starts_with("RCPT TO:<REJECT") {
                                 b"550 no such user\r\n"
+                            } else if upper.starts_with("RCPT TO:") {
+                                recipients.push(
+                                    line[8..]
+                                        .trim()
+                                        .trim_matches(|c| c == '<' || c == '>')
+                                        .to_ascii_lowercase(),
+                                );
+                                b"250 ok\r\n"
                             } else if upper.starts_with("DATA") {
                                 in_data = true;
                                 b"354 go ahead\r\n"
@@ -5051,10 +5550,10 @@ mod tests {
                 });
             }
         });
-        port
+        (port, delivered)
     }
 
-    async fn smtp_test_provider(port: u16, recipients: &[&str]) -> EmailProvider {
+    pub(super) async fn smtp_test_provider(port: u16, recipients: &[&str]) -> EmailProvider {
         let mut provider = EmailProvider {
             smtp_host: "127.0.0.1".to_string(),
             smtp_port: port,
@@ -5075,7 +5574,7 @@ mod tests {
     }
 
     /// A port nothing listens on, so connections are refused.
-    async fn refused_smtp_port() -> u16 {
+    pub(super) async fn refused_smtp_port() -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -5645,7 +6144,7 @@ mod tests {
 
         // Channel defaults
         assert!(prefs.email_enabled);
-        assert!(!prefs.slack_enabled);
+        assert!(prefs.slack_enabled);
         assert!(prefs.batch_similar_notifications);
         assert_eq!(prefs.minimum_severity, "warning");
 
@@ -5710,7 +6209,7 @@ mod tests {
 
         // Verify defaults
         assert!(prefs.email_enabled);
-        assert!(!prefs.slack_enabled);
+        assert!(prefs.slack_enabled);
         assert_eq!(prefs.minimum_severity, "warning");
 
         // Cleanup
@@ -5841,7 +6340,7 @@ mod tests {
             .await
             .expect("Failed to get preferences");
         assert!(after_delete.email_enabled); // Should still be true from defaults
-        assert!(!after_delete.slack_enabled); // Should be false from defaults
+        assert!(after_delete.slack_enabled); // Back to the default
 
         // Cleanup
         test_db
@@ -6934,7 +7433,9 @@ mod tests {
                         "timeout_secs": 30
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect_err("the stored Authorization header must not follow a new URL");
@@ -7001,7 +7502,9 @@ mod tests {
                         "accept_invalid_certs": false
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("editing recipients must keep working without re-entering the password");
@@ -7261,6 +7764,69 @@ mod tests {
         );
     }
 
+    /// A sender whose operator turned a channel off leaves that kind of
+    /// provider out, and only that kind: the others its routes select still
+    /// receive the notification.
+    #[tokio::test]
+    async fn excluded_provider_kinds_are_left_out_of_a_notification() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-excluded-kind-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        service
+            .add_provider(
+                "Team Slack".to_string(),
+                "slack".to_string(),
+                serde_json::json!({
+                    "webhook_url": "https://hooks.slack.com/services/TEST/TEST/TEST",
+                    "channel": "#alerts"
+                }),
+                true,
+            )
+            .await
+            .expect("the Slack provider is added");
+        service
+            .add_provider(
+                "Incident email".to_string(),
+                "email".to_string(),
+                serde_json::json!({
+                    "smtp_host": "smtp.example.com",
+                    "smtp_port": 587,
+                    "username": "mailer",
+                    "password": "smtp-secret",
+                    "from_name": null,
+                    "from_address": "alerts@example.com",
+                    "to_addresses": ["ops@example.com"],
+                    "tls_mode": "Starttls",
+                    "starttls_required": true,
+                    "accept_invalid_certs": false
+                }),
+                true,
+            )
+            .await
+            .expect("the email provider is added");
+        let notification = Notification::new("Deployment failed", "body")
+            .with_priority(NotificationPriority::Normal);
+
+        let reached = |excluded: &'static [&'static str]| {
+            let service = &service;
+            let notification = &notification;
+            async move {
+                service
+                    .get_enabled_providers(notification, excluded)
+                    .await
+                    .expect("providers resolve")
+                    .len()
+            }
+        };
+        assert_eq!(reached(&[]).await, 2, "both routed providers by default");
+        assert_eq!(reached(&["slack"]).await, 1, "only Slack is left out");
+        assert_eq!(reached(&["email"]).await, 1, "only email is left out");
+        assert_eq!(reached(&["webhook"]).await, 2, "no webhook to leave out");
+        assert_eq!(reached(&["slack", "email"]).await, 0);
+    }
+
     #[tokio::test]
     async fn add_provider_atomically_creates_a_catch_all_route() {
         let test_db = test_database_or_skip!();
@@ -7337,7 +7903,9 @@ mod tests {
                     name: None,
                     config: None,
                     enabled: Some(true),
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("disabled provider should be enableable")
@@ -7748,6 +8316,105 @@ mod tests {
             .expect("only webhook URLs are resolved");
     }
 
+    /// A name server that never answers does not keep a provider from being
+    /// saved: like a name that does not resolve yet, it is checked again at
+    /// every delivery.
+    #[test]
+    fn a_webhook_host_is_looked_up_for_a_limited_time() {
+        // The only blocking thread, where lookups run, is kept busy.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || released.recv());
+
+        let checked = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                validate_provider_destination_within(
+                    "webhook",
+                    &serde_json::json!({"url": "https://hooks.example.invalid/x"}),
+                    std::time::Duration::from_millis(50),
+                ),
+            )
+            .await
+        });
+        drop(release);
+
+        checked
+            .expect("the lookup is given up")
+            .expect("a host that could not be looked up in time is not refused");
+    }
+
+    /// An update to a host whose lookup found this server is refused before
+    /// anything is written, and only for a webhook: another type's update
+    /// answers as if it had no `url`.
+    #[tokio::test]
+    async fn an_update_refuses_a_webhook_host_that_resolves_to_this_server() {
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-update-destination-test",
+        ));
+        let stored = |provider_type: &str| notification_providers::Model {
+            id: 9,
+            name: "Hook".to_string(),
+            provider_type: provider_type.to_string(),
+            config: encryption
+                .encrypt_string(r#"{"url": "https://hooks.example.com/x"}"#)
+                .unwrap(),
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([[stored("webhook")], [stored("slack")]])
+            .into_connection();
+        let service = NotificationService::new(Arc::new(db), encryption.clone());
+        let update_to = |url: &str| UpdateProviderRequest {
+            name: None,
+            config: Some(serde_json::json!({ "url": url })),
+            enabled: None,
+        };
+        let found_this_server = async || {
+            update_to("https://localhost/x")
+                .check_destination()
+                .await
+                .destination
+                .expect_err("localhost resolves to this server")
+        };
+        // Nothing in the URL itself is wrong, as with a public name that
+        // points here: only the lookup can refuse it. (`localhost` would be
+        // refused by its name.)
+        let found_here = CheckedProviderUpdate {
+            update: update_to("https://hooks.example.com/x"),
+            destination: Err(found_this_server().await),
+        };
+        let found_here_too = CheckedProviderUpdate {
+            update: update_to("https://hooks.example.com/x"),
+            destination: Err(found_this_server().await),
+        };
+
+        let error = service
+            .update_provider(9, found_here)
+            .await
+            .expect_err("a host resolving to loopback cannot be delivered to");
+        assert!(
+            matches!(error, NotificationError::InvalidProviderConfig(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("https://localhost"), "{error}");
+
+        let error = service
+            .update_provider_of_type(9, "webhook", found_here_too)
+            .await
+            .expect_err("the stored provider is a Slack one");
+        assert!(
+            matches!(error, NotificationError::ProviderTypeMismatch { .. }),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn telegram_update_refuses_a_provider_of_another_type() {
         let test_db = test_database_or_skip!();
@@ -7780,7 +8447,9 @@ mod tests {
                         "chat_id": "-1001234567890",
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect_err("a Telegram update must not land on a Slack provider");
@@ -7819,7 +8488,9 @@ mod tests {
                     name: Some("Nobody".to_string()),
                     config: None,
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("a missing provider is not an error");
@@ -7884,7 +8555,9 @@ mod tests {
                         "message_thread_id": 12,
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("an update with the masked token should succeed")
@@ -7906,7 +8579,9 @@ mod tests {
                         "chat_id": "not a chat",
                     })),
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect_err("an invalid chat id must be refused on update");
@@ -7952,7 +8627,9 @@ mod tests {
                     name: Some("Slack team alerts (renamed)".to_string()),
                     config: None,
                     enabled: None,
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("provider rename should succeed")
@@ -7979,7 +8656,9 @@ mod tests {
                     name: None,
                     config: None,
                     enabled: Some(false),
-                },
+                }
+                .check_destination()
+                .await,
             )
             .await
             .expect("disabling the provider should succeed")
@@ -8487,7 +9166,7 @@ mod typed_error_tests {
         assert!(
             matches!(
                 &error,
-                NotificationError::CloudflareRejected { to, status: 403, body }
+                NotificationError::CloudflareRejected { to, status: 403, body, .. }
                     if to == "ops@example.com" && body == "forbidden"
             ),
             "{error:?}"

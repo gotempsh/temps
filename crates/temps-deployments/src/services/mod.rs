@@ -24,6 +24,10 @@ pub use temps_nodes::services::wireguard_mesh;
 pub use temps_nodes::services::worker_metrics_collector;
 
 pub mod credential_delivery;
+pub mod deployment_failure_alarms;
+pub use deployment_failure_alarms::{
+    DeploymentFailureAlarmError, DeploymentFailureAlarmOutcome, DeploymentFailureAlarms,
+};
 pub mod egress_recording;
 pub mod failover_recovery_alarms;
 pub use failover_recovery_alarms::{FailoverRecoveryAlarmError, FailoverRecoveryAlarms};
@@ -65,6 +69,7 @@ pub(crate) mod uploaded_source;
 pub mod cron_jobs;
 pub mod cron_workflows;
 pub mod database_cron_service;
+pub mod image_check;
 pub use database_cron_service::*;
 
 pub mod database_metric_alert_service;

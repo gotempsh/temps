@@ -10743,6 +10743,62 @@ async fn test_image_user_columns_on_deployments_up_and_down() -> anyhow::Result<
     Ok(())
 }
 
+/// A downgrade would drop what administrators chose, so it refuses until those
+/// rows are removed; the remembered sign-in networks alone do not hold it back.
+#[tokio::test]
+async fn security_notification_downgrade_keeps_what_administrators_chose() -> anyhow::Result<()> {
+    let container = start_pg_container!("security notification downgrade");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261225_000002_security_event_notifications";
+    Migrator::up(&db, None).await?;
+    db.execute_unprepared(
+        "INSERT INTO users(id,name,email) VALUES(9921,'Owner','owner@example.test');
+         INSERT INTO user_sign_in_networks(user_id,network_key) VALUES(9921,'network')",
+    )
+    .await?;
+    for (table, insert) in [
+        (
+            "security_notification_settings",
+            "INSERT INTO security_notification_settings(event_key,enabled) VALUES('administrator_granted',false)",
+        ),
+        (
+            "security_notification_destinations",
+            "INSERT INTO security_notification_destinations(provider_id) VALUES(NULL)",
+        ),
+    ] {
+        db.execute_unprepared(insert).await?;
+        let error = roll_back_through(&db, name)
+            .await
+            .expect_err("a stored choice must not be discarded");
+        assert!(error.to_string().contains("delete those rows"), "{error}");
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT count(*) AS count FROM {table}"),
+            ))
+            .await?
+            .expect("count row");
+        assert_eq!(row.try_get::<i64>("", "count")?, 1, "{table}");
+        db.execute_unprepared(&format!("DELETE FROM {table}"))
+            .await?;
+    }
+    roll_back_through(&db, name).await?;
+    for table in [
+        "security_notification_settings",
+        "security_notification_destinations",
+        "user_sign_in_networks",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table}");
+    }
+    Migrator::up(&db, None).await?;
+    assert!(table_exists(&db, "security_notification_settings").await?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn watch_delivery_recovery_migration_preserves_existing_receipts() -> anyhow::Result<()> {
     use sea_orm::{DatabaseBackend, Statement};
@@ -15631,4 +15687,293 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
     Migrator::up(&db, None).await?;
     assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
     Ok(())
+}
+
+/// A scan stored before the migration, or by the previous binary, has none of
+/// the facts about its databases; all can be stored afterwards; `down` drops
+/// them and keeps the scan and its counts.
+#[tokio::test]
+async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261224_000021_vulnerability_scan_database_state";
+    const COLUMNS: [&str; 4] = [
+        "database_updated_at",
+        "database_refresh_error",
+        "stale_database",
+        "java_database_updated_at",
+    ];
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping scan database state migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    for column in COLUMNS {
+        assert!(
+            !column_exists(&db, "vulnerability_scans", column).await?,
+            "{column} before up"
+        );
+    }
+    const SCAN_COLUMNS: &str = "project_id, scanner_type, status, total_count, critical_count, \
+        high_count, medium_count, low_count, unknown_count, started_at, created_at, updated_at";
+    db.execute_unprepared(&format!(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO vulnerability_scans (id, {SCAN_COLUMNS}) \
+         VALUES (7, 1, 'trivy', 'completed', 4, 1, 1, 1, 1, 0, now(), now(), now());"
+    ))
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    let database_state = |id: i32| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    format!(
+                        "SELECT database_updated_at, database_refresh_error, stale_database, \
+                                java_database_updated_at, total_count \
+                         FROM vulnerability_scans WHERE id = {id}"
+                    ),
+                ))
+                .await?
+                .expect("the scan");
+            anyhow::Ok((
+                row.try_get::<Option<sea_orm::prelude::DateTimeUtc>>("", "database_updated_at")?,
+                row.try_get::<Option<String>>("", "database_refresh_error")?,
+                row.try_get::<Option<String>>("", "stale_database")?,
+                row.try_get::<Option<sea_orm::prelude::DateTimeUtc>>(
+                    "",
+                    "java_database_updated_at",
+                )?,
+                row.try_get::<i32>("", "total_count")?,
+            ))
+        }
+    };
+    assert_eq!(
+        database_state(7).await?,
+        (None, None, None, None, 4),
+        "an existing scan knows nothing about its databases"
+    );
+    // The previous binary names the columns it knows, and none of these.
+    db.execute_unprepared(&format!(
+        "INSERT INTO vulnerability_scans (id, {SCAN_COLUMNS}) \
+         VALUES (9, 1, 'trivy', 'completed', 0, 0, 0, 0, 0, 0, now(), now(), now()); \
+         UPDATE vulnerability_scans \
+         SET database_updated_at = '2026-12-20T08:00:00Z', \
+             database_refresh_error = 'failed to download Java DB: timeout', \
+             stale_database = 'java', \
+             java_database_updated_at = '2026-10-02T00:21:07Z' \
+         WHERE id = 7"
+    ))
+    .await?;
+    assert_eq!(database_state(9).await?, (None, None, None, None, 0));
+    let (published, reason, stale, java_published, _) = database_state(7).await?;
+    assert_eq!(
+        published.map(|date| date.to_rfc3339()),
+        Some("2026-12-20T08:00:00+00:00".to_string())
+    );
+    assert_eq!(
+        reason.as_deref(),
+        Some("failed to download Java DB: timeout")
+    );
+    assert_eq!(stale.as_deref(), Some("java"));
+    assert_eq!(
+        java_published.map(|date| date.to_rfc3339()),
+        Some("2026-10-02T00:21:07+00:00".to_string())
+    );
+
+    roll_back_through(&db, MIGRATION).await?;
+    for column in COLUMNS {
+        assert!(
+            !column_exists(&db, "vulnerability_scans", column).await?,
+            "{column} dropped by down"
+        );
+    }
+    // And up again, with the rows that exist by now: the scans and their
+    // counts are kept, what was known about their database is not.
+    Migrator::up(&db, None).await?;
+    assert_eq!(database_state(7).await?, (None, None, None, None, 4));
+    assert_eq!(database_state(9).await?, (None, None, None, None, 0));
+    Ok(())
+}
+
+/// Existing connections get a scope from what they are: a GitHub App
+/// installation or an ownerless connection is shared with the team, a token is
+/// personal, also when nobody is recorded as its owner. A row inserted without
+/// a scope (the previous binary after a rollback) is personal, and `down`
+/// removes both columns.
+#[tokio::test]
+async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261225_000001_git_connection_scope";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping git connection scope migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (8001, 'Owner', 'owner@example.com', now(), now()); \
+         INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (0, 'System', 'internal@example.com', now(), now()) ON CONFLICT DO NOTHING; \
+         INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at) \
+         VALUES (8001, 'Example', 'github', 'github_app', '{}', true, false, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, is_active, created_at, updated_at) VALUES \
+         (8001, 8001, 8001, 'app', 'Organization', '4242', true, now(), now()), \
+         (8002, 8001, 8001, 'token', 'User', NULL, true, now(), now()), \
+         (8003, 8001, NULL, 'ownerless', 'Organization', NULL, true, now(), now()), \
+         (8004, 8001, 8001, 'blank-installation', 'User', '  ', true, now(), now()), \
+         (8006, 8001, 0, 'internal-user', 'User', NULL, true, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, access_token, refresh_token, is_active, created_at, updated_at) VALUES \
+         (8007, 8001, 0, 'app-given-a-token', 'Organization', NULL, 'encrypted', NULL, true, now(), now()), \
+         (8008, 8001, NULL, 'ownerless-grant', 'User', NULL, NULL, 'encrypted', true, now(), now()), \
+         (8009, 8001, 0, 'app-with-a-cached-token', 'Organization', '4244', 'encrypted', NULL, true, now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(
+        connection_scope(&db, 8001).await?,
+        "team",
+        "an App installation is shared"
+    );
+    assert_eq!(
+        connection_scope(&db, 8002).await?,
+        "personal",
+        "a token stays personal"
+    );
+    assert_eq!(
+        connection_scope(&db, 8003).await?,
+        "team",
+        "an ownerless connection is shared"
+    );
+    assert_eq!(
+        connection_scope(&db, 8004).await?,
+        "personal",
+        "a blank installation is no App"
+    );
+    assert_eq!(
+        connection_scope(&db, 8006).await?,
+        "team",
+        "the internal user is nobody, so its connection is ownerless"
+    );
+    assert_eq!(
+        connection_scope(&db, 8007).await?,
+        "personal",
+        "someone's token entered on an App installation is not shared for them"
+    );
+    assert_eq!(
+        connection_scope(&db, 8008).await?,
+        "personal",
+        "nor is a grant whose owner is not recorded"
+    );
+    assert_eq!(
+        connection_scope(&db, 8009).await?,
+        "team",
+        "an App installation that caches its minted token is still shared"
+    );
+
+    db.execute_unprepared(
+        "INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, is_active, created_at, updated_at) \
+         VALUES (8005, 8001, 8001, 'old-binary', 'Organization', '4243', true, now(), now())",
+    )
+    .await?;
+    assert_eq!(
+        connection_scope(&db, 8005).await?,
+        "personal",
+        "a row without a scope is never shared by accident"
+    );
+    let invalid = db
+        .execute_unprepared(
+            "UPDATE git_provider_connections SET scope = 'everyone' WHERE id = 8001",
+        )
+        .await;
+    assert!(invalid.is_err(), "only personal and team are accepted");
+
+    roll_back_through(&db, MIGRATION).await?;
+    let columns = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.columns \
+             WHERE table_name = 'git_provider_connections' AND column_name IN ('scope', 'team_id')"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?;
+    assert_eq!(columns, 0, "down removes scope and team_id");
+    Ok(())
+}
+
+/// The stored scope of git connection `id`.
+async fn connection_scope(db: &DatabaseConnection, id: i32) -> anyhow::Result<String> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT scope FROM git_provider_connections WHERE id = $1",
+            [id.into()],
+        ))
+        .await?
+        .expect("the connection exists")
+        .try_get::<String>("", "scope")?)
 }

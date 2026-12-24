@@ -135,6 +135,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["sign_out_of_apps"],
     ),
     (
+        "sharing a git connection lets every teammate act with its owner's credential; the owner decides it in the console, where the warning is shown",
+        &["update_connection"],
+    ),
+    (
         "irreversible data loss or an availability risk; the console shows the user the plan first",
         &[
             "ExternalServiceEnablePgStatStatements",
@@ -742,6 +746,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "kv_set",
             "kv_ttl",
         ],
+    ),
+    (
+        "turning security notifications off silences the alerts that tell administrators about changes to who administers the instance; an assistant acting in an administrator's session must not be able to do it, so it stays an operator action in the console and CLI",
+        &["update_security_notifications"],
     ),
     (
         "untyped config: a credential inside it is invisible to the secret-slot layer and would be typed into the chat; the assistant uses the typed create_*_provider / update_*_provider operations, whose credentials are SecretString",

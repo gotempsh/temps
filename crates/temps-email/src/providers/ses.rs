@@ -655,13 +655,14 @@ impl EmailProvider for SesProvider {
         }
 
         // SPF record - goes on MAIL FROM subdomain (send.domain.com)
+        let spf_value = "v=spf1 include:amazonses.com ~all";
         let spf_status = dns_verifier
-            .verify_spf_record(&mail_from_domain, "amazonses.com")
+            .verify_spf_record(&mail_from_domain, spf_value)
             .await;
         let spf_record = Some(DnsRecord {
             record_type: "TXT".to_string(),
             name: mail_from_domain.clone(),
-            value: "v=spf1 include:amazonses.com ~all".to_string(),
+            value: spf_value.to_string(),
             priority: None,
             status: spf_status,
         });

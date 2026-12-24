@@ -60,9 +60,9 @@ export const MfaVerify = () => {
   // sanitize_return_to in oidc_service.rs); sessionStorage is only
   // a fallback for the same-tab login flow.
   const queryReturnTo = searchParams.get('return_to')
-  // The SSO callback sets `?enroll=1` when this instance requires a second
-  // factor for administrators and the account has none yet: the sign-in
-  // waits here until one is set up and confirmed.
+  // `?enroll=1` comes from the SSO callback and from a password sign-in when
+  // this instance requires a second factor and the account has none yet: the
+  // sign-in waits here until one is set up and confirmed.
   const enrolling = searchParams.get('enroll') === '1'
 
   const startEnrollment = useMutation({
@@ -145,7 +145,7 @@ export const MfaVerify = () => {
           </h1>
           <p className="text-sm text-muted-foreground">
             {enrolling
-              ? 'Administrators on this instance need a second factor. Scan the code with an authenticator app, then enter the 6-digit code it shows.'
+              ? 'Your account needs a second factor on this server. Scan the code with an authenticator app, then enter the 6-digit code it shows.'
               : 'Enter the 6-digit code from your authenticator app, or one of your recovery codes'}
           </p>
         </div>

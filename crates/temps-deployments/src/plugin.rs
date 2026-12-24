@@ -1063,6 +1063,14 @@ impl TempsPlugin for DeploymentsPlugin {
                 context.require_service::<temps_monitoring::AlarmService>(),
             ))
             .spawn(context.require_service::<dyn temps_core::JobQueue>());
+            // Every other failed deployment notifies through the alarm
+            // service, as the notification preferences ask.
+            std::sync::Arc::new(crate::services::DeploymentFailureAlarms::new(
+                context.require_service::<sea_orm::DatabaseConnection>(),
+                context.require_service::<temps_monitoring::AlarmService>(),
+                context.require_service::<temps_notifications::NotificationPreferencesService>(),
+            ))
+            .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
             // Runs after every plugin has registered its services, so this
             // is the first point at which an optional DeploymentGate (e.g.
@@ -1073,6 +1081,24 @@ impl TempsPlugin for DeploymentsPlugin {
                     *slot.write().await = Some(gate);
                     tracing::debug!("Deployment gate wired into job processor");
                 }
+            }
+
+            // An optional last check on images (e.g. from a plugin verifying
+            // signatures). These start containers from a project's image: the
+            // workflow for ordinary deploys, DeploymentService for rollback
+            // and promotion, the cron scheduler for `job` runs.
+            if let Some(admission) =
+                context.get_service::<dyn temps_deployer::image_admission::ImageAdmission>()
+            {
+                context
+                    .require_service::<WorkflowExecutionService>()
+                    .set_image_admission(admission.clone());
+                let deployments = context.require_service::<DeploymentService>();
+                deployments.set_image_admission(admission);
+                context
+                    .require_service::<crate::services::DatabaseCronConfigService>()
+                    .set_image_check(deployments);
+                tracing::debug!("Image admission wired into deployments");
             }
 
             // Wire the optional EE-provided SecretsManagerResolver into the

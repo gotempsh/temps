@@ -264,6 +264,9 @@ async fn validate_session_cookie(
             // session", or a transient DB blip silently logs every active
             // user out and bounces them to the login screen.
             Err(crate::auth_service::AuthError::NotFound(_)) => return Ok(None),
+            // Nor is a session its owner must replace by signing in again and
+            // setting up the second factor everybody now needs.
+            Err(crate::auth_service::AuthError::MfaEnrolmentRequired { .. }) => return Ok(None),
             Err(e) => return Err(e.into()),
         }
     }
