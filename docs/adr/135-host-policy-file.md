@@ -438,9 +438,9 @@ Version 1 covers only capabilities with one clear execution site:
 | `self_update` | Replacing the binary from the console | `BinarySelfUpdater`; equivalent to `--disable-self-update`, which stays |
 
 Candidates for later versions, each needing its execution site identified
-first: outbound email, outbound webhooks, imports from other platforms,
-password sign-in, the AI gateway. Adding one is a new name in the catalog and
-its two checks; the file format does not change.
+first: outbound email, outbound webhooks, imports from other platforms, the AI
+gateway. Adding one is a new name in the catalog and its two checks; the file
+format does not change.
 
 ### 11. Edition
 
