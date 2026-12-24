@@ -16704,11 +16704,13 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "temps-docker-capture",
  "temps-docker-util",
  "temps-workload",
  "temps-workload-volumes",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]

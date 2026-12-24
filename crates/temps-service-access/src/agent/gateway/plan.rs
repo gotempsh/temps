@@ -11,7 +11,7 @@ use sea_orm::{
     AccessMode, DatabaseBackend, DatabaseConnection, EntityTrait, FromQueryResult, IsolationLevel,
     Statement, TransactionTrait,
 };
-use temps_core::{secret_string::SecretString, EncryptionService};
+use temps_core::{secret_string::SecretString, source_networks::AllowedSources, EncryptionService};
 use temps_entities::sandbox_access_authorities as authorities;
 use temps_service_access_runtime::MAX_WORKER_BINDINGS;
 use uuid::Uuid;
@@ -33,6 +33,7 @@ pub(super) struct AgentGrantRow {
     pub project_id: Option<i32>,
     pub token_hash: String,
     pub api_key_id: i32,
+    pub allowed_cidrs: Option<Vec<String>>,
     pub grant_id: String,
     pub service_id: String,
     pub service_version: i32,
@@ -50,7 +51,7 @@ pub(super) struct AgentGrantRow {
 /// before the proxy filled up keeps its place.
 const LIVE_AGENT_GRANTS: &str = r#"
 SELECT s.id AS session_id, s.vault_id, s.access_consumer_id AS consumer_id, s.project_id,
-       s.agent_token_hash AS token_hash, k.id AS api_key_id,
+       s.agent_token_hash AS token_hash, k.id AS api_key_id, k.allowed_cidrs,
        g.id AS grant_id, g.service_id, g.service_version, g.policy_snapshot AS policy, svc.max_ttl_seconds,
        g.expires_at, svc.credential_encrypted
 FROM access_sessions s
@@ -155,6 +156,8 @@ pub(super) struct PlannedSession {
     pub session_id: String,
     pub token_hash: String,
     pub api_key_id: i32,
+    /// Where the key, and so its sessions, may be used from (ADR-137).
+    pub sources: AllowedSources,
     pub binding: AuthorizedBinding,
 }
 
@@ -207,6 +210,7 @@ fn prepare_session(
     };
     let token_hash = first.token_hash.clone();
     let api_key_id = first.api_key_id;
+    let sources = AllowedSources::from_stored(first.allowed_cidrs.as_deref());
     let labels = SessionLabels {
         consumer_id: first.consumer_id.clone(),
         session_id: session_id.to_owned(),
@@ -255,6 +259,7 @@ fn prepare_session(
         session_id: session_id.to_owned(),
         token_hash,
         api_key_id,
+        sources,
         binding: AuthorizedBinding { plan, credentials },
     }))
 }

@@ -262,7 +262,7 @@ pub async fn issue_agent_key(
     .await?;
     let (key, secret) = state
         .agent
-        .issue_key(&vault_id, auth.user_id(), request)
+        .issue_key(&vault_id, auth.user_id(), request, auth.api_key_id())
         .await?;
     let key_id = key.id.to_string();
     audit(

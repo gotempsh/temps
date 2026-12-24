@@ -913,29 +913,139 @@ impl DeploymentService {
         Ok(env_vars)
     }
 
-    /// The variables a job cron run beside `container_id` gets: read from
-    /// the container when it runs on this host, recomputed from the
-    /// container's deployment when it runs on a worker, because a worker's
-    /// `/agent/*` API never returns a container's variables (an empty
-    /// import would start the run without its configuration). Carries
-    /// secret values: never log the result.
+    /// The declared secrets a container of `environment` created outside a
+    /// fresh plan must be given, so `file` delivery (ADR-137) treats it as a
+    /// fresh deployment's replica: every variable whose value contains one
+    /// moves into a file, and the secrets themselves are files beside them.
+    ///
+    /// Empty under `env`, which keeps what those paths did before file
+    /// delivery existed. Under `file` the planner reads them; without it the
+    /// container is refused rather than created with a secret's value
+    /// possibly left in its configured environment. `what` names the
+    /// container in the error. Carries secret values: never log the result.
+    pub(super) async fn file_delivery_secrets(
+        &self,
+        project: &projects::Model,
+        environment: &environments::Model,
+        what: &str,
+    ) -> Result<HashMap<String, String>, DeploymentError> {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+
+        if environment.credential_delivery == EnvironmentCredentialDelivery::Env {
+            return Ok(HashMap::new());
+        }
+        let planner = self.workflow_planner.get().ok_or_else(|| {
+            DeploymentError::DeclaredSecretsPlannerMissing {
+                project_id: project.id,
+                environment_id: environment.id,
+                what: what.to_string(),
+            }
+        })?;
+        // What a fresh deployment seals into its deploy job: a single
+        // container receives every secret in scope for the environment.
+        planner
+            .gather_secrets(project, environment)
+            .await
+            .map(|gathered| gathered.values)
+            .map_err(|source| DeploymentError::DeclaredSecretsUnreadable {
+                project_id: project.id,
+                environment_id: environment.id,
+                what: what.to_string(),
+                source,
+            })
+    }
+
+    /// What a job cron run beside `container_id` gets.
+    ///
+    /// The run starts the container's image, so it gets credentials the way
+    /// that container was created with (its label), not the way the
+    /// environment delivers them now: a changed setting applies to the next
+    /// deployment, whose code may be what reads them the new way (ADR-137).
+    ///
+    /// Its variables are read from the container when it runs on this host
+    /// and was created under `env` delivery. They are recomputed from the
+    /// container's deployment otherwise:
+    ///
+    /// - on a worker, because a worker's `/agent/*` API never returns a
+    ///   container's variables (an empty import would start the run
+    ///   without its configuration);
+    /// - when the container was created under `file` delivery, because its
+    ///   configured environment then holds none of its credentials. The run
+    ///   gets them as files under `/run/secrets` beside the environment's
+    ///   declared secrets, never back in its environment.
+    ///
+    /// Carries secret values: never log the result (its `Debug` prints
+    /// names only).
     pub async fn job_import_env_variables(
         &self,
         project_id: i32,
         environment_id: i32,
         container_id: String,
-    ) -> Result<Vec<(String, String)>, DeploymentError> {
+    ) -> Result<temps_workload_plane::ImportedEnv, DeploymentError> {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+
         let (container, _) = self
             .get_container_detail(project_id, environment_id, container_id.clone())
             .await?;
-        let Some(node_id) = container.node_id else {
-            return self
-                .get_container_env_variables(project_id, environment_id, container_id)
-                .await;
+        let mut environment = environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or_else(|| {
+                DeploymentError::NotFound(format!(
+                    "environment {environment_id} of container {container_id} not found in \
+                     project {project_id}"
+                ))
+            })?;
+        let info = async {
+            self.deployer_for_node(container.node_id)
+                .await?
+                .get_container_info(&container.container_id)
+                .await
+                .map_err(|source| DeploymentError::JobContainerUnreadable {
+                    project_id,
+                    environment_id,
+                    container_id: container_id.clone(),
+                    source,
+                })
+        }
+        .await;
+        let info = match (info, container.node_id) {
+            (Ok(info), _) => Some(info),
+            (Err(error), None) => return Err(error),
+            // The variables do not come from the worker, so a run is not lost
+            // because it does not answer now: the setting is what it was
+            // created with unless it changed since.
+            (Err(error), Some(node_id)) => {
+                warn!(
+                    node_id,
+                    environment_id,
+                    container_id = %container_id,
+                    %error,
+                    "could not read how the container got its credentials; the job run gets \
+                     them the way its environment delivers them now"
+                );
+                None
+            }
+        };
+        // From here on the run is resolved as a replica of that deployment.
+        environment.credential_delivery = crate::services::credential_delivery::delivery_beside(
+            info.as_ref().map(|info| &info.labels),
+            environment.credential_delivery,
+        );
+        if let (Some(info), None, EnvironmentCredentialDelivery::Env) =
+            (info, container.node_id, environment.credential_delivery)
+        {
+            let configured: Vec<(String, String)> = info.environment_vars.into_iter().collect();
+            return Ok(configured.into());
+        }
+        let placement = match container.node_id {
+            Some(node_id) => format!("on node {node_id}"),
+            None => "created with its credentials as files".to_string(),
         };
         let planner = self.workflow_planner.get().ok_or_else(|| {
             DeploymentError::Other(format!(
-                "cannot recompute the variables of container {container_id} on node {node_id} \
+                "cannot recompute the variables of container {container_id} {placement} \
                  (project {project_id}, environment {environment_id}): the workflow planner is \
                  not wired into the deployment service"
             ))
@@ -951,14 +1061,6 @@ impl DeploymentService {
                     container.deployment_id
                 ))
             })?;
-        let environment = environments::Entity::find_by_id(environment_id)
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| {
-                DeploymentError::NotFound(format!(
-                    "environment {environment_id} of container {container_id} not found"
-                ))
-            })?;
         let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
             .await?
@@ -968,17 +1070,54 @@ impl DeploymentService {
                 ))
             })?;
         let vars = planner
-            .runtime_environment_variables(&project, &environment, &deployment, true)
+            .runtime_environment_variables(
+                &project,
+                &environment,
+                &deployment,
+                container.node_id.is_some(),
+            )
             .await
             .map_err(|e| {
                 DeploymentError::Other(format!(
-                    "recomputing the variables of container {container_id} on node {node_id} \
+                    "recomputing the variables of container {container_id} {placement} \
                      (deployment {}, project {project_id}, environment {environment_id}) \
                      failed: {e}",
                     deployment.id
                 ))
             })?;
-        Ok(vars.into_iter().collect())
+        // Under `file` the declared secrets too, as a replica is given them:
+        // a variable that contains one moves into a file instead of staying
+        // in the run's configured environment.
+        let declared = self
+            .file_delivery_secrets(
+                &project,
+                &environment,
+                &format!("the job run beside container {container_id}"),
+            )
+            .await?;
+        let delivered = crate::services::credential_delivery::deliver(
+            crate::services::credential_delivery::workload_delivery(
+                environment.credential_delivery,
+            ),
+            vars.values,
+            declared,
+            &vars.secret_names,
+        )
+        .map_err(|source| DeploymentError::JobVariablesUndeliverable {
+            project_id,
+            environment_id,
+            deployment_id: deployment.id,
+            container_id: container_id.clone(),
+            source,
+        })?;
+        Ok(temps_workload_plane::ImportedEnv {
+            vars: delivered.env.into_iter().collect(),
+            secret_files: delivered
+                .secret_files
+                .into_iter()
+                .map(|(name, value)| temps_workload::SecretFile { name, value })
+                .collect(),
+        })
     }
 
     /// Get the restart count for a container from Docker
