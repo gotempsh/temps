@@ -18,6 +18,7 @@ import type {
 import { withSpinner } from '../../ui/spinner.js'
 import { registerAdvancedSettingsCommands } from './advanced.js'
 import { registerOutboundCommand } from './outbound.js'
+import { registerUnenforcedRulesCommand } from './unenforced-rules.js'
 import { promptText, promptConfirm, promptSelect, promptNumber, promptPassword } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue, failure } from '../../ui/output.js'
 
@@ -358,6 +359,7 @@ export function registerSettingsCommands(program: Command): void {
 
   registerAdvancedSettingsCommands(settings)
   registerOutboundCommand(settings)
+  registerUnenforcedRulesCommand(settings)
 }
 
 async function showGeoStatus(options: { json?: boolean }): Promise<void> {
