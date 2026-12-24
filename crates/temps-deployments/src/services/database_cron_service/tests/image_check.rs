@@ -3,6 +3,7 @@
 
 //! The optional check on the image of a `job` run.
 
+use super::super::job_runs::{check_job_image, JOB_IMAGE_CHECK_TIMEOUT};
 use super::*;
 use sea_orm::ConnectionTrait;
 
