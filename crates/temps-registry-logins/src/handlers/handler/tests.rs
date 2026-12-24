@@ -267,3 +267,17 @@ fn a_request_does_not_print_its_password() {
     let request: CreateRegistryLoginRequest = serde_json::from_str(NEW).unwrap();
     assert!(!format!("{request:?}").contains("s3cret-one"));
 }
+
+#[test]
+fn a_refused_settings_change_is_a_conflict_with_its_reason() {
+    let problem = Problem::from(RegistryLoginError::Settings {
+        operation: "save",
+        source: temps_config::ConfigServiceError::ChangeRefused(
+            temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+                reason: "Not on this instance.".to_string(),
+            },
+        ),
+    });
+    assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    assert_eq!(problem.body["detail"], "Not on this instance.");
+}
