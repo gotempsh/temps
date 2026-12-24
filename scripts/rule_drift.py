@@ -108,14 +108,12 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
             if out[k] != "\n":
                 out[k] = " "
 
-    def blank_string(start: int, end: int) -> None:
+    def blank_string(start: int, content: slice, end: int, raw: bool = False) -> None:
         if not keep_strings:
             blank(start, end)
             return
-        # Without the closing quote, which a `--` comment would take with it.
-        inside = text[start:end].rstrip('#').removesuffix('"')
-        for comment in _SQL_COMMENT.finditer(inside):
-            blank(start + comment.start(), start + comment.end())
+        for comment in sql_comments(text[content], raw):
+            blank(content.start + comment.start, content.start + comment.stop)
 
     while i < n:
         c = text[i]
@@ -146,17 +144,19 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
                 continue
             hashes = m.group(1)
             close = '"' + hashes
-            j = text.find(close, i + len(m.group(0)))
-            j = n if j == -1 else j + len(close)
-            blank_string(i + 1, j)
+            opened = i + len(m.group(0))
+            closed = text.find(close, opened)
+            closed = n if closed == -1 else closed
+            j = min(closed + len(close), n)
+            blank_string(i + 1, slice(opened, closed), j, raw=True)
             i = j
         elif c == "b" and nxt == '"' and not _is_ident_char(text, i - 1):
             j = _end_of_string(text, i + 1)
-            blank_string(i + 1, j)
+            blank_string(i + 1, slice(i + 2, j - 1), j)
             i = j
         elif c == '"':
             j = _end_of_string(text, i)
-            blank_string(i, j)
+            blank_string(i, slice(i + 1, j - 1), j)
             i = j
         elif c == "'":
             m = _CHAR_LITERAL.match(text, i)
@@ -168,6 +168,54 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
         else:
             i += 1
     return "".join(out)
+
+
+_SQL_COMMENT_EDGE = re.compile(r"/\*|\*/")
+
+
+def sql_comments(literal: str, raw: bool) -> list[slice]:
+    """Where the SQL comments are in the content of one Rust string literal.
+
+    Text in quotes is no comment, block comments nest, and only a string that is
+    not raw can write a line break or a quote as an escape. A block comment
+    without an end is left in: rather a false report than a hidden write.
+    """
+    line_end = re.compile(r"\n" if raw else r"\n|\\n")
+    quoted = "\"" if raw else "\\\""
+    # Delimiters without an end. Looking for it again each time would take
+    # forever in a string full of them.
+    open_ended: set[str] = set()
+    comments: list[slice] = []
+    i = 0
+    while i < len(literal):
+        delimiter = next(
+            (d for d in ("'", quoted, "--", "/*") if d not in open_ended and literal.startswith(d, i)),
+            None,
+        )
+        if delimiter is None:
+            i += 2 if literal[i] == "\\" and not raw else 1
+        elif delimiter == "--":
+            m = line_end.search(literal, i)
+            end = m.start() if m else len(literal)
+            comments.append(slice(i, end))
+            i = end
+        elif delimiter == "/*":
+            depth = 0
+            for edge in _SQL_COMMENT_EDGE.finditer(literal, i):
+                depth += 1 if edge.group() == "/*" else -1
+                if depth == 0:
+                    comments.append(slice(i, edge.end()))
+                    i = edge.end()
+                    break
+            else:
+                open_ended.add(delimiter)
+        else:
+            close = literal.find(delimiter, i + len(delimiter))
+            if close == -1:
+                open_ended.add(delimiter)
+            else:
+                i = close + len(delimiter)
+    return comments
 
 
 def _is_ident_char(text: str, index: int) -> bool:
@@ -412,10 +460,6 @@ _PROVIDER_MODULES = ("src/providers/",)
 _PROVIDER_PATH = re.compile(r"\b(?:cloudflare|tailscale)::")
 _PROVIDER_KIND_LITERAL = re.compile(r'"(?:cloudflare_tunnel|tailscale)"')
 
-# An SQL comment, inside one string literal. `--` ends with the line, which may
-# be written as an escape.
-_SQL_COMMENT = re.compile(r"/\*.*?\*/|--.*?(?=\\n|\n|\Z)", re.DOTALL)
-
 # The one production file that may write the settings row.
 _SETTINGS_FUNNEL = "crates/temps-config/src/settings_guard.rs"
 # Migrations change the document's shape before any plugin exists, and the test
@@ -433,7 +477,7 @@ _SETTINGS_ROW_WRITE_SQL = re.compile(
     r"|(?:\b|(?<=\\[nrt]))UPDATE\s+(?:ONLY\s+)?(?:public\.)?\\?\"?settings\b\\?\"?\s*"
     # With an alias the assignment has to follow: "update settings and set up
     # the server" is a message.
-    r"(?:\(|SET\b|(?:AS\s+)?\w+\s+SET\s+\\?\"?\w+\\?\"?\s*=)"
+    r"(?:\(|SET\b|(?:AS\s+)?\w+\s+SET\s+(?:\\?\"?\w+\\?\"?|\([^()]*\))\s*=)"
     # Without a word that only SQL has, `DELETE` counts where a statement starts:
     # "Failed to delete from settings" is a message. The first alternatives are
     # the start of the string, the end of another statement or of a CTE, and a
