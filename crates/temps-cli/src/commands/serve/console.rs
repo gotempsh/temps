@@ -1308,13 +1308,11 @@ fn bootstrap_cloud_enrollment_from_env(
                     Some(audit_logger) => {
                         // Usually `false`, on a first boot. An instance linked
                         // again after a disconnect may have approved Cloud.
-                        let receives_security_events = match &security_destination {
+                        let receives_security_events = match security_destination {
                             Some(destination) => {
-                                temps_cloud::cloud_receives_security_events(
-                                    &link_audit_service,
-                                    destination.as_ref(),
-                                )
-                                .await
+                                temps_cloud::CloudSecurityRecipient::new(destination)
+                                    .receives(link_audit_service.feature_switches())
+                                    .await
                             }
                             None => false,
                         };

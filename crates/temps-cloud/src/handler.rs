@@ -15,9 +15,8 @@ use temps_core::{
     error_builder::ErrorBuilder,
     problemdetails::Problem,
     security_events::{
-        describe_account, CloudSecurityDestination, CLOUD_CONNECTED_OPERATION,
-        CLOUD_CONSOLE_OIDC_REVOKED_OPERATION, CLOUD_DISCONNECTED_OPERATION,
-        CLOUD_FEATURES_OPERATION,
+        CloudSecurityDestination, CLOUD_CONNECTED_OPERATION, CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
+        CLOUD_DISCONNECTED_OPERATION, CLOUD_FEATURES_OPERATION,
     },
     AuditContext, AuditLogger, AuditOperation, CloudTelemetryActivationTrigger, RequestMetadata,
     TelemetryActivationOutcome, TelemetryActivationSkipped,
@@ -25,9 +24,9 @@ use temps_core::{
 use utoipa::{OpenApi, ToSchema};
 
 use crate::{
-    CloudAiCapability, CloudCapability, CloudService, CloudServiceError, CloudStatus, ConsentTrace,
-    ConsoleAccessConsent, ManagedBackupOutcome, ManagedBackupSetup, ManagedBackupSetupAction,
-    ManagedBackupSetupStatus,
+    CloudAiCapability, CloudCapability, CloudSecurityRecipient, CloudService, CloudServiceError,
+    CloudStatus, ConsentTrace, ConsoleAccessConsent, ManagedBackupOutcome, ManagedBackupSetup,
+    ManagedBackupSetupAction, ManagedBackupSetupStatus,
 };
 use temps_cloud_client::CloudFeatureSwitches;
 
@@ -37,7 +36,7 @@ pub struct CloudState {
     audit: Arc<dyn AuditLogger>,
     /// Temps Cloud as a destination of security notifications: told before a
     /// change takes them away from it.
-    security_destination: Arc<dyn CloudSecurityDestination>,
+    security_recipient: CloudSecurityRecipient,
     /// ADR-042 P3: starts the Cloud telemetry activation a successful
     /// enrollment just paid for.
     ///
@@ -365,8 +364,10 @@ async fn update_cloud_features(
         CLOUD_FEATURES_OPERATION,
         Some(change.previous),
         Some(change.current),
-        change.previous.notifications != change.current.notifications
-            && state.security_destination.is_approved().await,
+        state
+            .security_recipient
+            .is_decided_by(change.previous, change.current)
+            .await,
     )
     .await;
     // The switch above says only that console access is off. The sign-in
@@ -401,8 +402,10 @@ async fn enroll_cloud(
         )
         .await
         .map_err(problem)?;
-    let receives_security_events =
-        cloud_receives_security_events(&state.service, state.security_destination.as_ref()).await;
+    let receives_security_events = state
+        .security_recipient
+        .receives(state.service.feature_switches())
+        .await;
     record_enrollment_audit(
         state.audit.as_ref(),
         CloudEnrollmentActor::Operator(audit_context(&auth, &metadata)),
@@ -770,7 +773,10 @@ async fn disconnect_cloud(
         CLOUD_DISCONNECTED_OPERATION,
         None,
         None,
-        disconnection.previous.notifications && state.security_destination.is_approved().await,
+        state
+            .security_recipient
+            .receives(disconnection.previous)
+            .await,
     )
     .await;
     if disconnection.backup_credential_revoked {
@@ -837,32 +843,20 @@ async fn audit(
     .await;
 }
 
-/// Whether the linked Temps Cloud account receives security notifications:
-/// its notifications are on and an administrator approved it.
-pub async fn cloud_receives_security_events(
-    service: &CloudService,
-    destination: &dyn CloudSecurityDestination,
-) -> bool {
-    service.feature_switches().notifications && destination.is_approved().await
-}
-
-/// Tell Temps Cloud, through the link as it is now, that `operation` takes
-/// security notifications away from it: afterwards nothing can be sent there.
-/// The service runs it under its lock, so that no other change turns them on
-/// in between. The destination does nothing when Cloud does not receive them.
+/// The last notice to Temps Cloud, for the service to run before `operation`.
 async fn tell_cloud_before_leaving(
     state: &CloudState,
     auth: &temps_auth::AuthContext,
     metadata: &RequestMetadata,
     operation: &'static str,
 ) {
-    let actor = match auth.user.as_ref() {
-        Some(user) => describe_account(user.id, &user.name, &user.email),
-        None => format!("User #{}", auth.user_id()),
-    };
+    let account = auth
+        .user
+        .as_ref()
+        .map(|user| (user.name.as_str(), user.email.as_str()));
     state
-        .security_destination
-        .tell_before_leaving(operation, &actor, Some(&metadata.ip_address))
+        .security_recipient
+        .tell_before_leaving(operation, auth.user_id(), account, &metadata.ip_address)
         .await;
 }
 
@@ -1318,7 +1312,7 @@ pub fn cloud_routes(
         .with_state(CloudState {
             service,
             audit,
-            security_destination,
+            security_recipient: CloudSecurityRecipient::new(security_destination),
             activation,
         })
 }
@@ -2573,25 +2567,6 @@ mod tests {
             .await;
             assert!(told.is_empty(), "{told:?}");
             assert_ne!(payload["receives_security_events"], true, "{payload}");
-        }
-
-        #[tokio::test]
-        async fn a_linked_account_receives_them_only_when_switched_on_and_approved() {
-            for (on, approved) in [(true, true), (true, false), (false, true), (false, false)] {
-                let (_temp, service) = cloud_service();
-                service
-                    .set_feature_switches(CloudFeatureSwitches {
-                        notifications: on,
-                        ..CloudFeatureSwitches::default()
-                    })
-                    .expect("switches are stored");
-                let destination = SecurityDestination::new(&service, approved);
-                assert_eq!(
-                    cloud_receives_security_events(&service, destination.as_ref()).await,
-                    on && approved,
-                    "on: {on}, approved: {approved}"
-                );
-            }
         }
 
         #[tokio::test]
