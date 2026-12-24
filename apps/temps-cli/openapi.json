@@ -31164,7 +31164,7 @@
         "type": "object"
       },
       "DnsRecordSetupResult": {
-        "description": "Result of a single DNS record creation",
+        "description": "What setup did with a single DNS record",
         "properties": {
           "automatic": {
             "description": "Whether the operation was automatic or manual",
@@ -31183,7 +31183,7 @@
             "type": "string"
           },
           "success": {
-            "description": "Whether the record was created successfully",
+            "description": "Whether the record is in place: created now, or already there. A record\nthat is there without its effect (another value conflicts with it, or\nit is disabled or proxied) is not in place; `message` says why",
             "type": "boolean"
           }
         },
@@ -83872,6 +83872,44 @@
         ],
         "type": "object"
       },
+      "ScanListResponse": {
+        "description": "One page of a project's scans, newest first.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ScanResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "example": 1,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "description": "The page size that was served, after the limits were applied.",
+            "example": 20,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Scans of the project, on every page.",
+            "example": 42,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
       "ScanResponse": {
         "properties": {
           "branch": {
@@ -83901,6 +83939,22 @@
             "format": "int32",
             "type": "integer"
           },
+          "database_refresh_error": {
+            "description": "Why a database of the scanner could not be refreshed, when the scan\nran with the one it already had. Such a scan completes, but it misses\nwhat was added to that database since, so a scan with no findings is\nnot a clean result. `stale_database` says which database it is. Absent\nwhen the databases were refreshed, or when that is not known.",
+            "example": "failed to download vulnerability DB: i/o timeout",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "database_updated_at": {
+            "description": "When the vulnerability database the scan used was published. Absent\nwhen the scanner could not tell.",
+            "example": "2025-12-08T06:12:31Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "deployment_id": {
             "format": "int32",
             "type": [
@@ -83929,6 +83983,14 @@
             "format": "int32",
             "type": "integer"
           },
+          "java_database_updated_at": {
+            "description": "When the index of Java libraries the scan used was published. Present\nwhen that index could not be refreshed and its date is known.",
+            "example": "2025-10-02T00:21:07Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "low_count": {
             "format": "int32",
             "type": "integer"
@@ -83948,6 +84010,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "stale_database": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StaleDatabase",
+                "description": "Which database `database_refresh_error` is about: `vulnerability`, the\nadvisories dated by `database_updated_at`; `java`, the index of Java\nlibraries dated by `java_database_updated_at`; or `both`. With `java`,\n`database_updated_at` is the date of a vulnerability database that is\nup to date. Absent when no refresh failed, or when the scanner did not\nsay which one did: no date is then the date of the old database."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "started_at": {
@@ -89040,7 +89113,7 @@
             "type": "string"
           },
           "records_created": {
-            "description": "Number of records that were successfully created",
+            "description": "Number of records created now, without those already in place",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -89053,7 +89126,7 @@
             "type": "array"
           },
           "success": {
-            "description": "Overall success status",
+            "description": "Whether every record is in place",
             "type": "boolean"
           },
           "total_records": {
@@ -91937,6 +92010,15 @@
           "provider_name"
         ],
         "type": "object"
+      },
+      "StaleDatabase": {
+        "description": "What a scanner could not refresh of the databases it keeps, each on its own\nschedule.",
+        "enum": [
+          "vulnerability",
+          "java",
+          "both"
+        ],
+        "type": "string"
       },
       "StaleSlot": {
         "properties": {
@@ -211314,14 +211396,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/ScanResponse"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/ScanListResponse"
                 }
               }
             },
-            "description": "List of vulnerability scans"
+            "description": "One page of the project's vulnerability scans"
           },
           "401": {
             "content": {

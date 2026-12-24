@@ -365,6 +365,24 @@ class ProviderBoundaryTests(unittest.TestCase):
             'db.execute("/* clean up */ DELETE FROM settings");',
             'db.execute("WITH old AS (SELECT 1)\\n    DELETE FROM settings");',
             'db.execute("SELECT 1; DELETE FROM settings");',
+            'db.execute("INSERT INTO settings VALUES (1, $1, now(), now())");',
+            'db.execute("INSERT INTO settings SELECT * FROM old");',
+            'db.execute("INSERT INTO settings AS s (id, data) VALUES (1, $1)");',
+            'db.execute("UPDATE settings AS s SET data = $1");',
+            'db.execute("UPDATE ONLY public.settings s SET \\"data\\" = $1");',
+            'db.execute("/* why */ UPDATE settings SET data = $1");',
+            'db.execute("-- why\\nUPDATE settings SET data = $1");',
+            'let (a, b) = ("/api/*", "UPDATE settings SET data = $1 /* why */");',
+            'db.execute("UPDATE settings AS s SET (data, updated_at) = ($1, now())");',
+            "db.execute(\"WITH m AS (SELECT '--') UPDATE settings SET data = $1\");",
+            "db.execute(\"WITH m AS (SELECT '/*') UPDATE settings SET data = '*/'\");",
+            'db.execute("SELECT 1 AS \\"--\\"; DELETE FROM settings");',
+            "db.execute(r#\"WITH m AS (SELECT '--') UPDATE settings SET data = $1\"#);",
+            'db.execute("-- why\\r UPDATE settings SET data = $1");',
+            'db.execute("SELECT $$ -- $$; UPDATE settings SET data = $1");',
+            "db.execute(\"SELECT E'it\\\\'s -- x'; UPDATE settings SET data = $1\");",
+            # A comment counts too. What is one is not worth a parser here.
+            'db.execute("SELECT 1 -- UPDATE settings SET data = 1");',
         ]
         others = [
             "project_settings::ActiveModel { id: Set(1) };",
@@ -372,8 +390,13 @@ class ProviderBoundaryTests(unittest.TestCase):
             'error!("Failed to update settings: {}", e);',
             'error!("Failed to delete from settings: {}", e);',
             'db.execute("DELETE FROM settings_history");',
+            'db.execute("UPDATE settings_history SET data = $1");',
+            'db.execute("INSERT INTO settings_history VALUES (1)");',
             "// UPDATE settings SET data = $1 WHERE id = 1",
             "/* DELETE FROM settings */",
+            'error!("Could not update settings and set up the server");',
+            'error!("Could not update settings and set (the defaults)");',
+            'error!("Could not update settings values");',
         ]
         lines = [*writes, *others, 'db.execute(r#"', "    DELETE FROM settings", '"#);']
         tests = "#[cfg(test)]\nmod tests { fn g() { settings::ActiveModel::new(); } }"
