@@ -47283,7 +47283,7 @@
             "type": "integer"
           },
           "zone_access_ok": {
-            "description": "Whether the provider token can manage this zone (None if not checked).",
+            "description": "Whether the provider token can manage this zone. `null` if not\nchecked, and when the check passed on a provider that can only show\nthat the zone is visible, not that the token may write it (deSEC).",
             "type": [
               "boolean",
               "null"
@@ -56072,7 +56072,7 @@
             ]
           },
           "zone_access_ok": {
-            "description": "Last token zone-access check: `Some(true)`/`Some(false)`/`None` (unchecked).",
+            "description": "Last token zone-access check: `true` when the provider confirmed the\ntoken can manage the zone, `false` when the check failed. `null` when\nthe zone was never checked, and on a verified zone when the provider\ncan only show that the zone is visible (deSEC): write access is then\nunconfirmed until the first record change.",
             "type": [
               "boolean",
               "null"
