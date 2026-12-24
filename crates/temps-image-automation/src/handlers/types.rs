@@ -46,10 +46,11 @@ pub struct PutImageSourceRequest {
     /// Keep the configuration but stop scanning.
     #[serde(default)]
     pub paused: bool,
-    /// The `version` of the source this change was made from. When sent, the
-    /// change is saved only if the source is still that one, and refused
-    /// with `409` if somebody changed, replaced or removed it meanwhile.
-    /// Leave it out to create a source, or to replace whatever is there.
+    /// The `version` of the source this change was made from, or `none`
+    /// when the environment followed nothing. When sent, the change is saved
+    /// only if that is still so, and refused with `409` if somebody created,
+    /// changed, replaced or removed the source meanwhile. Leave it out to
+    /// replace whatever is there.
     #[schema(example = "12.4")]
     pub version: Option<String>,
 }
@@ -90,7 +91,7 @@ pub struct SyncImageSourceRequest {
     /// what the registry serves even if it was deployed before. Use after a
     /// failed deployment, or to return to the registry's image after a
     /// rollback. Nothing is deployed when the environment already runs
-    /// exactly that image.
+    /// exactly that image and no other deployment is on its way there.
     #[serde(default)]
     pub redeploy: bool,
 }

@@ -75252,7 +75252,7 @@
             ]
           },
           "version": {
-            "description": "The `version` of the source this change was made from. When sent, the\nchange is saved only if the source is still that one, and refused\nwith `409` if somebody changed, replaced or removed it meanwhile.\nLeave it out to create a source, or to replace whatever is there.",
+            "description": "The `version` of the source this change was made from, or `none`\nwhen the environment followed nothing. When sent, the change is saved\nonly if that is still so, and refused with `409` if somebody created,\nchanged, replaced or removed the source meanwhile. Leave it out to\nreplace whatever is there.",
             "example": "12.4",
             "type": [
               "string",
@@ -94196,7 +94196,7 @@
       "SyncImageSourceRequest": {
         "properties": {
           "redeploy": {
-            "description": "Also forget the digest that was last attempted, so the scan deploys\nwhat the registry serves even if it was deployed before. Use after a\nfailed deployment, or to return to the registry's image after a\nrollback. Nothing is deployed when the environment already runs\nexactly that image.",
+            "description": "Also forget the digest that was last attempted, so the scan deploys\nwhat the registry serves even if it was deployed before. Use after a\nfailed deployment, or to return to the registry's image after a\nrollback. Nothing is deployed when the environment already runs\nexactly that image and no other deployment is on its way there.",
             "type": "boolean"
           },
           "version": {
@@ -188914,7 +188914,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/image-source/sync": {
       "post": {
-        "description": "The scan runs in the background; read the source again to see its result.\nWith `redeploy`, the digest that was last attempted is forgotten first, so\nthe scan deploys what the registry serves even if it was deployed before,\nunless the environment already runs exactly that image.\n\n`version` names the source that was read: if the environment follows\nsomething else by now the answer is `409` and no scan is asked for.",
+        "description": "The scan runs in the background; read the source again to see its result.\nWith `redeploy`, the digest that was last attempted is forgotten first, so\nthe scan deploys what the registry serves even if it was deployed before,\nunless the environment already runs exactly that image and no other\ndeployment is on its way there.\n\n`version` names the source that was read: if the environment follows\nsomething else by now the answer is `409` and no scan is asked for.",
         "operationId": "sync_image_source",
         "parameters": [
           {

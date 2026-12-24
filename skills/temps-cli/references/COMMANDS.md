@@ -2817,7 +2817,7 @@ Scan the registry now instead of waiting for the next interval
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it | - | No |
+| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it and no other deployment is on its way | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source pause`

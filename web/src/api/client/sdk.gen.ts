@@ -12454,7 +12454,8 @@ export const putImageSource = <ThrowOnError extends boolean = false>(options: Op
  * The scan runs in the background; read the source again to see its result.
  * With `redeploy`, the digest that was last attempted is forgotten first, so
  * the scan deploys what the registry serves even if it was deployed before,
- * unless the environment already runs exactly that image.
+ * unless the environment already runs exactly that image and no other
+ * deployment is on its way there.
  *
  * `version` names the source that was read: if the environment follows
  * something else by now the answer is `409` and no scan is asked for.

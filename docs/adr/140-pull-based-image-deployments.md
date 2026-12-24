@@ -83,7 +83,8 @@ resolved digest differs from it. Two consequences, both intended:
 - **A failed deployment is not retried in a loop.** The digest that failed was
   attempted. `POST …/image-source/sync` with `redeploy: true` clears the
   memory when an operator wants it deployed again. Like a first scan, it
-  deploys nothing when the environment already runs exactly that reference.
+  deploys nothing when the environment already runs exactly that reference
+  and no other deployment is on its way there.
 
 The first scan of a new source deploys the resolved digest unless the
 environment's current deployment already runs exactly that reference and no
@@ -137,7 +138,8 @@ queues nothing, whatever it found.
   token, 4 MiB for a manifest. The page limit is sized for registries that
   serve 100 tags a page whatever is asked for. Requests time out, and a whole
   scan has a deadline.
-- A tag list is used only when it is complete. A next-page link is resolved
+- A tag list is used only when it is complete. A next-page link is recognised
+  among several relation types (`rel="next last"`), is resolved
   against the page it came with, so a relative one works, and one that points
   at that same page fails the scan like reaching the page limit does: treating
   it as the end would choose the highest version of a partial list, which can
@@ -148,7 +150,9 @@ queues nothing, whatever it found.
   and never an image. When the header and the body are both there, they must
   agree.
 - `429` and `Retry-After` push back every source on that registry host, paused
-  ones included, and each remembers until when (`registry_wait_until`). No
+  ones included, and each remembers until when (`registry_wait_until`). The
+  wait is capped at one hour, and is five minutes when the registry named
+  none, so a registry cannot switch a source off by asking for a day. No
   source is claimed before its wait ends, whatever scheduled it meanwhile: a
   shorter interval, a failure's own backoff, a requested scan or a resume. A
   source already claimed when the registry said so is not sent there either,
@@ -177,6 +181,10 @@ certificate authority still come from the instance's `docker_registry` setting,
 for the registry that setting names, and never its password.
 
 ### D8. Who deployed
+
+A scan of a project that can no longer be deployed (moved outside Temps,
+granted host Docker access) is recorded as failed with that reason whatever the
+registry answered, and records no attempt.
 
 An automated deployment has no user. It is audited as
 `IMAGE_AUTOMATION_DEPLOYMENT_REQUESTED` with no actor, the user agent
@@ -238,7 +246,10 @@ the "already has a deployment" check and one deployment is created.
 A source's `version` is its id and generation, so it changes on every
 configuration change and on delete-and-recreate. A requested scan does not
 change it. `DELETE` and `POST …/sync` require it, and `PUT` checks it when it
-is sent. It is compared on the locked row in the transaction of the write; a
+is sent. A `PUT` that sends `none` was made for an environment that follows
+nothing, and creates the source only while that is still so: two people who
+both saw an empty form do not replace each other's first save. It is compared
+on the locked row in the transaction of the write; a
 mismatch is `409` "Image Source Changed" and nothing is written. The console
 and the CLI always send the version they showed, so removing, pausing or
 scanning acts on what the operator saw and not on what somebody saved in

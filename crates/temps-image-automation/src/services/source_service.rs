@@ -67,6 +67,11 @@ pub fn config_version(source: &sources::Model) -> String {
     format!("{}.{}", source.id, source.generation)
 }
 
+/// The version of an environment that follows nothing. A save that carries
+/// it creates the source only while there is still none, so two people who
+/// both saw an empty form do not replace each other's first save.
+pub const NO_SOURCE_VERSION: &str = "none";
+
 /// What a person configures on an image source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageSourceConfig {
@@ -116,6 +121,13 @@ pub struct RolloutState {
     /// A deployment other than the current one is pending, building or
     /// deploying: when it finishes, the environment runs that one.
     pub outstanding: bool,
+}
+
+/// The row [`ImageSourceService::rollout_state`] reads.
+#[derive(Debug, FromQueryResult)]
+struct RolloutRow {
+    current_image: Option<String>,
+    outstanding: bool,
 }
 
 pub struct ImageSourceService {
@@ -174,7 +186,8 @@ impl ImageSourceService {
     /// resolves. Changing only the interval or pausing keeps it.
     ///
     /// With `expected_version`, the write applies only while the source is
-    /// still the configuration that version names ([`config_version`]);
+    /// still the configuration that version names ([`config_version`]), or
+    /// while there is still no source when it is [`NO_SOURCE_VERSION`];
     /// otherwise nothing is written and the error says it changed. Without
     /// one, the write replaces whatever is there.
     pub async fn put(
@@ -240,7 +253,7 @@ impl ImageSourceService {
         let existing = Self::lock_source(&txn, project_id, environment_id).await?;
         if let Some(expected) = expected_version {
             let current = existing.as_ref().map(config_version);
-            if current.as_deref() != Some(expected) {
+            if current.as_deref().unwrap_or(NO_SOURCE_VERSION) != expected {
                 return Err(ImageAutomationError::SourceChanged {
                     project_id,
                     environment_id,
@@ -948,41 +961,55 @@ WHERE t.registry_host = $1
         &self,
         source: &sources::Model,
     ) -> Result<RolloutState, ImageAutomationError> {
-        let environment = self
-            .environment(source.project_id, source.environment_id)
-            .await?;
-        let current_image = match environment.current_deployment_id {
-            Some(deployment_id) => deployments::Entity::find_by_id(deployment_id)
-                .filter(deployments::Column::ProjectId.eq(source.project_id))
-                .filter(deployments::Column::EnvironmentId.eq(source.environment_id))
-                .one(self.db.as_ref())
-                .await
-                .map_err(ImageAutomationError::database(
-                    "load the environment's current deployment",
-                ))?
-                .and_then(|deployment| deployment.image_name),
-            None => None,
-        };
-        let mut outstanding = deployments::Entity::find()
-            .filter(deployments::Column::ProjectId.eq(source.project_id))
-            .filter(deployments::Column::EnvironmentId.eq(source.environment_id))
-            .filter(deployments::Column::State.is_in(IN_FLIGHT_DEPLOYMENT_STATES));
-        if let Some(current) = environment.current_deployment_id {
-            outstanding = outstanding.filter(deployments::Column::Id.ne(current));
-        }
-        let outstanding = outstanding
-            .select_only()
-            .column(deployments::Column::Id)
-            .into_tuple::<i32>()
-            .one(self.db.as_ref())
-            .await
-            .map_err(ImageAutomationError::database(
-                "look for a deployment on its way to the environment",
-            ))?
-            .is_some();
+        // One statement, so both answers are of the same moment. Read one
+        // after the other, a deployment that became the current one and
+        // finished in between would be missed by both: the image read
+        // first would be the one it replaced, nothing would look
+        // outstanding, and the image the registry serves would be recorded
+        // as running while the other one is.
+        let state = RolloutRow::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+SELECT current.image_name AS current_image,
+       EXISTS (
+           SELECT 1
+           FROM deployments other
+           WHERE other.project_id = environment.project_id
+             AND other.environment_id = environment.id
+             AND other.state = ANY($3)
+             AND other.id IS DISTINCT FROM environment.current_deployment_id
+       ) AS outstanding
+FROM environments environment
+LEFT JOIN deployments current
+       ON current.id = environment.current_deployment_id
+      AND current.project_id = environment.project_id
+      AND current.environment_id = environment.id
+WHERE environment.id = $1
+  AND environment.project_id = $2
+  AND environment.deleted_at IS NULL
+"#,
+            [
+                source.environment_id.into(),
+                source.project_id.into(),
+                IN_FLIGHT_DEPLOYMENT_STATES
+                    .iter()
+                    .map(|state| (*state).to_string())
+                    .collect::<Vec<_>>()
+                    .into(),
+            ],
+        ))
+        .one(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database(
+            "read what the environment runs and what is on its way",
+        ))?
+        .ok_or(ImageAutomationError::EnvironmentNotFound {
+            project_id: source.project_id,
+            environment_id: source.environment_id,
+        })?;
         Ok(RolloutState {
-            current_image,
-            outstanding,
+            current_image: state.current_image,
+            outstanding: state.outstanding,
         })
     }
 

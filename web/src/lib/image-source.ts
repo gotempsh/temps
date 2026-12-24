@@ -133,6 +133,9 @@ export function formValuesOf(
   }
 }
 
+/** The `version` of an environment that follows nothing. */
+export const NO_SOURCE_VERSION = 'none'
+
 /**
  * The request for the form's values. Only the fields the chosen policy reads
  * are sent: the server refuses a tag with a version policy and a range or a
@@ -142,7 +145,8 @@ export function formValuesOf(
  * `version` is the saved source the form was loaded from. With it the server
  * applies the change only if that is still what is saved, so an edit made on
  * a page that is out of date is refused instead of replacing what somebody
- * else saved meanwhile. A first save has none.
+ * else saved meanwhile. A first save sends `NO_SOURCE_VERSION`, and is
+ * refused the same way when somebody created a source meanwhile.
  */
 export function requestOf(
   values: ImageSourceFormValues,

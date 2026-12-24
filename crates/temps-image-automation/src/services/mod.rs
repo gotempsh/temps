@@ -5,5 +5,5 @@ mod source_service;
 
 pub use source_service::{
     config_version, DeploymentTarget, ImageSourceConfig, ImageSourceService, ImageSourceStatus,
-    RolloutState, SavedImageSource,
+    RolloutState, SavedImageSource, NO_SOURCE_VERSION,
 };

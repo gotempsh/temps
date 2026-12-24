@@ -91,7 +91,7 @@ export function registerEnvironmentImageSourceCommands(environments: Command): v
     .command('sync <environment>')
     .description('Scan the registry now instead of waiting for the next interval')
     .option('-p, --project <project>', 'Project slug or ID')
-    .option('--redeploy', 'Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it')
+    .option('--redeploy', 'Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it and no other deployment is on its way')
     .option('--json', 'Output in JSON format')
     .action(syncCmd)
 
@@ -256,6 +256,9 @@ function resolveImageSourceTarget(project: string | undefined, environment: stri
   return resolveTarget(project, environment, { idWhenListRefused: true })
 }
 
+/** The `version` of an environment that follows nothing: a first save names it. */
+const NO_SOURCE_VERSION = 'none'
+
 interface SourcePath {
   project_id: number
   environment_id: number
@@ -325,10 +328,11 @@ async function setCmd(environment: string, options: SetOptions): Promise<void> {
   const target = await resolveImageSourceTarget(options.project, environment)
   const path = { project_id: target.projectId, environment_id: target.environmentId }
   const name = `${target.projectSlug}/${target.environmentSlug}`
-  // Replaces the source that is there now, and only that one.
+  // Replaces the source that is there now, and only that one; when there is
+  // none, creates one only while there is still none.
   const current = (await fetchStatus(path)).source
   const saved = await write('Could not save the image source', 'Saving image source...', name, path, () =>
-    putImageSource({ client, path, body: current ? { ...body, version: current.version } : body }),
+    putImageSource({ client, path, body: { ...body, version: current ? current.version : NO_SOURCE_VERSION } }),
   )
   if (options.json) {
     json(saved)
@@ -355,7 +359,7 @@ async function syncCmd(environment: string, options: SyncOptions): Promise<void>
   }
   success(
     redeploy
-      ? `Scan requested for ${name} (${synced.image}); it deploys what the registry serves unless the environment already runs it`
+      ? `Scan requested for ${name} (${synced.image}); it deploys what the registry serves unless the environment already runs it and no other deployment is on its way`
       : `Scan requested for ${name} (${synced.image}); a new image is deployed when found`,
   )
 }

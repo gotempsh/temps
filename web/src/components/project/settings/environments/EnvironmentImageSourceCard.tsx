@@ -47,6 +47,7 @@ import {
   imageSourceSchema,
   intervalOptions,
   isSourceChanged,
+  NO_SOURCE_VERSION,
   nextPoll,
   requestOf,
   scanSummary,
@@ -184,7 +185,7 @@ function ImageSourceForm({
       (
         await putImageSource({
           path,
-          body: requestOf(values, loaded?.version),
+          body: requestOf(values, loaded?.version ?? NO_SOURCE_VERSION),
           throwOnError: true,
         })
       ).data,
@@ -220,7 +221,7 @@ function ImageSourceForm({
       await store({ ...status, configured: true, source: synced })
       toast.success(
         redeploy
-          ? "Scan requested. The registry's image is deployed unless it is already running."
+          ? "Scan requested. The registry's image is deployed unless it is already running and nothing else is being deployed."
           : 'Scan requested. A new image is deployed when found.'
       )
     },
@@ -263,6 +264,9 @@ function ImageSourceForm({
   const policy = useWatch({ control: form.control, name: 'policy' })
   const busy = save.isPending || scan.isPending || remove.isPending
   const editable = status.available
+  // The answer to a save replaces what the form holds. Typing while it is
+  // on its way would be thrown away by it, so the fields wait for it.
+  const locked = !editable || save.isPending
   // A scan reads what is saved, not what is typed.
   const saved = source ? describeFollowed(source) : ''
 
@@ -318,7 +322,7 @@ function ImageSourceForm({
                     placeholder="ghcr.io/org/app"
                     autoComplete="off"
                     spellCheck={false}
-                    disabled={!editable}
+                    disabled={locked}
                     {...field}
                   />
                 </FormControl>
@@ -337,7 +341,7 @@ function ImageSourceForm({
                   value={field.value}
                   onValueChange={field.onChange}
                   aria-label="Which tag to deploy"
-                  disabled={!editable}
+                  disabled={locked}
                   className="grid-cols-1 gap-2 md:grid-cols-2"
                 >
                   {POLICIES.map((option) => (
@@ -378,7 +382,7 @@ function ImageSourceForm({
                         placeholder="latest"
                         autoComplete="off"
                         spellCheck={false}
-                        disabled={!editable}
+                        disabled={locked}
                         {...field}
                       />
                     </FormControl>
@@ -399,7 +403,7 @@ function ImageSourceForm({
                         placeholder=">=1.0.0, <2.0.0"
                         autoComplete="off"
                         spellCheck={false}
-                        disabled={!editable}
+                        disabled={locked}
                         {...field}
                       />
                     </FormControl>
@@ -420,7 +424,7 @@ function ImageSourceForm({
                         placeholder="main-[0-9a-f]+-(\d+)"
                         autoComplete="off"
                         spellCheck={false}
-                        disabled={!editable}
+                        disabled={locked}
                         {...field}
                       />
                     </FormControl>
@@ -442,7 +446,7 @@ function ImageSourceForm({
                   <Select
                     value={field.value}
                     onValueChange={field.onChange}
-                    disabled={!editable}
+                    disabled={locked}
                   >
                     <FormControl>
                       <SelectTrigger aria-label="Check the registry">
@@ -485,7 +489,7 @@ function ImageSourceForm({
                     <Switch
                       checked={field.value}
                       onCheckedChange={field.onChange}
-                      disabled={!editable}
+                      disabled={locked}
                       aria-label="Paused"
                     />
                   </FormControl>
@@ -540,7 +544,7 @@ function ImageSourceForm({
                   size="sm"
                   disabled={!editable || busy || source.paused || dirty}
                   aria-describedby={dirty ? 'image-source-unsaved' : undefined}
-                  title={`Deploy what the registry serves now for ${saved}, even if it was deployed before: after a failed deployment, or to return to it after a rollback. Nothing happens if it is already running.`}
+                  title={`Deploy what the registry serves now for ${saved}, even if it was deployed before: after a failed deployment, or to return to it after a rollback. Nothing happens if it is already running and no other deployment is on its way.`}
                   onClick={() => scan.mutate(true)}
                 >
                   {scan.isPending && scan.variables === true && (

@@ -1018,6 +1018,85 @@ async fn a_next_link_to_the_page_it_came_with_fails_the_scan() {
     }
 }
 
+/// RFC 8288 lets `rel` hold several relation types and puts optional spaces
+/// around the `=`. A next link written either way is still the next page:
+/// read as the end of the list, the highest version of the first page would
+/// be deployed although a higher one is on the second.
+#[tokio::test]
+async fn a_next_link_among_other_relations_is_followed() {
+    for link in [
+        r#"</v2/org/app/tags/list?last=1.2.0&n=2>; rel="next last""#,
+        r#"</v2/org/app/tags/list?last=1.2.0&n=2>; rel="last next""#,
+        r#"</v2/org/app/tags/list?last=1.2.0&n=2>; type="application/json"; rel = next"#,
+        r#"</v2/org/app/tags/list?last=1.2.0&n=2>; REL="Next""#,
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/org/app/tags/list"))
+            .and(query_param("last", "1.2.0"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"tags": ["2.0.0"]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/org/app/tags/list"))
+            .and(query_param("n", "1000"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", link)
+                    .set_body_json(serde_json::json!({"tags": ["1.2.0"]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/v2/org/app/manifests/2.0.0"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B),
+            )
+            .mount(&server)
+            .await;
+
+        let resolved = resolve(&server, &RegistryAccess::default(), &semver("*"))
+            .await
+            .unwrap_or_else(|error| panic!("{link}: {error}"))
+            .expect("a tag");
+        assert_eq!(resolved.tag, "2.0.0", "{link}");
+    }
+}
+
+/// A relation that only contains the word is not the next page.
+#[tokio::test]
+async fn a_link_that_is_not_the_next_page_ends_the_list() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    r#"</v2/org/app/tags/list?last=0&n=2>; rel="prev", </v2/other>; rel="next-archive"; title="rel=next""#,
+                )
+                .set_body_json(serde_json::json!({"tags": ["1.2.0"]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/1.2.0"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &semver("*"))
+        .await
+        .expect("one page")
+        .expect("a tag");
+    assert_eq!(resolved.tag, "1.2.0");
+}
+
 /// A next link may be relative to the page that carries it.
 #[tokio::test]
 async fn a_relative_next_link_is_resolved_against_its_page() {

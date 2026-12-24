@@ -127,7 +127,10 @@ test('an environment that follows nothing offers the form, and following an imag
   await click(view, 'Follow image')
 
   await waitFor(() => expect(api.called('PUT', SOURCE)).toBe(true))
+  // A first save names "nothing is followed": it is refused, not applied
+  // over it, when somebody else created a source since the form was loaded.
   expect(saved).toEqual({
+    version: 'none',
     image: 'ghcr.io/org/app',
     policy: 'tag',
     tag: 'latest',
@@ -303,7 +306,7 @@ test('scan now and deploy again ask the server for different things', async () =
   await click(view, 'Deploy again')
   expect(
     await view.findByText(
-      "Scan requested. The registry's image is deployed unless it is already running."
+      "Scan requested. The registry's image is deployed unless it is already running and nothing else is being deployed."
     )
   ).toBeTruthy()
 
@@ -780,5 +783,81 @@ test('a failed load offers a retry instead of an empty form', async () => {
 
   await click(view, 'Try again')
   expect(await view.findByRole('button', { name: 'Follow image' })).toBeTruthy()
+  api.restore()
+})
+
+// The answer to a save replaces what the form holds. Anything typed while it
+// was on its way would be thrown away by it, so the fields wait.
+test('the fields wait for a save that is on its way', async () => {
+  let release: (() => void) | undefined
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse(configured()),
+    [`PUT ${SOURCE}`]: async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+      return jsonResponse(source({ version: '1.1', tag: 'stable' }))
+    },
+  })
+  const view = renderCard()
+  await view.findByRole('button', { name: 'Save' })
+  await type(view, 'Tag', 'stable')
+  await click(view, 'Save')
+  await waitFor(() => expect(release).toBeDefined())
+
+  for (const label of ['Image', 'Tag']) {
+    expect((view.getByLabelText(label) as HTMLInputElement).disabled).toBe(true)
+  }
+  expect(
+    (view.getByRole('switch', { name: 'Paused' }) as HTMLButtonElement).disabled
+  ).toBe(true)
+
+  await act(async () => {
+    release?.()
+  })
+  await waitFor(() =>
+    expect((view.getByLabelText('Tag') as HTMLInputElement).disabled).toBe(
+      false
+    )
+  )
+  expect((view.getByLabelText('Tag') as HTMLInputElement).value).toBe('stable')
+  expect(button(view, 'Save').disabled).toBe(true)
+  api.restore()
+})
+
+// Two people fill the form of an environment that follows nothing. The
+// second save was made for "nothing is followed" and is refused; the page
+// then shows what the first one saved.
+test('a first save refused because somebody followed an image meanwhile shows that image', async () => {
+  let saved: ImageSourceResponse | null = null
+  const bodies: Array<{ version?: string }> = []
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () =>
+      jsonResponse(saved ? { ...configured(), source: saved } : notConfigured),
+    [`PUT ${SOURCE}`]: async (request) => {
+      bodies.push((await request.json()) as { version?: string })
+      saved = source({
+        version: '5.0',
+        image: 'ghcr.io/org/api',
+        tag: 'stable',
+      })
+      return jsonResponse(CHANGED, 409)
+    },
+  })
+  const view = renderCard()
+  await view.findByRole('button', { name: 'Follow image' })
+  await type(view, 'Image', 'ghcr.io/org/app')
+  await click(view, 'Follow image')
+
+  expect(
+    await view.findByText('The image source was changed elsewhere')
+  ).toBeTruthy()
+  expect(bodies.map((body) => body.version)).toEqual(['none'])
+  await waitFor(() =>
+    expect((view.getByLabelText('Image') as HTMLInputElement).value).toBe(
+      'ghcr.io/org/api'
+    )
+  )
+  expect(view.getByRole('button', { name: 'Save' })).toBeTruthy()
   api.restore()
 })

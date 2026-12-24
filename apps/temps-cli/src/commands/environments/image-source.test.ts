@@ -158,7 +158,9 @@ describe('temps environments image-source', () => {
     expect(run.bodies).toEqual([
       {
         request: `PUT ${SOURCE}`,
-        body: { image: 'ghcr.io/org/app', policy: 'tag', tag: 'latest', semver_range: null, tag_pattern: null, interval_seconds: 120, paused: false },
+        // A first save names "nothing is followed", so it does not replace a
+        // source somebody else created since the read.
+        body: { version: 'none', image: 'ghcr.io/org/app', policy: 'tag', tag: 'latest', semver_range: null, tag_pattern: null, interval_seconds: 120, paused: false },
       },
     ])
     expect(run.stdout).toContain('follows ghcr.io/org/app')
@@ -248,7 +250,7 @@ describe('temps environments image-source', () => {
     })
     expect(run.error).toBeUndefined()
     expect(run.bodies).toEqual([{ request: `POST ${SOURCE}/sync`, body: { version: '1.2', redeploy: true } }])
-    expect(run.stdout).toContain('deploys what the registry serves unless the environment already runs it')
+    expect(run.stdout).toContain('deploys what the registry serves unless the environment already runs it and no other deployment is on its way')
     expect(run.stdout).toContain('ghcr.io/org/app')
   })
 

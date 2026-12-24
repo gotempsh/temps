@@ -241,6 +241,13 @@ impl ImageReconciler {
         repository: &ImageRepository,
         resolved: Option<&ResolvedImage>,
     ) -> Result<ScanOutcome, ImageAutomationError> {
+        // Checked on every scan, not only when the source was saved: the
+        // project may have been moved outside Temps or granted host Docker
+        // access since. Before anything is recorded, so that such a scan is
+        // shown as failed with that reason whatever the registry answered,
+        // and a project that cannot be deployed records no attempt.
+        self.sources.deployment_target(source).await?;
+
         let Some(resolved) = resolved else {
             return Ok(if self.sources.record_seen(source, None).await? {
                 ScanOutcome::NoMatchingTag
@@ -266,12 +273,6 @@ impl ImageReconciler {
             }
             return Ok(ScanOutcome::Unchanged);
         }
-
-        // Checked on every scan, not only when the source was saved: the
-        // project may have been moved outside Temps or granted host Docker
-        // access since. Before the attempt is recorded, so that a project
-        // that cannot be deployed records none.
-        self.sources.deployment_target(source).await?;
 
         // The compare-and-set is the decision: only the scan that still
         // holds the source's claim records an attempt, and it gets its number.

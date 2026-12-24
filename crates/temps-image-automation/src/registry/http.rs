@@ -337,9 +337,20 @@ impl<'a> Session<'a> {
                 let Some((target, parameters)) = link.split_once('>') else {
                     continue;
                 };
+                // RFC 8288: `rel` holds one or more relation types
+                // separated by spaces (`rel="next last"`), and spaces may
+                // surround the `=`. Missing one of these would end the list
+                // early, and the highest version of a partial list can be an
+                // older one.
                 let is_next = parameters.split(';').any(|parameter| {
-                    let parameter = parameter.trim();
-                    parameter == r#"rel="next""# || parameter == "rel=next"
+                    parameter.split_once('=').is_some_and(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("rel")
+                            && value
+                                .trim()
+                                .trim_matches('"')
+                                .split_ascii_whitespace()
+                                .any(|relation| relation.eq_ignore_ascii_case("next"))
+                    })
                 });
                 if !is_next {
                     continue;

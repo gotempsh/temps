@@ -1427,6 +1427,117 @@ async fn a_write_made_for_a_configuration_that_changed_writes_nothing() {
     assert_eq!(reload(&db, recreated.id).await, recreated);
 }
 
+/// Two people open the section of an environment that follows nothing, and
+/// both fill the form. The first save creates the source. The second was
+/// made for an environment without one: it is refused, and the first is
+/// still there, instead of being replaced by a form that never showed it.
+#[tokio::test]
+async fn a_first_save_made_for_an_environment_that_follows_nothing_does_not_replace_another() {
+    let Some(test) = database().await else { return };
+    let service = ImageSourceService::new(test.connection_arc());
+
+    let first = service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/app", "latest"),
+            Some(NO_SOURCE_VERSION),
+            Some(USER),
+        )
+        .await
+        .expect("nothing was followed yet");
+    assert_eq!(first.before, None);
+
+    let second = service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "stable"),
+            Some(NO_SOURCE_VERSION),
+            Some(USER),
+        )
+        .await
+        .unwrap_err();
+    assert!(changed(&second), "{second:?}");
+    assert_eq!(
+        service.get(PROJECT, ENVIRONMENT).await.unwrap(),
+        Some(first.after.clone())
+    );
+
+    // Once it is removed there is nothing again, and a first save applies.
+    service
+        .delete(PROJECT, ENVIRONMENT, &config_version(&first.after))
+        .await
+        .unwrap();
+    // The removed source's own version names nothing that exists.
+    let stale = service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/app", "latest"),
+            Some(&config_version(&first.after)),
+            Some(USER),
+        )
+        .await
+        .unwrap_err();
+    assert!(changed(&stale), "{stale:?}");
+    service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "stable"),
+            Some(NO_SOURCE_VERSION),
+            Some(USER),
+        )
+        .await
+        .expect("nothing is followed again");
+}
+
+/// The same two first saves at the same moment: one creates the source.
+#[tokio::test]
+async fn of_two_first_saves_at_once_one_applies() {
+    let Some(test) = database().await else { return };
+    let service = ImageSourceService::new(test.connection_arc());
+
+    for round in 0..6 {
+        let (first, second) = tokio::join!(
+            service.put(
+                PROJECT,
+                ENVIRONMENT,
+                follow_tag("ghcr.io/org/app", "latest"),
+                Some(NO_SOURCE_VERSION),
+                Some(USER),
+            ),
+            service.put(
+                PROJECT,
+                ENVIRONMENT,
+                follow_tag("ghcr.io/org/api", "stable"),
+                Some(NO_SOURCE_VERSION),
+                Some(USER),
+            ),
+        );
+        let (saved, refused) = match (first, second) {
+            (Ok(saved), Err(refused)) | (Err(refused), Ok(saved)) => (saved, refused),
+            other => panic!("round {round}: exactly one applies, got {other:?}"),
+        };
+        // Refused under the lock when it came second, or by the unique
+        // index when both found nothing; either is the same 409 to a client.
+        assert!(
+            changed(&refused) || matches!(refused, ImageAutomationError::ConcurrentWrite { .. }),
+            "round {round}: {refused:?}"
+        );
+        assert_eq!(
+            service.get(PROJECT, ENVIRONMENT).await.unwrap(),
+            Some(saved.after.clone()),
+            "round {round}"
+        );
+        service
+            .delete(PROJECT, ENVIRONMENT, &config_version(&saved.after))
+            .await
+            .unwrap();
+    }
+}
+
 /// Two people act on the same page at once. Each write locks the row and
 /// compares the version under the lock, so exactly one of them applies.
 #[tokio::test]

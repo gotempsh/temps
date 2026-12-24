@@ -1020,6 +1020,61 @@ async fn a_project_that_stopped_being_deployable_is_not_deployed() {
     assert_eq!(reload(&h.db, source.id).await.last_attempted_digest, None);
 }
 
+/// A source saved while its project could be deployed stays when the project
+/// no longer can. Its scans then fail with that reason whatever the registry
+/// answers, also when it answers what was already deployed or nothing that
+/// matches: shown as read without trouble, the source would look as if it
+/// were still deploying.
+#[tokio::test]
+async fn a_scan_of_a_project_that_stopped_being_deployable_fails_whatever_the_registry_says() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([
+            Ok(Some(resolved("latest", &digest('a')))),
+            Ok(Some(resolved("latest", &digest('a')))),
+            Ok(None),
+        ]),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    h.reconciler.tick().await.unwrap();
+    assert_eq!(h.queue.image_jobs().len(), 1);
+    assert_eq!(
+        reload(&h.db, source.id).await.last_scan_status.as_deref(),
+        Some("ok")
+    );
+    h.db.execute_unprepared(&format!(
+        "UPDATE projects SET hosting = 'external' WHERE id = {PROJECT}"
+    ))
+    .await
+    .unwrap();
+
+    for answer in ["the digest that was deployed", "no matching tag"] {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        let outcome = h.reconciler.scan(&claimed).await;
+        assert!(
+            matches!(&outcome, ScanOutcome::Failed { message } if message.contains("runs outside")),
+            "{answer}: {outcome:?}"
+        );
+        let stored = reload(&h.db, source.id).await;
+        assert_eq!(
+            stored.last_scan_status.as_deref(),
+            Some("failed"),
+            "{answer}"
+        );
+        assert!(
+            stored
+                .last_scan_error
+                .as_deref()
+                .is_some_and(|error| error.contains("runs outside")),
+            "{answer}: {:?}",
+            stored.last_scan_error
+        );
+    }
+    assert_eq!(h.queue.image_jobs().len(), 1, "nothing more was asked for");
+}
+
 #[tokio::test]
 async fn a_paused_source_is_not_scanned() {
     let Some(test) = database().await else { return };
