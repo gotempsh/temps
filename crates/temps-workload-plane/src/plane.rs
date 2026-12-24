@@ -976,8 +976,18 @@ impl WorkloadPlane {
 
     /// Admit `request.spec` and store it. Returns the workload id.
     pub async fn apply(&self, request: ApplyRequest) -> Result<i64, PlaneError> {
+        let (owner, name) = (request.owner.clone(), request.name.clone());
         match self.apply_on(self.db.as_ref(), request).await {
             Ok(applied) => {
+                if let Some(profile) = applied.admitted_as {
+                    tracing::info!(
+                        workload_id = applied.workload_id,
+                        %owner,
+                        %name,
+                        profile,
+                        "workload applied"
+                    );
+                }
                 if applied.changed {
                     self.wake();
                 }
@@ -993,8 +1003,9 @@ impl WorkloadPlane {
     /// and a caller that holds one connection needs no second one.
     ///
     /// Nothing here leaves the transaction: a refusal is returned without
-    /// being audit-logged, and the reconciler is not told. Once the
-    /// transaction has ended the caller reports a refusal with
+    /// being audit-logged, the reconciler is not told, and nothing is
+    /// logged as applied, since it is not until the caller commits. Once
+    /// the transaction has ended the caller reports a refusal with
     /// [`Self::audit_refusal`] and, if it committed, calls
     /// [`Self::committed`].
     pub async fn apply_in<C: ConnectionTrait>(
@@ -1070,6 +1081,7 @@ impl WorkloadPlane {
                 return Ok(Applied {
                     workload_id: row.id,
                     changed: false,
+                    admitted_as: None,
                 });
             }
             workloads::Entity::update_many()
@@ -1094,14 +1106,19 @@ impl WorkloadPlane {
             return Ok(Applied {
                 workload_id: row.id,
                 changed: true,
+                admitted_as: None,
             });
         }
 
         let inserted = db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "INSERT INTO workloads (owner_kind, owner_id, name, spec, finalizers) \
-                 VALUES ($1, $2, $3, $4, $5) \
+                // Created when it is stored: the column's default is the
+                // time the transaction began, and a caller's transaction
+                // may have waited since, while the run's timeout counts
+                // from here.
+                "INSERT INTO workloads (owner_kind, owner_id, name, spec, finalizers, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, clock_timestamp()) \
                  ON CONFLICT (owner_kind, owner_id, name) WHERE deleted_at IS NULL DO NOTHING \
                  RETURNING id",
                 vec![
@@ -1146,10 +1163,10 @@ impl WorkloadPlane {
             Utc::now(),
         )
         .await?;
-        tracing::info!(workload_id = id, owner = %owner, name = %name, profile, "workload applied");
         Ok(Applied {
             workload_id: id,
             changed: true,
+            admitted_as: Some(profile),
         })
     }
 
@@ -1529,7 +1546,7 @@ impl WorkloadPlane {
     /// with `reason`. Deleting a deleted workload is a no-op.
     pub async fn delete(&self, id: i64, reason: &str, message: &str) -> Result<(), PlaneError> {
         if self
-            .delete_on(self.db.as_ref(), id, reason, message)
+            .delete_on(self.db.as_ref(), id, reason, message, false)
             .await?
         {
             self.committed();
@@ -1537,29 +1554,43 @@ impl WorkloadPlane {
         Ok(())
     }
 
-    /// [`Self::delete`] on `db`, a transaction of the caller's. Only the
-    /// workload's row and its event are written, here as there: its
-    /// instances are stopped by the reconciler, later. The caller calls
-    /// [`Self::committed`] once the transaction is committed.
+    /// Stop workload `id` on `db`, a transaction of the caller's, if it has
+    /// not finished: [`Self::delete`] for a workload the caller read as
+    /// active earlier in that transaction. `false`: it has finished since,
+    /// is deleted already or is gone, and nothing was written, so a
+    /// finished one is kept for its time to live.
+    ///
+    /// Only the workload's row and its event are written, as in
+    /// [`Self::delete`]: its instances are stopped by the reconciler,
+    /// later. The caller calls [`Self::committed`] once the transaction is
+    /// committed.
     pub async fn delete_in<C: ConnectionTrait>(
         &self,
         db: &C,
         id: i64,
         reason: &str,
         message: &str,
-    ) -> Result<(), PlaneError> {
-        self.delete_on(db, id, reason, message).await.map(|_| ())
+    ) -> Result<bool, PlaneError> {
+        match self.delete_on(db, id, reason, message, true).await {
+            Err(PlaneError::NotFound { .. }) => Ok(false),
+            deleted => deleted,
+        }
     }
 
-    /// Mark workload `id` deleted on `db`. `false`: it already was.
+    /// Mark workload `id` deleted on `db`. `false`: it already was, or it
+    /// has finished and only an `unfinished` one was to be.
     async fn delete_on<C: ConnectionTrait>(
         &self,
         db: &C,
         id: i64,
         reason: &str,
         message: &str,
+        unfinished: bool,
     ) -> Result<bool, PlaneError> {
+        // Locked, where `db` is a transaction: the status written below is
+        // the one read here.
         let row = workloads::Entity::find_by_id(id)
+            .lock_exclusive()
             .one(db)
             .await
             .map_err(PlaneError::db("reading the workload to delete", id))?
@@ -1569,6 +1600,9 @@ impl WorkloadPlane {
         }
         let now = Utc::now();
         let mut status = decode_status(&row)?;
+        if unfinished && status.phase.is_terminal() {
+            return Ok(false);
+        }
         if !status.phase.is_terminal() {
             status.set_condition(
                 ConditionKind::Completed,
@@ -1599,6 +1633,9 @@ struct Applied {
     workload_id: i64,
     /// Whether anything was written: an unchanged spec stores nothing.
     changed: bool,
+    /// The security profile a workload stored for the first time was
+    /// admitted as.
+    admitted_as: Option<&'static str>,
 }
 
 /// The condition's status, reason and message; when it is not set, the
@@ -2058,6 +2095,157 @@ mod tests {
         txn.commit().await.expect("committed");
         plane.committed();
         assert_eq!(active(plane.clone(), owner).await, ["run-b"]);
+    }
+
+    /// A workload is created when it is stored, not when the transaction it
+    /// is stored in began: its timeout runs from its creation, and a caller
+    /// may have waited in that transaction before storing it.
+    #[tokio::test]
+    async fn a_workload_stored_late_in_a_transaction_is_created_when_it_is_stored() {
+        use sea_orm::TransactionTrait;
+        let Some(db) = test_db().await else { return };
+        let (plane, _driver, _audit) = plane_with(&db);
+
+        let txn = db.db.begin().await.expect("a transaction");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let stored = plane
+            .apply_in(&txn, apply_request(72, "run-a", job_spec("app:1")))
+            .await
+            .expect("applied");
+        let row = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT created_at - now() >= interval '300 milliseconds' AS when_stored \
+                 FROM workloads WHERE id = $1",
+                [stored.into()],
+            ))
+            .await
+            .expect("query")
+            .expect("the workload");
+        assert!(
+            row.try_get::<bool>("", "when_stored").expect("a boolean"),
+            "created at the transaction's start, before the wait"
+        );
+        txn.rollback().await.expect("rolled back");
+    }
+
+    /// A write that fails after the workload's row was written is returned
+    /// to the caller, with what failed and for which workload: the caller
+    /// rolls its transaction back, and nothing of the operation stands.
+    #[tokio::test]
+    async fn a_failure_after_the_row_is_written_is_returned_and_rolled_back_by_the_caller() {
+        use sea_orm::TransactionTrait;
+        let Some(db) = test_db().await else { return };
+        let (plane, _driver, _audit) = plane_with(&db);
+        let owner = Owner::new("cron", 73);
+        let earlier = plane
+            .apply(apply_request(73, "run-a", job_spec("app:1")))
+            .await
+            .expect("applied");
+        let owned = |plane: Arc<WorkloadPlane>, owner: Owner| async move {
+            plane
+                .list_owned(&owner)
+                .await
+                .expect("owned")
+                .into_iter()
+                .map(|run| (run.name, run.status.phase))
+                .collect::<Vec<_>>()
+        };
+        let before = owned(plane.clone(), owner.clone()).await;
+
+        // The events of a workload are written after its row.
+        let txn = db.db.begin().await.expect("a transaction");
+        txn.execute_unprepared("ALTER TABLE workload_events RENAME TO workload_events_away")
+            .await
+            .expect("hidden");
+        let error = plane
+            .delete_in(&txn, earlier, "Replaced", "stopped for the next run")
+            .await
+            .expect_err("the event cannot be written");
+        assert!(
+            matches!(
+                &error,
+                PlaneError::Database { operation: "counting a repeated event", workload, .. }
+                    if *workload == earlier.to_string()
+            ),
+            "{error:?}"
+        );
+        txn.rollback().await.expect("rolled back");
+        assert_eq!(owned(plane.clone(), owner.clone()).await, before);
+
+        let txn = db.db.begin().await.expect("a transaction");
+        txn.execute_unprepared("ALTER TABLE workload_events RENAME TO workload_events_away")
+            .await
+            .expect("hidden");
+        let error = plane
+            .apply_in(&txn, apply_request(73, "run-b", job_spec("app:1")))
+            .await
+            .expect_err("the event cannot be written");
+        assert!(
+            matches!(
+                &error,
+                PlaneError::Database {
+                    operation: "counting a repeated event",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        txn.rollback().await.expect("rolled back");
+        assert_eq!(owned(plane.clone(), owner).await, before);
+    }
+
+    /// `delete_in` stops a workload that has not finished. One that
+    /// finished since the caller read it, or that is gone, is nothing to
+    /// stop: it says so and writes nothing, so a finished job keeps its
+    /// time to live. `delete` of a workload that does not exist is an
+    /// error that names it.
+    #[tokio::test]
+    async fn deleting_in_a_transaction_leaves_a_finished_or_vanished_workload_alone() {
+        use sea_orm::TransactionTrait;
+        let Some(db) = test_db().await else { return };
+        let (plane, driver, _audit) = plane_with(&db);
+        let finished = plane
+            .apply(apply_request(74, "run-a", job_spec("app:1")))
+            .await
+            .expect("applied");
+        plane.reconcile_at(Utc::now(), false).await;
+        let instance = driver
+            .running()
+            .into_iter()
+            .find(|name| name.ends_with(&format!("-{finished}-a1")))
+            .expect("the job's instance");
+        driver.exit(&instance, 0);
+        plane.reconcile_at(Utc::now(), false).await;
+        let no_such = finished + 1_000;
+
+        let txn = db.db.begin().await.expect("a transaction");
+        for workload in [finished, no_such] {
+            let stopped = plane
+                .delete_in(&txn, workload, "Replaced", "stopped for the next run")
+                .await
+                .expect("nothing to stop");
+            assert!(!stopped, "workload {workload}");
+        }
+        txn.commit().await.expect("committed");
+
+        let kept = plane
+            .list_owned(&Owner::new("cron", 74))
+            .await
+            .expect("owned");
+        let [kept] = kept.as_slice() else {
+            panic!("the finished job is still listed: {kept:?}");
+        };
+        assert_eq!(kept.status.phase, WorkloadPhase::Succeeded);
+        assert_eq!(kept.deleted_at, None, "{kept:?}");
+        let error = plane
+            .delete(no_such, "Test", "it does not exist")
+            .await
+            .expect_err("no such workload");
+        assert!(
+            matches!(error, PlaneError::NotFound { workload_id } if workload_id == no_such),
+            "{error:?}"
+        );
     }
 
     /// A refusal inside a caller's transaction writes nothing outside it,
