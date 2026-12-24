@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The audit events of signing in. A failed audit write is logged; the
-//! sign-in goes on either way.
+//! The audit records of a sign-in that failed or waits for another step, and
+//! of a second factor asked for again. A record that cannot be written is
+//! logged and never fails the sign-in.
 
 use temps_core::{AuditContext, RequestMetadata};
 use tracing::error;
 
 use crate::audit::{
-    LoginAudit, LoginFailedAudit, MfaVerificationFailedAudit, StepUpVerificationAudit,
+    LoginAudit, LoginFailedAudit, MfaVerificationFailedAudit, PendingLoginStep,
+    StepUpVerificationAudit,
 };
 use crate::state::AuthState;
 
@@ -82,6 +84,7 @@ pub(super) async fn record_pending_login(
     metadata: &RequestMetadata,
     user_id: i32,
     login_method: &'static str,
+    pending_step: PendingLoginStep,
 ) {
     if let Err(error) = state
         .audit_service
@@ -93,6 +96,8 @@ pub(super) async fn record_pending_login(
             },
             success: true,
             login_method: login_method.to_string(),
+            pending_step: Some(pending_step),
+            administrator: None,
         })
         .await
     {

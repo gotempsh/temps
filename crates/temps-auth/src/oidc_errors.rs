@@ -142,12 +142,12 @@ pub enum OidcError {
     )]
     LinkResetDuringLogin { user_id: i32, provider_id: i32 },
 
-    /// `require_mfa_for_admins` came to apply to the user while this sign-in
-    /// was in flight (a role confirmation granted admin after the callback
-    /// decided no second factor was needed), so no session was issued; the
-    /// next sign-in asks for the enrolment.
+    /// A second factor became required of the user while this sign-in was in
+    /// flight (a role confirmation granted admin, or an administrator turned
+    /// the requirement on, after the callback decided none was needed), so no
+    /// session was issued; the next sign-in asks for the enrolment.
     #[error(
-        "User {user_id} was granted the admin role while this single sign-on was in progress, and require_mfa_for_admins needs a second factor first; no session was issued"
+        "A second factor became required of user {user_id} while this single sign-on was in progress; no session was issued"
     )]
     RoleChangedDuringLogin { user_id: i32 },
 

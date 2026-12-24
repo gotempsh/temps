@@ -237,6 +237,7 @@ pub(crate) mod fake {
                 created: None,
                 working_dir: self.config.as_ref().map(|_| "/app".to_string()),
                 config: self.config.clone(),
+                repo_digests: Vec::new(),
             })
         }
 

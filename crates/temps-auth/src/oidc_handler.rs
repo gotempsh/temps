@@ -18,18 +18,21 @@ use cookie::Cookie;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use temps_core::problemdetails::Problem;
-use temps_core::{ApprovedChange, AuditContext, CookieCrypto, RequestMetadata, SensitiveAction};
+use temps_core::{
+    ApprovedChange, AuditContext, AuditOperation, CookieCrypto, RequestMetadata, SensitiveAction,
+};
 use tracing::{error, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::audit::{
     LoginAudit, OidcProviderCreatedAudit, OidcProviderDeletedAudit, OidcProviderUpdatedAudit,
-    OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit,
+    OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit, PendingLoginStep, RoleAssignedAudit,
+    RoleRemovedAudit, UserCreatedAudit,
 };
 use crate::oidc_errors::OidcError;
 use crate::oidc_service::{
-    OidcLoginStart, OidcService, ProviderEditAuthority, ProviderUpdate, SignInCredential,
-    LOGIN_STATE_TTL_MINUTES,
+    OidcLoginStart, OidcResolution, OidcResolvedUser, OidcService, ProviderEditAuthority,
+    ProviderUpdate, SignInCredential, LOGIN_STATE_TTL_MINUTES,
 };
 use crate::oidc_types::{
     provider_to_response, provider_user_to_response, CreateOidcProviderRequest,
@@ -227,6 +230,10 @@ pub fn configure_oidc_routes() -> Router<Arc<AuthState>> {
             "/admin/oidc/role-mappings/{mapping_id}",
             axum::routing::delete(delete_oidc_role_mapping),
         )
+        // A change to who may sign in is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
 }
 
 #[utoipa::path(
@@ -757,6 +764,7 @@ async fn complete_oidc_login(
     crate::sso_audit::record_linked_sign_in(state, metadata, &provider, &resolved).await;
     crate::sso_audit::record_pending_elevation(state, metadata, &provider, &resolved).await;
     crate::sso_audit::record_last_admin_kept(state, metadata, &provider, &resolved).await;
+    audit_sign_in_account_changes(state, metadata, &provider.name, &resolved).await;
     // The identity this sign-in resolved the account through. Each of the
     // three credentials this callback can issue (the required password
     // change, the pending MFA challenge and the session) goes through
@@ -819,31 +827,21 @@ async fn complete_oidc_login(
         let mut headers = HeaderMap::new();
         headers.insert(SET_COOKIE, cookie_header);
 
-        if let Err(error) = state
-            .audit_service
-            .create_audit_log(&LoginAudit {
-                context: AuditContext {
-                    user_id: user.id,
-                    ip_address: Some(metadata.ip_address.to_string()),
-                    user_agent: metadata.user_agent.as_str().to_string(),
-                },
-                success: true,
-                login_method: "oidc-password-change-required".to_string(),
-            })
-            .await
-        {
-            error!(
-                user_id = user.id,
-                error = %error,
-                "Failed to audit OIDC required password-change redirect"
-            );
-        }
+        audit_sign_in(
+            state,
+            metadata,
+            user.id,
+            "oidc-password-change-required".to_string(),
+            Some(PendingLoginStep::PasswordChange),
+            None,
+        )
+        .await;
 
         return Ok((headers, Redirect::to("/auth/change-password")).into_response());
     }
 
-    // `require_mfa_for_admins` covers single sign-on too: an administrator
-    // without a Temps second factor gets the pending challenge instead of a
+    // The second-factor rules cover single sign-on too: whoever they apply to
+    // and has no Temps second factor gets the pending challenge instead of a
     // session, and enrols from it (`POST /auth/mfa-enrollment`) before
     // `POST /auth/verify-mfa` issues the session. A pending challenge
     // authenticates nothing, so until then the sign-in can be used for
@@ -920,25 +918,19 @@ async fn complete_oidc_login(
         // tell the full story (SSO ok → MFA challenge issued → MFA verified).
         // Without this row, an attacker who stops at MFA never appears in
         // the audit log even though they completed a full IdP login.
-        if let Err(e) = state
-            .audit_service
-            .create_audit_log(&LoginAudit {
-                context: AuditContext {
-                    user_id: user.id,
-                    ip_address: Some(metadata.ip_address.to_string()),
-                    user_agent: metadata.user_agent.as_str().to_string(),
-                },
-                success: true,
-                login_method: if enrolment_required {
-                    "oidc-mfa-enrollment-pending".to_string()
-                } else {
-                    "oidc-mfa-pending".to_string()
-                },
-            })
-            .await
-        {
-            error!("Failed to create OIDC MFA-pending audit log: {}", e);
-        }
+        audit_sign_in(
+            state,
+            metadata,
+            user.id,
+            if enrolment_required {
+                "oidc-mfa-enrollment-pending".to_string()
+            } else {
+                "oidc-mfa-pending".to_string()
+            },
+            Some(PendingLoginStep::SecondFactor),
+            None,
+        )
+        .await;
 
         // Carry the IdP-supplied return_to through the MFA step.
         // `OidcService::sanitize_return_to` already enforced that
@@ -992,27 +984,119 @@ async fn complete_oidc_login(
         .auth_service
         .create_session_cookie(&encrypted_token, metadata.is_secure);
 
-    if let Err(e) = state
-        .audit_service
-        .create_audit_log(&LoginAudit {
-            context: AuditContext {
-                user_id: user.id,
-                ip_address: Some(metadata.ip_address.to_string()),
-                user_agent: metadata.user_agent.as_str().to_string(),
-            },
-            success: true,
-            // ADR-045 §4: distinguishes a Temps Cloud managed-provider login
-            // from every other OIDC provider's login in the audit trail —
-            // previously this was the constant `"oidc"` regardless of which
-            // provider template authenticated the user.
-            login_method: format!("oidc:{}", provider.template),
-        })
-        .await
-    {
-        error!("Failed to create OIDC login audit log: {}", e);
-    }
+    // ADR-045 §4: distinguishes a Temps Cloud managed-provider login
+    // from every other OIDC provider's login in the audit trail —
+    // previously this was the constant `"oidc"` regardless of which
+    // provider template authenticated the user.
+    audit_sign_in(
+        state,
+        metadata,
+        user.id,
+        format!("oidc:{}", provider.template),
+        None,
+        state.is_administrator_for_audit(user.id).await,
+    )
+    .await;
 
     Ok((headers, Redirect::to(&return_to)).into_response())
+}
+
+/// Record a sign-in, or the step it still waits for. A failed write is logged
+/// and the sign-in continues.
+async fn audit_sign_in(
+    state: &AuthState,
+    metadata: &RequestMetadata,
+    user_id: i32,
+    login_method: String,
+    pending_step: Option<PendingLoginStep>,
+    administrator: Option<bool>,
+) {
+    let audit = LoginAudit {
+        context: AuditContext {
+            user_id,
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent.as_str().to_string(),
+        },
+        success: true,
+        login_method,
+        pending_step,
+        administrator,
+    };
+    if let Err(error) = state.audit_service.create_audit_log(&audit).await {
+        error!(user_id, login_method = %audit.login_method, %error, "Failed to audit an OIDC sign-in");
+    }
+}
+
+/// `source` of the user and role audit rows written for a single sign-on.
+pub(crate) const OIDC_SIGN_IN_SOURCE: &str = "oidc_sign_in";
+
+/// The audit rows for what a sign-in changed on the account itself: the
+/// account created on its first sign-in (JIT provisioning), or a role the
+/// provider's role mappings gave an existing account or took away from it.
+/// Each can decide whether the account is an administrator, so none may happen
+/// without a record. The
+/// actor is the account signing in: no administrator made the change.
+///
+/// Written before the session is issued. A failed write is logged and the
+/// sign-in continues: the change is already stored.
+async fn audit_sign_in_account_changes(
+    state: &AuthState,
+    metadata: &RequestMetadata,
+    provider_name: &str,
+    resolved: &OidcResolvedUser,
+) {
+    let user = &resolved.user;
+    let context = AuditContext {
+        user_id: user.id,
+        ip_address: Some(metadata.ip_address.to_string()),
+        user_agent: metadata.user_agent.as_str().to_string(),
+    };
+    let source = Some(OIDC_SIGN_IN_SOURCE.to_string());
+    let provider_name = Some(provider_name.to_string());
+    let mut changes: Vec<Box<dyn AuditOperation>> = Vec::new();
+    if resolved.resolution == OidcResolution::Provisioned {
+        changes.push(Box::new(UserCreatedAudit {
+            context: context.clone(),
+            target_user_id: user.id,
+            username: user.name.clone(),
+            assigned_roles: resolved
+                .granted_role
+                .iter()
+                .map(|role| role.as_str().to_string())
+                .collect(),
+            source: source.clone(),
+            provider_name: provider_name.clone(),
+        }));
+    } else if let Some(role) = &resolved.granted_role {
+        changes.push(Box::new(RoleAssignedAudit {
+            context: context.clone(),
+            username: user.name.clone(),
+            target_user_id: user.id,
+            role: role.as_str().to_string(),
+            source: source.clone(),
+            provider_name: provider_name.clone(),
+        }));
+    }
+    for role in &resolved.removed_roles {
+        changes.push(Box::new(RoleRemovedAudit {
+            context: context.clone(),
+            username: user.name.clone(),
+            target_user_id: user.id,
+            role: role.as_str().to_string(),
+            source: source.clone(),
+            provider_name: provider_name.clone(),
+        }));
+    }
+    for change in &changes {
+        if let Err(error) = state.audit_service.create_audit_log(change.as_ref()).await {
+            error!(
+                user_id = user.id,
+                operation = %change.operation_type(),
+                %error,
+                "Failed to audit the account change made by an OIDC sign-in"
+            );
+        }
+    }
 }
 
 fn redirect_login_error(reason: &str) -> Response {
@@ -2807,5 +2891,157 @@ mod callback_schema_tests {
             let json = serde_json::to_value(parameter).unwrap();
             assert_eq!(json["in"], "query");
         }
+    }
+}
+
+#[cfg(test)]
+mod sign_in_account_audit_tests {
+    use super::*;
+    use crate::http_test_support::{auth_state_with_audit, RecordingAudit};
+    use chrono::Utc;
+    use temps_entities::types::RoleType;
+    use temps_entities::users;
+
+    fn user() -> users::Model {
+        let now = Utc::now();
+        users::Model {
+            id: 7,
+            name: "Sam".to_string(),
+            email: "sam@example.test".to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: Some("subject-7".to_string()),
+            oidc_provider_id: Some(3),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn metadata() -> RequestMetadata {
+        RequestMetadata {
+            ip_address: "203.0.113.9".to_string(),
+            user_agent: "temps-auth-test".to_string(),
+            headers: HeaderMap::new(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://temps.test".to_string(),
+            scheme: "http".to_string(),
+            host: "temps.test".to_string(),
+            is_secure: false,
+        }
+    }
+
+    async fn audited(resolved: OidcResolvedUser) -> Vec<(String, serde_json::Value)> {
+        let audit = Arc::new(RecordingAudit::default());
+        // The helper only writes audit rows; it never reads the database.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let state = auth_state_with_audit(db, audit.clone());
+        audit_sign_in_account_changes(&state, &metadata(), "workforce", &resolved).await;
+        audit.payloads()
+    }
+
+    #[tokio::test]
+    async fn an_account_created_by_its_first_sign_in_is_audited_with_its_role() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            identity_id: 1,
+            resolution: OidcResolution::Provisioned,
+            last_admin_kept: None,
+            pending_elevation: None,
+            granted_role: Some(RoleType::Admin),
+            removed_roles: Vec::new(),
+        })
+        .await;
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (operation, payload) = &events[0];
+        assert_eq!(operation, "USER_CREATED");
+        assert_eq!(payload["target_user_id"], 7);
+        assert_eq!(payload["context"]["user_id"], 7);
+        assert_eq!(payload["context"]["ip_address"], "203.0.113.9");
+        assert_eq!(payload["assigned_roles"], serde_json::json!(["admin"]));
+        assert_eq!(payload["source"], OIDC_SIGN_IN_SOURCE);
+        assert_eq!(payload["provider_name"], "workforce");
+    }
+
+    #[tokio::test]
+    async fn a_role_a_sign_in_gives_an_existing_account_is_audited() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            identity_id: 1,
+            resolution: OidcResolution::Returning,
+            last_admin_kept: None,
+            pending_elevation: None,
+            granted_role: Some(RoleType::Admin),
+            removed_roles: Vec::new(),
+        })
+        .await;
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (operation, payload) = &events[0];
+        assert_eq!(operation, "ROLE_ASSIGNED");
+        assert_eq!(payload["target_user_id"], 7);
+        assert_eq!(payload["role"], "admin");
+        assert_eq!(payload["source"], OIDC_SIGN_IN_SOURCE);
+        assert_eq!(payload["provider_name"], "workforce");
+    }
+
+    /// A role mapping that lowers an administrator is recorded and notified
+    /// like an administrator doing it.
+    #[tokio::test]
+    async fn an_administrator_role_a_sign_in_takes_away_is_audited_and_notified() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            identity_id: 1,
+            resolution: OidcResolution::Returning,
+            last_admin_kept: None,
+            pending_elevation: None,
+            granted_role: Some(RoleType::User),
+            removed_roles: vec![RoleType::Admin],
+        })
+        .await;
+
+        let operations: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(operations, ["ROLE_ASSIGNED", "ROLE_REMOVED"]);
+        let payload = &events[1].1;
+        assert_eq!(payload["target_user_id"], 7);
+        assert_eq!(payload["role"], "admin");
+        assert_eq!(payload["source"], OIDC_SIGN_IN_SOURCE);
+        assert_eq!(payload["provider_name"], "workforce");
+        let matched = temps_core::security_events::classify_security_event(
+            "ROLE_REMOVED",
+            Some(7),
+            &payload.to_string(),
+        )
+        .unwrap()
+        .expect("losing an administrator is notified");
+        assert_eq!(matched.rule.key, "administrator_account_changed");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_changes_nothing_on_the_account_audits_nothing_here() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            identity_id: 1,
+            resolution: OidcResolution::Returning,
+            last_admin_kept: None,
+            pending_elevation: None,
+            granted_role: None,
+            removed_roles: Vec::new(),
+        })
+        .await;
+
+        assert!(events.is_empty(), "{events:?}");
     }
 }

@@ -445,6 +445,79 @@ async fn a_guard_that_fails_or_hangs_refuses_the_write_and_frees_the_lock() {
     }
 }
 
+/// A change of a security setting is recorded through the transaction that
+/// saves it, and that record is what tells the administrators. A change the
+/// guard refuses is not recorded at all; one it allows is recorded once, with
+/// the values before and after.
+#[tokio::test]
+async fn a_refused_change_of_a_security_setting_is_not_recorded() {
+    use std::sync::Mutex;
+    use temps_config::{
+        GeoLicenseKeyIntent, SecuritySettingValues, SecuritySettingsRecorder,
+        TrustedPrivateNetworksIntent, TrustedProxyRangesIntent,
+    };
+
+    type Recorded = Arc<Mutex<Vec<(SecuritySettingValues, SecuritySettingValues)>>>;
+
+    let Some(database) = test_database("refused security setting test").await else {
+        return;
+    };
+    let db = database.db.clone();
+    let recorder = |recorded: &Recorded| -> SecuritySettingsRecorder {
+        let recorded = recorded.clone();
+        Box::new(move |previous, next, _transaction| {
+            Box::pin(async move {
+                recorded
+                    .lock()
+                    .expect("recorded changes")
+                    .push((previous, next));
+                Ok(())
+            })
+        })
+    };
+
+    for (answer, accepted) in [("refuse", false), ("allow", true)] {
+        let before = document(answer);
+        store_directly(&db, before.clone()).await;
+        let service = config_service(&db);
+        let mut changed = service.get_settings_uncached().await.expect("settings");
+        assert!(!changed.require_mfa_for_admins);
+        changed.require_mfa_for_admins = true;
+        let recorded = Recorded::default();
+
+        let saved = service
+            .update_settings_checked(
+                changed,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                None,
+                Some(recorder(&recorded)),
+                &temps_core::Clearance::Settled,
+            )
+            .await;
+
+        let recorded = recorded.lock().expect("recorded changes").clone();
+        if accepted {
+            saved.expect("an allowed change");
+            assert_eq!(recorded.len(), 1, "{recorded:?}");
+            assert!(!recorded[0].0.require_mfa_for_admins);
+            assert!(recorded[0].1.require_mfa_for_admins);
+            assert_eq!(
+                stored(&db).await.expect("settings row")["require_mfa_for_admins"],
+                true
+            );
+        } else {
+            assert!(
+                matches!(saved, Err(ConfigServiceError::ChangeRefused(_))),
+                "the guard refused it"
+            );
+            assert!(recorded.is_empty(), "{recorded:?}");
+            assert_eq!(stored(&db).await, Some(before));
+        }
+    }
+}
+
 /// The time limit gives up on the guard, but PostgreSQL goes on with the
 /// statement the guard has started, and the row stays locked meanwhile.
 #[tokio::test]

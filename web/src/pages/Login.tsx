@@ -50,6 +50,13 @@ export const Login = () => {
         return
       }
 
+      // The password was right, but this server requires a second factor and
+      // the account has none: the same step sets one up.
+      if (data.mfa_required && data.mfa_enrollment_required) {
+        navigate('/mfa-verify?enroll=1')
+        return
+      }
+
       if (data.mfa_required) {
         toast.success('Please complete MFA verification')
         navigate('/mfa-verify')

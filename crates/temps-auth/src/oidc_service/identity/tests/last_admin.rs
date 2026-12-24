@@ -61,6 +61,9 @@ async fn the_last_administrator_keeps_the_role_when_the_claims_drop_it() {
         .await;
     assert_eq!(kept.last_admin_kept, Some(RoleType::User));
     assert!(kept.pending_elevation.is_none());
+    // Nothing changed, so no role change is reported.
+    assert_eq!(kept.granted_role, None);
+    assert!(kept.removed_roles.is_empty());
     assert_eq!(fx.role_names(admin.id).await, vec!["admin".to_string()]);
 
     // With someone else to administer the instance the claims decide again.
@@ -69,6 +72,8 @@ async fn the_last_administrator_keeps_the_role_when_the_claims_drop_it() {
         .sign_in_without_claims(&provider, "subject-admin", "admin@example.test")
         .await;
     assert_eq!(demoted.last_admin_kept, None);
+    assert_eq!(demoted.granted_role, Some(RoleType::User));
+    assert_eq!(demoted.removed_roles, vec![RoleType::Admin]);
     assert_eq!(fx.role_names(admin.id).await, vec!["user".to_string()]);
     assert_eq!(fx.active_admins().await, vec![other.id]);
 }

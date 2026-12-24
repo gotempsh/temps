@@ -1108,7 +1108,7 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
             "pub async fn update_compose_security(",
             "require_policy_admin(&auth)?;",
             "approval_gates::compose_security_policy(",
-            ".update_compose_security_policy(",
+            ".compose_security_service\n        .update(",
         ),
         (
             handlers,
@@ -1268,6 +1268,8 @@ fn an_approved_request_uses_its_requesters_databases_and_git_account() {
             .split_whitespace()
             .collect::<String>()
     };
+    const ATTACH: &str =
+        ".authorize_git_source_change(&temps_git::ConnectionCaller::from_authority(authority),";
     let authority = "letauthority=temps_auth::RequestAuthority::of(&auth,approved.as_deref());";
     for (handler, uses) in [
         (
@@ -1275,12 +1277,19 @@ fn an_approved_request_uses_its_requesters_databases_and_git_account() {
             &[
                 "require_storage_services_access(state.as_ref(),authority,",
                 "storage_service_claim_user_id:owner_user_id,",
+                ATTACH,
             ][..],
         ),
         (
             "create_project_from_template",
-            &["require_storage_services_access(state.as_ref(),authority,"][..],
+            &[
+                "require_storage_services_access(state.as_ref(),authority,",
+                "&temps_git::ConnectionCaller::from_authority(authority),repository_name,",
+            ][..],
         ),
+        ("update_project", &[ATTACH][..]),
+        ("update_project_settings", &[ATTACH][..]),
+        ("update_git_settings", &[ATTACH][..]),
         (
             "trigger_project_pipeline",
             &["authority.has_permission(&Permission::GitRepositoriesRead)\
@@ -1293,6 +1302,24 @@ fn an_approved_request_uses_its_requesters_databases_and_git_account() {
             assert!(body.contains(used), "{handler}: {used}");
         }
     }
+    // A connection somebody may not use is refused before anybody is asked to
+    // approve the change.
+    for (handler, gate) in [
+        ("create_project", "approval_gates::create_project("),
+        ("update_project", "approval_gates::change_project_source("),
+        (
+            "update_project_settings",
+            "approval_gates::change_project_source(",
+        ),
+        (
+            "update_git_settings",
+            "approval_gates::change_project_source(",
+        ),
+    ] {
+        let body = body_of(handler);
+        assert!(body.find(ATTACH) < body.find(gate), "{handler}");
+    }
+    assert!(!handlers.contains("ConnectionCaller::from_auth("));
     let templates = include_str!("../../template_creation.rs");
     assert!(!templates.contains("storage_service_claim_user_id: Some(caller.auth.user_id())"));
 }

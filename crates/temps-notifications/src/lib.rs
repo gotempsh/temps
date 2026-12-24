@@ -7,6 +7,7 @@ pub mod digest;
 pub mod error;
 pub mod plugin;
 pub mod routing;
+pub mod security_events;
 pub mod services;
 pub mod telegram;
 pub mod vulnerability_notifications;

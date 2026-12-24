@@ -66,6 +66,7 @@ mod create;
 mod creation_clearance;
 mod deletion;
 mod delivery;
+mod git_connection_access;
 mod git_settings;
 mod guards;
 mod hosting;
@@ -82,9 +83,10 @@ mod templates;
 mod variables;
 mod webhooks;
 
-use super::{compose_security, data_purge, types};
+use super::{data_purge, types};
 pub use build_change::{shown_setting, BuildChange, BuildPatch, ChangedBuildSetting};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
+pub use git_connection_access::{GitSourceGrant, RequestedGitSource};
 use git_settings::would_desync_git_url;
 pub use live_status::EnvironmentLiveStatus;
 use naming::{slugify, validate_project_name};
@@ -102,7 +104,6 @@ use source_directory::{
     SourceDirectoryTarget,
 };
 pub use templates::{TemplateGithubResponse, TemplateResponse};
-use webhooks::repository_target_changed;
 
 // Placeholder functions - these should be implemented properly or imported from other services
 
@@ -195,6 +196,8 @@ pub struct ProjectService {
     /// (late-bound, optional: empty without the ingress plugin).
     environment_addresses:
         std::sync::OnceLock<Arc<temps_core::environment_address::EnvironmentAddressSlot>>,
+    /// Keeps overlapping changes of one project's webhooks apart.
+    webhook_turns: webhooks::WebhookTurns,
 }
 
 impl ProjectService {
@@ -210,6 +213,7 @@ impl ProjectService {
         let env_var_service = Arc::new(EnvVarService::new(db.clone(), encryption_service.clone()));
 
         ProjectService {
+            webhook_turns: webhooks::WebhookTurns::for_pool(&db),
             db: db.clone(),
             queue_service,
             config_service: config_service.clone(),

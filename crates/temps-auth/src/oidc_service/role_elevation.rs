@@ -71,6 +71,10 @@ pub(super) struct AppliedSsoRole {
     /// The role the claims resolved to, when the sync did not apply it
     /// because it would have removed the last active administrator.
     pub last_admin_kept: Option<RoleType>,
+    /// The role it gave the account, when the account did not hold it.
+    pub granted: Option<RoleType>,
+    /// The roles it took away from the account.
+    pub removed: Vec<RoleType>,
 }
 
 impl AppliedSsoRole {
@@ -192,28 +196,29 @@ pub(super) async fn apply_sso_role_on<C: ConnectionTrait>(
         // there is to ask for.
         withdraw_role_request(txn, user_id).await?;
         return Ok(AppliedSsoRole {
-            pending: None,
             last_admin_kept: Some(granted),
+            ..Default::default()
         });
     }
 
     // The roles the claims manage that the sign-in does not grant.
-    let removed: Vec<i32> = held_roles
+    let (removed_ids, removed): (Vec<i32>, Vec<RoleType>) = held_roles
         .iter()
-        .filter(|role| RoleType::from_str(&role.name).is_ok_and(|held| held != granted))
-        .map(|role| role.id)
-        .collect();
+        .filter_map(|role| Some((role.id, RoleType::from_str(&role.name).ok()?)))
+        .filter(|(_, held)| *held != granted)
+        .unzip();
     if !removed.is_empty() {
         user_roles::Entity::delete_many()
             .filter(user_roles::Column::UserId.eq(user_id))
-            .filter(user_roles::Column::RoleId.is_in(removed))
+            .filter(user_roles::Column::RoleId.is_in(removed_ids))
             .exec(txn)
             .await?;
         // Losing a role can take away the permission a Temps-login
         // ingress grant was minted on, as `remove_role_from_user` does.
         crate::ingress_grants::revoke_for_user(txn, user_id).await?;
     }
-    if !holds(&granted) {
+    let newly_granted = !holds(&granted);
+    if newly_granted {
         let role = roles::Entity::find()
             .filter(roles::Column::Name.eq(granted.as_str()))
             .one(txn)
@@ -279,6 +284,8 @@ pub(super) async fn apply_sso_role_on<C: ConnectionTrait>(
     Ok(AppliedSsoRole {
         pending,
         last_admin_kept: None,
+        granted: newly_granted.then_some(granted),
+        removed,
     })
 }
 

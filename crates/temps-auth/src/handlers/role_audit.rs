@@ -23,6 +23,8 @@ pub(super) async fn role_removed(
         target_user_id: user.id,
         role,
         username: user.name.clone(),
+        source: None,
+        provider_name: None,
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);

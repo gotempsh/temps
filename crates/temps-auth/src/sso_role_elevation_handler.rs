@@ -542,6 +542,15 @@ mod tests {
         assert_eq!(events[0].data["target_user_id"], target.id);
         assert_eq!(events[0].data["request_id"], request_id.to_string());
         assert_eq!(events[0].data["role"], "admin");
+        // Someone became an administrator, so administrators are told.
+        let matched = temps_core::security_events::classify_security_event(
+            &events[0].operation_type,
+            events[0].user_id,
+            &events[0].data.to_string(),
+        )
+        .unwrap()
+        .expect("a confirmed administrator role is notified");
+        assert_eq!(matched.rule.key, "administrator_granted");
 
         // Spent: a second confirmation finds nothing.
         let (status, body) = send(

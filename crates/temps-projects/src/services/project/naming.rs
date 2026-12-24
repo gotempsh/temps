@@ -130,6 +130,7 @@ impl ProjectService {
         &self,
         active: projects::ActiveModel,
         write: NamedWrite<'_>,
+        git_source: GitSourceGrant,
     ) -> Result<projects::Model, ProjectError> {
         let name =
             active.name.clone().take().ok_or_else(|| {
@@ -158,10 +159,37 @@ impl ProjectService {
                 &current,
                 super::source_check::SourceParts::All,
             )?;
+            // Dropping the transaction on a refusal rolls it back.
+            git_source
+                .check(
+                    &txn,
+                    &current,
+                    *active
+                        .git_provider_connection_id
+                        .try_as_ref()
+                        .filter(|_| active.git_provider_connection_id.is_set())
+                        .unwrap_or(&current.git_provider_connection_id),
+                    active
+                        .repo_owner
+                        .try_as_ref()
+                        .unwrap_or(&current.repo_owner),
+                    active.repo_name.try_as_ref().unwrap_or(&current.repo_name),
+                )
+                .await?;
             let changing_name = current.name.to_lowercase() != name.to_lowercase();
             previous = Some(current);
             changing_name
         } else {
+            git_source
+                .check_new(
+                    &txn,
+                    active
+                        .git_provider_connection_id
+                        .try_as_ref()
+                        .copied()
+                        .flatten(),
+                )
+                .await?;
             true
         };
         // Legacy duplicate display names must not block unrelated edits or

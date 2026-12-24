@@ -7272,6 +7272,11 @@
             "description": "When `true`, any user holding the `Admin` role must have MFA enrolled\n(`users.mfa_enabled = true`) to sign in. A **password** login without\nit is refused (enrolment there would let a stolen password claim the\nsecond factor). An **SSO/OIDC** login without it does not get a\nsession: the callback opens a pending challenge from which the\nadministrator enrols (`POST /auth/mfa-enrollment`) and confirms with a\ncode (`POST /auth/verify-mfa`) before the session is issued, so the\nsign-in can be used for nothing else until then. Defaults to off.\nModeled as a settings row (not an env var) per CLAUDE.md so an\noperator can flip it at runtime via the Settings API without\nrestarting the binary.",
             "type": "boolean"
           },
+          "require_mfa_for_all_users": {
+            "default": false,
+            "description": "When `true`, every person needs a second factor to sign in, whatever\ntheir role. One who has none sets it up while signing in, with a\npassword or through single sign-on, before a session is issued. A\nsession that began without a second factor stops working, and its\nowner signs in again. API keys, deployment tokens and existing CLI\nlogins are not sign-ins and keep working; a new one approved in the\nbrowser needs the second factor too. Defaults to off.\n\n`require_mfa_for_admins` stays the stricter rule for administrators:\nwith both on, an administrator without a second factor cannot set one\nup with a password alone.",
+            "type": "boolean"
+          },
           "screenshots": {
             "$ref": "#/components/schemas/ScreenshotSettings",
             "default": {
@@ -7583,6 +7588,10 @@
             "description": "When enabled, Admin-role accounts without MFA enrolled are rejected\nat password login (bherila/temps#32), and must enrol before an\nSSO/OIDC sign-in issues them a session.",
             "type": "boolean"
           },
+          "require_mfa_for_all_users": {
+            "description": "When enabled, everybody needs a second factor to sign in. Whoever has\nnone sets it up while signing in, and sessions that began without one\nstop working. API keys and existing CLI logins are not affected; a new\none approved in the browser needs one too.",
+            "type": "boolean"
+          },
           "revision": {
             "description": "Revision of these settings. Send it back as `expected_revision` when\nsaving, so a save made by someone else since this read is not\nsilently reverted.",
             "type": "string"
@@ -7672,6 +7681,7 @@
           "trusted_private_networks",
           "setup_complete",
           "require_mfa_for_admins",
+          "require_mfa_for_all_users",
           "session_lifetime_hours",
           "on_demand_tls",
           "cluster_dns",
@@ -17711,6 +17721,24 @@
         ],
         "type": "object"
       },
+      "ConnectionAccessResponse": {
+        "description": "What the caller may do through a connection.",
+        "properties": {
+          "read": {
+            "description": "May read repositories through it (copy, deploy, attach to a project).",
+            "type": "boolean"
+          },
+          "write": {
+            "description": "May change repositories through it (create, commit, open pull requests).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "read",
+          "write"
+        ],
+        "type": "object"
+      },
       "ConnectionLimitSettings": {
         "description": "Per-upstream concurrent-connection limiting. Protects the proxy's own\nconnection/file-descriptor budget from a single slow or malicious\ncustomer upstream — independent of the request/idle timeouts in\n`RequestTimeoutSettings`, which bound how long a connection may stay\nopen, not how many may exist at once. See issue #646.",
         "properties": {
@@ -17791,6 +17819,10 @@
       },
       "ConnectionResponse": {
         "properties": {
+          "access": {
+            "$ref": "#/components/schemas/ConnectionAccessResponse",
+            "description": "What the caller of this request may do through the connection, worked\nout by the same check every use goes through. Show it; don't re-derive\nit."
+          },
           "account_name": {
             "type": "string"
           },
@@ -17864,9 +17896,27 @@
               "null"
             ]
           },
+          "owner_name": {
+            "description": "The person who connected it, by name; null when nobody did (an\ninstallation created without a signed-in user) or the user is gone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider_id": {
             "format": "int32",
             "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/GitConnectionScope",
+            "description": "Who may use the connection: `personal` (only the person who\nconnected it) or `team` (everyone on this Temps, within their\npermissions)."
+          },
+          "shared_by": {
+            "description": "The person who connected it, when it is shared with the team; null\nfor a personal connection or one nobody connected.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "synced_repository_count": {
             "description": "Running count of repositories persisted by the current (or most\nrecent) sync. Resets to 0 when a new sync begins; useful for showing\nlive progress on large syncs.",
@@ -17900,6 +17950,8 @@
           "synced_repository_count",
           "health_status",
           "consecutive_health_failures",
+          "scope",
+          "access",
           "created_at",
           "updated_at"
         ],
@@ -44492,6 +44544,14 @@
         ],
         "type": "object"
       },
+      "GitConnectionScope": {
+        "description": "Who may use a git connection.",
+        "enum": [
+          "personal",
+          "team"
+        ],
+        "type": "string"
+      },
       "GitPushEvent": {
         "description": "Git push event information that triggered the deployment",
         "properties": {
@@ -48680,6 +48740,13 @@
           "platform": {
             "description": "Full platform string (e.g., \"linux/amd64\")",
             "type": "string"
+          },
+          "repo_digests": {
+            "description": "Registry digests of this image (`repository@sha256:...`). Empty for an\nimage that never touched a registry, and when the agent that answered\npredates this field.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "size_bytes": {
             "description": "Image size in bytes",
@@ -85312,6 +85379,174 @@
         },
         "type": "object"
       },
+      "SecurityNotificationDestinationResponse": {
+        "description": "A place security notifications can be sent to: a notification provider, or\nTemps Cloud.",
+        "properties": {
+          "approved": {
+            "description": "Whether an administrator approved it to receive security\nnotifications. They say who did what, with the email address and the\nIP address of the account.",
+            "type": "boolean"
+          },
+          "destination_type": {
+            "description": "The provider type; `cloud` for Temps Cloud.",
+            "type": "string"
+          },
+          "enabled": {
+            "description": "Whether it delivers notifications at all.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Stable identifier: `provider:<id>`, or `temps_cloud`.",
+            "example": "provider:3",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "The notification provider; absent for Temps Cloud.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "destination_type",
+          "enabled",
+          "approved"
+        ],
+        "type": "object"
+      },
+      "SecurityNotificationEventResponse": {
+        "description": "One security notification and whether it is sent.",
+        "properties": {
+          "can_be_turned_off": {
+            "description": "`false` for the notifications that report changes to these settings\nand to the providers that receive security notifications.",
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Stable identifier of the notification.",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "severity": {
+            "description": "Severity it is sent at.",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When an administrator last changed it; absent when never changed.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "description",
+          "severity",
+          "enabled",
+          "can_be_turned_off"
+        ],
+        "type": "object"
+      },
+      "SecurityNotificationsResponse": {
+        "description": "The security notifications, who receives them, and what the\nnotifier has had to give up on since the server started.",
+        "properties": {
+          "configured": {
+            "description": "Whether an approved destination would receive them.",
+            "type": "boolean"
+          },
+          "destinations": {
+            "description": "Every destination that can be approved. Security notifications go to\nthe approved ones only; notification routes do not apply to them.",
+            "items": {
+              "$ref": "#/components/schemas/SecurityNotificationDestinationResponse"
+            },
+            "type": "array"
+          },
+          "dropped_events": {
+            "description": "Events not notified since the server started because the queue between\nthe audit log and the notifier was full or the notifier had stopped.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/SecurityNotificationEventResponse"
+            },
+            "type": "array"
+          },
+          "failed_events": {
+            "description": "Events since the server started whose notification failed with an\nerror.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partly_delivered_events": {
+            "description": "Notifications since the server started that some approved destinations\naccepted and others did not.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queue_capacity": {
+            "description": "Events the queue holds before it drops new ones.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "What is missing, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remembered_networks_per_account": {
+            "description": "Networks remembered per administrator for new-network sign-ins.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "setup_path": {
+            "description": "Console path that fixes it, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undelivered_events": {
+            "description": "Notifications since the server started that no destination accepted,\nor for which none was approved.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "configured",
+          "events",
+          "destinations",
+          "dropped_events",
+          "undelivered_events",
+          "partly_delivered_events",
+          "failed_events",
+          "queue_capacity",
+          "remembered_networks_per_account"
+        ],
+        "type": "object"
+      },
       "SelectOption": {
         "properties": {
           "description": {
@@ -100480,6 +100715,23 @@
         },
         "type": "object"
       },
+      "UpdateConnectionRequest": {
+        "description": "Fields of a git connection that can be changed. Absent fields are left as\nthey are.",
+        "properties": {
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GitConnectionScope",
+                "description": "Who may use the connection. The person who connected it may switch it\nbetween `personal` and `team`; an administrator may only set someone\nelse's connection back to `personal`. Sharing a personal access token\nor an OAuth grant lets teammates act with that person's token."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateConnectorRequest": {
         "properties": {
           "auto_publish": {
@@ -103564,6 +103816,61 @@
         "required": [
           "signing_secret"
         ],
+        "type": "object"
+      },
+      "UpdateSecurityNotificationDestination": {
+        "additionalProperties": false,
+        "properties": {
+          "approved": {
+            "description": "Whether it receives security notifications.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Key of the destination, as listed by the GET endpoint.",
+            "example": "provider:3",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "approved"
+        ],
+        "type": "object"
+      },
+      "UpdateSecurityNotificationEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Key of the notification, as listed by the GET endpoint.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "UpdateSecurityNotificationsRequest": {
+        "additionalProperties": false,
+        "description": "The notifications and destinations to change. Ones not listed keep their\nsetting.",
+        "properties": {
+          "destinations": {
+            "items": {
+              "$ref": "#/components/schemas/UpdateSecurityNotificationDestination"
+            },
+            "type": "array"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/UpdateSecurityNotificationEvent"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "UpdateSelfRequest": {
@@ -129486,7 +129793,7 @@
     },
     "/auth/mfa-enrollment": {
       "post": {
-        "description": "Authenticated by the pending challenge cookie the SSO callback set, not by\na session: an administrator who must enrol has none yet. Returns the new\nsecret and recovery codes once; confirm with `POST /auth/verify-mfa`.",
+        "description": "Authenticated by the pending challenge cookie the sign-in set, not by a\nsession: whoever must enrol has none yet. Returns the new\nsecret and recovery codes once; confirm with `POST /auth/verify-mfa`.",
         "operationId": "start_sso_mfa_enrollment",
         "responses": {
           "200": {
@@ -129500,10 +129807,10 @@
             "description": "Enrolment material, shown once"
           },
           "401": {
-            "description": "No live pending single sign-on challenge"
+            "description": "No live pending sign-in challenge"
           },
           "403": {
-            "description": "The challenge was not opened by single sign-on, or the request came from another origin"
+            "description": "A password may not enrol this user, or the request came from another origin"
           },
           "409": {
             "description": "The user already has a second factor, or does not need one"
@@ -129512,7 +129819,7 @@
             "description": "Internal server error"
           }
         },
-        "summary": "Start the second-factor enrolment a single sign-on is waiting for.",
+        "summary": "Start the second-factor enrolment a sign-in is waiting for.",
         "tags": [
           "Authentication"
         ]
@@ -148082,6 +148389,68 @@
         "tags": [
           "Git Providers"
         ]
+      },
+      "patch": {
+        "description": "Today this sets who may use the connection (`scope`). The person who\nconnected it shares it with the team or takes it back; an administrator may\nonly take someone else's connection back to personal. A connection nobody\nowns stays shared. Changing the scope is audit-logged.",
+        "operationId": "update_connection",
+        "parameters": [
+          {
+            "description": "Connection ID",
+            "in": "path",
+            "name": "connection_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionResponse"
+                }
+              }
+            },
+            "description": "The connection after the change"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not the connection's owner, or an administrator sharing someone else's connection"
+          },
+          "404": {
+            "description": "Connection not found"
+          },
+          "409": {
+            "description": "The connection has no owner and cannot be made personal"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change a git connection's settings",
+        "tags": [
+          "Git Providers"
+        ]
       }
     },
     "/git-connections/{connection_id}/activate": {
@@ -148415,7 +148784,7 @@
         ]
       },
       "post": {
-        "description": "Uses the token of a connection you own, so the repository is created as\nyou and with exactly the access that token has. Another user's connection\nanswers 404. Pushing code into the new repository is a separate step.",
+        "description": "Uses a connection you connected, or one shared with the team, and needs\nboth `git_repositories:create` and `git_repositories:write`. The repository is created with exactly the access\nthat connection's credential has. Someone else's personal connection\nanswers 403 with `code: connection_not_shared`. Pushing code into the new\nrepository is a separate step.",
         "operationId": "create_repository",
         "parameters": [
           {
@@ -148451,19 +148820,19 @@
             "description": "Repository created"
           },
           "400": {
-            "description": "Invalid name, owner or description, or the connection is inactive"
+            "description": "Invalid name, owner or description, or the connection is expired or its provider inactive"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the connection is someone else's and not shared"
           },
           "404": {
-            "description": "Connection not found, or not owned by the caller"
+            "description": "Connection not found"
           },
           "409": {
-            "description": "A repository with that name already exists"
+            "description": "A repository with that name already exists, or the connection is deactivated"
           },
           "502": {
             "description": "The git provider rejected or failed the request"
@@ -148474,7 +148843,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Create an empty repository through one of your git connections",
+        "summary": "Create an empty repository through a git connection",
         "tags": [
           "Git Provider Connections"
         ]
@@ -148482,7 +148851,7 @@
     },
     "/git-connections/{connection_id}/repositories/{owner}/{repo}/commits": {
       "post": {
-        "description": "Adds a commit on top of the branch with the files given, using the token\nof a connection you own, so the push has exactly the access that token\nhas. History is never rewritten. Another user's connection answers 404.",
+        "description": "Adds a commit on top of the branch with the files given, through a\nconnection you connected or one shared with the team, so the push has\nexactly the access that connection's credential has. History is never\nrewritten. Someone else's personal connection answers 403 with\n`code: connection_not_shared`.",
         "operationId": "commit_repository_files",
         "parameters": [
           {
@@ -148536,19 +148905,19 @@
             "description": "Files committed"
           },
           "400": {
-            "description": "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive"
+            "description": "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the connection is someone else's and not shared"
           },
           "404": {
-            "description": "Connection not found, or not owned by the caller"
+            "description": "Connection not found"
           },
           "409": {
-            "description": "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)"
+            "description": "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated"
           },
           "502": {
             "description": "The git provider failed the request"
@@ -148562,7 +148931,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Commit files to a repository through one of your git connections",
+        "summary": "Commit files to a repository through a git connection",
         "tags": [
           "Git Provider Connections"
         ]
@@ -148570,7 +148939,7 @@
     },
     "/git-connections/{connection_id}/repositories/{owner}/{repo}/pull-requests": {
       "post": {
-        "description": "Uses the token of a connection you own. The head branch must already\nexist, for example after committing to it. Another user's connection\nanswers 404.",
+        "description": "Uses a connection you connected, or one shared with the team. The head\nbranch must already exist, for example after committing to it. Someone\nelse's personal connection answers 403 with `code: connection_not_shared`.",
         "operationId": "open_repository_pull_request",
         "parameters": [
           {
@@ -148624,16 +148993,19 @@
             "description": "Pull request opened"
           },
           "400": {
-            "description": "Invalid title, branch or body, or the connection is inactive"
+            "description": "Invalid title, branch or body, or the connection is expired or its provider inactive"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the connection is someone else's and not shared"
           },
           "404": {
-            "description": "Connection not found, or not owned by the caller"
+            "description": "Connection not found"
+          },
+          "409": {
+            "description": "The connection is deactivated"
           },
           "502": {
             "description": "The git provider rejected or failed the request"
@@ -148644,7 +149016,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Open a pull request through one of your git connections",
+        "summary": "Open a pull request through a git connection",
         "tags": [
           "Git Provider Connections"
         ]
@@ -150590,7 +150962,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the repository's git connection is someone else's and not shared (`code: connection_not_shared`)"
           }
         },
         "security": [
@@ -160805,6 +161177,16 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -160916,7 +161298,14 @@
             "description": "Invalid minimum severity or provider configuration"
           },
           "403": {
-            "description": "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
           },
           "404": {
             "description": "Provider not found"
@@ -161021,6 +161410,16 @@
           },
           "400": {
             "description": "Invalid minimum severity or provider configuration"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -161136,7 +161535,14 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -161243,6 +161649,16 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -161283,6 +161699,16 @@
         "responses": {
           "204": {
             "description": "Successfully deleted provider"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -161387,7 +161813,14 @@
             "description": "Invalid minimum severity or masked provider configuration"
           },
           "403": {
-            "description": "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
           },
           "404": {
             "description": "Provider not found"
@@ -170311,7 +170744,7 @@
             "description": "Connection, repository or branch not usable"
           },
           "403": {
-            "description": "Insufficient permissions, or no access to every project in the group"
+            "description": "Insufficient permissions, no access to every project in the group, or a git connection that is someone else's and not shared (`code: connection_not_shared`)"
           },
           "404": {
             "description": "Project group not found"
@@ -170606,7 +171039,7 @@
             "description": "Invalid input, including an invalid managed service or variable; nothing was created"
           },
           "403": {
-            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"
+            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"
           },
           "409": {
             "description": "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"
@@ -170956,13 +171389,13 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
+            "description": "Forbidden; choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
           },
           "404": {
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
+            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or its git connection or repository changed while the request was being saved (reload it and try again), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
           },
           "500": {
             "description": "Internal server error"
@@ -201386,13 +201819,13 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden; or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
+            "description": "Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it (`code: connection_not_shared`); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
           },
           "404": {
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
+            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or its git connection or repository changed while the request was being saved (reload it and try again), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed. Or another change to its git settings or webhook is still running; try again in a moment"
           },
           "500": {
             "description": "Internal server error"
@@ -201448,6 +201881,9 @@
           "404": {
             "description": "Project not found"
           },
+          "409": {
+            "description": "Another change to the project's git settings or webhook is still running; try again in a moment"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -201501,6 +201937,9 @@
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "Another change to the project's git settings or webhook is still running; try again in a moment"
           },
           "500": {
             "description": "Internal server error"
@@ -210286,13 +210725,13 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
+            "description": "Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045); or the change of source now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been made"
           },
           "404": {
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
+            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or its git connection or repository changed while the request was being saved (reload it and try again), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
@@ -217520,6 +217959,137 @@
         "summary": "List the internal addresses one of your sandboxes may call",
         "tags": [
           "Internal Access"
+        ]
+      }
+    },
+    "/security-notifications": {
+      "get": {
+        "operationId": "get_security_notifications",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityNotificationsResponse"
+                }
+              }
+            },
+            "description": "Security notifications, their settings and destinations"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the security notifications and the destinations that receive them",
+        "tags": [
+          "Security Notifications"
+        ]
+      },
+      "put": {
+        "description": "The change is itself a security event: the approved destinations are\nnotified of it, one it removes included, and that notification cannot be\nturned off.",
+        "operationId": "update_security_notifications",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSecurityNotificationsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityNotificationsResponse"
+                }
+              }
+            },
+            "description": "The settings after the change"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unknown or repeated notification or destination, a notification that cannot be turned off, or nothing to change"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Turn security notifications on or off, and approve who receives them",
+        "tags": [
+          "Security Notifications"
         ]
       }
     },
@@ -225930,6 +226500,9 @@
           "403": {
             "description": "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"
           },
+          "409": {
+            "description": "The caller is an administrator who could not sign in again without a second factor"
+          },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
           },
@@ -225992,6 +226565,7 @@
             "bearer_auth": []
           }
         ],
+        "summary": "Authorize a self-service MFA request (`/users/me/mfa/*`) and return the\ncaller's own user row.",
         "tags": [
           "Users"
         ]
@@ -226572,7 +227146,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "User is deleted, or has no MFA enrolled, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
+            "description": "User is deleted, has no MFA enrolled, or is the only administrator who can sign in, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
           },
           "428": {
             "description": "Recent identity verification (step-up) required"
@@ -232753,6 +233327,10 @@
     {
       "description": "User notification preferences and settings",
       "name": "Notification Preferences"
+    },
+    {
+      "description": "Which security events notify, and which destinations an administrator approved to receive them",
+      "name": "Security Notifications"
     },
     {
       "description": "DNS provider management endpoints",

@@ -120,6 +120,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`analytics`](#analytics-alias-stats) - View project analytics
 - [`funnels`](#funnels-alias-funnel) - Manage analytics funnels for projects
 - [`notification-preferences`](#notification-preferences-alias-notif-prefs) - Manage notification preferences
+- [`security-notifications`](#security-notifications-alias-security-alerts) - Notify administrators when security-relevant changes happen
 - [`skills`](#skills-alias-skill) - Manage AI skill definitions (global or project-scoped)
 - [`mcp-servers`](#mcp-servers) - Manage MCP server definitions (global or project-scoped)
 - [`mcp`](#mcp) - Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)
@@ -3626,6 +3627,7 @@ Manage Git provider connections
 - `sync` - Sync repositories for a Git connection
 - `update-token` - Update access token for a Git connection
 - `validate` - Validate a Git connection
+- `update` - Change who may use a git connection: only its owner, or everyone on this Temps
 - `run-health-check` - Run an on-demand health check for a git connection
 - `create-repository` - Create an empty repository through one of your git connections
 - `commit-repository-files` - Commit files to a repository through one of your git connections
@@ -3737,6 +3739,21 @@ Validate a Git connection
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Connection ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+#### `providers connections update`
+
+Change who may use a git connection: only its owner, or everyone on this Temps
+
+**Usage:** `providers connections update <connection-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--scope <value>` | `team` lets everyone act with this connection's credential; only its owner may share it. An administrator may set it back to `personal` (one of: personal, team) | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `providers connections run-health-check`
@@ -21890,6 +21907,54 @@ Reset notification preferences to defaults
 |------|-------------|---------|----------|
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+## `security-notifications` (alias: `security-alerts`)
+
+Notify administrators when security-relevant changes happen
+
+**Subcommands:**
+
+- `show` (`get`) - List security notifications, whether each is sent and which destinations receive them
+- `enable` - Send the given security notifications (keys from `show`)
+- `disable` - Stop sending the given security notifications (keys from `show`)
+- `approve` - Send security notifications to the given destinations (keys from `show`)
+- `remove` - Stop sending security notifications to the given destinations (keys from `show`)
+
+### `security-notifications show` (alias: `get`)
+
+List security notifications, whether each is sent and which destinations receive them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `security-notifications enable`
+
+Send the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications enable <keys...>`
+
+### `security-notifications disable`
+
+Stop sending the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications disable <keys...>`
+
+### `security-notifications approve`
+
+Send security notifications to the given destinations (keys from `show`)
+
+**Usage:** `security-notifications approve <destinations...>`
+
+### `security-notifications remove`
+
+Stop sending security notifications to the given destinations (keys from `show`)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `security-notifications remove <destinations...>`
 
 ## `skills` (alias: `skill`)
 

@@ -89,6 +89,22 @@ pub trait NotificationService: Send + Sync {
         ))
     }
 
+    /// Tell the addresses in `message.to`, and nobody else, about a change to
+    /// an account. `Ok(false)` when nothing can send email.
+    ///
+    /// For a message that carries no secret: unlike
+    /// [`send_transactional_email`](Self::send_transactional_email), whose
+    /// links sign somebody in, it may go through any provider that sends
+    /// email, also one that is not an SMTP server.
+    ///
+    /// Default impl sends it as transactional email.
+    async fn send_account_notice(&self, message: EmailMessage) -> Result<bool, NotificationError> {
+        if !self.is_email_provider_configured().await? {
+            return Ok(false);
+        }
+        self.send_transactional_email(message).await.map(|()| true)
+    }
+
     /// Whether an enabled **email** provider exists specifically.
     ///
     /// [`is_configured`] returns true if *any* notification provider is

@@ -26,6 +26,25 @@ pub(super) fn mfa_locked_problem(retry_after_seconds: i64) -> Problem {
         .build()
 }
 
+/// Response for a sign-in challenge that can no longer be completed: it is
+/// missing, expired, or was discarded after too many wrong codes. Unlike
+/// [`invalid_mfa_problem`] it is not retryable with another code, so the
+/// `MFA_CHALLENGE_ENDED` code tells the client to restart sign-in.
+pub(crate) fn mfa_challenge_ended_problem(title: &str, detail: &str) -> Problem {
+    temps_core::error_builder::ErrorBuilder::new(StatusCode::UNAUTHORIZED)
+        .type_("https://temps.sh/probs/mfa-challenge-ended")
+        .title(title)
+        .detail(detail)
+        .value("error_code", "MFA_CHALLENGE_ENDED")
+        .build()
+}
+
+pub(super) fn invalid_mfa_problem() -> Problem {
+    problem_new(StatusCode::UNAUTHORIZED)
+        .with_title("MFA Verification Failed")
+        .with_detail("The verification code is incorrect or has expired. Please try again with a new code from your authenticator app.")
+}
+
 impl From<UserServiceError> for Problem {
     fn from(err: UserServiceError) -> Self {
         match err {
@@ -177,6 +196,19 @@ impl From<UserServiceError> for Problem {
             UserServiceError::SsoChallengeEnded { .. } => problem_new(StatusCode::UNAUTHORIZED)
                 .with_title("Sign-in Challenge Ended")
                 .with_detail(err.to_string()),
+            UserServiceError::PasswordMfaSetupForbidden { .. } => {
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_title("Enrolment Not Available")
+                    .with_detail(err.to_string())
+            }
+            UserServiceError::MfaNeededToSignIn { .. }
+            | UserServiceError::LastAdministratorWithMfa { .. } => {
+                problem_new(StatusCode::CONFLICT)
+                    .with_title("Second Factor Required")
+                    .with_detail(format!(
+                        "{err}. Turn one of the two rules off in Settings → Security first."
+                    ))
+            }
         }
     }
 }

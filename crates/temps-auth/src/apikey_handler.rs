@@ -706,6 +706,8 @@ pub async fn rotate_api_key(
         },
         api_key_id: rotated.id,
         api_key_name: rotated.name.clone(),
+        role_type: rotated.role_type.clone(),
+        permissions: rotated.permissions.clone(),
         expires_at: rotated.expires_at,
         allowed_cidrs: rotated.allowed_cidrs.clone(),
     };

@@ -463,3 +463,82 @@ pub(crate) async fn record_pending_elevation(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temps_core::security_events::classify_security_event;
+
+    fn confirmed(role: &str) -> SsoRoleElevationConfirmedAudit {
+        SsoRoleElevationConfirmedAudit {
+            context: AuditContext {
+                user_id: 1,
+                ip_address: Some("203.0.113.9".to_string()),
+                user_agent: "console".to_string(),
+            },
+            target_user_id: 7,
+            username: "sam".to_string(),
+            request_id: uuid::Uuid::nil(),
+            provider_id: 3,
+            role: role.to_string(),
+            sessions_revoked: 1,
+        }
+    }
+
+    /// Single sign-on no longer gives an administrator role by itself: the
+    /// role waits for an administrator, and their confirmation is what makes
+    /// the user one. That record, as it is written, is the security event
+    /// "administrator created or promoted"; a confirmed role that is not an
+    /// administrator's is not.
+    #[test]
+    fn a_confirmed_administrator_role_request_is_an_administrator_promotion() {
+        let audit = confirmed("admin");
+        let payload = AuditOperation::serialize(&audit).unwrap();
+        let matched = classify_security_event(&audit.operation_type(), Some(1), &payload)
+            .unwrap()
+            .expect("a confirmed administrator role is a security event");
+        assert_eq!(matched.rule.key, "administrator_granted");
+        assert_eq!(
+            matched.operation.action,
+            "confirmed the administrator role a user's sign-in asked for"
+        );
+        let details: Vec<(&str, &str)> = matched
+            .details
+            .iter()
+            .map(|(label, value)| (*label, value.as_str()))
+            .collect();
+        assert_eq!(
+            details,
+            [("User", "sam"), ("User ID", "7"), ("Role", "admin")]
+        );
+
+        let audit = confirmed("user");
+        let payload = AuditOperation::serialize(&audit).unwrap();
+        assert_eq!(
+            classify_security_event(&audit.operation_type(), Some(1), &payload).unwrap(),
+            None
+        );
+    }
+
+    /// Asking for the role and having it dismissed give nobody access, and a
+    /// link between an account and the identity it signs in with is not one
+    /// of the changes these notifications report.
+    #[test]
+    fn requests_dismissals_and_identity_links_are_not_security_events() {
+        for operation in [
+            "SSO_ROLE_ELEVATION_REQUESTED",
+            "SSO_ROLE_ELEVATION_DISMISSED",
+            "SSO_LAST_ADMIN_ROLE_KEPT",
+            "SSO_IDENTITY_LINKED",
+            "SSO_LINK_ALLOWED",
+            "SSO_LINK_RESET",
+            "SSO_LINK_REFUSED",
+            "SSO_IDENTITY_MISMATCH",
+        ] {
+            assert!(
+                !temps_core::security_events::is_security_operation(operation),
+                "{operation}"
+            );
+        }
+    }
+}

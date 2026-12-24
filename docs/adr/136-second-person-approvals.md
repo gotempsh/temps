@@ -280,8 +280,8 @@ changes:
   turned on either before the change, which is then refused, or after it. The
   migration creates that row, because a lock on a row that does not exist
   holds nobody back.
-  Before something a rolled-back write does not undo (a repository or webhook
-  at the Git provider), the settings are read once more without the lock.
+  Before something a rolled-back write does not undo (a repository created at
+  the Git provider), the settings are read once more without the lock.
 - `Settled`: there is nobody to ask, with approvals on or off. Temps acts on
   its own, an operator acts from the host, or the request does not change what
   the gate protects. Nothing is read.
@@ -445,6 +445,23 @@ A project whose containers get the host's Docker socket (ADR-045) is deployed
 and changed by administrators only. The replayed request has the approver's
 authority, so that rule is asked of the requester before the request is held,
 and the approver is told that what they approve is root on the server.
+
+A project deploys through its Git connection, and a connection is used by the
+person who connected it, or by the team once they share it. That is asked of
+the person who wants the change, before the request is held and again when it
+runs: the approver lends neither their own connections nor their permissions.
+
+Not gated, because none of them gives anybody an account, a decision or a way
+to run code:
+
+- Sharing a Git connection with the team, or taking it back. Only its owner
+  shares it, and what they share is their own access. Pointing a project at it
+  is a change of source and waits.
+- Turning a rule that requires a second factor on or off. Somebody who approves
+  has a second factor of their own whatever the rules say (D6).
+- Choosing which security notifications are sent and who receives them. The
+  destinations approved until then are told of every such change, and that
+  notification cannot be turned off.
 
 #### Who the second person can be
 

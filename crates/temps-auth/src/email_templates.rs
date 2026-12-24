@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use temps_core::notifications::{DynNotificationService, EmailMessage, NotificationError};
+use tracing::warn;
 
 pub struct AuthEmailService {
     notification_service: DynNotificationService,
@@ -18,11 +19,30 @@ impl AuthEmailService {
     /// (password reset, email verification) is configured. This is
     /// specifically an *email* provider — a Slack-only notification setup
     /// does not count, since those features need a real inbox delivery.
+    ///
+    /// A lookup that fails answers `false`, which is right only for a caller
+    /// that then refuses to act (the reset form says mail is unavailable).
+    /// One that would skip a message on `false` reads
+    /// [`Self::email_provider_configured`] and reports the failure.
     pub async fn is_email_provider_configured(&self) -> bool {
+        match self.email_provider_configured().await {
+            Ok(configured) => configured,
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "could not read whether an email provider is configured; mail is reported as unavailable"
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether an enabled email provider exists, or why that could not be
+    /// read. `Ok(false)` is a confirmed absence, never a failed lookup.
+    pub async fn email_provider_configured(&self) -> Result<bool, NotificationError> {
         self.notification_service
             .is_email_provider_configured()
             .await
-            .unwrap_or(false)
     }
 
     pub async fn send_verification_email(
@@ -107,6 +127,44 @@ impl AuthEmailService {
         self.notification_service
             .send_transactional_email(message)
             .await
+    }
+
+    /// Tell the previous address of an account that it was replaced: the
+    /// holder may not have asked for it, and from now on hears nothing at
+    /// that address. The new address is left out, and so is the instance's
+    /// when `external_url` (its configured one) is `None`.
+    /// Returns `false` when nothing can send email.
+    pub async fn send_email_changed_notice(
+        &self,
+        previous_email: &str,
+        external_url: Option<&str>,
+        by_the_account: bool,
+    ) -> Result<bool, NotificationError> {
+        let account = match external_url {
+            Some(url) => format!(
+                "your account at {}",
+                temps_core::security_events::url_without_credentials(url)
+            ),
+            None => "your account on a Temps instance".to_string(),
+        };
+        let who = if by_the_account {
+            "It was changed from the account itself."
+        } else {
+            "An administrator changed it."
+        };
+        let message = EmailMessage {
+            to: vec![previous_email.to_string()],
+            subject: "Your account's email address was changed".to_string(),
+            body: format!(
+                "The email address of {account} was changed, and it is no longer \
+                 this one. {who}\n\nIf you did not expect this, contact an administrator of the \
+                 instance now: whoever holds the new address may be able to take over the account."
+            ),
+            html_body: None,
+            from: None,
+            reply_to: None,
+        };
+        self.notification_service.send_account_notice(message).await
     }
 }
 
@@ -216,6 +274,32 @@ mod tests {
         assert!(html.contains("https://app.example.com/auth/reset-password?token=reset-token-456"));
         assert!(html.contains("reset-token-456"));
         assert!(html.contains("This link will expire in 1 hour"));
+    }
+
+    /// The notice goes to the address that was replaced, says who replaced it
+    /// and does not name the new one.
+    #[tokio::test]
+    async fn the_previous_address_is_told_who_replaced_it() {
+        for (by_the_account, who) in [
+            (true, "It was changed from the account itself."),
+            (false, "An administrator changed it."),
+        ] {
+            let mock_service = Arc::new(MockNotificationService::new());
+            AuthEmailService::new(mock_service.clone())
+                .send_email_changed_notice(
+                    "old@example.com",
+                    Some("https://example.com"),
+                    by_the_account,
+                )
+                .await
+                .unwrap();
+            let sent = mock_service.get_sent_emails().await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].to, ["old@example.com"]);
+            assert!(sent[0].body.contains(who), "{}", sent[0].body);
+            // It also goes out where passwords cannot be reset by email.
+            assert!(!sent[0].body.contains("reset"), "{}", sent[0].body);
+        }
     }
 
     #[tokio::test]

@@ -1,18 +1,44 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::AppState;
+use crate::services::compose_security::ComposeSecurityService;
 use axum::{
     extract::{Extension, Path, State},
-    Json,
+    routing::get,
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_auth::{project_permission_guard, project_scope_guard, RequireAuth};
-use temps_core::{problemdetails::Problem, AuditOperation, RequestMetadata};
+use temps_core::{problemdetails::Problem, AuditLogger, AuditOperation, RequestMetadata};
 use temps_entities::compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy};
 use temps_presets::compose_security::{ComposeSecurityCheckDefinition, ComposeSecurityCheckExt};
 use utoipa::ToSchema;
+
+/// State for the Compose security routes. Kept separate from the projects
+/// `AppState` so they depend only on what they use.
+pub struct ComposeSecurityAppState {
+    pub compose_security_service: Arc<ComposeSecurityService>,
+    pub audit_service: Arc<dyn AuditLogger>,
+    /// Asked before a policy changes (ADR-136).
+    pub approval_gate: temps_auth::ApprovalGate,
+    /// Team-based project access; `None` when no plugin provides the check.
+    pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+}
+
+pub fn configure_compose_security_routes() -> Router<Arc<ComposeSecurityAppState>> {
+    Router::new()
+        .route(
+            "/projects/{id}/compose-security",
+            get(get_compose_security).put(update_compose_security),
+        )
+        // The policy is saved before its audit record is written. A console
+        // that disconnects in between must not leave a changed policy without
+        // the record, which is also what notifies administrators.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
+}
 
 #[derive(Serialize, ToSchema)]
 pub struct ComposeSecurityResponse {
@@ -37,18 +63,18 @@ pub struct UpdateComposeSecurityRequest {
     params(("id" = i32, Path, description = "Project ID")),
     responses((status = 200, body = ComposeSecurityResponse), (status = 403, description = "Forbidden"), (status = 404, description = "Project not found")))]
 pub async fn get_compose_security(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<ComposeSecurityAppState>>,
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
 ) -> Result<Json<ComposeSecurityResponse>, Problem> {
     project_permission_guard!(auth, ProjectsRead, id, state.project_access_checker);
     project_scope_guard!(auth, id);
-    let policy = state.project_service.compose_security_policy(id).await?;
+    let policy = state.compose_security_service.policy(id).await?;
     Ok(Json(ComposeSecurityResponse {
         policy,
         legacy_migration_pending: state
-            .project_service
-            .compose_security_legacy_migration_pending(id)
+            .compose_security_service
+            .legacy_migration_pending(id)
             .await?,
         checks: ComposeSecurityCheck::catalog(),
         can_edit: auth.is_admin() && auth.has_permission(&temps_auth::Permission::ProjectsWrite),
@@ -59,7 +85,7 @@ pub async fn get_compose_security(
     params(("id" = i32, Path, description = "Project ID")), request_body = UpdateComposeSecurityRequest,
     responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings or missing acknowledgement"), (status = 409, description = "The policy changed; refresh before retrying. Or an approved policy no longer matches the one it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"), (status = 403, description = "Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)"), (status = 404, description = "Project not found")))]
 pub async fn update_compose_security(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<ComposeSecurityAppState>>,
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
@@ -85,8 +111,8 @@ pub async fn update_compose_security(
     )
     .await?;
     let previous = state
-        .project_service
-        .update_compose_security_policy(
+        .compose_security_service
+        .update(
             id,
             auth.user_id(),
             crate::services::compose_security::PolicyChange {
@@ -113,8 +139,8 @@ pub async fn update_compose_security(
     Ok(Json(ComposeSecurityResponse {
         policy: request.policy,
         legacy_migration_pending: state
-            .project_service
-            .compose_security_legacy_migration_pending(id)
+            .compose_security_service
+            .legacy_migration_pending(id)
             .await?,
         checks: ComposeSecurityCheck::catalog(),
         can_edit: true,
@@ -170,6 +196,9 @@ pub fn reject_legacy_sandbox_grants(config: Option<&serde_json::Value>) -> Resul
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod disconnect_tests;
 
 #[cfg(test)]
 mod tests {

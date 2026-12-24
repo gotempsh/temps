@@ -641,6 +641,7 @@ impl temps_deployer::ImageBuilder for ImageStore {
             platform: "linux/amd64".to_string(),
             size_bytes: 0,
             tags: vec![image_name.to_string()],
+            repo_digests: Vec::new(),
             created: None,
             working_dir: None,
             config: None,

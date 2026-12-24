@@ -157,6 +157,7 @@ impl TempsPlugin for CloudPlugin {
                         .require_service::<temps_cloud_client::ConsoleDispatchSlot>()
                         .as_ref()
                         .clone(),
+                    context.require_service::<dyn temps_core::AuditLogger>(),
                 );
                 service.start_backup_lifecycle_notify(
                     context.require_service::<dyn temps_core::JobQueue>(),
@@ -171,6 +172,7 @@ impl TempsPlugin for CloudPlugin {
             context.require_service::<CloudService>(),
             context.require_service::<dyn temps_core::AuditLogger>(),
             temps_auth::ApprovalGate::from_context(context),
+            context.require_service::<dyn temps_core::security_events::CloudSecurityDestination>(),
             // ADR-042 P3, and deliberately `get_service`: a build with no OTel
             // plugin, or an instance with no local span source, has nothing to
             // activate and must still be able to enroll. `require_service` here

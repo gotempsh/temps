@@ -21,6 +21,7 @@ use temps_core::problemdetails::{self, Problem};
 use tracing::error;
 use utoipa::ToSchema;
 
+use crate::services::project::GitSourceGrant;
 use crate::services::types::{CreateProjectEnvVar, CreateProjectRequest, Project, SlugClaimCaller};
 use crate::ProjectService;
 use std::sync::Arc;
@@ -871,6 +872,9 @@ pub struct TemplateServiceRequest {
     /// Source for a service that builds from source; unused for image
     /// services.
     pub repository: Option<RepositoryTarget>,
+    /// Who must still be allowed to use `repository`'s connection when the
+    /// project is created.
+    pub git_source: GitSourceGrant,
     pub runtime_overrides: TemplateRuntimeOverrides,
     /// Hold the first deployment until [`TemplateServiceCreator::queue_first_deployment`].
     pub defer_initial_deployment: bool,
@@ -1062,6 +1066,7 @@ impl TemplateServiceCreator {
                 caller.slug_claim,
                 request.defer_initial_deployment,
                 request.instantiation_token.clone(),
+                request.git_source.clone(),
             )
             .await
             .inspect_err(|error| {

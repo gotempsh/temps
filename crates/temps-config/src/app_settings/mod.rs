@@ -17,7 +17,7 @@ mod error_ingest;
 mod ip_names;
 mod on_demand_zone;
 mod otel_backup;
-mod session_lifetime;
+mod session_rules;
 mod shield;
 #[cfg(test)]
 mod tests;
@@ -37,8 +37,8 @@ pub use otel_backup::{
     DEFAULT_OTEL_RATE_LIMIT_WINDOW_SECS, DEFAULT_OTEL_S3_ARCHIVE_PREFIX,
     MAX_BACKUP_EXECUTOR_MAX_CONCURRENT,
 };
-use session_lifetime::default_session_lifetime_hours;
-pub use session_lifetime::{
+use session_rules::default_session_lifetime_hours;
+pub use session_rules::{
     DEFAULT_SESSION_LIFETIME_HOURS, SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
 };
 pub use shield::ShieldSettings;
@@ -364,6 +364,20 @@ pub struct AppSettings {
     /// restarting the binary.
     #[serde(default)]
     pub require_mfa_for_admins: bool,
+
+    /// When `true`, every person needs a second factor to sign in, whatever
+    /// their role. One who has none sets it up while signing in, with a
+    /// password or through single sign-on, before a session is issued. A
+    /// session that began without a second factor stops working, and its
+    /// owner signs in again. API keys, deployment tokens and existing CLI
+    /// logins are not sign-ins and keep working; a new one approved in the
+    /// browser needs the second factor too. Defaults to off.
+    ///
+    /// `require_mfa_for_admins` stays the stricter rule for administrators:
+    /// with both on, an administrator without a second factor cannot set one
+    /// up with a password alone.
+    #[serde(default)]
+    pub require_mfa_for_all_users: bool,
 
     /// How long a console session lasts after sign-in, in hours. Applies to
     /// sessions issued after a change; existing sessions keep the expiry
@@ -2746,6 +2760,7 @@ impl Default for AppSettings {
             shield: ShieldSettings::default(),
             setup_complete: false,
             require_mfa_for_admins: false,
+            require_mfa_for_all_users: false,
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
@@ -3022,12 +3037,6 @@ impl AppSettings {
                     serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
-            let session_lifetime_hours = session_lifetime::stored_hours(&value);
-            // Nor may an unrelated bad section switch off the admin MFA rule.
-            let require_mfa_for_admins = value
-                .get("require_mfa_for_admins")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or_default();
             // An unrelated bad section must not reopen or move a public
             // listener an administrator configured.
             let vault_agent_proxy = value
@@ -3041,8 +3050,6 @@ impl AppSettings {
             let private_server = PrivateServerSettings::from_document(&value);
             Self {
                 anonymous_telemetry_enabled,
-                session_lifetime_hours,
-                require_mfa_for_admins,
                 private_server,
                 expose_platform_identity,
                 clickhouse,
@@ -3051,7 +3058,7 @@ impl AppSettings {
                 managed_service_healthchecks,
                 preview_gateway,
                 vault_agent_proxy,
-                ..Self::default()
+                ..session_rules::readable_sign_in_rules(&value)
             }
         })
     }

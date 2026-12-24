@@ -220,6 +220,47 @@ pub async fn legacy_migration_pending(
     )
 }
 
+/// A project's Compose security policy, for the routes that read and change
+/// it. It holds only the database, so those routes do not depend on the whole
+/// project service.
+pub struct ComposeSecurityService {
+    db: std::sync::Arc<temps_database::DbConnection>,
+}
+
+impl ComposeSecurityService {
+    pub fn new(db: std::sync::Arc<temps_database::DbConnection>) -> Self {
+        Self { db }
+    }
+
+    /// The policy in force for `project_id`: the default when none was saved.
+    pub async fn policy(
+        &self,
+        project_id: i32,
+    ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+        read(self.db.as_ref(), project_id).await
+    }
+
+    /// Whether the project still has grants from before per-check policies
+    /// that nobody has reviewed.
+    pub async fn legacy_migration_pending(
+        &self,
+        project_id: i32,
+    ) -> Result<bool, ComposeSecurityError> {
+        legacy_migration_pending(self.db.as_ref(), project_id).await
+    }
+
+    /// Saves the policy (see [`update`]) and returns the one it replaced.
+    pub async fn update(
+        &self,
+        project_id: i32,
+        actor: i32,
+        change: PolicyChange,
+        clearance: &Clearance,
+    ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+        update(self.db.as_ref(), project_id, actor, change, clearance).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

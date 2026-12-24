@@ -134,13 +134,16 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import { useTheme } from 'next-themes'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { TimeAgo } from '@/components/utils/TimeAgo'
 import { FrameworkSelector } from '../FrameworkSelector'
 import { ProviderLogo } from '@/components/git/ProviderLogo'
+import { projectConnectionFlag } from '@/components/git/connection-scope'
+import { Callout } from '@temps-sdk/ds'
+import { AuthContext } from '@/contexts/AuthContext-shared'
 import {
   repositoryConnectionBasePath,
   repositoryConnectionPath,
@@ -202,6 +205,10 @@ function GitSettingsInline({
   const currentProvider = providers.find(
     (p) => p.id === currentConnection?.provider_id
   )
+  // A project on someone else's personal connection keeps deploying; say
+  // whose it is and how to stop depending on it.
+  const viewerId = useContext(AuthContext)?.user?.id
+  const connectionFlag = projectConnectionFlag(currentConnection, viewerId)
 
   const {
     data: branchesData,
@@ -801,6 +808,11 @@ function GitSettingsInline({
                 </Button>
               </div>
             </div>
+            {connectionFlag && (
+              <Callout tone="warning" title="Someone else's connection">
+                {connectionFlag}
+              </Callout>
+            )}
           </CardContent>
         </Card>
       )}

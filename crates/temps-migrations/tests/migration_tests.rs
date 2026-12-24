@@ -10743,6 +10743,62 @@ async fn test_image_user_columns_on_deployments_up_and_down() -> anyhow::Result<
     Ok(())
 }
 
+/// A downgrade would drop what administrators chose, so it refuses until those
+/// rows are removed; the remembered sign-in networks alone do not hold it back.
+#[tokio::test]
+async fn security_notification_downgrade_keeps_what_administrators_chose() -> anyhow::Result<()> {
+    let container = start_pg_container!("security notification downgrade");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261225_000002_security_event_notifications";
+    Migrator::up(&db, None).await?;
+    db.execute_unprepared(
+        "INSERT INTO users(id,name,email) VALUES(9921,'Owner','owner@example.test');
+         INSERT INTO user_sign_in_networks(user_id,network_key) VALUES(9921,'network')",
+    )
+    .await?;
+    for (table, insert) in [
+        (
+            "security_notification_settings",
+            "INSERT INTO security_notification_settings(event_key,enabled) VALUES('administrator_granted',false)",
+        ),
+        (
+            "security_notification_destinations",
+            "INSERT INTO security_notification_destinations(provider_id) VALUES(NULL)",
+        ),
+    ] {
+        db.execute_unprepared(insert).await?;
+        let error = roll_back_through(&db, name)
+            .await
+            .expect_err("a stored choice must not be discarded");
+        assert!(error.to_string().contains("delete those rows"), "{error}");
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT count(*) AS count FROM {table}"),
+            ))
+            .await?
+            .expect("count row");
+        assert_eq!(row.try_get::<i64>("", "count")?, 1, "{table}");
+        db.execute_unprepared(&format!("DELETE FROM {table}"))
+            .await?;
+    }
+    roll_back_through(&db, name).await?;
+    for table in [
+        "security_notification_settings",
+        "security_notification_destinations",
+        "user_sign_in_networks",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table}");
+    }
+    Migrator::up(&db, None).await?;
+    assert!(table_exists(&db, "security_notification_settings").await?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn watch_delivery_recovery_migration_preserves_existing_receipts() -> anyhow::Result<()> {
     use sea_orm::{DatabaseBackend, Statement};
@@ -15395,7 +15451,7 @@ async fn second_person_approvals_migration_tracks_mfa_enrollment_and_round_trips
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261224_000022_second_person_approvals";
+    let target = "m20261225_000003_second_person_approvals";
     let migrations = Migrator::migrations();
     let migration = migrations.iter().find(|m| m.name() == target).unwrap();
     let manager = SchemaManager::new(&db);
@@ -15918,4 +15974,155 @@ async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> an
     assert_eq!(database_state(7).await?, (None, None, None, None, 4));
     assert_eq!(database_state(9).await?, (None, None, None, None, 0));
     Ok(())
+}
+
+/// Existing connections get a scope from what they are: a GitHub App
+/// installation or an ownerless connection is shared with the team, a token is
+/// personal, also when nobody is recorded as its owner. A row inserted without
+/// a scope (the previous binary after a rollback) is personal, and `down`
+/// removes both columns.
+#[tokio::test]
+async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261225_000001_git_connection_scope";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping git connection scope migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (8001, 'Owner', 'owner@example.com', now(), now()); \
+         INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (0, 'System', 'internal@example.com', now(), now()) ON CONFLICT DO NOTHING; \
+         INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at) \
+         VALUES (8001, 'Example', 'github', 'github_app', '{}', true, false, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, is_active, created_at, updated_at) VALUES \
+         (8001, 8001, 8001, 'app', 'Organization', '4242', true, now(), now()), \
+         (8002, 8001, 8001, 'token', 'User', NULL, true, now(), now()), \
+         (8003, 8001, NULL, 'ownerless', 'Organization', NULL, true, now(), now()), \
+         (8004, 8001, 8001, 'blank-installation', 'User', '  ', true, now(), now()), \
+         (8006, 8001, 0, 'internal-user', 'User', NULL, true, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, access_token, refresh_token, is_active, created_at, updated_at) VALUES \
+         (8007, 8001, 0, 'app-given-a-token', 'Organization', NULL, 'encrypted', NULL, true, now(), now()), \
+         (8008, 8001, NULL, 'ownerless-grant', 'User', NULL, NULL, 'encrypted', true, now(), now()), \
+         (8009, 8001, 0, 'app-with-a-cached-token', 'Organization', '4244', 'encrypted', NULL, true, now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(
+        connection_scope(&db, 8001).await?,
+        "team",
+        "an App installation is shared"
+    );
+    assert_eq!(
+        connection_scope(&db, 8002).await?,
+        "personal",
+        "a token stays personal"
+    );
+    assert_eq!(
+        connection_scope(&db, 8003).await?,
+        "team",
+        "an ownerless connection is shared"
+    );
+    assert_eq!(
+        connection_scope(&db, 8004).await?,
+        "personal",
+        "a blank installation is no App"
+    );
+    assert_eq!(
+        connection_scope(&db, 8006).await?,
+        "team",
+        "the internal user is nobody, so its connection is ownerless"
+    );
+    assert_eq!(
+        connection_scope(&db, 8007).await?,
+        "personal",
+        "someone's token entered on an App installation is not shared for them"
+    );
+    assert_eq!(
+        connection_scope(&db, 8008).await?,
+        "personal",
+        "nor is a grant whose owner is not recorded"
+    );
+    assert_eq!(
+        connection_scope(&db, 8009).await?,
+        "team",
+        "an App installation that caches its minted token is still shared"
+    );
+
+    db.execute_unprepared(
+        "INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, is_active, created_at, updated_at) \
+         VALUES (8005, 8001, 8001, 'old-binary', 'Organization', '4243', true, now(), now())",
+    )
+    .await?;
+    assert_eq!(
+        connection_scope(&db, 8005).await?,
+        "personal",
+        "a row without a scope is never shared by accident"
+    );
+    let invalid = db
+        .execute_unprepared(
+            "UPDATE git_provider_connections SET scope = 'everyone' WHERE id = 8001",
+        )
+        .await;
+    assert!(invalid.is_err(), "only personal and team are accepted");
+
+    roll_back_through(&db, MIGRATION).await?;
+    let columns = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.columns \
+             WHERE table_name = 'git_provider_connections' AND column_name IN ('scope', 'team_id')"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?;
+    assert_eq!(columns, 0, "down removes scope and team_id");
+    Ok(())
+}
+
+/// The stored scope of git connection `id`.
+async fn connection_scope(db: &DatabaseConnection, id: i32) -> anyhow::Result<String> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT scope FROM git_provider_connections WHERE id = $1",
+            [id.into()],
+        ))
+        .await?
+        .expect("the connection exists")
+        .try_get::<String>("", "scope")?)
 }

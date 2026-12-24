@@ -3,8 +3,6 @@
 
 //! Git source updates for a project.
 
-use sea_orm::TryIntoModel;
-
 use super::*;
 
 /// Whether changing `repo_owner`/`repo_name` would leave `git_url` pointing at
@@ -77,16 +75,19 @@ impl ProjectService {
             is_public_repo,
             pull_only_root_directory,
             caller,
+            GitSourceGrant::trusted(),
             &super::SourceCheck::NotGated,
         )
         .await
     }
 
-    /// [`Self::update_git_settings`], refused when the locked project no
-    /// longer has the source `checked_source` (ADR-136).
+    /// [`Self::update_git_settings`] on behalf of a request, holding the
+    /// project to what the request was authorized for: `git_source` is what its
+    /// caller may attach, and `checked_source` what the approval gate decided
+    /// from (ADR-136).
     #[allow(
         clippy::too_many_arguments,
-        reason = "the same request fields as `update_git_settings`, plus who saves them and what was checked"
+        reason = "takes what `update_git_settings` takes, whose many callers name every argument, plus the grant and what was checked"
     )]
     pub async fn update_git_settings_checked(
         &self,
@@ -102,9 +103,10 @@ impl ProjectService {
         is_public_repo: Option<bool>,
         pull_only_root_directory: Option<bool>,
         caller: DeployCaller,
+        git_source: GitSourceGrant,
         checked_source: &super::SourceCheck,
     ) -> Result<Project, ProjectError> {
-        // Get the current project (includes the old gitlab_webhook_id / signing_token)
+        // Get the current project
         let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
             .await?
@@ -112,8 +114,8 @@ impl ProjectService {
                 "Project {} not found",
                 project_id
             )))?;
-        // Refused before any provider call when already stale; compared again
-        // under the row lock below, which is what makes it hold.
+        // Refused before the Git host is asked anything when already stale;
+        // compared again under the row lock below, which is what makes it hold.
         super::source_check::ensure_source_unchanged(
             checked_source,
             &project,
@@ -132,26 +134,13 @@ impl ProjectService {
             ));
         }
 
-        // Snapshot fields we need to reason about the old/new repo transition.
         let old_connection_id = project.git_provider_connection_id;
-        let old_repo_owner = project.repo_owner.clone();
-        let old_repo_name = project.repo_name.clone();
-        let old_gitlab_webhook_id = project.gitlab_webhook_id;
-        let old_bitbucket_hook_id = project.bitbucket_webhook_hook_id.clone();
-        let old_github_webhook_id = project.github_webhook_id;
-        // Gitea: no separate hook_id column — we clear gitea_webhook_signing_token
-        // on repo change / disconnect. The orphaned remote hook on Gitea is
-        // acceptable for v1 (no stored ID to call DELETE with).
-        // Generic: no remote API at all — just regenerate the token.
 
         // Verify git provider connection if provided.
         //
-        // Connections are scoped to the installation (workspace-wide), not to
-        // the user who created them: a GitHub App installation is shared by
-        // design, and PAT connections are intended to be usable by anyone
-        // with write access to the project, not just their creator. Access
-        // control for this endpoint is enforced by `permission_guard!` and
-        // `project_scope_guard!` in the handler, not by connection ownership.
+        // Whether the caller may use it was decided before
+        // (`authorize_git_source_change`) and is checked again under the row
+        // lock below.
         if let Some(connection_id) = git_provider_connection_id {
             if connection_id > 0 {
                 use temps_entities::git_provider_connections;
@@ -218,7 +207,7 @@ impl ProjectService {
         let existing_pull_only_root_directory = project.pull_only_root_directory;
 
         // Update the project
-        let mut active_project: projects::ActiveModel = project.clone().into();
+        let mut active_project: projects::ActiveModel = project.into();
         active_project.main_branch = Set(main_branch.clone());
         active_project.repo_owner = Set(repo_owner.clone());
         active_project.repo_name = Set(repo_name.clone());
@@ -234,35 +223,20 @@ impl ProjectService {
         // reverse conversion goes through `set_source_type`).
         active_project.source_type = Set(temps_entities::source_type::SourceType::Git);
 
-        // Reject invalid settings before any provider-side webhook changes.
-        // Re-resolve under the row lock below; this snapshot can become stale.
-        let planned_preset = resolve_preset_patch(
+        // Reject invalid settings before taking the row lock.
+        // Re-resolve under it below; this snapshot can become stale.
+        resolve_preset_patch(
             project_preset,
             existing_preset_config.as_ref(),
             preset.as_deref(),
             preset_config.as_ref(),
         )?;
 
-        // Determine the effective new connection id and whether we need to handle
-        // webhook lifecycle.  Three cases:
-        //   1. connection_id provided and > 0 → connecting / changing repo
-        //   2. connection_id provided and == 0 → disconnecting
-        //   3. connection_id not provided → no change
-        let new_connection_id: Option<i32> = match git_provider_connection_id {
-            Some(cid) if cid > 0 => {
-                active_project.git_provider_connection_id = Set(Some(cid));
-                Some(cid)
-            }
-            Some(_) => {
-                // Explicit disconnect (connection_id == 0)
-                active_project.git_provider_connection_id = Set(None);
-                None
-            }
-            None => {
-                // No change requested — carry existing connection forward.
-                old_connection_id
-            }
-        };
+        // 0 disconnects; an omitted connection stays as it is.
+        if let Some(connection_id) = git_provider_connection_id {
+            active_project.git_provider_connection_id =
+                Set(Some(connection_id).filter(|id| *id > 0));
+        }
 
         if let Some(ref url) = git_url {
             // SSRF guard: validate before persisting (Fix #12).
@@ -277,299 +251,9 @@ impl ProjectService {
             active_project.is_public_repo = Set(is_public);
         }
 
-        // The checks above take as long as the Git host likes, and a refused
-        // write does not put back a webhook replaced below: asked before the
-        // first of them, and again under the row lock.
-        {
-            let mut planned = active_project.clone();
-            if let Some(resolved) = planned_preset {
-                apply_resolved_preset(&mut planned, resolved)?;
-            }
-            super::source_check::ensure_nobody_to_ask_yet(
-                self.db.as_ref(),
-                checked_source,
-                &project,
-                &planned.try_into_model()?,
-            )
-            .await?;
-        }
-
-        // ── GitLab webhook lifecycle ──────────────────────────────────────────
-        //
-        // We detect a "repo change" when either the connection or the repo path
-        // differs from what was previously stored.  A change triggers:
-        //   • Delete the old webhook from GitLab (best-effort, idempotent on 404).
-        //   • Install a new webhook on the new repo (GitLab connections only).
-        //
-        // Failures here are non-fatal: we log warnings and continue so that the
-        // project save always succeeds.
-
-        let repo_changed = git_provider_connection_id.is_some()
-            || repo_owner != old_repo_owner
-            || repo_name != old_repo_name;
-
-        if repo_changed {
-            // Step 1: Remove old webhook if the old connection was GitLab.
-            if let (Some(old_hook_id), Some(old_conn_id)) =
-                (old_gitlab_webhook_id, old_connection_id)
-            {
-                if let Err(e) = self
-                    .delete_gitlab_webhook_for_connection(
-                        old_conn_id,
-                        &old_repo_owner,
-                        &old_repo_name,
-                        old_hook_id,
-                    )
-                    .await
-                {
-                    warn!(
-                        "Failed to remove old GitLab webhook {} for project {}: {}",
-                        old_hook_id, project_id, e
-                    );
-                }
-                // Clear stale hook fields unconditionally — even if delete failed
-                // (it may already be gone on GitLab's side).
-                active_project.gitlab_webhook_id = Set(None);
-                active_project.gitlab_webhook_signing_token = Set(None);
-            }
-
-            // Step 2: Install a new webhook if the new connection is GitLab.
-            if let Some(conn_id) = new_connection_id {
-                match self
-                    .install_gitlab_webhook_for_connection(
-                        project_id,
-                        conn_id,
-                        &repo_owner,
-                        &repo_name,
-                    )
-                    .await
-                {
-                    Ok((hook_id, encrypted_token)) => {
-                        active_project.gitlab_webhook_id = Set(Some(hook_id as i32));
-                        active_project.gitlab_webhook_signing_token = Set(Some(encrypted_token));
-                    }
-                    Err(e) => {
-                        // Non-fatal: the project connects without the webhook.
-                        warn!(
-                            "Failed to install GitLab webhook for project {}: {}",
-                            project_id, e
-                        );
-                        active_project.gitlab_webhook_id = Set(None);
-                        active_project.gitlab_webhook_signing_token = Set(None);
-                    }
-                }
-            }
-        } else if git_provider_connection_id == Some(0) {
-            // Explicit disconnect: clear webhook state.
-            active_project.gitlab_webhook_id = Set(None);
-            active_project.gitlab_webhook_signing_token = Set(None);
-        }
-
-        // ── Bitbucket Cloud webhook lifecycle ────────────────────────────────
-        //
-        // Mirrors the GitLab block above: delete the old hook when the repo
-        // changes and install a new one on the new repo (best-effort, non-fatal).
-
-        if repo_changed {
-            // Step 1: Remove old webhook if the old connection was Bitbucket.
-            if let (Some(old_hook_uuid), Some(old_conn_id)) =
-                (old_bitbucket_hook_id.as_deref(), old_connection_id)
-            {
-                if let Err(e) = self
-                    .delete_bitbucket_webhook_for_connection(
-                        old_conn_id,
-                        &old_repo_owner,
-                        &old_repo_name,
-                        old_hook_uuid,
-                    )
-                    .await
-                {
-                    warn!(
-                        "Failed to remove old Bitbucket webhook {} for project {}: {}",
-                        old_hook_uuid, project_id, e
-                    );
-                }
-                // Clear stale hook fields unconditionally.
-                active_project.bitbucket_webhook_hook_id = Set(None);
-                active_project.bitbucket_webhook_token = Set(None);
-            }
-
-            // Step 2: Install a new webhook if the new connection is Bitbucket.
-            if let Some(conn_id) = new_connection_id {
-                match self
-                    .install_bitbucket_webhook_for_connection(
-                        project_id,
-                        conn_id,
-                        &repo_owner,
-                        &repo_name,
-                    )
-                    .await
-                {
-                    Ok((hook_uuid, encrypted_token)) => {
-                        active_project.bitbucket_webhook_hook_id = Set(Some(hook_uuid));
-                        active_project.bitbucket_webhook_token = Set(Some(encrypted_token));
-                    }
-                    Err(e) => {
-                        // Non-fatal: project connects without the webhook.
-                        warn!(
-                            "Failed to install Bitbucket webhook for project {}: {}",
-                            project_id, e
-                        );
-                        active_project.bitbucket_webhook_hook_id = Set(None);
-                        active_project.bitbucket_webhook_token = Set(None);
-                    }
-                }
-            }
-        } else if git_provider_connection_id == Some(0) {
-            // Explicit disconnect: clear Bitbucket webhook state.
-            active_project.bitbucket_webhook_hook_id = Set(None);
-            active_project.bitbucket_webhook_token = Set(None);
-        }
-
-        // ── GitHub repository webhook lifecycle ─────────────────────────────
-        //
-        // Mirrors the GitLab block above for non-App GitHub connections:
-        // delete the old repository hook when the repo changes and register
-        // one on the new repo (best-effort, non-fatal).
-        //
-        // Unlike `repo_changed`, this compares against the stored values: the
-        // console sends `git_provider_connection_id` with every Git settings
-        // save (branch, preset, directory), and replacing a working hook on
-        // each of those would rotate its secret and, if the new registration
-        // failed, silently stop push deploys over an unrelated edit.
-        let github_repo_changed = repository_target_changed(
-            (old_connection_id, &old_repo_owner, &old_repo_name),
-            (new_connection_id, &repo_owner, &repo_name),
-        );
-
-        if github_repo_changed {
-            if let (Some(old_hook_id), Some(old_conn_id)) =
-                (old_github_webhook_id, old_connection_id)
-            {
-                if let Err(e) = self
-                    .delete_github_webhook_for_connection(
-                        old_conn_id,
-                        &old_repo_owner,
-                        &old_repo_name,
-                        old_hook_id,
-                    )
-                    .await
-                {
-                    warn!(
-                        "Failed to remove old GitHub webhook {} for project {}: {}",
-                        old_hook_id, project_id, e
-                    );
-                }
-            }
-            // Clear stale hook fields unconditionally — even if delete failed
-            // (it may already be gone on GitHub's side).
-            active_project.github_webhook_id = Set(None);
-            active_project.github_webhook_signing_token = Set(None);
-
-            if let Some(conn_id) = new_connection_id {
-                match self
-                    .install_github_webhook_for_connection(
-                        project_id,
-                        conn_id,
-                        &repo_owner,
-                        &repo_name,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(Some((hook_id, encrypted_secret))) => {
-                        active_project.github_webhook_id = Set(Some(hook_id));
-                        active_project.github_webhook_signing_token = Set(Some(encrypted_secret));
-                    }
-                    Ok(None) => {
-                        // Not a non-App GitHub connection — nothing to do.
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to install GitHub webhook for project {}: {}",
-                            project_id, e
-                        );
-                    }
-                }
-            }
-        } else if git_provider_connection_id == Some(0) {
-            // Explicit disconnect: clear GitHub webhook state.
-            active_project.github_webhook_id = Set(None);
-            active_project.github_webhook_signing_token = Set(None);
-        }
-
-        // ── Gitea webhook lifecycle ──────────────────────────────────────────
-        //
-        // BLOCKER 1 fix: gitea_webhook_signing_token is now written here.
-        // There is no stored hook_id for remote deletion in v1 — on repo
-        // change we clear the token (orphaning the remote hook) and re-install.
-        // On explicit disconnect we clear the token.
-
-        if repo_changed {
-            // Clear the old Gitea signing token unconditionally.
-            active_project.gitea_webhook_signing_token = Set(None);
-
-            // Install a new webhook if the new connection is Gitea.
-            if let Some(conn_id) = new_connection_id {
-                match self
-                    .install_gitea_webhook_for_connection(
-                        project_id,
-                        conn_id,
-                        &repo_owner,
-                        &repo_name,
-                    )
-                    .await
-                {
-                    Ok(encrypted_token) => {
-                        active_project.gitea_webhook_signing_token = Set(Some(encrypted_token));
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to install Gitea webhook for project {}: {}",
-                            project_id, e
-                        );
-                        active_project.gitea_webhook_signing_token = Set(None);
-                    }
-                }
-            }
-        } else if git_provider_connection_id == Some(0) {
-            // Explicit disconnect: clear Gitea webhook state.
-            active_project.gitea_webhook_signing_token = Set(None);
-        }
-
-        // ── Generic webhook token lifecycle ─────────────────────────────────
-        //
-        // BLOCKER 2 fix: generic_webhook_token is now written here.
-        // Generic has no remote API to deregister; we simply regenerate.
-
-        if repo_changed {
-            // Clear the old token.
-            active_project.generic_webhook_token = Set(None);
-
-            if let Some(conn_id) = new_connection_id {
-                match self
-                    .install_generic_webhook_token(project_id, conn_id)
-                    .await
-                {
-                    Ok(Some(encrypted_token)) => {
-                        active_project.generic_webhook_token = Set(Some(encrypted_token));
-                    }
-                    Ok(None) => {
-                        // Not a Generic connection — nothing to do.
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to install Generic webhook token for project {}: {}",
-                            project_id, e
-                        );
-                        active_project.generic_webhook_token = Set(None);
-                    }
-                }
-            }
-        } else if git_provider_connection_id == Some(0) {
-            // Explicit disconnect: clear Generic webhook state.
-            active_project.generic_webhook_token = Set(None);
-        }
+        // Held until the webhooks have moved: an overlapping save waits here,
+        // and then reads the repository and webhooks this one stored.
+        let webhook_turn = self.webhook_turn(project_id).await?;
 
         // Same rollback-together reasoning as `update_project_settings`: publish
         // the reload on the transaction that carries the write, so a failure to
@@ -587,6 +271,17 @@ impl ProjectService {
             &locked_project,
             super::source_check::SourceParts::All,
         )?;
+        // An omitted connection is not written, so the one the row holds now is
+        // what the repository would be read with.
+        git_source
+            .check(
+                &txn,
+                &locked_project,
+                git_provider_connection_id.or(locked_project.git_provider_connection_id),
+                &repo_owner,
+                &repo_name,
+            )
+            .await?;
         let previous_public_ports = compose_public_ports(locked_project.preset_config.as_ref());
         if locked_project.project_type == ProjectType::Service {
             return Err(ProjectError::InvalidInput(
@@ -604,6 +299,26 @@ impl ProjectService {
         }
         let enable_hosting =
             locked_project.source_type == temps_entities::source_type::SourceType::External;
+        // The webhooks move once this is committed: a save refused or failed
+        // before then must leave the ones the project has working. Until they
+        // have moved, a project on another repository has none.
+        if webhooks::repository_target_changed(
+            (
+                locked_project.git_provider_connection_id,
+                &locked_project.repo_owner,
+                &locked_project.repo_name,
+            ),
+            (
+                match git_provider_connection_id {
+                    None => locked_project.git_provider_connection_id,
+                    requested => requested.filter(|id| *id > 0),
+                },
+                &repo_owner,
+                &repo_name,
+            ),
+        ) {
+            webhooks::clear_webhooks(&mut active_project);
+        }
         let updated_project = active_project.update(&txn).await?;
         super::source_check::ensure_nobody_to_ask(
             &txn,
@@ -639,16 +354,8 @@ impl ProjectService {
         let ports_changed =
             previous_public_ports != compose_public_ports(updated_project.preset_config.as_ref());
         if ports_changed {
-            // Every *database* write in this method rides `txn`. The provider-side
-            // webhook install/removal above does not, and nothing here undoes
-            // it — so do not claim a total rollback.
-            self.publish_route_reload(
-                &txn,
-                project_id,
-                "No database changes were saved, but any git-provider webhook this request \
-                 installed or removed has already been applied at the provider.",
-            )
-            .await?;
+            self.publish_route_reload(&txn, project_id, "No changes were saved.")
+                .await?;
         }
         txn.commit().await?;
         if enable_hosting {
@@ -657,6 +364,14 @@ impl ProjectService {
         if ports_changed {
             self.enqueue_route_reload(project_id).await;
         }
+        let updated_project = self
+            .move_webhooks(
+                &locked_project,
+                updated_project,
+                git_provider_connection_id.is_some(),
+            )
+            .await;
+        webhook_turn.release().await;
 
         Ok(self.map_written_project(updated_project).await)
     }
