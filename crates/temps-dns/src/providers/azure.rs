@@ -426,9 +426,10 @@ impl AzureProvider {
             )
         })?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| {
-            DnsError::unanswered(
+        let body = response.text().await.or_else(|e| {
+            DnsError::unread_body(
                 method != Method::GET,
+                status,
                 format!(
                     "Failed to read Azure DNS API response for {method} {path} (HTTP {status}): {e}"
                 ),

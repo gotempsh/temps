@@ -298,6 +298,21 @@ impl DnsError {
     ) -> Self {
         Self::unanswered(is_write && status.is_server_error(), message)
     }
+
+    /// What stands for the body of an answer with `status` whose body could
+    /// not be read: `message` for a refusal (4xx), which is known without its
+    /// body, else an error.
+    pub(crate) fn unread_body(
+        is_write: bool,
+        status: reqwest::StatusCode,
+        message: String,
+    ) -> Result<String, Self> {
+        if status.is_client_error() {
+            Ok(message)
+        } else {
+            Err(Self::unanswered(is_write, message))
+        }
+    }
 }
 
 /// A state-changing step of a domain delivery apply or binding cleanup.

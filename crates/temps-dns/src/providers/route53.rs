@@ -453,9 +453,10 @@ impl Route53Provider {
         })?;
 
         let status = response.status();
-        let response_body = response.text().await.map_err(|e| {
-            DnsError::unanswered(
+        let response_body = response.text().await.or_else(|e| {
+            DnsError::unread_body(
                 method != Method::GET,
+                status,
                 format!(
                     "Failed to read Route 53 API response for {method} {path} (HTTP {status}): {e}"
                 ),

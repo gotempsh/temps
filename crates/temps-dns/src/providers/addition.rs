@@ -14,7 +14,7 @@ use super::traits::{
     truncate_error_body, DnsRecord, DnsRecordContent, DnsRecordRequest, DnsRecordType,
 };
 use crate::errors::DnsError;
-use crate::spf;
+use crate::{spf, tag_list};
 
 /// Result of [`DnsProvider::add_record_keeping_existing`].
 ///
@@ -160,17 +160,22 @@ fn find_policy<'a>(
     };
     let remedy = match policy {
         TxtPolicy::Spf => {
+            if let Some(term) = spf::invalid_term(present) {
+                return Err(format!(
+                    "the SPF policy already there ({found}) is invalid because of '{term}', so receivers reject all of it, and nothing was changed. Correct it at the DNS provider so that it also covers {wanted}"
+                ));
+            }
             let missing = spf::missing_terms(wanted, present);
             if missing.is_empty() {
                 return Ok(Some(record));
             }
             format!(
-                "Merge them at the DNS provider: add {} to the existing record, before its 'all' or 'redirect' term",
+                "Merge them at the DNS provider: add {} to the existing record, right after its v=spf1",
                 missing.join(" ")
             )
         }
         TxtPolicy::Dkim | TxtPolicy::Dmarc => {
-            if present.trim() == wanted.trim() {
+            if tag_list::same(present, wanted) {
                 return Ok(Some(record));
             }
             format!(
@@ -199,14 +204,9 @@ pub(crate) fn conflict(
 
 /// Whether two contents hold the same data. TXT content is compared as the
 /// text it is: a provider that returns it quoted decodes it when reading, so
-/// a quote found here is part of the value.
+/// a quote or a space found here is part of the value.
 fn same_value(left: &DnsRecordContent, right: &DnsRecordContent) -> bool {
-    match (left, right) {
-        (DnsRecordContent::TXT { content: left }, DnsRecordContent::TXT { content: right }) => {
-            left.trim() == right.trim()
-        }
-        _ => left.canonical() == right.canonical(),
-    }
+    left.canonical() == right.canonical()
 }
 
 /// The values of `records` for a message, bounded.

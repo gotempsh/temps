@@ -10,7 +10,7 @@ use hickory_resolver::Resolver;
 use tracing::{debug, error, warn};
 
 use crate::providers::DnsRecordStatus;
-use temps_dns::spf;
+use temps_dns::{spf, tag_list};
 
 /// DNS verification service for checking email-related DNS records
 pub struct DnsVerifier {
@@ -97,7 +97,7 @@ impl DnsVerifier {
                     // (e.g. a single stray character) is trivially a substring of a long
                     // expected DKIM key, so a domain could be reported "Verified" with a
                     // DNS record that has nothing to do with the expected value.
-                    if txt_data.contains(expected_value) {
+                    if txt_matches(&txt_data, expected_value) {
                         return DnsRecordStatus::Verified;
                     }
                 }
@@ -290,6 +290,13 @@ impl DnsVerifier {
     }
 }
 
+/// Whether the TXT value `published` holds `expected`, as text or as the same
+/// DKIM key spelled differently, which DNS setup takes as already in place
+/// ([`temps_dns::tag_list`]).
+fn txt_matches(published: &str, expected: &str) -> bool {
+    published.contains(expected) || tag_list::same(published, expected)
+}
+
 /// The status of the SPF policy `expected` at a name whose TXT values are
 /// `values`.
 pub(crate) fn spf_status<'a>(
@@ -306,6 +313,21 @@ pub(crate) fn spf_status<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dkim_key_is_matched_whatever_its_spacing() {
+        let expected = "v=DKIM1; k=rsa; p=AbC123";
+        for published in [
+            expected,
+            "v=DKIM1;k=rsa;p=AbC123",
+            "v=DKIM1; p=AbC123; k=rsa;",
+        ] {
+            assert!(txt_matches(published, expected), "{published}");
+        }
+        for published in ["v=DKIM1; k=rsa; p=abc123", "v=DKIM1; k=rsa; p=", "x", ""] {
+            assert!(!txt_matches(published, expected), "{published}");
+        }
+    }
 
     #[tokio::test]
     async fn test_dns_verifier_creation() {

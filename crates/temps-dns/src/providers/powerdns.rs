@@ -440,9 +440,10 @@ impl PowerDnsProvider {
             }
         })?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| {
-            DnsError::unanswered(
+        let text = response.text().await.or_else(|e| {
+            DnsError::unread_body(
                 method != Method::GET,
+                status,
                 format!(
                     "Failed to read PowerDNS API response for {method} {url} (HTTP {status}): {e}"
                 ),

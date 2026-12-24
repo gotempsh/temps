@@ -262,9 +262,10 @@ impl DigitalOceanProvider {
         })?;
 
         let status = response.status();
-        let response_text = response.text().await.map_err(|e| {
-            DnsError::unanswered(
+        let response_text = response.text().await.or_else(|e| {
+            DnsError::unread_body(
                 method != "GET",
+                status,
                 format!(
                     "Failed to read DigitalOcean API response for {method} {path} (HTTP {status}): {e}"
                 ),
@@ -1195,6 +1196,52 @@ mod integration_tests {
         };
 
         DigitalOceanProvider::with_base_url(creds, mock_server.uri()).unwrap()
+    }
+
+    /// A server that answers one request with `status` and drops the
+    /// connection in the middle of the body.
+    async fn cutting_off_after(status: &'static str) -> DigitalOceanProvider {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"{}") {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+            }
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 100\r\n\r\n{{\"id\"");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let creds = DigitalOceanCredentials {
+            api_token: "test_token_12345".to_string(),
+        };
+        DigitalOceanProvider::with_base_url(creds, url).unwrap()
+    }
+
+    /// A refusal is known from its status; an accepted write or a server
+    /// error whose body was lost is not known to have failed.
+    #[tokio::test]
+    async fn a_lost_body_leaves_a_write_unconfirmed_unless_it_was_refused() {
+        for (status, refused) in [
+            ("403 Forbidden", true),
+            ("201 Created", false),
+            ("502 Bad Gateway", false),
+        ] {
+            let provider = cutting_off_after(status).await;
+            let error = provider
+                .api_request::<Value>("POST", "/domains/example.com/records", Some(&json!({})))
+                .await
+                .unwrap_err();
+            match &error {
+                DnsError::ApiError(message) if refused => {
+                    assert!(message.contains("403"), "{message}")
+                }
+                DnsError::WriteUnconfirmed { .. } if !refused => {}
+                _ => panic!("{status}: {error:?}"),
+            }
+        }
     }
 
     fn do_record(id: i64, record_type: &str, name: &str, data: &str) -> Value {

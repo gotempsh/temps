@@ -103,6 +103,11 @@ fn the_same_value_in_another_spelling_is_present() {
         (txt(SPF), txt(SPF)),
         (txt("v=spf1 +include:MAIL.example.net. ~all"), txt(SPF)),
         (
+            txt("v=DKIM1;k=rsa;p=AbC123"),
+            txt("v=DKIM1; k=rsa; p=AbC123"),
+        ),
+        (txt("v=DMARC1;p=none;"), txt("v=DMARC1; p=none")),
+        (
             mx(10, "Feedback.Example.NET."),
             mx(10, "feedback.example.net"),
         ),
@@ -214,6 +219,29 @@ fn a_different_spf_is_refused_with_what_to_merge() {
     assert!(message.contains("into one record"), "{message}");
 }
 
+#[test]
+fn an_invalid_spf_is_refused_with_the_term_to_correct() {
+    let message = refusal(
+        &[txt("v=spf1 typo include:mail.example.net ~all")],
+        txt(SPF),
+    );
+    assert!(
+        message.contains("is invalid because of 'typo'"),
+        "{message}"
+    );
+}
+
+/// Spaces are part of a TXT value that no policy gives a meaning to.
+#[test]
+fn a_txt_value_with_other_spaces_is_another_value() {
+    assert!(plan(
+        &[txt(" site-verification=abc123 ")],
+        txt("site-verification=abc123")
+    )
+    .unwrap()
+    .is_none());
+}
+
 /// What the operator has after following the advice above.
 #[test]
 fn a_merged_spf_needs_nothing_more() {
@@ -236,6 +264,8 @@ fn a_second_dkim_key_or_dmarc_policy_is_refused() {
         message.contains("DKIM") && message.contains("OLDKEY"),
         "{message}"
     );
+    // The key is case-sensitive.
+    refusal(&[txt("v=DKIM1;p=abc123")], txt("v=DKIM1; p=AbC123"));
     let message = refusal(&[txt("v=DMARC1; p=reject")], txt("v=DMARC1; p=none"));
     assert!(message.contains("DMARC"), "{message}");
 }
