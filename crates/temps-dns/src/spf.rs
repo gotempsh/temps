@@ -41,11 +41,12 @@ pub fn invalid_term(policy: &str) -> Option<&str> {
             let Some((name, value)) = modifier(term) else {
                 return !is_mechanism(split_qualifier(term).1);
             };
-            // These two may appear once (§6). Any other name is ignored.
+            // These two may appear once (§6). Any other name is ignored, but
+            // not a value that breaks the syntax.
             let seen = match name.to_ascii_lowercase().as_str() {
                 "redirect" => &mut redirects,
                 "exp" => &mut explanations,
-                _ => return false,
+                _ => return after_macros(value).is_none(),
             };
             *seen += 1;
             *seen > 1 || !is_domain(value)
@@ -75,12 +76,19 @@ fn is_mechanism(term: &str) -> bool {
         "include" | "exists" => has_domain,
         "ptr" => argument.is_empty() || has_domain,
         "a" | "mx" => {
-            // A `/` inside a macro (`%{l1r/}`) is a delimiter (§7.1).
-            let macros = argument.rfind('}').map_or(0, |end| end + 1);
-            let at = argument[macros..].find('/').map(|at| macros + at);
-            let (host, prefixes) = argument.split_at(at.unwrap_or(argument.len()));
-            (host.is_empty() || host.strip_prefix(':').is_some_and(is_domain))
-                && has_valid_prefixes(prefixes)
+            let Some(domain) = domain else {
+                return has_valid_prefixes(argument);
+            };
+            // A domain may hold a `/`, in a macro or not, but its end cannot:
+            // the prefixes start at the first one after its last dot.
+            let Some(tail) = after_macros(domain) else {
+                return false;
+            };
+            let label = domain.len() - tail.len() + tail.rfind('.').map_or(0, |dot| dot + 1);
+            let end = domain[label..]
+                .find('/')
+                .map_or(domain.len(), |at| label + at);
+            is_domain(&domain[..end]) && has_valid_prefixes(&domain[end..])
         }
         "ip4" => domain.is_some_and(|net| network::<std::net::Ipv4Addr>(net, 32).is_some()),
         "ip6" => domain.is_some_and(|net| network::<std::net::Ipv6Addr>(net, 128).is_some()),
@@ -88,22 +96,50 @@ fn is_mechanism(term: &str) -> bool {
     }
 }
 
-/// Whether `text` can be the domain of a term: there, and every `%` in it
-/// starting a macro (§7.1), whose expansion is not known here.
+/// Whether `text` is a domain as a term may write it (§7.1): it ends in a macro,
+/// whose expansion is not known here, or in a dot and a top-level label.
 fn is_domain(text: &str) -> bool {
+    match after_macros(text) {
+        None => false,
+        Some("") => !text.is_empty(),
+        Some(tail) => tail
+            .strip_suffix('.')
+            .unwrap_or(tail)
+            .rsplit_once('.')
+            .is_some_and(|(_, label)| is_top_label(label)),
+    }
+}
+
+/// Whether `label` can be a top-level label (§7.1): letters, digits and inner
+/// hyphens, and not digits alone.
+fn is_top_label(label: &str) -> bool {
+    label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.bytes().any(|b| !b.is_ascii_digit())
+}
+
+/// What follows the last macro of `text`, all of it when there is none, or
+/// `None` when it is not a macro string (§7.1): a `%` that starts no macro, or
+/// a character that is not visible ASCII.
+fn after_macros(text: &str) -> Option<&str> {
+    if !text.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
     let mut rest = text;
     while let Some(at) = rest.find('%') {
         let escape = &rest[at + 1..];
-        if let Some(after) = escape.strip_prefix(['%', '_', '-']) {
-            rest = after;
-            continue;
-        }
-        match escape.strip_prefix('{').and_then(|m| m.split_once('}')) {
-            Some((expansion, after)) if is_macro(expansion) => rest = after,
-            _ => return false,
-        }
+        rest = match escape.strip_prefix(['%', '_', '-']) {
+            Some(after) => after,
+            None => {
+                let (expansion, after) = escape.strip_prefix('{')?.split_once('}')?;
+                is_macro(expansion).then_some(after)?
+            }
+        };
     }
-    !text.is_empty()
+    Some(rest)
 }
 
 /// Whether `text` is what a macro holds between its braces: a letter, how many
@@ -328,6 +364,14 @@ mod tests {
             ("mx/", 1),
             ("a:%{l/}.example.net/33", 1),
             ("exists:%{z}.example.net", 1),
+            ("x-note=%{z}", 1),
+            ("include:example", 1),
+            ("include:example..", 1),
+            ("a:example.123", 1),
+            ("mx:%{d}example", 1),
+            ("ptr:example.net-", 1),
+            ("a:example.net/24.", 1),
+            ("redirect=example", 1),
             ("include:%{c}.example.net", 1),
             ("ptr:%{}.example.net", 1),
             ("a:%{d", 1),
@@ -367,6 +411,8 @@ mod tests {
             "v=spf1 a:%{l1r/}._spf.example.net mx:%{l/}.example.net/24//64 -all",
             "v=spf1 exists:%{I10R.-+,/_=}.a%%b%_c%-d.example.net redirect=%{d2}",
             "v=spf1 a:example.net/33%{d} -all",
+            "v=spf1 a:one/two.example.net mx:one/two.example.net./24//64 a:%{d}/24 -all",
+            "v=spf1 include:example.2fa a:example.1-2 exists:%{i}.}.example.net x-note=%{d}x ~all",
             "v=spf1 ptr ptr:example.net exists:%{i}._spf.example.net ~all",
             "v=spf1 ip4:192.0.2.1 ip4:192.0.2.0/24 ip6:2001:db8::/32 ip6:2001:db8::1 -all",
             "v=spf1 include:%{d}.example.net exp=why.example.net redirect=_spf.example.net",

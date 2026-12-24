@@ -275,6 +275,30 @@ test('a refused required record is not followed by a verification that cannot pa
   view.getByText(/follow its message above instead of adding it as shown/)
 })
 
+test('a refused record the operator fixed is not reported once the domain is verified', async () => {
+  const { view, verifications } = await setupDnsAnswering(
+    {
+      success: false,
+      records_created: 1,
+      total_records: 2,
+      results: results(
+        ['TXT', 'mail.example.com', false],
+        ['TXT', 'sel1._domainkey.mail.example.com', true]
+      ),
+      message: 'Created 1 of 2 DNS records for mail.example.com; 1 not created.',
+    },
+    'verified'
+  )
+  await view.findByText('DNS setup incomplete')
+  expect(verifications()).toBe(0)
+
+  fireEvent.click(view.getByRole('button', { name: 'Verify DNS' }))
+  await waitFor(() =>
+    expect(view.queryByText('DNS setup incomplete')).toBeNull()
+  )
+  expect(view.queryByText(REFUSED_MX)).toBeNull()
+})
+
 test('the manual steps say to merge an existing SPF record, not to add a second one', async () => {
   const view = renderDomain({ domain: { ...DOMAIN, status: 'pending' } })
   const step = await view.findByText(/If a name already has an SPF record/)
