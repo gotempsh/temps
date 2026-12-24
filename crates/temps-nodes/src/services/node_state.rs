@@ -345,6 +345,17 @@ fn oci_reference(artifact: &Artifact) -> Result<String, DriverError> {
     }
 }
 
+/// Whether an image built for `image` starts on a node running `node`. A
+/// platform nobody reported (an older agent) is not a reason to refuse it.
+fn runs_on(image: &str, node: Option<&str>) -> bool {
+    match node {
+        Some(node) if !image.trim().is_empty() => {
+            temps_deployer::platform::platforms_match(image, node)
+        }
+        _ => true,
+    }
+}
+
 /// Name an image that has a digest but no tag here, so that it can be sent.
 /// `None` when it cannot be named; the node pulls the image then.
 async fn name_after_digest(images: &dyn ImageBuilder, reference: &str) -> Option<String> {
@@ -577,11 +588,16 @@ impl RuntimeDriver for AgentApiDriver {
                 local_ref: reference,
             });
         }
+        // A digest can name an image built for several platforms, of which this
+        // server and the node each hold their own. The registry has the node's.
+        let node_platform = self.remote.refresh_platform().await;
+        let runs_here =
+            |image: &temps_deployer::ImageInfo| runs_on(&image.platform, node_platform.as_deref());
         // An earlier transfer left it under a name made from the digest. A tag
         // of that name can also come from the registry, so the content decides.
         if let Some(name) = transferred_name(&reference) {
             if let Ok(held) = self.remote.inspect_image(&name).await {
-                if is_content_of(&reference, &held.id, &held.repo_digests) {
+                if is_content_of(&reference, &held.id, &held.repo_digests) && runs_here(&held) {
                     return Ok(PreparedArtifact {
                         artifact: artifact.clone(),
                         local_ref: name,
@@ -589,8 +605,13 @@ impl RuntimeDriver for AgentApiDriver {
                 }
             }
         }
+        let mut other_platform = None;
         if let Some(local) = &self.local_images {
             let exported = match local.inspect_image(&reference).await {
+                Ok(image) if !runs_here(&image) => {
+                    other_platform = Some(image.platform);
+                    None
+                }
                 Ok(image) => {
                     let name = match name_to_export(&reference, &image.tags) {
                         Some(name) => Some(name),
@@ -625,7 +646,15 @@ impl RuntimeDriver for AgentApiDriver {
         self.remote
             .pull_image_from_registry(&reference, None)
             .await
-            .map_err(|e| failed(format!("pulling it on the node: {e}")))?;
+            .map_err(|e| {
+                failed(match (&other_platform, &node_platform) {
+                    (Some(held), Some(wanted)) => format!(
+                        "the control plane's copy is for {held}, the node runs {wanted}, \
+                         and pulling it on the node failed: {e}"
+                    ),
+                    _ => format!("pulling it on the node: {e}"),
+                })
+            })?;
         Ok(PreparedArtifact {
             artifact: artifact.clone(),
             local_ref: reference,
@@ -1297,6 +1326,92 @@ mod tests {
                     assert!(error.to_string().contains("it was replaced"), "{error}")
                 }
                 (other, expected) => panic!("{other:?}, expected {expected:?}"),
+            }
+        }
+    }
+
+    /// One digest can name images for several platforms. This server's copy, or
+    /// one sent earlier, that the node cannot run is left alone, and the node
+    /// pulls its own; when it cannot, the refusal names both platforms.
+    #[tokio::test]
+    async fn an_image_for_another_platform_is_pulled_by_the_node_instead() {
+        use axum::{http::StatusCode, response::IntoResponse, Json, Router};
+
+        let digits = "a".repeat(64);
+        let wanted = format!("sha256:{digits}");
+        let reference = format!("registry.example.test/app:1@{wanted}");
+        for (held_on_node, registry_has_it) in [(false, true), (true, true), (true, false)] {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let (seen, id) = (asked.clone(), wanted.clone());
+            let agent = Router::new().fallback(move |uri: axum::http::Uri| {
+                let path = uri.path().to_string();
+                let answer = if path.ends_with("/health") {
+                    Json(serde_json::json!({
+                        "success": true, "data": { "platform": "linux/arm64" },
+                    }))
+                    .into_response()
+                } else if path.ends_with("/inspect") && held_on_node {
+                    Json(serde_json::json!({
+                        "id": id, "architecture": "amd64", "os": "linux",
+                        "platform": "linux/amd64", "size_bytes": 0, "tags": [],
+                    }))
+                    .into_response()
+                } else if path.ends_with("/pull") && !registry_has_it {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "no such image").into_response()
+                } else if path.ends_with("/pull") {
+                    Json(serde_json::json!({
+                        "success": true, "data": { "image_id": "sha256:arm" },
+                    }))
+                    .into_response()
+                } else {
+                    Json(serde_json::json!({ "success": true, "data": false })).into_response()
+                };
+                seen.lock().unwrap().push(path);
+                async move { answer }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, agent).await });
+            let remote = RemoteNodeDeployer::new(url, "token".into(), "worker-a".into()).unwrap();
+            let store = OneImage {
+                ids: std::sync::Mutex::new(vec!["sha256:one"]),
+                tags: std::sync::Mutex::new(vec!["registry.example.test/app:1".to_string()]),
+            };
+            let prepared = AgentApiDriver::new(
+                2,
+                "worker-a".into(),
+                Arc::new(remote),
+                Some(Arc::new(store)),
+            )
+            .prepare(&Artifact::OciImage {
+                reference: "registry.example.test/app:1".into(),
+                digest: Some(wanted.clone()),
+            })
+            .await;
+            server.abort();
+
+            let asked = asked.lock().unwrap().clone();
+            assert!(
+                asked.iter().any(|path| path.ends_with("/pull")),
+                "{asked:?}"
+            );
+            assert!(
+                !asked.iter().any(|path| path.ends_with("/import")),
+                "{asked:?}"
+            );
+            match prepared {
+                Ok(prepared) => {
+                    assert!(registry_has_it);
+                    assert_eq!(prepared.local_ref, reference);
+                }
+                Err(error) => {
+                    assert!(!registry_has_it, "{error}");
+                    let error = error.to_string();
+                    assert!(
+                        error.contains("linux/amd64") && error.contains("linux/arm64"),
+                        "{error}"
+                    );
+                }
             }
         }
     }
