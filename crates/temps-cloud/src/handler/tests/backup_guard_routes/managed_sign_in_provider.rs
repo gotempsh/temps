@@ -27,6 +27,7 @@ fn managed_provider() -> temps_entities::oidc_providers::Model {
         trust_idp_email: false,
         managed_by_cloud: true,
         admin_only_role_required: true,
+        confirm_privileged_roles: false,
         cloud_sessions_confirmed_at: None,
         created_at: now,
         updated_at: now,
