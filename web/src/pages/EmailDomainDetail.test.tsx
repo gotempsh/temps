@@ -131,7 +131,8 @@ test('"Authorize a project" scrolls the page to the authorized projects, not the
  */
 async function setupDnsAnswering(
   answer: SetupDnsResponse,
-  statusOnceVerified = 'pending'
+  statusOnceVerified = 'pending',
+  recordsOnceVerified: unknown[] = []
 ) {
   const pending = { ...DOMAIN, status: 'pending' }
   let verifications = 0
@@ -144,7 +145,7 @@ async function setupDnsAnswering(
         verifications += 1
         return jsonResponse({
           domain: { ...DOMAIN, status: statusOnceVerified },
-          dns_records: [],
+          dns_records: recordsOnceVerified,
         })
       },
     },
@@ -239,7 +240,17 @@ test('a refused MX is shown and does not keep the domain from being verified', a
         ),
         message,
       },
-      'verified'
+      'verified',
+      // The MX is there, and so are the others it was refused for.
+      [
+        {
+          record_type: 'MX',
+          name: 'mail.example.com',
+          value: 'feedback.example.net',
+          priority: 10,
+          status: 'verified',
+        },
+      ]
     )
     await waitFor(() => expect(verifications()).toBe(1))
     await waitFor(() =>

@@ -600,20 +600,12 @@ export function EmailDomainDetail() {
     : domain.status
   const isSmtpStatusUnknown = isSmtp && status === undefined
   const isVerified = status === 'verified'
-  // What setup left out and is still missing. The required records of a
-  // verified domain are in place, whoever added them; an advisory one that was
-  // refused stays explained, because the reason is nowhere else.
+  // What setup left out and can still be missing. The required records of a
+  // verified domain are in place, whoever added them. A refused advisory one
+  // stays explained: an MX is verified once it is there, also when the other
+  // MX values it was refused for still are, and the reason is nowhere else.
   const leftOut = (dnsSetupResult?.results ?? []).filter(
-    (r) =>
-      !r.success &&
-      !(isAdvisoryDnsRecord(r)
-        ? dnsRecords.some(
-            (d) =>
-              d.record_type === r.record_type &&
-              d.name === r.name &&
-              d.status === 'verified'
-          )
-        : isVerified)
+    (r) => !r.success && (isAdvisoryDnsRecord(r) || !isVerified)
   )
   const noAuthorizedProjects =
     !isLoadingAuthorizations && !authorizationsError && authorizedProjects.length === 0
