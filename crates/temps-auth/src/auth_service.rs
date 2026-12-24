@@ -1648,7 +1648,8 @@ impl AuthService {
     }
 
     /// Tell an account's previous address that it was replaced; does nothing
-    /// without an email provider.
+    /// when no provider can send email. Unlike a password reset, it needs no
+    /// SMTP provider: Cloudflare Email will do.
     ///
     /// The mail names the instance by its configured URL or not at all, never
     /// by the address the change was requested through: whoever took the
@@ -1658,9 +1659,6 @@ impl AuthService {
         previous_email: &str,
         by_the_account: bool,
     ) -> Result<(), temps_core::notifications::NotificationError> {
-        if !self.email_service.is_email_provider_configured().await {
-            return Ok(());
-        }
         let external_url = match self.get_settings().await {
             Ok(settings) => settings.external_url,
             Err(error) => {
@@ -1671,9 +1669,14 @@ impl AuthService {
                 None
             }
         };
-        self.email_service
+        let sent = self
+            .email_service
             .send_email_changed_notice(previous_email, external_url.as_deref(), by_the_account)
-            .await
+            .await?;
+        if !sent {
+            debug!("no provider can send email; an account's previous address was not told that it was replaced");
+        }
+        Ok(())
     }
 
     // Helper to generate secure random tokens
@@ -2177,6 +2180,55 @@ mod tests {
             assert_eq!(sent.len(), 1);
             assert!(sent[0].body.starts_with(account), "{}", sent[0].body);
         }
+    }
+
+    /// Without an SMTP provider there is no password reset, but the previous
+    /// address is still told when something else can send email.
+    #[tokio::test]
+    async fn the_previous_address_is_told_without_an_smtp_provider() {
+        use temps_core::notifications::EmailMessage;
+
+        #[derive(Default)]
+        struct CloudflareOnly(std::sync::Mutex<Vec<EmailMessage>>);
+
+        #[async_trait]
+        impl NotificationService for CloudflareOnly {
+            async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+                unreachable!("the notice is not an alert")
+            }
+            async fn send_notification(
+                &self,
+                _: temps_core::notifications::NotificationData,
+            ) -> Result<(), NotificationError> {
+                unreachable!("the notice is not an alert")
+            }
+            async fn is_configured(&self) -> Result<bool, NotificationError> {
+                Ok(true)
+            }
+            async fn send_account_notice(
+                &self,
+                message: EmailMessage,
+            ) -> Result<bool, NotificationError> {
+                self.0.lock().unwrap().push(message);
+                Ok(true)
+            }
+        }
+
+        let emails = Arc::new(CloudflareOnly::default());
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<settings::Model>::new()]);
+        let auth = AuthService::new(
+            Arc::new(db.into_connection()),
+            emails.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        assert!(!auth.is_email_configured().await);
+        auth.tell_previous_address("old@example.test", false)
+            .await
+            .unwrap();
+        let sent = emails.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, ["old@example.test"]);
     }
 
     #[tokio::test]

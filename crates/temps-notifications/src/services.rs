@@ -37,6 +37,7 @@ use temps_entities::{
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
+mod account_notice;
 mod departures;
 pub use departures::{Departures, DestinationSnapshot};
 mod provider_changes;
@@ -3883,6 +3884,13 @@ impl CoreNotificationService for NotificationService {
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "All email providers failed".to_string()),
         ))
+    }
+
+    async fn send_account_notice(
+        &self,
+        message: EmailMessage,
+    ) -> Result<bool, CoreNotificationError> {
+        self.send_through_any_email_provider(message).await
     }
 
     async fn is_email_provider_configured(&self) -> Result<bool, CoreNotificationError> {
