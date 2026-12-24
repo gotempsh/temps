@@ -8533,6 +8533,8 @@ async fn redeploy_environment_uses_affected_deployment_and_target_environment(
     assert_eq!(job.target_environment_id, Some(environment.id));
     assert_eq!(job.image_ref, "registry.example/app:known-good");
     assert_eq!(job.recovery_of_deployment_id, None);
+    // The queued job finds the digest this workload was running through this id.
+    assert_eq!(job.continues_deployment_id, Some(affected.id));
     Ok(())
 }
 
@@ -8611,6 +8613,8 @@ async fn test_redeploy_environment_for_failover_marks_image_job_as_recovery(
     assert_eq!(job.target_environment_id, Some(environment.id));
     assert_eq!(job.image_ref, "registry.example/app:known-good");
     assert_eq!(job.recovery_of_deployment_id, Some(deployment.id));
+    // The queued job finds the digest this workload was running through this id.
+    assert_eq!(job.continues_deployment_id, Some(deployment.id));
     Ok(())
 }
 
