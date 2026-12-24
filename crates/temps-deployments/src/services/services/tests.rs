@@ -9463,3 +9463,5 @@ async fn teardown_records_each_replica_as_soon_as_it_stops(
     assert_eq!(deployment.state, "stopped");
     Ok(())
 }
+
+mod reuse_failure_fallback;

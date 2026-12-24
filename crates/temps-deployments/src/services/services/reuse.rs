@@ -52,6 +52,16 @@ fn failed_reuse_lookup_retry() -> temps_core::retry::RetryConfig {
         .with_max_delay(std::time::Duration::from_secs(2))
 }
 
+/// What a promotion or rollback knows of the deployment it failed without
+/// reading it again: enough to announce the failure when every read of the
+/// deployment fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FailedReuse {
+    pub(super) deployment_id: i32,
+    pub(super) project_id: i32,
+    pub(super) environment_id: i32,
+}
+
 /// Read a failed promotion's or rollback's deployment and its environment
 /// for the `DeploymentFailed` event, trying again when the read fails.
 ///
@@ -556,8 +566,12 @@ impl DeploymentService {
         operation: &str,
     ) -> String {
         if job.marked_deployment_failed() {
-            self.publish_reuse_failure(context.deployment_id, &error.to_string())
-                .await;
+            let failed = FailedReuse {
+                deployment_id: context.deployment_id,
+                project_id: context.project_id,
+                environment_id: context.environment_id,
+            };
+            self.publish_reuse_failure(failed, &error.to_string()).await;
         }
         clean_up_failed_completion(job, context, error, operation).await
     }
@@ -572,17 +586,40 @@ impl DeploymentService {
     /// which the console shows; `reason` stands in for a row without one.
     /// The deployment is already failed when this runs and nothing announces
     /// it again, so a lookup that fails is retried
-    /// ([`load_failed_reuse_deployment`]). A lookup that keeps failing or a
-    /// queue failure is logged: the deployment still shows as failed.
-    pub(super) async fn publish_reuse_failure(&self, deployment_id: i32, reason: &str) {
+    /// ([`load_failed_reuse_deployment`]). When it keeps failing the failure
+    /// is announced all the same, with what `failed` holds: no environment
+    /// name, and the classified cause of `reason`. The listeners read the
+    /// deployment themselves and leave one that is not failed alone; an
+    /// event nobody sent is one they cannot make up for. A queue failure is
+    /// logged: the deployment still shows as failed.
+    pub(super) async fn publish_reuse_failure(&self, failed: FailedReuse, reason: &str) {
+        let deployment_id = failed.deployment_id;
         let found = load_failed_reuse_deployment(
             self.db.as_ref(),
             deployment_id,
             &failed_reuse_lookup_retry(),
         )
         .await;
-        let (deployment, environment) = match found {
-            Ok(Some(found)) => found,
+        let event = match found {
+            Ok(Some((deployment, environment))) => temps_core::DeploymentFailedJob {
+                deployment_id,
+                project_id: deployment.project_id,
+                environment_id: deployment.environment_id,
+                environment_name: environment
+                    .map(|environment| environment.name)
+                    .unwrap_or_default(),
+                error_message: crate::services::failure_classifier::describe_failure(
+                    Some(
+                        deployment
+                            .cancelled_reason
+                            .as_deref()
+                            .filter(|stored| !stored.trim().is_empty())
+                            .unwrap_or(reason),
+                    ),
+                    Some(deployment.project_id),
+                )
+                .map(|failure| failure.title),
+            },
             Ok(None) => {
                 warn!(
                     deployment_id,
@@ -591,34 +628,26 @@ impl DeploymentService {
                 return;
             }
             Err(error) => {
-                warn!(
+                error!(
                     deployment_id,
                     error = %error,
                     attempts = FAILED_REUSE_LOOKUP_ATTEMPTS,
-                    "Could not load the failed promotion or rollback deployment; DeploymentFailed not published"
+                    "Could not load the failed promotion or rollback deployment; DeploymentFailed published without its environment's name"
                 );
-                return;
+                temps_core::DeploymentFailedJob {
+                    deployment_id,
+                    project_id: failed.project_id,
+                    environment_id: failed.environment_id,
+                    environment_name: String::new(),
+                    error_message: crate::services::failure_classifier::describe_failure(
+                        Some(reason),
+                        Some(failed.project_id),
+                    )
+                    .map(|failure| failure.title),
+                }
             }
         };
-        let event = temps_core::Job::DeploymentFailed(temps_core::DeploymentFailedJob {
-            deployment_id,
-            project_id: deployment.project_id,
-            environment_id: deployment.environment_id,
-            environment_name: environment
-                .map(|environment| environment.name)
-                .unwrap_or_default(),
-            error_message: crate::services::failure_classifier::describe_failure(
-                Some(
-                    deployment
-                        .cancelled_reason
-                        .as_deref()
-                        .filter(|stored| !stored.trim().is_empty())
-                        .unwrap_or(reason),
-                ),
-                Some(deployment.project_id),
-            )
-            .map(|failure| failure.title),
-        });
+        let event = temps_core::Job::DeploymentFailed(event);
         if let Err(error) = self.queue_service.send(event).await {
             warn!(
                 deployment_id,
@@ -639,7 +668,7 @@ impl DeploymentService {
         reason: &str,
     ) -> Result<bool, DbErr> {
         let now = chrono::Utc::now();
-        let update = deployments::Entity::update_many()
+        let written = deployments::Entity::update_many()
             .col_expr(
                 deployments::Column::State,
                 sea_orm::sea_query::Expr::value("failed"),
@@ -658,12 +687,19 @@ impl DeploymentService {
             )
             .filter(deployments::Column::Id.eq(deployment_id))
             .filter(deployments::Column::State.is_in(["pending", "running", "creating"]))
-            .exec(self.db.as_ref())
+            .exec_with_returning(self.db.as_ref())
             .await?;
-        if update.rows_affected == 0 {
+        // The row this write returns is what the announcement falls back on
+        // when the deployment cannot be read afterwards.
+        let Some(recorded) = written.into_iter().next() else {
             return Ok(false);
-        }
-        self.publish_reuse_failure(deployment_id, reason).await;
+        };
+        let failed = FailedReuse {
+            deployment_id,
+            project_id: recorded.project_id,
+            environment_id: recorded.environment_id,
+        };
+        self.publish_reuse_failure(failed, reason).await;
         Ok(true)
     }
 
@@ -844,8 +880,12 @@ impl DeploymentService {
                 // nothing left to mark, so the failure is published here,
                 // as `end_failed_completion` does for a reused image.
                 if job.marked_deployment_failed() {
-                    self.publish_reuse_failure(deployment.id, &error.to_string())
-                        .await;
+                    let failed = FailedReuse {
+                        deployment_id: deployment.id,
+                        project_id: project.id,
+                        environment_id: environment.id,
+                    };
+                    self.publish_reuse_failure(failed, &error.to_string()).await;
                 }
                 self.reconcile_static_completion_error(
                     environment.id,
