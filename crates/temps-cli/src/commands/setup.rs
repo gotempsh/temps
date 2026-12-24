@@ -14,7 +14,9 @@ use clap::Args;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use std::fs;
 use std::io::{self, Write};
 mod completion;
@@ -1382,10 +1384,13 @@ async fn update_app_settings(
     letsencrypt_email: Option<&str>,
     tls_mode: TlsMode,
 ) -> anyhow::Result<()> {
-    use chrono::Utc;
-
-    // Get existing settings or create default
-    let existing = settings::Entity::find_by_id(1).one(db).await?;
+    // Get existing settings or create default. Locked, because a running server
+    // may save settings at the same moment.
+    let transaction = db.begin().await?;
+    let existing = settings::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&transaction)
+        .await?;
 
     let mut app_settings = existing
         .as_ref()
@@ -1419,7 +1424,9 @@ async fn update_app_settings(
     // on installs already configured via `temps setup`.
     app_settings.setup_complete = true;
 
-    let now = Utc::now();
+    // Merge, don't replace: re-running `temps setup` on a configured install must
+    // not drop sub-documents owned by other subsystems (`admin_gate`). See
+    // `AppSettings::to_json_merged`.
     let mut settings_json = existing
         .as_ref()
         .map(|r| app_settings.to_json_merged(&r.data))
@@ -1429,24 +1436,9 @@ async fn update_app_settings(
     // it once at startup, so external TLS adds no request-time settings reads.
     settings_json["external_tls"] = serde_json::json!(tls_mode == TlsMode::External);
 
-    if let Some(existing_model) = existing {
-        // Update existing settings. Merge, don't replace — re-running `temps
-        // setup` on a configured install must not drop sub-documents owned by
-        // other subsystems (`admin_gate`). See `AppSettings::to_json_merged`.
-        let mut active_model: settings::ActiveModel = existing_model.into();
-        active_model.data = Set(settings_json);
-        active_model.updated_at = Set(now);
-        active_model.update(db).await?;
-    } else {
-        // Create new settings
-        let new_settings = settings::ActiveModel {
-            id: Set(1),
-            data: Set(settings_json),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-        new_settings.insert(db).await?;
-    }
+    temps_config::settings_guard::store_settings_document(&transaction, existing, settings_json)
+        .await?;
+    transaction.commit().await?;
 
     Ok(())
 }
@@ -3903,6 +3895,35 @@ mod tests {
             assert_eq!(saved["external_tls"], serde_json::json!(enabled));
             assert_eq!(saved["admin_gate"]["enabled"], serde_json::json!(true));
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_settings_change_fails_setup_and_stores_nothing() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        crate::commands::settings_guard_test::refuse_marked_settings();
+        let now = chrono::Utc::now();
+        let row = settings::Model {
+            id: 1,
+            data: crate::commands::settings_guard_test::marked(serde_json::json!({})),
+            created_at: now,
+            updated_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let error = update_app_settings(&db, "apps.example.com", None, None, TlsMode::External)
+            .await
+            .expect_err("the settings change is refused");
+        assert!(
+            error.to_string().contains("Not on this instance."),
+            "{error}"
+        );
+        assert!(!db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.starts_with("UPDATE ")));
     }
 
     #[test]

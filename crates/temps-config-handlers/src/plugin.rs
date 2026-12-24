@@ -77,23 +77,6 @@ impl TempsPlugin for ConfigPlugin {
                 ));
             }
 
-            // A control plane owns its cluster trust root independently of
-            // whether a worker has joined yet. Full `temps serve` processes
-            // pre-register the encryption service, so initialize the CA as
-            // part of startup. The standalone proxy intentionally does not
-            // carry encryption material and therefore skips this step; the
-            // control-plane process remains the sole CA owner.
-            if let Some(encryption_service) = context.get_service::<temps_core::EncryptionService>()
-            {
-                temps_config::cluster_ca::ensure_cluster_ca(&config_service, &encryption_service)
-                    .await
-                    .map_err(|error| PluginError::PluginRegistrationFailed {
-                        plugin_name: self.name().to_string(),
-                        error: format!("failed to initialize cluster CA: {error}"),
-                    })?;
-                tracing::info!("Cluster CA is initialized");
-            }
-
             // Start the cross-process settings cache invalidation listener on
             // THIS shared singleton (Postgres LISTEN/NOTIFY on `settings_change`).
             // Non-fatal on failure: the 5s cache TTL remains the safety net.
@@ -102,6 +85,48 @@ impl TempsPlugin for ConfigPlugin {
             context.register_service(config_service);
 
             tracing::debug!("Config plugin services registered successfully");
+            Ok(())
+        })
+    }
+
+    fn initialize_plugin_services<'a>(
+        &'a self,
+        context: &'a PluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
+        Box::pin(async move {
+            // Every plugin has registered its services by now, and none has
+            // been initialized before this one has, so the guard is asked
+            // about everything they store from here on. It is not asked about
+            // what some store while they register their services: a value from
+            // a deprecated environment variable, once.
+            if let Some(guard) =
+                context.get_service::<dyn temps_config::settings_guard::SettingsWriteGuard>()
+            {
+                temps_config::settings_guard::install_settings_write_guard(guard);
+                tracing::info!("A plugin checks every change to the settings before it is stored");
+            }
+
+            // A control plane owns its cluster trust root independently of
+            // whether a worker has joined yet. Full `temps serve` processes
+            // pre-register the encryption service, so initialize the CA as
+            // part of startup. The standalone proxy intentionally does not
+            // carry encryption material and therefore skips this step; the
+            // control-plane process remains the sole CA owner.
+            //
+            // The first start stores the CA in the settings, so this comes
+            // after the guard is installed. Whoever needs the CA earlier gets
+            // it from `ensure_cluster_ca` too.
+            if let Some(encryption_service) = context.get_service::<temps_core::EncryptionService>()
+            {
+                let config_service = context.require_service::<ConfigService>();
+                temps_config::cluster_ca::ensure_cluster_ca(&config_service, &encryption_service)
+                    .await
+                    .map_err(|error| PluginError::PluginRegistrationFailed {
+                        plugin_name: self.name().to_string(),
+                        error: format!("failed to initialize cluster CA: {error}"),
+                    })?;
+                tracing::info!("Cluster CA is initialized");
+            }
             Ok(())
         })
     }
@@ -248,6 +273,74 @@ mod tests {
             .contains_key("/settings/enrollment-tokens"));
     }
 
+    /// Refuses every change to settings that ask for it, so that the
+    /// process-wide guard does not reach the tests running next to this one.
+    struct RefusesMarkedSettings;
+
+    #[async_trait::async_trait]
+    impl temps_config::settings_guard::SettingsWriteGuard for RefusesMarkedSettings {
+        async fn check(
+            &self,
+            _transaction: &sea_orm::DatabaseTransaction,
+            write: temps_config::settings_guard::SettingsWrite<'_>,
+        ) -> Result<
+            temps_config::settings_guard::SettingsWriteDecision,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            use temps_config::settings_guard::SettingsWriteDecision;
+            Ok(match write.stored {
+                Some(stored) if stored.get("test_refuse").is_some() => {
+                    SettingsWriteDecision::Refuse {
+                        reason: "Not on this instance.".to_string(),
+                    }
+                }
+                _ => SettingsWriteDecision::Allow,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_a_plugin_registers_is_asked_about_settings_writes() {
+        let server_config = Arc::new(
+            ServerConfig::new(
+                "127.0.0.1:8000".to_string(),
+                "postgres://localhost/temps".to_string(),
+                None,
+                None,
+            )
+            .expect("valid test server config"),
+        );
+        // Registered after the config plugin has registered its services, as a
+        // plugin that comes later does.
+        let context = temps_core::plugin::ServiceRegistrationContext::new();
+        let guard: Arc<dyn temps_config::settings_guard::SettingsWriteGuard> =
+            Arc::new(RefusesMarkedSettings);
+        context.register_service(guard);
+        ConfigPlugin::new(server_config.clone())
+            .initialize_plugin_services(&context.create_plugin_context())
+            .await
+            .expect("initialize the config plugin");
+
+        let row = temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({ "test_refuse": true }),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let refused = ConfigService::new(server_config, Arc::new(db))
+            .set_join_token_hash(None)
+            .await;
+        match refused {
+            Err(temps_config::ConfigServiceError::ChangeRefused(refusal)) => {
+                assert!(refusal.to_string().contains("Not on this instance."));
+            }
+            other => panic!("the guard was not asked: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn control_plane_startup_initializes_cluster_ca_before_any_node_joins() {
         let mut initialized_settings = temps_config::AppSettings::default();
@@ -295,6 +388,10 @@ mod tests {
 
         plugin
             .register_services(&context)
+            .await
+            .expect("register the config service");
+        plugin
+            .initialize_plugin_services(&context.create_plugin_context())
             .await
             .expect("control-plane startup should initialize cluster trust");
 

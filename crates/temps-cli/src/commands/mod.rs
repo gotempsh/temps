@@ -46,6 +46,8 @@ pub mod sandbox;
 pub mod schema_upgrade;
 pub mod serve;
 pub mod services;
+#[cfg(test)]
+mod settings_guard_test;
 pub mod setup;
 pub mod upgrade;
 

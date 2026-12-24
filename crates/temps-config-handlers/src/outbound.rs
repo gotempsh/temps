@@ -115,6 +115,9 @@ impl OutboundConnectionsResponse {
 
 /// The Problem for a failed read or write of the setting.
 fn outbound_problem(error: ConfigServiceError) -> Problem {
+    if let Some(refused) = error.refusal_problem() {
+        return refused;
+    }
     if matches!(error, ConfigServiceError::InvalidPublicAddress { .. }) {
         return ErrorBuilder::new(StatusCode::BAD_REQUEST)
             .type_("https://temps.sh/probs/invalid-public-address")
@@ -296,6 +299,7 @@ mod tests {
     use axum::http::{HeaderMap, Request};
     use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase, MockExecResult};
     use std::sync::Mutex;
+    use temps_core::settings_refusal::SettingsWriteRefusal;
     use tower::ServiceExt;
 
     #[derive(Default)]
@@ -565,6 +569,17 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["title"], "Invalid Public Address");
         assert!(audit.records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_change_is_a_conflict_with_its_reason() {
+        let reason = "This instance stays private.";
+        let refusal = SettingsWriteRefusal::Refused {
+            reason: reason.to_string(),
+        };
+        let problem = outbound_problem(ConfigServiceError::ChangeRefused(refusal));
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], reason);
     }
 
     #[test]
