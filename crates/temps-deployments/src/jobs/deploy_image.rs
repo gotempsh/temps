@@ -663,11 +663,14 @@ pub struct DeploymentJobConfig {
 /// (ADR 045) is not a detail of the deploy call, it is the thing the executing
 /// host's self-report is checked against, and a bare `bool` at a seven-argument
 /// call site is exactly how that check would end up inverted.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReplicaTarget<'a> {
     assignment: &'a crate::services::NodeAssignment,
     /// Whether the scheduler gated this placement on the host Docker socket.
     docker_socket_required: bool,
+    /// The image store of the node that creates the replica, `None` when that
+    /// is a control plane without one.
+    image_store: Option<Arc<dyn ImageBuilder>>,
 }
 
 fn has_explicit_placement_constraints(
@@ -3901,6 +3904,8 @@ impl DeployImageJob {
             )
             .await?;
 
+            // The image store of the node that creates this replica.
+            let image_store: Option<Arc<dyn ImageBuilder>>;
             // Select deployer based on node assignment
             let deployer: Arc<dyn ContainerDeployer> = match assignment {
                 crate::services::NodeAssignment::Local => {
@@ -3933,6 +3938,7 @@ impl DeployImageJob {
                         context,
                     )
                     .await?;
+                    image_store = self.image_builder.clone();
                     match plane_deployer.as_ref() {
                         Some(plane_deployer) => plane_deployer.clone(),
                         None => self.container_deployer.clone(),
@@ -4028,6 +4034,7 @@ impl DeployImageJob {
                     )
                     .await?;
 
+                    image_store = Some(remote.clone());
                     if enforce {
                         // The worker's agent stays the deployer of every
                         // operation after the create.
@@ -4048,6 +4055,7 @@ impl DeployImageJob {
                     ReplicaTarget {
                         assignment,
                         docker_socket_required,
+                        image_store,
                     },
                 )
                 .await
@@ -4308,7 +4316,8 @@ impl WorkflowTask for DeployImageJob {
         };
 
         // Once per deployment, before any replica starts: which user the
-        // image runs as. Root is warned about, or refused by the project.
+        // image runs as. Root is warned about, or refused by the project,
+        // which also has each node's own copy checked before a replica starts.
         self.check_and_record_image_user(&image_output, &context)
             .await?;
 

@@ -127,9 +127,9 @@ pub struct ContainerSecurityResponse {
     /// `refuse_root_images`.
     pub can_edit_read_only_root: bool,
     /// `false` (the default): an image that runs as root is deployed with a
-    /// warning. `true`: its deployment fails before any container starts,
-    /// and so does that of an image whose user cannot be told. Applies from
-    /// the next deployment, and not to Compose services.
+    /// warning. `true`: its deployment fails before a container starts from
+    /// it, and so does that of an image whose user cannot be told. Applies
+    /// from the next deployment, and not to Compose services.
     pub refuse_root_images: bool,
 }
 
@@ -431,8 +431,6 @@ pub async fn update_refuse_root_images(
         .container_security_service
         .update_refuse_root_images(id, request.refuse_root_images)
         .await?;
-    // Also the 404 of a project that does not exist, which nothing changed.
-    let saved = state.container_security_service.get(id).await?;
     if changed {
         let event = RefuseRootImagesAudit {
             project_id: id,
@@ -452,6 +450,9 @@ pub async fn update_refuse_root_images(
             "Whether the project refuses images that run as root changed; applies from the next deployment"
         );
     }
+    // After the audit, so that a failed read cannot lose it. Also the 404 of a
+    // project that does not exist, which nothing changed.
+    let saved = state.container_security_service.get(id).await?;
     Ok(Json(response(saved, &auth, true)))
 }
 
@@ -1284,6 +1285,23 @@ mod tests {
         let (status, _) = send(h.router, refuse_root(true, Some(writer()), false)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(h.audit.recorded().is_empty());
+    }
+
+    /// The change is saved, so it is audited even when reading it back fails.
+    #[tokio::test]
+    async fn a_saved_change_is_audited_when_reading_it_back_fails() {
+        let db = empty_db()
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())]);
+        let h = harness(db, allow());
+        let (status, body) = send(h.router, refuse_root(true, Some(admin()), false)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let audit = h.audit.recorded();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].1["refuse_root_images"], true);
     }
 
     #[tokio::test]

@@ -24,10 +24,7 @@ export function RefuseRootImagesSetting({
           Refuse images that run as root
         </Label>
         <p className="text-xs text-muted-foreground">
-          A deployment fails before its containers start when the image has no
-          non-root USER, or when Temps cannot tell which user it runs as. The
-          running deployment stays up. While this is off, you only get a
-          warning.
+          Fails the deployment. While off, you only get a warning.
         </p>
         {save.isError && (
           <p className="text-sm text-destructive" role="alert">

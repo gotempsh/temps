@@ -18767,7 +18767,7 @@
             ]
           },
           "refuse_root_images": {
-            "description": "`false` (the default): an image that runs as root is deployed with a\nwarning. `true`: its deployment fails before any container starts,\nand so does that of an image whose user cannot be told. Applies from\nthe next deployment, and not to Compose services.",
+            "description": "`false` (the default): an image that runs as root is deployed with a\nwarning. `true`: its deployment fails before a container starts from\nit, and so does that of an image whose user cannot be told. Applies\nfrom the next deployment, and not to Compose services.",
             "type": "boolean"
           }
         },

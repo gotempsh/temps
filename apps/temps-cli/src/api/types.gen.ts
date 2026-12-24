@@ -9144,9 +9144,9 @@ export type ContainerSecurityResponse = {
     read_only_root_paths?: Array<string> | null;
     /**
      * `false` (the default): an image that runs as root is deployed with a
-     * warning. `true`: its deployment fails before any container starts,
-     * and so does that of an image whose user cannot be told. Applies from
-     * the next deployment, and not to Compose services.
+     * warning. `true`: its deployment fails before a container starts from
+     * it, and so does that of an image whose user cannot be told. Applies
+     * from the next deployment, and not to Compose services.
      */
     refuse_root_images: boolean;
 };

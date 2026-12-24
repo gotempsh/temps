@@ -142,6 +142,7 @@ describe('projects container-security --project', () => {
     )
     expect(run.error).toBeUndefined()
     expect(run.requests.at(-1)).toBe('PUT /projects/12/container-security/refuse-root-images')
+    expect(run.bodies.at(-1)?.body).toEqual({ refuse_root_images: refuse })
     expect(JSON.parse(run.stdout).refuse_root_images).toBe(refuse)
   })
 })
