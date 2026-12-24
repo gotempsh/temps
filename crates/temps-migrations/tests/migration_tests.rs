@@ -15632,3 +15632,141 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
     assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
     Ok(())
 }
+
+/// A scan stored before the migration, or by the previous binary, has none of
+/// the facts about its databases; all can be stored afterwards; `down` drops
+/// them and keeps the scan and its counts.
+#[tokio::test]
+async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261224_000021_vulnerability_scan_database_state";
+    const COLUMNS: [&str; 4] = [
+        "database_updated_at",
+        "database_refresh_error",
+        "stale_database",
+        "java_database_updated_at",
+    ];
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping scan database state migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    for column in COLUMNS {
+        assert!(
+            !column_exists(&db, "vulnerability_scans", column).await?,
+            "{column} before up"
+        );
+    }
+    const SCAN_COLUMNS: &str = "project_id, scanner_type, status, total_count, critical_count, \
+        high_count, medium_count, low_count, unknown_count, started_at, created_at, updated_at";
+    db.execute_unprepared(&format!(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO vulnerability_scans (id, {SCAN_COLUMNS}) \
+         VALUES (7, 1, 'trivy', 'completed', 4, 1, 1, 1, 1, 0, now(), now(), now());"
+    ))
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    let database_state = |id: i32| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    format!(
+                        "SELECT database_updated_at, database_refresh_error, stale_database, \
+                                java_database_updated_at, total_count \
+                         FROM vulnerability_scans WHERE id = {id}"
+                    ),
+                ))
+                .await?
+                .expect("the scan");
+            anyhow::Ok((
+                row.try_get::<Option<sea_orm::prelude::DateTimeUtc>>("", "database_updated_at")?,
+                row.try_get::<Option<String>>("", "database_refresh_error")?,
+                row.try_get::<Option<String>>("", "stale_database")?,
+                row.try_get::<Option<sea_orm::prelude::DateTimeUtc>>(
+                    "",
+                    "java_database_updated_at",
+                )?,
+                row.try_get::<i32>("", "total_count")?,
+            ))
+        }
+    };
+    assert_eq!(
+        database_state(7).await?,
+        (None, None, None, None, 4),
+        "an existing scan knows nothing about its databases"
+    );
+    // The previous binary names the columns it knows, and none of these.
+    db.execute_unprepared(&format!(
+        "INSERT INTO vulnerability_scans (id, {SCAN_COLUMNS}) \
+         VALUES (9, 1, 'trivy', 'completed', 0, 0, 0, 0, 0, 0, now(), now(), now()); \
+         UPDATE vulnerability_scans \
+         SET database_updated_at = '2026-12-20T08:00:00Z', \
+             database_refresh_error = 'failed to download Java DB: timeout', \
+             stale_database = 'java', \
+             java_database_updated_at = '2026-10-02T00:21:07Z' \
+         WHERE id = 7"
+    ))
+    .await?;
+    assert_eq!(database_state(9).await?, (None, None, None, None, 0));
+    let (published, reason, stale, java_published, _) = database_state(7).await?;
+    assert_eq!(
+        published.map(|date| date.to_rfc3339()),
+        Some("2026-12-20T08:00:00+00:00".to_string())
+    );
+    assert_eq!(
+        reason.as_deref(),
+        Some("failed to download Java DB: timeout")
+    );
+    assert_eq!(stale.as_deref(), Some("java"));
+    assert_eq!(
+        java_published.map(|date| date.to_rfc3339()),
+        Some("2026-10-02T00:21:07+00:00".to_string())
+    );
+
+    roll_back_through(&db, MIGRATION).await?;
+    for column in COLUMNS {
+        assert!(
+            !column_exists(&db, "vulnerability_scans", column).await?,
+            "{column} dropped by down"
+        );
+    }
+    // And up again, with the rows that exist by now: the scans and their
+    // counts are kept, what was known about their database is not.
+    Migrator::up(&db, None).await?;
+    assert_eq!(database_state(7).await?, (None, None, None, None, 4));
+    assert_eq!(database_state(9).await?, (None, None, None, None, 0));
+    Ok(())
+}

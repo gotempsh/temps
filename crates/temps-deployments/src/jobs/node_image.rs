@@ -10,13 +10,13 @@
 
 use crate::workflow::WorkflowError;
 
-/// Outcome of [`copy_node_built_image`].
+/// Outcome of [`copy_node_built_image`], with the image's id in the destination.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NodeImageCopy {
     /// The destination already held the exact image the worker built.
-    AlreadyPresent,
+    AlreadyPresent(String),
     /// The image was streamed from the worker and verified.
-    Transferred,
+    Transferred(String),
 }
 
 /// Whether two Docker image ids name the same image, with or without the
@@ -44,7 +44,7 @@ pub(crate) async fn copy_node_built_image(
     if let Some(expected) = expected_image_id {
         if let Ok(cached) = destination.inspect_image(image_tag).await {
             if same_image_id(&cached.id, expected) {
-                return Ok(NodeImageCopy::AlreadyPresent);
+                return Ok(NodeImageCopy::AlreadyPresent(cached.id));
             }
         }
     }
@@ -55,7 +55,7 @@ pub(crate) async fn copy_node_built_image(
     })?;
     if let Ok(cached) = destination.inspect_image(image_tag).await {
         if same_image_id(&cached.id, &built.id) {
-            return Ok(NodeImageCopy::AlreadyPresent);
+            return Ok(NodeImageCopy::AlreadyPresent(cached.id));
         }
     }
     let stream = owner
@@ -90,7 +90,7 @@ pub(crate) async fn copy_node_built_image(
             imported.id, built.id
         )));
     }
-    Ok(NodeImageCopy::Transferred)
+    Ok(NodeImageCopy::Transferred(imported.id))
 }
 
 #[cfg(test)]
@@ -264,7 +264,7 @@ mod tests {
                 .await
                 .expect("copy succeeds");
 
-        assert_eq!(outcome, NodeImageCopy::Transferred);
+        assert_eq!(outcome, NodeImageCopy::Transferred("sha256:built".into()));
         assert_eq!(
             control_plane.images.lock().unwrap().get("app:latest"),
             Some(&"sha256:built".to_string())
@@ -282,7 +282,10 @@ mod tests {
                 .await
                 .expect("copy succeeds");
 
-        assert_eq!(outcome, NodeImageCopy::AlreadyPresent);
+        assert_eq!(
+            outcome,
+            NodeImageCopy::AlreadyPresent("sha256:built".into())
+        );
         assert!(control_plane.imports.lock().unwrap().is_empty());
     }
 
@@ -298,7 +301,7 @@ mod tests {
                 .await
                 .expect("copy succeeds");
 
-        assert_eq!(outcome, NodeImageCopy::Transferred);
+        assert_eq!(outcome, NodeImageCopy::Transferred("sha256:built".into()));
         assert_eq!(
             control_plane.images.lock().unwrap().get("app:latest"),
             Some(&"sha256:built".to_string())
@@ -348,7 +351,10 @@ mod tests {
         .await
         .expect("the local copy is the image that was built");
 
-        assert_eq!(outcome, NodeImageCopy::AlreadyPresent);
+        assert_eq!(
+            outcome,
+            NodeImageCopy::AlreadyPresent("sha256:built".into())
+        );
         assert!(control_plane.imports.lock().unwrap().is_empty());
     }
 
@@ -369,7 +375,7 @@ mod tests {
         .await
         .expect("copy succeeds");
 
-        assert_eq!(outcome, NodeImageCopy::Transferred);
+        assert_eq!(outcome, NodeImageCopy::Transferred("sha256:built".into()));
         assert_eq!(
             control_plane.images.lock().unwrap().get("app:latest"),
             Some(&"sha256:built".to_string())

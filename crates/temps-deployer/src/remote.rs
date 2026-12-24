@@ -2356,6 +2356,9 @@ impl ImageBuilder for RemoteNodeDeployer {
             .json(&ImageScanRequest {
                 image: image_name.to_string(),
                 expected_image_id: expected_image_id.map(str::to_string),
+                // This control plane stores and shows such a scan as what it
+                // is (`vulnerability_scans.database_refresh_error`).
+                accepts_stale_database: true,
             })
             .send()
             .await
@@ -3557,6 +3560,10 @@ mod tests {
             image_id: "sha256:built".into(),
             scanner: "trivy".into(),
             scanner_version: Some("0.58.1".into()),
+            database_updated_at: None,
+            database_refresh_error: None,
+            stale_database: None,
+            java_database_updated_at: None,
             findings: Vec::new(),
         })
         .unwrap();
@@ -3580,6 +3587,11 @@ mod tests {
         assert!(
             request.contains(r#""expected_image_id":"sha256:built""#),
             "{request}"
+        );
+        assert!(
+            request.contains(r#""accepts_stale_database":true"#),
+            "the node fails a scan made with an old database for a caller that does not say \
+             it can record one: {request}"
         );
     }
 
