@@ -2752,8 +2752,7 @@ impl AgentExecutor {
             self.send_completion_notification(
                 run_id,
                 &config.name,
-                &project.name,
-                &project.slug,
+                &project,
                 &format!(
                     "Workflow **{}** completed run #{} for **{}**.\n\n{}",
                     config.name, run_id, project.name, report_preview
@@ -2868,8 +2867,7 @@ impl AgentExecutor {
             self.send_completion_notification(
                 run_id,
                 &config.name,
-                &project.name,
-                &project.slug,
+                &project,
                 &format!(
                     "Workflow **{}** completed run #{} for **{}** but made no code changes.\n\nThe AI analyzed the issue but didn't produce a fix. You can review the AI output in the run details or open it in a workspace to continue interactively.",
                     config.name, run_id, project.name
@@ -3104,8 +3102,7 @@ impl AgentExecutor {
         self.send_completion_notification(
             run_id,
             &config.name,
-            &project.name,
-            &project.slug,
+            &project,
             &format!(
                 "Workflow **{}** created PR #{} to fix '{}' in **{}**. Review and merge: {}",
                 config.name, pr.number, error_message, project.name, pr.url
@@ -3405,8 +3402,7 @@ impl AgentExecutor {
         self.send_completion_notification(
             run_id,
             &config.name,
-            &project.name,
-            &project.slug,
+            &project,
             &body,
             &config.deliverable,
         )
@@ -3419,14 +3415,13 @@ impl AgentExecutor {
         &self,
         run_id: i32,
         agent_name: &str,
-        project_name: &str,
-        project_slug: &str,
+        project: &projects::Model,
         body: &str,
         deliverable: &str,
     ) {
         // Build the run URL relative to the app. The settings may contain a
         // public_url; fall back to reading it from the DB settings table.
-        let run_url = self.build_run_url(project_slug, run_id).await;
+        let run_url = self.build_run_url(&project.slug, run_id).await;
 
         // Append a "View Run" link to the body
         let body_with_link = if let Some(ref url) = run_url {
@@ -3435,15 +3430,13 @@ impl AgentExecutor {
             body.to_string()
         };
 
-        let html_body = Self::markdown_to_email_html(&body_with_link);
-        let notification = Notification::new(
-            format!("{}: {} (run #{})", agent_name, project_name, run_id),
-            html_body,
-        )
-        .with_priority(NotificationPriority::Normal)
-        .with_metadata("run_id", run_id.to_string())
-        .with_metadata("project", project_slug.to_string())
-        .with_metadata("deliverable", deliverable.to_string());
+        let notification = Self::completion_notification(
+            run_id,
+            agent_name,
+            project,
+            Self::markdown_to_email_html(&body_with_link),
+            deliverable,
+        );
 
         if let Err(e) = self
             .notification_service
@@ -3456,6 +3449,26 @@ impl AgentExecutor {
                 e
             );
         }
+    }
+
+    /// A workflow run's completion or failure notification. It carries the
+    /// project's id, so a route filtered to that project receives it.
+    fn completion_notification(
+        run_id: i32,
+        agent_name: &str,
+        project: &projects::Model,
+        html_body: String,
+        deliverable: &str,
+    ) -> Notification {
+        Notification::new(
+            format!("{}: {} (run #{})", agent_name, project.name, run_id),
+            html_body,
+        )
+        .with_priority(NotificationPriority::Normal)
+        .with_project(project.id, None)
+        .with_metadata("run_id", run_id.to_string())
+        .with_metadata("project", project.slug.clone())
+        .with_metadata("deliverable", deliverable.to_string())
     }
 
     /// Build the full URL to a workflow run in the dashboard.
@@ -4211,6 +4224,24 @@ mod scoped_token_git_env_tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_workflow_notification_carries_its_project_for_project_routes() {
+        let project = make_project(42);
+        let notification = AgentExecutor::completion_notification(
+            7,
+            "Nightly triage",
+            &project,
+            "<p>done</p>".to_string(),
+            "report",
+        );
+        assert_eq!(
+            notification.project_id,
+            Some(42),
+            "a route filtered to this project matches on the typed project id"
+        );
+        assert_eq!(notification.metadata.get("project"), Some(&project.slug));
+    }
 
     #[test]
     fn mcp_servers_the_loop_cannot_call_are_named_in_the_run_log() {

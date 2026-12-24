@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_core::notifications::{
-    NotificationData, NotificationPriority, NotificationService, NotificationType,
+    NotificationData, NotificationPriority, NotificationService, NotificationSource,
+    NotificationType,
 };
 use temps_core::{AutopilotTriggerJob, Job, JobQueue, JobReceiver, SavedStatusCheck};
 use temps_entities::{
@@ -1051,6 +1052,10 @@ impl OutageDetectionService {
             .into_iter()
             .collect(),
             bypass_throttling: severity == IncidentSeverity::Critical,
+            project_id: Some(event.project_id),
+            environment_id: event.environment_id,
+            source: Some(NotificationSource::Uptime),
+            extra_sources: Vec::new(),
         };
 
         self.notification_service
@@ -1095,6 +1100,10 @@ impl OutageDetectionService {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            project_id: Some(event.project_id),
+            environment_id: event.environment_id,
+            source: Some(NotificationSource::Uptime),
+            extra_sources: Vec::new(),
         };
 
         self.notification_service

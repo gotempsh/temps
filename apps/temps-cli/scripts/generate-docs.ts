@@ -16,6 +16,7 @@
  */
 
 import { Command } from 'commander'
+import { escapeForMdx } from '../src/lib/mdx-escape.js'
 import { registerDurableWorkflowCommands } from '../src/commands/workflows/index.js'
 import { registerProjectsCommands } from '../src/commands/projects/index.js'
 import { registerDeployCommands } from '../src/commands/deploy/index.js'
@@ -115,17 +116,7 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
   }
 }
 
-// MDX reads `<` as the start of a JSX tag and `{` as an expression, so prose
-// with a placeholder such as `worker-<random>` would not compile. Inline code
-// is literal in MDX and stays as written.
-export function escapeForMdx(text: string): string {
-  return text
-    .split(/(`[^`]*`)/)
-    .map((part, index) =>
-      index % 2 === 1 ? part : part.replace(/[<{]/g, '\\$&')
-    )
-    .join('')
-}
+export { escapeForMdx }
 
 export function generateMarkdown(
   commands: CommandInfo[],

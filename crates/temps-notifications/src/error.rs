@@ -91,6 +91,16 @@ pub enum NotificationError {
     )]
     ProviderInUse { provider_id: i32, routes: String },
 
+    /// A route the provider change acts on forwards a project the caller's
+    /// access was not checked for: it was added after the check. Nothing was
+    /// written, and the message does not name the route or the project, which
+    /// the caller may not be allowed to see.
+    #[error(
+        "The routes of notification provider {provider_id} forward other projects than when this \
+         request was authorized; reload the provider and try again"
+    )]
+    ProviderProjectsChanged { provider_id: i32 },
+
     #[error("Notification provider {provider_id} has unsupported type '{provider_type}'")]
     UnsupportedProviderType {
         provider_id: i32,
