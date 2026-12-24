@@ -197,9 +197,9 @@ async fn handle(mock: MockDatabase, event: DeploymentFailedJob) -> Handled {
 }
 
 /// What the check that a failed deployment's environment still exists reads
-/// for one that does.
-fn live_environment(id: i32) -> BTreeMap<&'static str, sea_orm::Value> {
-    BTreeMap::from([("id", sea_orm::Value::from(id))])
+/// for one that does: its name.
+fn live_environment(name: &str) -> BTreeMap<&'static str, sea_orm::Value> {
+    BTreeMap::from([("name", sea_orm::Value::from(name))])
 }
 
 /// The queries a raised alarm runs after the preferences: no newer completed
@@ -208,7 +208,7 @@ fn live_environment(id: i32) -> BTreeMap<&'static str, sea_orm::Value> {
 /// names.
 fn raising(mock: MockDatabase) -> MockDatabase {
     mock.append_query_results([Vec::<deployments::Model>::new()])
-        .append_query_results([vec![live_environment(7)]])
+        .append_query_results([vec![live_environment("production")]])
         .append_query_results([vec![project()]])
         .append_query_results([Vec::<alarms::Model>::new()])
         .append_query_results([vec![inserted_alarm(5)]])
@@ -2134,3 +2134,4 @@ async fn resolving_a_failure_alarm_by_hand_follows_the_preferences_in_force() {
 }
 
 mod project_deleted;
+mod unnamed_environment;

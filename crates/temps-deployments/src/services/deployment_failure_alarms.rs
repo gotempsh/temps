@@ -752,23 +752,26 @@ impl DeploymentFailureAlarms {
         // A failed row outlives its environment: a preview's branch can be
         // deleted while its failure is still queued. Its deletion closed the
         // alarms raised so far, and would never see one raised now.
-        let environment_is_live = environments::Entity::find_by_id(deployment.environment_id)
+        //
+        // The alarm names the environment as this row does, not as the event
+        // does: a publisher that could not read the environment sends the
+        // failure all the same, with no name.
+        let Some(environment_name) = environments::Entity::find_by_id(deployment.environment_id)
             .filter(environments::Column::DeletedAt.is_null())
             .select_only()
-            .column(environments::Column::Id)
-            .into_tuple::<i32>()
+            .column(environments::Column::Name)
+            .into_tuple::<String>()
             .one(self.db.as_ref())
             .await
             .map_err(database("the environment"))?
-            .is_some();
-        if !environment_is_live {
+        else {
             info!(
                 deployment_id,
                 environment_id = deployment.environment_id,
                 "Deployment failed in an environment that was deleted; no alarm raised"
             );
             return Ok(DeploymentFailureAlarmOutcome::EnvironmentGone);
-        }
+        };
 
         let project_slug = projects::Entity::find_by_id(deployment.project_id)
             .one(self.db.as_ref())
@@ -777,7 +780,7 @@ impl DeploymentFailureAlarms {
             .map(|project| project.slug)
             .unwrap_or_else(|| format!("project-{}", deployment.project_id));
         let request =
-            failed_deployment_alarm(&deployment, &project_slug, &event.environment_name, reason);
+            failed_deployment_alarm(&deployment, &project_slug, &environment_name, reason);
         let notify = notifies_at(NotificationSeverity::Warning, &preferences);
         let channels_off = channels_turned_off(&preferences);
         let fired = if notify {
