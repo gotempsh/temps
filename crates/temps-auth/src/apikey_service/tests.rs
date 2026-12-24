@@ -2904,6 +2904,149 @@ async fn extending_a_key_again_does_not_get_past_the_limit() {
     assert!(shortened.expires_at.unwrap() < Utc::now() + Duration::days(11));
 }
 
+/// A key an API key issues, extends or rotates is held to two things at
+/// once: the server's longest lifetime, and the calling key's own expiry
+/// (ADR-137). Neither replaces the other, and the shorter life wins.
+#[tokio::test]
+async fn the_server_s_limit_and_the_calling_key_s_expiry_both_hold() {
+    let (_db, service, user, limits) = setup_limited_env().await;
+    let by_key = |key_id: i32| KeyCaller {
+        is_admin: true,
+        credential: CallerCredential::ApiKey(key_id),
+    };
+    // Made while nothing limits them: one calling key that ends before the
+    // limit set below, one that ends after it, and the keys they act on.
+    let made = |name: &'static str, days: i64| {
+        service.create_api_key(user.id, key_expiring(name, Some(days_from_now(days))))
+    };
+    let short = made("ends in 20 days", 20).await.unwrap();
+    let long = made("ends in 60 days", 60).await.unwrap();
+    let extended = made("extended", 10).await.unwrap();
+    let rotated_by_long = made("rotated by the long key", 80).await.unwrap();
+    let rotated_by_short = made("rotated by the short key", 80).await.unwrap();
+    limits.cap(Some(30));
+    let limit = Duration::days(30);
+
+    // Creation. Within the limit but past the calling key: refused for the
+    // calling key. Within the calling key but past the limit: refused for
+    // the limit.
+    let error = service
+        .create_api_key_as(
+            user.id,
+            key_expiring("outlives its caller", Some(days_from_now(25))),
+            by_key(short.id),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::ExpiryExceedsCaller { caller_key_id, .. } if caller_key_id == short.id),
+        "{error}"
+    );
+    let error = service
+        .create_api_key_as(
+            user.id,
+            key_expiring("outlives the limit", Some(days_from_now(45))),
+            by_key(long.id),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::LifetimeTooLong { max_days: 30, .. }
+        ),
+        "{error}"
+    );
+    // Without an expiry the key gets the shortest of the default lifetime,
+    // the limit and the calling key's expiry.
+    let before = Utc::now();
+    let from_short = service
+        .create_api_key_as(
+            user.id,
+            key_expiring("default, short", None),
+            by_key(short.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(from_short.expires_at, short.expires_at);
+    let from_long = service
+        .create_api_key_as(
+            user.id,
+            key_expiring("default, long", None),
+            by_key(long.id),
+        )
+        .await
+        .unwrap();
+    let picked = from_long.expires_at.unwrap();
+    assert!(
+        picked >= before + limit && picked <= Utc::now() + limit,
+        "{picked}"
+    );
+
+    // Extension, of a key made now that ends in 10 days.
+    let extend = |days: i64| UpdateApiKeyRequest {
+        expires_at: Some(Some(days_from_now(days))),
+        ..Default::default()
+    };
+    let error = service
+        .update_api_key(user.id, extended.id, extend(25), by_key(short.id))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::ExpiryExceedsCaller { caller_key_id, .. } if caller_key_id == short.id),
+        "{error}"
+    );
+    let error = service
+        .update_api_key(user.id, extended.id, extend(45), by_key(long.id))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::LifetimeTooLong { max_days: 30, .. }
+        ),
+        "{error}"
+    );
+    // Within both, each calling key may extend it.
+    for (caller, days) in [(short.id, 15), (long.id, 25)] {
+        let updated = service
+            .update_api_key(user.id, extended.id, extend(days), by_key(caller))
+            .await
+            .unwrap();
+        assert_eq!(updated.expires_at, Some(days_from_now(days)));
+    }
+
+    // Rotation, of keys that had 80 days left. The limit brings the new
+    // secret to 30 days; a calling key that ends later changes nothing more
+    // and so warns about nothing.
+    let before = Utc::now();
+    let rotated = service
+        .rotate_api_key_as(user.id, rotated_by_long.id, by_key(long.id))
+        .await
+        .unwrap();
+    let expires_at = rotated.expires_at.unwrap();
+    assert!(
+        expires_at >= before + limit && expires_at <= Utc::now() + limit,
+        "{expires_at}"
+    );
+    assert_eq!(rotated.warning, None);
+    // A calling key that ends sooner than the limit brings it to its own
+    // expiry, and says so.
+    let rotated = service
+        .rotate_api_key_as(user.id, rotated_by_short.id, by_key(short.id))
+        .await
+        .unwrap();
+    assert_eq!(rotated.expires_at, short.expires_at);
+    assert!(
+        rotated
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("stricter limits")),
+        "{:?}",
+        rotated.warning
+    );
+}
+
 #[tokio::test]
 async fn a_new_limit_ends_no_existing_key_and_points_it_out() {
     let (_db, service, user, limits) = setup_limited_env().await;
