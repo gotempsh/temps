@@ -7,24 +7,36 @@
 
 use super::*;
 
-/// The limit of one request to Cloudflare, as for a notification.
-const CLOUDFLARE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the SMTP providers have when Cloudflare Email can take over. The
+/// caller gives the whole notice a minute, which a mail server that accepts
+/// the connection and never answers would otherwise use up.
+const SMTP_LIMIT_WITH_ALTERNATIVE: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// The limit of one request to Cloudflare: two fit in what is left of that
+/// minute.
+const CLOUDFLARE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl NotificationService {
-    /// Send `message` to exactly the addresses in `message.to`, once, through
-    /// the first provider that accepts it. `false` when no enabled provider
-    /// sends email.
+    /// Send `message` to exactly the addresses in `message.to`, through the
+    /// first provider that accepts it. `false` when no enabled provider sends
+    /// email.
     pub(super) async fn send_through_any_email_provider(
         &self,
         message: EmailMessage,
     ) -> std::result::Result<bool, CoreNotificationError> {
-        let mut last_error = None;
-        if CoreNotificationService::is_email_provider_configured(self).await? {
-            match CoreNotificationService::send_transactional_email(self, message.clone()).await {
-                Ok(()) => return Ok(true),
-                Err(error) => last_error = Some(error),
-            }
-        }
+        self.send_through_any_email_provider_within(message, SMTP_LIMIT_WITH_ALTERNATIVE)
+            .await
+    }
+
+    /// [`Self::send_through_any_email_provider`], giving the SMTP providers
+    /// `smtp_limit` when there is a Cloudflare Email one to turn to. Without
+    /// one they have as long as the caller does.
+    async fn send_through_any_email_provider_within(
+        &self,
+        message: EmailMessage,
+        smtp_limit: std::time::Duration,
+    ) -> std::result::Result<bool, CoreNotificationError> {
+        let smtp = CoreNotificationService::is_email_provider_configured(self).await?;
         let cloudflare = notification_providers::Entity::find()
             .filter(notification_providers::Column::Enabled.eq(true))
             .filter(notification_providers::Column::ProviderType.eq("cloudflare"))
@@ -32,6 +44,31 @@ impl NotificationService {
             .all(self.db.as_ref())
             .await
             .map_err(|error| CoreNotificationError::ConfigurationError(error.to_string()))?;
+        let mut last_error = None;
+        if smtp {
+            let send = CoreNotificationService::send_transactional_email(self, message.clone());
+            let sent = if cloudflare.is_empty() {
+                send.await
+            } else {
+                tokio::time::timeout(smtp_limit, send)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(CoreNotificationError::SendError(format!(
+                            "no SMTP provider accepted the message within {} s",
+                            smtp_limit.as_secs()
+                        )))
+                    })
+            };
+            match sent {
+                Ok(()) => return Ok(true),
+                Err(error) => {
+                    if !cloudflare.is_empty() {
+                        warn!("the SMTP providers did not accept an account notice; trying Cloudflare Email");
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
         for provider in &cloudflare {
             match self
                 .send_message_through_cloudflare(provider, &message)
@@ -203,6 +240,79 @@ mod tests {
             service.send_account_notice(notice()).await,
             Err(CoreNotificationError::SendError(_))
         ));
+    }
+
+    /// A service with one SMTP provider, on `port`, and these Cloudflare ones.
+    fn service_with_smtp(
+        port: u16,
+        cloudflare: Vec<notification_providers::Model>,
+    ) -> NotificationService {
+        let config = serde_json::json!({
+            "smtp_host": "127.0.0.1",
+            "smtp_port": port,
+            "username": null,
+            "password": null,
+            "from_address": "temps@example.test",
+            "from_name": null,
+            "to_addresses": ["alerts@example.test"],
+            "tls_mode": "None",
+            "starttls_required": false,
+            "accept_invalid_certs": false,
+        });
+        let smtp = notification_providers::Model {
+            id: 1,
+            name: "SMTP".to_string(),
+            provider_type: "email".to_string(),
+            config: encryption().encrypt_string(&config.to_string()).unwrap(),
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let one = std::collections::BTreeMap::from([("num_items", sea_orm::Value::from(1i64))]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![one]])
+            .append_query_results([cloudflare, vec![smtp]]);
+        NotificationService::new(Arc::new(db.into_connection()), encryption())
+    }
+
+    /// A mail server that refuses the connection, or accepts it and never
+    /// answers, does not keep the notice from Cloudflare Email.
+    #[tokio::test]
+    async fn an_account_notice_turns_to_cloudflare_when_smtp_fails_or_hangs() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        // The system completes the connection; nobody reads from it.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = silent.local_addr().unwrap().port();
+        let refusing = crate::services::tests::refused_smtp_port().await;
+
+        for (sent, port) in [(1, refusing), (2, hanging)] {
+            let service = service_with_smtp(port, vec![cloudflare(4, &server)]);
+            let limit = std::time::Duration::from_millis(500);
+            let notice = service.send_through_any_email_provider_within(notice(), limit);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), notice)
+                    .await
+                    .expect("a silent mail server holds up the notice")
+                    .unwrap()
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), sent);
+        }
+    }
+
+    /// While the mail server accepts the message, Cloudflare Email is not
+    /// used: it arrives once.
+    #[tokio::test]
+    async fn an_account_notice_prefers_smtp() {
+        let server = MockServer::start().await;
+        let (port, delivered) = crate::services::tests::start_recording_smtp_server().await;
+        let service = service_with_smtp(port, vec![cloudflare(4, &server)]);
+        assert!(service.send_account_notice(notice()).await.unwrap());
+        assert_eq!(*delivered.lock().unwrap(), ["old@example.test"]);
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// Without a provider that sends email there is nothing to do, which is
