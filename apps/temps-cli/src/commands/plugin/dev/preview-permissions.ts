@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Snapshot of Role::permissions() and Permission::Display in
-// crates/temps-auth/src/permissions.rs. The conformance test detects drift.
+// crates/temps-authz/src/permissions.rs. The conformance test detects drift.
 // Caller permissions are independent of plugin host grants.
 export const previewPermissions = {
   "admin": [
@@ -12,6 +12,8 @@ export const previewPermissions = {
     "api_keys:delete",
     "api_keys:read",
     "api_keys:write",
+    "approvals:read",
+    "approvals:write",
     "audit:read",
     "backups:create",
     "backups:delete",
@@ -175,6 +177,7 @@ export const previewPermissions = {
     "domains:read",
     "environments:read",
     "analytics:read",
+    "approvals:read",
     "backups:read",
     "crons:read",
     "external_services:read",
