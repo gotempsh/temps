@@ -593,6 +593,9 @@ pub struct DeploymentJobConfig {
     /// (`projects.read_only_root_paths`). `None`, the default, is a writable
     /// one.
     pub read_only_root: Option<temps_workload::ReadOnlyRoot>,
+    /// Whether an image that runs as root fails the deployment
+    /// (`projects.refuse_root_images`) instead of being warned about.
+    pub refuse_root_images: bool,
     /// Environment variables with connection strings rewritten for remote nodes.
     /// Used instead of `environment_variables` when a replica deploys to a worker node
     /// (linked-service container names are replaced with their internal
@@ -701,6 +704,7 @@ impl Default for DeploymentJobConfig {
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
             read_only_root: None,
+            refuse_root_images: false,
             remote_environment_variables: None,
             cross_node_service_blockers: Vec::new(),
             cluster_dns_hosts: Default::default(),
@@ -4303,10 +4307,10 @@ impl WorkflowTask for DeployImageJob {
             BuildImageOutput::from_context(&context, &self.build_job_id)?
         };
 
-        // Advisory, once per deployment, before any replica starts: which
-        // user the image runs as, warned about when it is root.
+        // Once per deployment, before any replica starts: which user the
+        // image runs as. Root is warned about, or refused by the project.
         self.check_and_record_image_user(&image_output, &context)
-            .await;
+            .await?;
 
         // Apply .temps.yaml health config if the build job found one.
         // The BuildImageJob reads .temps.yaml and stores health_check_path as an output.
@@ -5231,6 +5235,13 @@ impl DeployImageJobBuilder {
     /// (`projects::Model::read_only_root`).
     pub fn read_only_root(mut self, root: Option<temps_workload::ReadOnlyRoot>) -> Self {
         self.config.read_only_root = root;
+        self
+    }
+
+    /// Whether the project refuses images that run as root
+    /// (`projects.refuse_root_images`).
+    pub fn refuse_root_images(mut self, refuse: bool) -> Self {
+        self.config.refuse_root_images = refuse;
         self
     }
 

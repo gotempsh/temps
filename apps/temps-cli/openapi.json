@@ -18688,7 +18688,7 @@
             "type": "boolean"
           },
           "can_edit_read_only_root": {
-            "description": "Whether the caller may change the read-only root filesystem.",
+            "description": "Whether the caller may change the read-only root filesystem and\n`refuse_root_images`.",
             "type": "boolean"
           },
           "edit_requirement": {
@@ -18711,6 +18711,10 @@
               "array",
               "null"
             ]
+          },
+          "refuse_root_images": {
+            "description": "`false` (the default): an image that runs as root is deployed with a\nwarning. `true`: its deployment fails before any container starts,\nand so does that of an image whose user cannot be told. Applies from\nthe next deployment, and not to Compose services.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -18720,7 +18724,8 @@
           "can_edit",
           "edit_requirement",
           "always_writable",
-          "can_edit_read_only_root"
+          "can_edit_read_only_root",
+          "refuse_root_images"
         ],
         "type": "object"
       },
@@ -102373,6 +102378,19 @@
         ],
         "type": "object"
       },
+      "UpdateRefuseRootImagesRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "refuse_root_images": {
+            "description": "Whether a deployment of an image that runs as root fails.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "refuse_root_images"
+        ],
+        "type": "object"
+      },
       "UpdateRegistryLoginRequest": {
         "additionalProperties": false,
         "description": "A field left out keeps its value",
@@ -169661,6 +169679,64 @@
           },
           "409": {
             "description": "The setting changed since it was loaded; refresh before retrying"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/projects/{id}/container-security/refuse-root-images": {
+      "put": {
+        "operationId": "update_refuse_root_images",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRefuseRootImagesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerSecurityResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden, or the assistant tried to accept such images again without the owner's confirmation"
+          },
+          "404": {
+            "description": "Project not found"
           },
           "500": {
             "description": "Internal server error"

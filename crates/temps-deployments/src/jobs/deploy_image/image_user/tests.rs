@@ -442,7 +442,8 @@ async fn a_root_image_is_warned_about_once_and_recorded_on_the_row() {
         .unwrap();
 
     job.check_and_record_image_user(&image_output(), &context)
-        .await;
+        .await
+        .unwrap();
 
     let lines = log.0.lock().unwrap().clone();
     let warnings: Vec<_> = lines
@@ -471,7 +472,8 @@ async fn a_non_root_image_is_recorded_with_its_user_and_not_warned_about() {
     let context = WorkflowContext::new("run-42".to_string(), 42, 3, 4, log.clone());
 
     job.check_and_record_image_user(&image_output(), &context)
-        .await;
+        .await
+        .unwrap();
 
     let lines = log.0.lock().unwrap().clone();
     assert!(
@@ -503,7 +505,8 @@ async fn an_image_that_was_not_checked_leaves_the_row_alone() {
     let context = WorkflowContext::new("run-42".to_string(), 42, 3, 4, log.clone());
 
     job.check_and_record_image_user(&image_output(), &context)
-        .await;
+        .await
+        .unwrap();
 
     assert!(log
         .0
@@ -532,7 +535,9 @@ async fn a_root_image_for_another_architecture_is_warned_about() {
         ("linux/arm64".to_string(), "my-app:1-arm64".to_string()),
     ]);
 
-    job.check_and_record_image_user(&output, &context).await;
+    job.check_and_record_image_user(&output, &context)
+        .await
+        .unwrap();
 
     let lines = log.0.lock().unwrap().clone();
     let warnings: Vec<_> = lines
@@ -571,7 +576,8 @@ async fn a_root_verdict_survives_another_image_timing_out() {
         ),
     )
     .await;
-    assert!(finished.is_ok(), "the step outlived its deadline");
+    let finished = finished.expect("the step ends at its deadline");
+    finished.expect("without the project setting nothing is refused");
 
     let lines = log.0.lock().unwrap().clone();
     assert!(
@@ -615,7 +621,8 @@ async fn the_whole_advisory_step_is_bounded_by_one_deadline() {
         ),
     )
     .await;
-    assert!(finished.is_ok(), "the step outlived its deadline");
+    let finished = finished.expect("the step ends at its deadline");
+    finished.expect("without the project setting nothing is refused");
 }
 
 #[test]
@@ -643,4 +650,147 @@ fn the_origin_follows_what_built_the_image() {
         built.image_origin(&context),
         ImageOrigin::Preset("go".to_string())
     );
+}
+
+fn refusing(mut job: DeployImageJob) -> DeployImageJob {
+    job.config.refuse_root_images = true;
+    job
+}
+
+fn context_with(log: Arc<dyn LogWriter>) -> WorkflowContext {
+    WorkflowContext::new("run-42".to_string(), 42, 3, 4, log)
+}
+
+/// A project that refuses root images: the deployment fails, says why in its
+/// log instead of the warning, and still records the user.
+#[tokio::test]
+async fn a_project_can_refuse_an_image_that_runs_as_root() {
+    let db = mock_db();
+    let job = refusing(job(
+        FakeImageStore::with_user(None),
+        Some(db.clone()),
+        false,
+    ));
+    let log = Arc::new(CapturedLog::default());
+
+    let error = job
+        .check_and_record_image_user(&image_output(), &context_with(log.clone()))
+        .await
+        .expect_err("refused")
+        .to_string();
+
+    for part in ["'my-app:1' runs as root", "USER app", "Container security"] {
+        assert!(error.contains(part), "{error}");
+    }
+    let lines = log.0.lock().unwrap().clone();
+    assert!(
+        lines.iter().all(|line| !line.contains("continues")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("ERROR: ")),
+        "{lines:?}"
+    );
+    drop(job);
+    let updates = deployment_updates(db);
+    assert!(updates[0].contains("Bool(Some(true))"), "{updates:?}");
+}
+
+#[tokio::test]
+async fn a_project_that_refuses_root_deploys_an_image_with_a_user() {
+    let store = FakeImageStore::with_user(Some("nodejs")).file("/etc/passwd", PASSWD);
+    refusing(job(store, Some(mock_db()), true))
+        .check_and_record_image_user(
+            &image_output(),
+            &context_with(Arc::new(CapturedLog::default())),
+        )
+        .await
+        .expect("uid 1001 is accepted");
+}
+
+/// What cannot be told is refused too: a name the image does not list, an
+/// image that could not be read, and one architecture among several.
+#[tokio::test]
+async fn a_project_that_refuses_root_refuses_what_cannot_be_told() {
+    let unlisted = FakeImageStore::with_user(Some("ghost")).file("/etc/passwd", PASSWD);
+    let older_agent = FakeImageStore {
+        config: None,
+        ..FakeImageStore::with_user(None)
+    };
+    let one_unknown = FakeImageStore::with_user(Some("nodejs"))
+        .file("/etc/passwd", PASSWD)
+        .image_with_user("my-app:1-arm64", Some("ghost"));
+    for (store, image) in [
+        (unlisted, "'my-app:1'"),
+        (older_agent, "'my-app:1'"),
+        (one_unknown, "'my-app:1-arm64'"),
+    ] {
+        let mut output = image_output();
+        if image.contains("arm64") {
+            output.image_tags_by_platform =
+                HashMap::from([("linux/arm64".to_string(), "my-app:1-arm64".to_string())]);
+        }
+        let error = refusing(job(store, Some(mock_db()), true))
+            .check_and_record_image_user(&output, &context_with(Arc::new(CapturedLog::default())))
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("could not tell which user"), "{error}");
+        assert!(error.contains(image), "{error}");
+    }
+}
+
+/// A check cut off by its deadline refuses, and a slow write after the check
+/// does not turn a good image into a refused one.
+#[tokio::test(start_paused = true)]
+async fn only_an_unfinished_check_is_refused_at_the_deadline() {
+    let mut output = image_output();
+    output.image_tag = "my-app:1-stalled".to_string();
+    let step = std::time::Duration::from_secs(2);
+    refusing(job(FakeImageStore::with_user(Some("1000")), None, false))
+        .check_and_record_image_user_within(&output, &context_with(Arc::new(StalledLog)), step)
+        .await
+        .expect_err("nothing is known about this image");
+    refusing(job(FakeImageStore::with_user(Some("1000")), None, false))
+        .check_and_record_image_user_within(
+            &image_output(),
+            &context_with(Arc::new(StalledLog)),
+            step,
+        )
+        .await
+        .expect("the image was checked in time");
+}
+
+/// The refusal comes before the job starts any container.
+#[tokio::test]
+async fn a_refused_image_starts_no_container() {
+    use crate::workflow::WorkflowTask;
+
+    let deployer = Arc::new(TrackingMockContainerDeployer::new());
+    let job = DeployImageJobBuilder::new(
+        "my-app",
+        temps_core::docker_socket_grant::DeployCaller::Platform,
+    )
+    .job_id("deploy".to_string())
+    .build_job_id("build".to_string())
+    .target(DeploymentTarget::Docker {
+        registry_url: "local".to_string(),
+        network: None,
+    })
+    .service_name("my-app".to_string())
+    .image_builder(Arc::new(FakeImageStore::with_user(None)))
+    .external_image_tag("example.com/my-app:1".to_string())
+    .refuse_root_images(true)
+    .build(deployer.clone())
+    .expect("valid deploy job");
+
+    let error = match job
+        .execute(context_with(Arc::new(CapturedLog::default())))
+        .await
+    {
+        Ok(_) => panic!("the image must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("runs as root"), "{error}");
+    assert!(deployer.deployed_containers.lock().unwrap().is_empty());
 }

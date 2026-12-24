@@ -1167,7 +1167,7 @@ use temps_deployer::{
 use std::sync::Mutex as StdMutex;
 
 pub(super) struct TrackingMockContainerDeployer {
-    deployed_containers: Arc<StdMutex<Vec<String>>>,
+    pub(super) deployed_containers: Arc<StdMutex<Vec<String>>>,
     stopped_containers: Arc<StdMutex<Vec<String>>>,
     removed_containers: Arc<StdMutex<Vec<String>>>,
     /// Containers whose removal the test wants to fail.
