@@ -498,12 +498,15 @@ export function EmailDomainDetail() {
       setDnsSetupResult(data)
       if (data.success) {
         toast.success('DNS records are in place', { description: data.message })
-        verifyMutation.mutate()
       } else if (data.records_created > 0) {
         toast.warning('Some DNS records created', { description: data.message })
       } else {
-        toast.error('No DNS records created', { description: data.message })
+        toast.error('DNS setup is incomplete', { description: data.message })
       }
+      // An advisory record (MX) that could not be added doesn't keep the
+      // domain from being verified, so it must not leave it pending.
+      const required = data.results.filter((r) => !isAdvisoryDnsRecord(r))
+      if (required.every((r) => r.success)) verifyMutation.mutate()
     },
     onError: (err: Error) => {
       toast.error('Failed to setup DNS records', { description: err.message })
@@ -597,6 +600,9 @@ export function EmailDomainDetail() {
     : domain.status
   const isSmtpStatusUnknown = isSmtp && status === undefined
   const isVerified = status === 'verified'
+  // An advisory record that was refused stays explained after the domain is
+  // verified: the reason is nowhere else.
+  const setupLeftARecordOut = dnsSetupResult?.success === false
   const noAuthorizedProjects =
     !isLoadingAuthorizations && !authorizationsError && authorizedProjects.length === 0
   // Advisory records (MX, DMARC) are excluded from the "N of M verified"
@@ -801,7 +807,7 @@ export function EmailDomainDetail() {
             </Card>
             )}
 
-            {!isSmtp && !isVerified && (
+            {!isSmtp && (!isVerified || setupLeftARecordOut) && (
               <>
                 {hasDnsProviders && (
                   <Card>
@@ -871,7 +877,7 @@ export function EmailDomainDetail() {
                               <div
                                 key={index}
                                 className={cn(
-                                  'flex items-center gap-2 rounded-md p-2 text-sm',
+                                  'flex flex-wrap items-center gap-2 rounded-md p-2 text-sm',
                                   result.success
                                     ? 'bg-success/10 text-success'
                                     : 'bg-destructive/10 text-destructive'
@@ -885,10 +891,10 @@ export function EmailDomainDetail() {
                                 <Badge variant="outline" className="text-xs">
                                   {result.record_type}
                                 </Badge>
-                                <span className="truncate font-mono text-xs">
+                                <span className="min-w-0 flex-1 font-mono text-xs [overflow-wrap:anywhere]">
                                   {result.name}
                                 </span>
-                                <span className="ml-auto text-xs">
+                                <span className="w-full text-xs [overflow-wrap:anywhere]">
                                   {result.message}
                                 </span>
                               </div>
@@ -900,31 +906,33 @@ export function EmailDomainDetail() {
                   </Card>
                 )}
 
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Manual DNS configuration</CardTitle>
-                    <CardDescription>
-                      Prefer to do it yourself? Add the records above in your DNS
-                      provider, then click <span className="font-medium">Verify DNS</span>.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent>
-                    <ol className="list-inside list-decimal space-y-1.5 text-sm text-muted-foreground">
-                      <li>
-                        Log in to your domain registrar or DNS provider (Cloudflare,
-                        Route53, GoDaddy, etc.)
-                      </li>
-                      <li>Navigate to the DNS management section</li>
-                      <li>Add each record shown above with the exact values</li>
-                      <li>
-                        Wait for DNS propagation (usually a few minutes, up to 48 hours)
-                      </li>
-                      <li>
-                        Come back here and click <span className="font-medium">Verify DNS</span>
-                      </li>
-                    </ol>
-                  </CardContent>
-                </Card>
+                {!isVerified && (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Manual DNS configuration</CardTitle>
+                      <CardDescription>
+                        Prefer to do it yourself? Add the records above in your DNS
+                        provider, then click <span className="font-medium">Verify DNS</span>.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <ol className="list-inside list-decimal space-y-1.5 text-sm text-muted-foreground">
+                        <li>
+                          Log in to your domain registrar or DNS provider (Cloudflare,
+                          Route53, GoDaddy, etc.)
+                        </li>
+                        <li>Navigate to the DNS management section</li>
+                        <li>Add each record shown above with the exact values</li>
+                        <li>
+                          Wait for DNS propagation (usually a few minutes, up to 48 hours)
+                        </li>
+                        <li>
+                          Come back here and click <span className="font-medium">Verify DNS</span>
+                        </li>
+                      </ol>
+                    </CardContent>
+                  </Card>
+                )}
               </>
             )}
 

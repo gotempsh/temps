@@ -125,16 +125,28 @@ test('"Authorize a project" scrolls the page to the authorized projects, not the
   expectOnlyConsoleScrolled(layout, CONSOLE_MAX_SCROLL)
 })
 
-/** Runs automatic DNS setup with the server answering `answer`. */
-async function setupDnsAnswering(answer: SetupDnsResponse) {
+/**
+ * Runs automatic DNS setup with the server answering `answer`, and returns the
+ * page with how often it asked for verification.
+ */
+async function setupDnsAnswering(
+  answer: SetupDnsResponse,
+  statusOnceVerified = 'pending'
+) {
   const pending = { ...DOMAIN, status: 'pending' }
+  let verifications = 0
   const view = renderDomain({
     domain: pending,
     dnsProviders: [{ id: 3, name: 'Example DNS', provider_type: 'cloudflare' }],
     routes: {
       'POST /email-domains/7/setup-dns': () => jsonResponse(answer),
-      'POST /email-domains/7/verify': () =>
-        jsonResponse({ domain: pending, dns_records: [] }),
+      'POST /email-domains/7/verify': () => {
+        verifications += 1
+        return jsonResponse({
+          domain: { ...DOMAIN, status: statusOnceVerified },
+          dns_records: [],
+        })
+      },
     },
   })
   fireEvent.keyDown(
@@ -145,6 +157,21 @@ async function setupDnsAnswering(answer: SetupDnsResponse) {
     await within(document.body).findByRole('option', { name: /Example DNS/ })
   )
   fireEvent.click(view.getByRole('button', { name: 'Setup automatically' }))
+  return { view, verifications: () => verifications }
+}
+
+const REFUSED_MX =
+  "Not created: DNS record conflict for MX 'send' in zone example.com: 10 feedback.example.net is already there, but so are other MX values (5 mx.example.org)"
+
+/** One setup result per `[type, name, success]`; what fails says why. */
+function results(...records: [string, string, boolean][]) {
+  return records.map(([record_type, name, success]) => ({
+    record_type,
+    name,
+    success,
+    automatic: success,
+    message: success ? `${record_type} record already in place` : REFUSED_MX,
+  }))
 }
 
 test('DNS setup that found every record in place is not announced as creating them', async () => {
@@ -178,7 +205,11 @@ test('DNS setup that created only some records says what happened to the others'
       success: false,
       records_created: 1,
       total_records: 3,
-      results: [],
+      results: results(
+        ['TXT', 'send.mail.example.com', false],
+        ['MX', 'send.mail.example.com', true],
+        ['CNAME', 'sel1._domainkey.mail.example.com', true]
+      ),
       message,
     })
     await waitFor(() =>
@@ -189,4 +220,55 @@ test('DNS setup that created only some records says what happened to the others'
   } finally {
     warning.mockRestore()
   }
+})
+
+test('a refused MX is shown and does not keep the domain from being verified', async () => {
+  const warning = spyOn(toast, 'warning').mockImplementation(() => 'id')
+  try {
+    const message =
+      'Created 2 of 3 DNS records for mail.example.com; 1 not created.'
+    const { view, verifications } = await setupDnsAnswering(
+      {
+        success: false,
+        records_created: 2,
+        total_records: 3,
+        results: results(
+          ['TXT', 'mail.example.com', true],
+          ['TXT', 'sel1._domainkey.mail.example.com', true],
+          ['MX', 'mail.example.com', false]
+        ),
+        message,
+      },
+      'verified'
+    )
+    await waitFor(() => expect(verifications()).toBe(1))
+    await waitFor(() =>
+      expect(view.queryByText('Manual DNS configuration')).toBeNull()
+    )
+    expect(warning).toHaveBeenCalledWith('Some DNS records created', {
+      description: message,
+    })
+    // The domain is verified, and the whole reason is still on the page, on a line of its own that wraps.
+    const reason = view.getByText(REFUSED_MX)
+    expect(reason.className).toContain('w-full')
+    expect(reason.className).toContain('[overflow-wrap:anywhere]')
+  } finally {
+    warning.mockRestore()
+  }
+})
+
+test('a refused required record is not followed by a verification that cannot pass', async () => {
+  const { view, verifications } = await setupDnsAnswering({
+    success: false,
+    records_created: 2,
+    total_records: 3,
+    results: results(
+      ['TXT', 'mail.example.com', false],
+      ['TXT', 'sel1._domainkey.mail.example.com', true],
+      ['MX', 'mail.example.com', true]
+    ),
+    message: 'Created 2 of 3 DNS records for mail.example.com; 1 not created.',
+  })
+  await view.findByText(REFUSED_MX)
+  expect(verifications()).toBe(0)
 })
