@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, DatabaseTransaction, DbErr, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseTransaction, DbErr, Set, Statement};
 use serde_json::Value;
 use temps_core::settings_refusal::SettingsWriteRefusal;
 use temps_entities::settings;
@@ -81,10 +81,20 @@ pub trait SettingsWriteGuard: Send + Sync {
         transaction: &DatabaseTransaction,
         write: SettingsWrite<'_>,
     ) -> Result<SettingsWriteDecision, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Whether [`check`](Self::check) uses `transaction`. A guard that decides
+    /// from the two documents alone can say no, and saves the statements that
+    /// limit its own.
+    fn uses_transaction(&self) -> bool {
+        true
+    }
 }
 
-/// How long a guard may take. Without an answer by then the write is refused,
-/// so a guard that hangs cannot keep the lock on the settings.
+/// How long a guard may take. Without an answer by then the write is refused.
+///
+/// Each database statement of the guard gets the same limit. PostgreSQL does not
+/// stop a statement because nobody waits for its answer any more, and the lock
+/// on the settings lasts until it ends.
 pub const SETTINGS_WRITE_GUARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why the settings were not stored.
@@ -114,6 +124,40 @@ fn installed_guard() -> Option<Arc<dyn SettingsWriteGuard>> {
     GUARD.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// Lets no statement of the rest of `transaction` run longer than the guard may
+/// take, and returns the limit it had before, in milliseconds. A lower one stays.
+async fn limit_statements(transaction: &DatabaseTransaction) -> Result<i64, DbErr> {
+    let row = transaction
+        .query_one(Statement::from_string(
+            transaction.get_database_backend(),
+            "SELECT setting::bigint AS milliseconds FROM pg_settings \
+             WHERE name = 'statement_timeout'",
+        ))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("statement_timeout in pg_settings".to_string()))?;
+    let before: i64 = row.try_get("", "milliseconds")?;
+    let limit = i64::try_from(SETTINGS_WRITE_GUARD_TIMEOUT.as_millis()).unwrap_or(i64::MAX);
+    // Zero means no limit.
+    if before == 0 || before > limit {
+        set_statement_timeout(transaction, limit).await?;
+    }
+    Ok(before)
+}
+
+async fn set_statement_timeout(
+    transaction: &DatabaseTransaction,
+    milliseconds: i64,
+) -> Result<(), DbErr> {
+    transaction
+        .execute(Statement::from_sql_and_values(
+            transaction.get_database_backend(),
+            "SELECT set_config('statement_timeout', $1, true)",
+            [milliseconds.to_string().into()],
+        ))
+        .await?;
+    Ok(())
+}
+
 /// Store `proposed` as the settings document, if the installed guard allows it.
 /// Without a change there is nothing to allow, and a request that is repeated to
 /// finish what came after the first write does not depend on the guard.
@@ -130,6 +174,11 @@ pub async fn store_settings_document(
         let write = SettingsWrite {
             stored: stored.as_ref().map(|row| &row.data),
             proposed: &proposed,
+        };
+        let statement_timeout = if guard.uses_transaction() {
+            Some(limit_statements(transaction).await?)
+        } else {
+            None
         };
         let answer = tokio::time::timeout(
             SETTINGS_WRITE_GUARD_TIMEOUT,
@@ -150,7 +199,11 @@ pub async fn store_settings_document(
             SettingsWriteRefusal::CheckFailed { source }
         })?;
         match answer {
-            SettingsWriteDecision::Allow => {}
+            SettingsWriteDecision::Allow => {
+                if let Some(before) = statement_timeout {
+                    set_statement_timeout(transaction, before).await?;
+                }
+            }
             SettingsWriteDecision::Refuse { reason } => {
                 return Err(SettingsWriteRefusal::Refused { reason }.into());
             }
