@@ -259,6 +259,13 @@ answers anything else, is a `502`, and one that does not answer in time a
 `504`, neither carrying the worker's address. If the caller leaves before its
 upgrade completes, the connection to the worker is closed with it.
 
+Because these answers now reach the caller, no failed operation on a worker
+(a terminal, a command, a log stream) says where the worker is dialled: the
+address a cause quotes is replaced before it is returned and kept in the
+control plane's log, and the answer names the worker by name and id. That
+covers a worker registered under an address that is not an `http://` or
+`https://` URL, which cannot be dialled for a terminal at all.
+
 An environment keeps its "Container exec" setting on a control plane that
 denies `container_exec`: the file refuses, it does not rewrite what people
 configured, and the setting applies again when the denial is lifted. A setting

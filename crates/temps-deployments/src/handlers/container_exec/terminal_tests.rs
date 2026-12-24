@@ -32,6 +32,9 @@ const WORKER_DENIES_EXEC: &str = r#"{"capability":"container_exec","node":"worke
 struct ControlPlane {
     address: SocketAddr,
     terminal_path: String,
+    exec_path: String,
+    /// The worker's row id, which an answer names it by beside its name.
+    node_id: i32,
     _database: temps_test_utils::TestDatabase,
 }
 
@@ -39,6 +42,16 @@ impl ControlPlane {
     /// `None` when no test database is available.
     async fn start(
         agent: SocketAddr,
+        host_policy: LocalHostPolicy,
+        exec_enabled: bool,
+    ) -> Option<Self> {
+        Self::start_registered_at(format!("http://{agent}"), host_policy, exec_enabled).await
+    }
+
+    /// [`Self::start`], with the worker registered under `agent_address` as
+    /// written.
+    async fn start_registered_at(
+        agent_address: String,
         host_policy: LocalHostPolicy,
         exec_enabled: bool,
     ) -> Option<Self> {
@@ -102,7 +115,13 @@ impl ControlPlane {
             name: Set("worker-row".to_string()),
             token_hash: Set("unused".to_string()),
             token_encrypted: Set(Some(encryption.encrypt(b"agent-token").expect("encrypt"))),
-            address: Set(format!("http://{agent}")),
+            address: Set(agent_address),
+            // The key a command is sealed to on its way to an https worker.
+            edge_public_key: Set(Some(
+                temps_core::worker_ingress::generate_ingress_key()
+                    .expect("worker key")
+                    .1,
+            )),
             private_address: Set("127.0.0.1".to_string()),
             role: Set("worker".to_string()),
             status: Set("active".to_string()),
@@ -146,6 +165,10 @@ impl ControlPlane {
                 "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",
                 axum::routing::get(super::container_terminal),
             )
+            .route(
+                "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec",
+                axum::routing::post(super::exec_command),
+            )
             .layer(axum::middleware::from_fn(
                 |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
                     request.extensions_mut().insert(create_test_auth_context());
@@ -166,8 +189,25 @@ impl ControlPlane {
                 "/projects/{}/environments/{}/containers/{CONTAINER_ID}/terminal",
                 project.id, environment.id
             ),
+            exec_path: format!(
+                "/projects/{}/environments/{}/containers/{CONTAINER_ID}/exec",
+                project.id, environment.id
+            ),
+            node_id: node.id,
             _database: database,
         })
+    }
+
+    /// Run a command through the exec route and read the answer.
+    async fn exec(&self) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}{}", self.address, self.exec_path))
+            .json(&serde_json::json!({ "command": ["true"] }))
+            .send()
+            .await
+            .expect("exec request");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
     }
 
     fn terminal_url(&self) -> String {
@@ -349,6 +389,72 @@ async fn a_worker_that_cannot_open_the_terminal_is_a_gateway_error_without_its_a
         assert!(!told.contains("127.0.0.1"), "{told}");
         assert!(!told.contains("agent-token"), "{told}");
     }
+}
+
+/// Regression: a worker registered without `http://` or `https://` cannot be
+/// dialled for a terminal, and the refusal used to quote the address it was
+/// registered under. The answer names the worker by name and id, and the
+/// address is nowhere in it.
+#[tokio::test]
+async fn a_terminal_on_a_worker_registered_without_a_scheme_is_told_without_its_address() {
+    let worker = closed_port().await;
+    let Some(control_plane) = ControlPlane::start_registered_at(
+        worker.to_string(),
+        LocalHostPolicy::unrestricted(),
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+
+    let (status, body) = control_plane.refused_terminal().await;
+
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["title"], "Container Operation Failed", "{body}");
+    let told = body.to_string();
+    assert!(
+        told.contains(&format!("worker worker-row ({})", control_plane.node_id)),
+        "{told}"
+    );
+    assert!(told.contains("not an http:// or https:// URL"), "{told}");
+    assert!(!told.contains(&worker.port().to_string()), "{told}");
+    assert!(!told.contains("127.0.0.1"), "{told}");
+    assert!(!told.contains("agent-token"), "{told}");
+}
+
+/// The same for a command: a worker that cannot be reached fails the exec
+/// with an error that names the worker, and the request error's URL, which
+/// holds the worker's address, is kept out of the answer.
+#[tokio::test]
+async fn an_exec_on_a_worker_that_cannot_be_reached_is_told_without_its_address() {
+    temps_core::tls_provider::install_default();
+    let worker = closed_port().await;
+    // Over https: a command is not sent to a worker reachable only over
+    // plain http, so that one is never dialled.
+    let Some(control_plane) = ControlPlane::start_registered_at(
+        format!("https://{worker}"),
+        LocalHostPolicy::unrestricted(),
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+
+    let (status, body) = control_plane.exec().await;
+
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["title"], "Container Operation Failed", "{body}");
+    let told = body.to_string();
+    assert!(
+        told.contains(&format!("worker worker-row ({})", control_plane.node_id)),
+        "{told}"
+    );
+    assert!(told.contains("Failed to reach agent"), "{told}");
+    assert!(!told.contains(&worker.port().to_string()), "{told}");
+    assert!(!told.contains("127.0.0.1"), "{told}");
+    assert!(!told.contains("agent-token"), "{told}");
 }
 
 /// The checks that need no worker run before it is contacted: a control

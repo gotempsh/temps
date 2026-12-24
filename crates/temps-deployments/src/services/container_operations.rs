@@ -281,17 +281,31 @@ impl RemoteContainerOperations {
         format!("worker {} ({})", self.node_name, self.node_id)
     }
 
+    /// A failed operation on this worker, as the caller is told of it.
+    ///
+    /// The cause often quotes the address the worker's agent was dialled at
+    /// (a request error names its URL). That address stays in this server's
+    /// log: the answer names the worker by name and id, never where it is.
     fn operation_error(
         &self,
         container_id: &str,
         operation: &'static str,
         reason: impl ToString,
     ) -> DeploymentError {
+        let reason = reason.to_string();
+        error!(
+            node_id = self.node_id,
+            node = %self.node_name,
+            container_id,
+            operation,
+            reason = %reason,
+            "Container operation on a worker failed"
+        );
         DeploymentError::ContainerOperation {
             container_id: container_id.to_string(),
             operation,
             location: self.location(),
-            reason: reason.to_string(),
+            reason: without_agent_address(&reason, self.deployer.agent_url()),
         }
     }
 
@@ -326,16 +340,51 @@ impl RemoteContainerOperations {
     fn terminal_url(&self, container_id: &str) -> Result<String, DeploymentError> {
         let base = self.deployer.agent_url().trim_end_matches('/');
         let ws_base = terminal_base(base).ok_or_else(|| {
+            // Which address it is goes to the log only, like any other.
+            error!(
+                node_id = self.node_id,
+                node = %self.node_name,
+                agent_url = %base,
+                "The worker's registered address is not an http:// or https:// URL"
+            );
             self.operation_error(
                 container_id,
                 "terminal setup",
-                format!("agent URL has unsupported scheme: {base}"),
+                "the address this server has for the worker's agent is not an http:// or \
+                 https:// URL, so no terminal can be opened through it; correct the node's \
+                 address",
             )
         })?;
         Ok(format!(
             "{ws_base}/agent/containers/{container_id}/terminal"
         ))
     }
+}
+
+/// What stands in an answer where a cause quoted the worker's address.
+const AGENT_ADDRESS_WITHHELD: &str = "[the worker's agent address]";
+
+/// `reason` without the address a worker's agent is dialled at: the whole
+/// `agent_url`, its `host:port`, and its host when that is an IP address (a
+/// host name is left alone, since a worker is often named after it).
+fn without_agent_address(reason: &str, agent_url: &str) -> String {
+    let base = agent_url.trim().trim_end_matches('/');
+    let authority = base.split_once("://").map_or(base, |(_, rest)| rest);
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    let ip_host = host.parse::<std::net::IpAddr>().is_ok().then_some(host);
+    let mut shown = reason.to_string();
+    for part in [Some(base), Some(authority), ip_host].into_iter().flatten() {
+        if !part.is_empty() {
+            shown = shown.replace(part, AGENT_ADDRESS_WITHHELD);
+        }
+    }
+    shown
 }
 
 fn terminal_base(base: &str) -> Option<String> {
@@ -380,16 +429,20 @@ impl ContainerOperations for RemoteContainerOperations {
             ));
         }
 
+        // A stream that breaks is told to the reader too, without the URL its
+        // request error quotes.
+        let agent_url = self.deployer.agent_url().to_string();
         let stream = response
             .bytes_stream()
-            .map(|chunk| match chunk {
+            .map(move |chunk| match chunk {
                 Ok(bytes) => Ok(bytes
                     .iter()
                     .copied()
                     .filter(|byte| *byte != 0)
                     .collect::<Vec<_>>()),
-                Err(error) => Err(std::io::Error::other(format!(
-                    "Remote log stream error: {error}"
+                Err(error) => Err(std::io::Error::other(without_agent_address(
+                    &format!("Remote log stream error: {error}"),
+                    &agent_url,
                 ))),
             })
             .filter_map(|result| async move {
@@ -1114,5 +1167,42 @@ mod tests {
     #[test]
     fn terminal_url_rejects_unknown_scheme() {
         assert!(terminal_base("ftp://worker.example.test").is_none());
+        assert!(terminal_base("10.0.0.2:3100").is_none());
+    }
+
+    /// A cause that quotes where the worker was dialled is told without it,
+    /// in each form an address takes: the URL, `host:port`, and a bare IP.
+    #[test]
+    fn a_cause_is_told_without_the_workers_address() {
+        for (agent_url, reason) in [
+            (
+                "http://10.0.0.2:3100",
+                "Failed to reach agent on node w1 at http://10.0.0.2:3100/agent/containers/c/exec: \
+                 error sending request for url (http://10.0.0.2:3100/agent/containers/c/exec)",
+            ),
+            (
+                "http://10.0.0.2:3100/",
+                "tcp connect error to 10.0.0.2:3100: connection refused",
+            ),
+            ("10.0.0.2:3100", "no route to host 10.0.0.2"),
+            ("https://[fd00::2]:3100", "handshake with fd00::2 failed"),
+            ("https://[fd00::2]", "handshake with fd00::2 failed"),
+        ] {
+            let shown = without_agent_address(reason, agent_url);
+            assert!(!shown.contains("10.0.0.2"), "{shown}");
+            assert!(!shown.contains("fd00::2"), "{shown}");
+            assert!(!shown.contains("3100"), "{shown}");
+            assert!(shown.contains(AGENT_ADDRESS_WITHHELD), "{shown}");
+        }
+        // A host name is not an address to hide on its own: workers are
+        // named after it, and the answer names the worker.
+        assert_eq!(
+            without_agent_address(
+                "worker-1 answered 500",
+                "https://worker-1.example.test:3100"
+            ),
+            "worker-1 answered 500"
+        );
+        assert_eq!(without_agent_address("it timed out", ""), "it timed out");
     }
 }
