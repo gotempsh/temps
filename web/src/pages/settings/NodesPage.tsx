@@ -56,7 +56,11 @@ import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
 import { LabelRequestBadge } from '@/components/nodes/NodeLabelRequest'
 import { NodeRowActions } from '@/components/nodes/NodeRowActions'
 import { useNodeRemoval } from '@/components/nodes/useNodeRemoval'
-import { NODE_ROLE_BADGE, nodeSchedulingRole } from '@/lib/node-role'
+import {
+  NODE_ROLE_BADGE,
+  nodeSchedulingRole,
+  topologyRoleSignature,
+} from '@/lib/node-role'
 import { canManageSandboxPlacement } from '@/components/sandboxes/helpers'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageTabStrip } from '@/components/navigation/PageTabStrip'
@@ -107,6 +111,7 @@ import {
   listNodeSandboxesOptions,
   getJoinTokenStatusOptions,
   getSettingsOptions,
+  getTopologyQueryKey,
   generateJoinTokenMutation,
   revokeJoinTokenMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -175,6 +180,7 @@ import {
   type NodeSection,
 } from '@/lib/node-detail'
 import { NodeStateStreamStatus } from '@/components/nodes/NodeStateStreamStatus'
+import { TopologyStatement } from '@/components/nodes/TopologyStatement'
 import { NodeAlertRules } from '@/components/monitoring/NodeAlertRules'
 import { ServerMonitoring } from '@/components/monitoring/ServerMonitoring'
 import { scrollToElementId } from '@/lib/scroll-to-element'
@@ -1867,6 +1873,7 @@ function ClusterTrustCard() {
 // ── Main Page ──
 
 export function NodesPage() {
+  const queryClient = useQueryClient()
   const { setBreadcrumbs } = useBreadcrumbs()
   const {
     data,
@@ -1932,6 +1939,13 @@ export function NodesPage() {
   useEffect(() => {
     invalidateCapability()
   }, [nodeCount, invalidateCapability])
+  // Where roles run also changes when a node's role label, state, public
+  // ingress or placement block changes without the count changing (an edge relabelled as a
+  // worker), so it follows every fact the status counts.
+  const roleSignature = topologyRoleSignature(nodes)
+  useEffect(() => {
+    void queryClient.invalidateQueries({ queryKey: getTopologyQueryKey() })
+  }, [roleSignature, queryClient])
 
   useEffect(() => {
     setBreadcrumbs([{ label: 'Worker nodes' }])
@@ -2013,6 +2027,8 @@ export function NodesPage() {
                 // The mesh and overlay badges and network warnings in the table.
                 wireguardMeshStatusGetQueryKey(),
                 clusterNetworkGetQueryKey(),
+                // Where roles run follows the roster.
+                getTopologyQueryKey(),
                 // Which nodes are on mutual TLS, after one re-enrolls.
                 nodeTransportQueryKey,
               ]}
@@ -2031,6 +2047,7 @@ export function NodesPage() {
             )}
 
             <NodeStateStreamStatus />
+            <TopologyStatement />
             {noWayIn && (
               <Alert className="border-amber-500/30 bg-amber-500/5">
                 <AlertTriangle className="h-4 w-4 text-amber-500" />
