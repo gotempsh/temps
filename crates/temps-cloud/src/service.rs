@@ -232,6 +232,24 @@ pub struct CloudDisconnection {
     pub console_oidc_revoked: bool,
 }
 
+/// Why [`CloudService::disconnect`] left the instance linked.
+#[derive(Debug)]
+pub struct CloudDisconnectFailure {
+    pub error: CloudServiceError,
+    /// Whether the managed OIDC provider was already deleted, which must be
+    /// audited: the next disconnect finds none to delete.
+    pub console_oidc_revoked: bool,
+}
+
+impl From<CloudServiceError> for CloudDisconnectFailure {
+    fn from(error: CloudServiceError) -> Self {
+        Self {
+            error,
+            console_oidc_revoked: false,
+        }
+    }
+}
+
 /// What [`CloudService::change_feature_switches`] did. The switches are
 /// saved, and that must be audited, whatever `status` says.
 #[derive(Debug)]
@@ -1776,8 +1794,9 @@ impl CloudService {
 
     /// Disconnects this instance, releasing everything the link provisioned.
     /// Answers what was revoked, so the caller can audit each independently.
-    /// An error means the link still stands; one that comes after Cloud
-    /// revoked it is in [`CloudDisconnection::status`].
+    /// An error means the link still stands, and says whether its sign-in
+    /// provider is already gone; one that comes after Cloud revoked the link
+    /// is in [`CloudDisconnection::status`].
     ///
     /// `before_disconnect` runs first, while the link still works and no
     /// other change can touch the feature switches.
@@ -1785,9 +1804,9 @@ impl CloudService {
         &self,
         authority: BackupScheduleAuthority,
         before_disconnect: impl Future<Output = ()> + Send,
-    ) -> Result<CloudDisconnection, CloudServiceError> {
+    ) -> Result<CloudDisconnection, CloudDisconnectFailure> {
         if !authority.is_instance_admin() {
-            return Err(CloudServiceError::ManagedBackupAdminRequired);
+            return Err(CloudServiceError::ManagedBackupAdminRequired.into());
         }
         let _update = self.feature_update_lock.lock().await;
         let previous = self.link.feature_switches();
@@ -1796,7 +1815,7 @@ impl CloudService {
         if !self.link.is_linked() {
             // Nothing to revoke, so nothing to release either: the answer
             // `revoke` would give, before any schedule is touched.
-            return Err(CloudServiceError::Client(CloudError::NotEnrolled));
+            return Err(CloudServiceError::Client(CloudError::NotEnrolled).into());
         }
         // Before the credential is revoked: a schedule that keeps firing
         // against a dead destination fails every night, and the source
@@ -1826,7 +1845,12 @@ impl CloudService {
         });
         match self.link.revoke().await {
             Ok(()) | Err(CloudError::CredentialRejected) => {}
-            Err(error) => return Err(CloudServiceError::Client(error)),
+            Err(error) => {
+                return Err(CloudDisconnectFailure {
+                    error: CloudServiceError::Client(error),
+                    console_oidc_revoked,
+                })
+            }
         }
         let mut backup_credential_revoked = false;
         let status = async {
@@ -2620,7 +2644,10 @@ mod tests {
         let scoped = BackupScheduleAuthority::Scoped;
         assert!(matches!(
             service.disconnect(scoped, async {}).await,
-            Err(CloudServiceError::ManagedBackupAdminRequired)
+            Err(CloudDisconnectFailure {
+                error: CloudServiceError::ManagedBackupAdminRequired,
+                console_oidc_revoked: false,
+            })
         ));
         assert!(service.link.is_linked());
         for enabled in [true, false] {
@@ -2757,7 +2784,11 @@ mod tests {
                         .await
                         .err()
                 } else {
-                    service.disconnect(admin, tell).await.err()
+                    service
+                        .disconnect(admin, tell)
+                        .await
+                        .err()
+                        .map(|failure| failure.error)
                 }
             });
             assert!(
@@ -4046,10 +4077,14 @@ mod tests {
         ));
         service.set_oidc_service(oidc);
 
-        let error = service
+        let CloudDisconnectFailure {
+            error,
+            console_oidc_revoked,
+        } = service
             .disconnect(BackupScheduleAuthority::InstanceAdmin, async {})
             .await
             .expect_err("a failed console-provider revocation must fail the disconnect");
+        assert!(!console_oidc_revoked, "nothing was deleted");
         assert!(
             matches!(error, CloudServiceError::ConsoleOidcProvisioning(_)),
             "expected the revocation failure to surface, got {error}"

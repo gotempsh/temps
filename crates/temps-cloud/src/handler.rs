@@ -373,16 +373,7 @@ async fn update_cloud_features(
     // provider that went with it is a deletion of its own, recorded when one
     // really was deleted, as disconnecting records it.
     if change.console_oidc_revoked {
-        audit(
-            &state,
-            &auth,
-            &metadata,
-            CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
-            None,
-            None,
-            false,
-        )
-        .await;
+        audit_console_oidc_revoked(&state, &auth, &metadata).await;
     }
     change.status.map(Json).map_err(problem)
 }
@@ -761,8 +752,17 @@ async fn disconnect_cloud(
             temps_core::BackupScheduleAuthority::from_instance_admin(auth.is_instance_admin()),
             tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_DISCONNECTED_OPERATION),
         )
-        .await
-        .map_err(problem)?;
+        .await;
+    let disconnection = match disconnection {
+        Ok(disconnection) => disconnection,
+        // Still linked, but perhaps without its sign-in provider.
+        Err(failure) => {
+            if failure.console_oidc_revoked {
+                audit_console_oidc_revoked(&state, &auth, &metadata).await;
+            }
+            return Err(problem(failure.error));
+        }
+    };
     audit(
         &state,
         &auth,
@@ -786,18 +786,27 @@ async fn disconnect_cloud(
         .await;
     }
     if disconnection.console_oidc_revoked {
-        audit(
-            &state,
-            &auth,
-            &metadata,
-            CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
-            None,
-            None,
-            false,
-        )
-        .await;
+        audit_console_oidc_revoked(&state, &auth, &metadata).await;
     }
     disconnection.status.map(Json).map_err(problem)
+}
+
+/// Record that what this request asked for deleted the managed OIDC provider.
+async fn audit_console_oidc_revoked(
+    state: &CloudState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+) {
+    audit(
+        state,
+        auth,
+        metadata,
+        CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
+        None,
+        None,
+        false,
+    )
+    .await;
 }
 
 fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {

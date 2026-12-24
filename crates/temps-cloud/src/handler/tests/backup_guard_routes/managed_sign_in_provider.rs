@@ -137,15 +137,16 @@ async fn switching_console_access_off_without_a_provider_reports_nothing() {
     assert_eq!(alerts, 0);
 }
 
-/// Disconnect an instance that holds the managed provider, or holds none.
-/// The managed backup source cannot be read afterwards, which fails the
-/// request and leaves what was done before it to be audited.
-async fn disconnected(provider: bool) -> (Vec<String>, usize) {
+/// Disconnect an instance that holds the managed provider, or holds none,
+/// from a Cloud that answers `revoked` to it. The managed backup source
+/// cannot be read afterwards, which fails the request and leaves what was
+/// done before it to be audited.
+async fn disconnected(provider: bool, revoked: StatusCode) -> (StatusCode, Vec<String>, usize) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a local port");
     let backend = format!("http://{}/", listener.local_addr().expect("its address"));
-    let cloud = Router::new().route("/v1/revoke", post(|| async { StatusCode::OK }));
+    let cloud = Router::new().route("/v1/revoke", post(move || async move { revoked }));
     tokio::spawn(async move { axum::serve(listener, cloud).await });
     let (_temp, service) = cloud_service_linked_to(
         Some(&backend),
@@ -164,14 +165,16 @@ async fn disconnected(provider: bool) -> (Vec<String>, usize) {
         Some(principal(Role::Admin)),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-    sign_on_alerts(&audit)
+    assert!(status.is_server_error(), "{status}: {answer}");
+    let (operations, alerts) = sign_on_alerts(&audit);
+    (status, operations, alerts)
 }
 
 #[tokio::test]
 async fn disconnecting_reports_the_deleted_provider_once() {
-    let (operations, alerts) = disconnected(true).await;
+    let (status, operations, alerts) = disconnected(true, StatusCode::OK).await;
 
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
         operations,
         [
@@ -184,10 +187,77 @@ async fn disconnecting_reports_the_deleted_provider_once() {
 
 #[tokio::test]
 async fn disconnecting_without_a_provider_reports_nothing_about_sign_on() {
-    let (operations, alerts) = disconnected(false).await;
+    let (_, operations, alerts) = disconnected(false, StatusCode::OK).await;
 
     assert_eq!(operations, ["CLOUD_LINK_DISCONNECTED"]);
     assert_eq!(alerts, 0);
+}
+
+/// Temps Cloud cannot take the disconnect: the instance stays linked, which
+/// is not a disconnect to report, but its sign-in provider is deleted
+/// already, and trying again finds none that would say so.
+#[tokio::test]
+async fn a_disconnect_that_fails_after_deleting_the_provider_still_reports_it() {
+    let busy = StatusCode::SERVICE_UNAVAILABLE;
+    let (_, operations, alerts) = disconnected(true, busy).await;
+    assert_eq!(operations, ["cloud.console_oidc_provider.revoked"]);
+    assert_eq!(alerts, 1);
+
+    let (_, operations, alerts) = disconnected(false, busy).await;
+    assert!(operations.is_empty(), "{operations:?}");
+    assert_eq!(alerts, 0);
+}
+
+/// Audit records that wait to be written until they are let through.
+struct HeldAudit {
+    open: tokio::sync::Semaphore,
+    records: PayloadAudit,
+    written: tokio::sync::Notify,
+}
+
+#[temps_core::async_trait::async_trait]
+impl AuditLogger for HeldAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        let _permit = self.open.acquire().await.expect("never closed");
+        self.records.create_audit_log(operation).await?;
+        self.written.notify_one();
+        Ok(())
+    }
+}
+
+/// The connection to Temps Cloud ends while the deletion it asked for is
+/// being recorded, which stops whatever that connection was doing: the
+/// record is written all the same.
+#[tokio::test]
+async fn a_deletion_is_recorded_when_the_connection_that_asked_for_it_ends() {
+    let (_temp, service) = cloud_service_on(sea_orm::MockDatabase::new(
+        sea_orm::DatabaseBackend::Postgres,
+    ));
+    service.set_oidc_service(oidc_holding(true));
+    let audit = Arc::new(HeldAudit {
+        open: tokio::sync::Semaphore::new(0),
+        records: PayloadAudit::default(),
+        written: tokio::sync::Notify::new(),
+    });
+    let from_cloud = crate::ConsoleOidcAdapter::new(service, audit.clone());
+
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        temps_cloud_client::ConsoleOidcSink::on_revoke(&from_cloud),
+    )
+    .await;
+    assert!(ended.is_err(), "the record is still being written");
+    audit.open.add_permits(1);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), audit.written.notified())
+        .await
+        .expect("the deletion is recorded");
+    let (operations, alerts) = sign_on_alerts(&audit.records);
+    assert_eq!(operations, ["cloud.console_oidc_provider.revoked"]);
+    assert_eq!(alerts, 1);
 }
 
 /// Temps Cloud asks over the link to delete the provider it manages. No

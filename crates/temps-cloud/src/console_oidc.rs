@@ -48,18 +48,30 @@ impl ConsoleOidcSink for ConsoleOidcAdapter {
     }
 
     async fn on_revoke(&self) {
-        match self.service.revoke_console_oidc_provider().await {
-            // Recorded like the deletion an operator's switch causes, which
-            // is also what tells the administrators.
-            Ok(true) => {
-                crate::handler::record_console_oidc_revoked_by_cloud(self.audit.as_ref()).await
+        let (service, audit) = (self.service.clone(), self.audit.clone());
+        // In a task of its own: the connection that asked for it may end at
+        // any moment, and a deletion without its record would be reported to
+        // nobody, since a second revoke finds nothing to delete.
+        let revoked = tokio::spawn(async move {
+            match service.revoke_console_oidc_provider().await {
+                // Recorded like the deletion an operator's switch causes,
+                // which is also what tells the administrators.
+                Ok(true) => {
+                    crate::handler::record_console_oidc_revoked_by_cloud(audit.as_ref()).await
+                }
+                // A second revoke, or console access was never used.
+                Ok(false) => {}
+                Err(error) => tracing::error!(
+                    %error,
+                    "failed to revoke the managed console-access OIDC provider on Cloud's request"
+                ),
             }
-            // A second revoke, or console access was never used.
-            Ok(false) => {}
-            Err(error) => tracing::error!(
+        });
+        if let Err(error) = revoked.await {
+            tracing::error!(
                 %error,
-                "failed to revoke the managed console-access OIDC provider on Cloud's request"
-            ),
+                "revoking the managed console-access OIDC provider on Cloud's request did not finish"
+            );
         }
     }
 }
