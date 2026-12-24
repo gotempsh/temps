@@ -13355,6 +13355,7 @@ dependencies = [
  "temps-flags",
  "temps-geo",
  "temps-git",
+ "temps-host-policy",
  "temps-image-automation",
  "temps-image-pins",
  "temps-import",
@@ -13569,6 +13570,7 @@ dependencies = [
  "temps-core",
  "temps-entities",
  "temps-geo",
+ "temps-host-policy",
  "temps-test-utils",
  "tokio",
  "tower",
@@ -13712,6 +13714,7 @@ dependencies = [
  "temps-docker-util",
  "temps-entities",
  "temps-file-store",
+ "temps-host-policy",
  "temps-network",
  "temps-node-dns",
  "temps-presets",
@@ -13806,6 +13809,7 @@ dependencies = [
  "temps-error-tracking",
  "temps-file-store",
  "temps-git",
+ "temps-host-policy",
  "temps-log-aggregator",
  "temps-metrics",
  "temps-migrations",
@@ -14508,6 +14512,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-host-policy"
+version = "0.1.0-beta.68"
+dependencies = [
+ "http 1.6.0",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "temps-core",
+ "temps-entities",
+ "thiserror 2.0.21",
+ "toml 1.1.6+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
 name = "temps-image-automation"
 version = "0.1.0-beta.68"
 dependencies = [
@@ -14574,6 +14594,7 @@ dependencies = [
  "temps-entities",
  "temps-environments",
  "temps-git",
+ "temps-host-policy",
  "temps-image-pins",
  "temps-import-caprover",
  "temps-import-coolify",
@@ -15225,6 +15246,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-host-policy",
  "temps-image-pins",
  "temps-metrics",
  "temps-network",
@@ -15304,6 +15326,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sysinfo",
+ "temps-audit",
  "temps-auth",
  "temps-config",
  "temps-core",
@@ -15312,6 +15335,8 @@ dependencies = [
  "temps-dns",
  "temps-docker-util",
  "temps-entities",
+ "temps-geo",
+ "temps-host-policy",
  "temps-log-aggregator",
  "temps-metrics",
  "temps-migrations",
@@ -15598,6 +15623,7 @@ dependencies = [
  "temps-entities",
  "temps-environments",
  "temps-git",
+ "temps-host-policy",
  "temps-migrations",
  "temps-presets",
  "temps-providers",

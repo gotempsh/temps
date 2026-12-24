@@ -37,6 +37,7 @@ import { registerApiKeysCommands } from '../src/commands/apikeys/index.js'
 import { registerMonitorsCommands } from '../src/commands/monitors/index.js'
 import { registerWebhooksCommands } from '../src/commands/webhooks/index.js'
 import { registerContainersCommands } from '../src/commands/containers/index.js'
+import { registerNodesCommands } from '../src/commands/nodes/index.js'
 import { registerFlagsCommands } from '../src/commands/flags/index.js'
 import { registerDataCommands } from '../src/commands/data/index.js'
 import { registerAnalyticsCommands } from '../src/commands/analytics/index.js'
@@ -123,6 +124,7 @@ export function generateMarkdown(
   format: 'markdown' | 'mdx' = 'markdown'
 ): string {
   let md = ''
+  const prose = (text: string) => (format === 'mdx' ? escapeForMdx(text) : text)
 
   for (const cmd of commands) {
     const heading = '#'.repeat(level)
@@ -132,7 +134,7 @@ export function generateMarkdown(
     md += `${heading} \`${cmd.name}${cmd.arguments ? ` ${cmd.arguments}` : ''}\`${aliasText}\n\n`
 
     if (cmd.description) {
-      md += `${format === 'mdx' ? escapeForMdx(cmd.description) : cmd.description}\n\n`
+      md += `${prose(cmd.description)}\n\n`
     }
 
     if (cmd.options.length > 0) {
@@ -144,10 +146,7 @@ export function generateMarkdown(
         const defaultVal =
           opt.defaultValue !== undefined ? `\`${opt.defaultValue}\`` : '-'
         const required = opt.required ? 'Yes' : 'No'
-        let escapedDesc = opt.description.replace(/\|/g, '\\|')
-        if (format === 'mdx') {
-          escapedDesc = escapeForMdx(escapedDesc)
-        }
+        const escapedDesc = prose(opt.description.replace(/\|/g, '\\|'))
         md += `| \`${opt.flags.replace(/\|/g, '\\|')}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
       }
       md += '\n'
@@ -158,9 +157,7 @@ export function generateMarkdown(
       for (const sub of cmd.subcommands) {
         const subAliases =
           sub.aliases.length > 0 ? ` (\`${sub.aliases.join('`, `')}\`)` : ''
-        const subDescription =
-          format === 'mdx' ? escapeForMdx(sub.description) : sub.description
-      md += `- \`${sub.name.split(' ').pop()}\`${subAliases}${subDescription ? ` - ${subDescription}` : ''}\n`
+      md += `- \`${sub.name.split(' ').pop()}\`${subAliases}${sub.description ? ` - ${prose(sub.description)}` : ''}\n`
       }
       md += '\n'
 
@@ -383,6 +380,7 @@ registerProjectsCommands(program)
   registerMonitorsCommands(program)
   registerWebhooksCommands(program)
   registerContainersCommands(program)
+  registerNodesCommands(program)
   registerFlagsCommands(program)
   registerDataCommands(program)
   registerAnalyticsCommands(program)

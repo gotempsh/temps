@@ -51,6 +51,7 @@ import {
   sharedJoinTokenAccepted,
 } from '@/lib/node-transport'
 import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
+import { HostPolicyCard } from '@/components/nodes/HostPolicyCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
 import { LabelRequestBadge } from '@/components/nodes/NodeLabelRequest'
@@ -104,6 +105,7 @@ import {
   adminListNodesOptions,
   adminListNodesQueryKey,
   clusterNetworkGetQueryKey,
+  getHostPolicyQueryKey,
   wireguardMeshStatusGetQueryKey,
   adminDrainStatusOptions,
   adminGetNodeOptions,
@@ -154,6 +156,7 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { isForbiddenRead, isVerifiedNotFound } from '@/lib/read-failure'
+import { NODE_LIST_REFRESH_MS } from '@/lib/node-list-refresh'
 import { refetchUnlessRefused } from '@/lib/query-retry'
 import {
   AlertDialog,
@@ -1884,7 +1887,7 @@ export function NodesPage() {
   } = useQuery({
     ...adminListNodesOptions(),
     // A refused read (a role without settings:read) is not asked again.
-    refetchInterval: refetchUnlessRefused(30_000),
+    refetchInterval: refetchUnlessRefused(NODE_LIST_REFRESH_MS),
   })
   const { data: capability } = useNodeCapability()
   const {
@@ -2027,6 +2030,9 @@ export function NodesPage() {
                 // The mesh and overlay badges and network warnings in the table.
                 wireguardMeshStatusGetQueryKey(),
                 clusterNetworkGetQueryKey(),
+                // The host policy card: a worker that joins or restarts with
+                // another file changes it.
+                getHostPolicyQueryKey(),
                 // Where roles run follows the roster.
                 getTopologyQueryKey(),
                 // Which nodes are on mutual TLS, after one re-enrolls.
@@ -2161,6 +2167,8 @@ export function NodesPage() {
             )}
           </CardContent>
         </Card>
+
+        <HostPolicyCard />
 
         <div id="node-transport" className="scroll-mt-20">
           <NodeTransportCard />

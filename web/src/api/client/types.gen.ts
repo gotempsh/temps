@@ -8442,6 +8442,22 @@ export type ComposeSecurityPolicy = {
 export type ComposeSecurityResponse = {
     can_edit: boolean;
     checks: Array<ComposeSecurityCheckDefinition>;
+    /**
+     * Checks this server's host policy file pins. An exception for one of
+     * them cannot be saved, by anyone, through the API. Empty when the
+     * server has no host policy.
+     */
+    host_pinned_checks: Array<ComposeSecurityCheck>;
+    /**
+     * Why checks are pinned and how to change it. Absent when none are.
+     */
+    host_policy_notice?: string | null;
+    /**
+     * Saved exceptions that stopped applying because this server's host
+     * policy now pins their check. They are still stored; the next
+     * deployment that needs one is refused.
+     */
+    inactive_exceptions: Array<ComposeSecurityCheck>;
     legacy_migration_pending: boolean;
     policy: ComposeSecurityPolicy;
 };
@@ -8883,6 +8899,41 @@ export type ContainerDetailResponse = {
 
 export type ContainerEnvironmentVariableValueResponse = {
     value: string;
+};
+
+/**
+ * Whether container exec can work on this server at all, for the people who
+ * see an environment's "Container exec" setting. Only that: which machines
+ * deny what is `GET /host-policy`, for `settings:read`.
+ */
+export type ContainerExecAvailabilityResponse = {
+    /**
+     * `true` when this server's host policy file denies `container_exec`:
+     * every exec and terminal request is refused, whatever the environment's
+     * setting says. The setting is kept and can still be changed.
+     */
+    denied_by_host_policy: boolean;
+    /**
+     * Why, and how an operator changes it. Absent when it is not denied.
+     */
+    reason?: string | null;
+};
+
+export type ContainerExecRequest = {
+    /**
+     * Command to execute (e.g. ["sh", "-c", "ls -la"])
+     */
+    command: Array<string>;
+    /**
+     * Timeout in seconds (default: 30, max: 300)
+     */
+    timeout_seconds?: number | null;
+};
+
+export type ContainerExecResponse = {
+    exit_code?: number | null;
+    stderr: string;
+    stdout: string;
 };
 
 /**
@@ -22657,6 +22708,43 @@ export type HistogramSummary = {
 };
 
 /**
+ * One capability of the catalog across every machine, in the shape of the
+ * other capability endpoints: whether it is denied, why, and where.
+ */
+export type HostCapabilityStatusResponse = {
+    /**
+     * Whether this control plane's own file denies it.
+     */
+    denied: boolean;
+    /**
+     * Whether this version of Temps enforces it. A file that denies a
+     * capability this version does not enforce stops the process from
+     * starting, so only these can be denied.
+     */
+    enforced: boolean;
+    /**
+     * A short label for the console.
+     */
+    label: string;
+    /**
+     * The name used in the policy file, e.g. `container_exec`.
+     */
+    name: string;
+    /**
+     * Every machine that denies it, the control plane first.
+     */
+    nodes: Array<string>;
+    /**
+     * Why it is unavailable or restricted, and how to change it.
+     */
+    reason?: string | null;
+    /**
+     * What a machine that denies it refuses.
+     */
+    refuses: string;
+};
+
+/**
  * The control plane's machine, as the welcome flow's first screen shows it.
  */
 export type HostFacts = {
@@ -22720,6 +22808,55 @@ export type HostImagePreparation = {
      * Why the status could not be read.
      */
     status_error?: string | null;
+};
+
+/**
+ * One machine's host policy.
+ */
+export type HostPolicyMachineResponse = {
+    /**
+     * Capabilities the machine refuses.
+     */
+    denied_capabilities: Array<string>;
+    /**
+     * `control-plane`, or the worker's name.
+     */
+    node: string;
+    /**
+     * The worker's node ID; absent for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * Compose checks no project can disable there, or `["all"]`.
+     */
+    pinned_compose_checks: Array<string>;
+    /**
+     * `false` when the worker's agent advertises no host policy (it is older
+     * than the file): what it refuses is unknown, not "nothing".
+     */
+    reported: boolean;
+};
+
+/**
+ * What each machine refuses whatever the API is asked.
+ */
+export type HostPolicyResponse = {
+    /**
+     * Each catalog capability across all machines.
+     */
+    capabilities: Array<HostCapabilityStatusResponse>;
+    /**
+     * How an operator changes a machine's policy: it cannot be done here.
+     */
+    change_instructions: string;
+    /**
+     * This control plane's policy, from the file it read at startup.
+     */
+    control_plane: HostPolicyMachineResponse;
+    /**
+     * Each worker's policy, as its agent advertises it.
+     */
+    nodes: Array<HostPolicyMachineResponse>;
 };
 
 /**
@@ -41382,7 +41519,7 @@ export type SelfUpdateAttempt = {
  * fundamental blocker wins, so the operator fixes the real problem first
  * rather than clearing one only to hit the next.
  */
-export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
+export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_host_policy' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
 
 /**
  * Why an update cannot hand its public listeners to a successor and has to
@@ -77309,6 +77446,37 @@ export type DetectPublicPresetsResponses = {
 
 export type DetectPublicPresetsResponse = DetectPublicPresetsResponses[keyof DetectPublicPresetsResponses];
 
+export type GetHostPolicyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/host-policy';
+};
+
+export type GetHostPolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The nodes could not be read
+     */
+    500: unknown;
+};
+
+export type GetHostPolicyResponses = {
+    /**
+     * Each machine's host policy and each capability's status
+     */
+    200: HostPolicyResponse;
+};
+
+export type GetHostPolicyResponse = GetHostPolicyResponses[keyof GetHostPolicyResponses];
+
 export type DiscoverWorkloadsData = {
     body: DiscoverRequest;
     path?: never;
@@ -82773,7 +82941,7 @@ export type NodeSshEnrollmentCreateErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)
      */
     403: unknown;
     /**
@@ -82856,7 +83024,7 @@ export type NodeSshHostKeyErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)
      */
     403: unknown;
     /**
@@ -89560,7 +89728,7 @@ export type UpdateComposeSecurityData = {
 
 export type UpdateComposeSecurityErrors = {
     /**
-     * Invalid settings or missing acknowledgement
+     * Invalid settings, missing acknowledgement, or a new exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)
      */
     400: unknown;
     /**
@@ -100274,6 +100442,50 @@ export type MoveComposeStackResponses = {
 
 export type MoveComposeStackResponse = MoveComposeStackResponses[keyof MoveComposeStackResponses];
 
+export type GetContainerExecAvailabilityData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/container-exec';
+};
+
+export type GetContainerExecAvailabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * The environment could not be read
+     */
+    500: unknown;
+};
+
+export type GetContainerExecAvailabilityResponses = {
+    /**
+     * Whether this server's host policy refuses container exec
+     */
+    200: ContainerExecAvailabilityResponse;
+};
+
+export type GetContainerExecAvailabilityResponse = GetContainerExecAvailabilityResponses[keyof GetContainerExecAvailabilityResponses];
+
 export type ListContainerHistoryData = {
     body?: never;
     path: {
@@ -100521,6 +100733,58 @@ export type GetContainerEnvironmentVariableResponses = {
 };
 
 export type GetContainerEnvironmentVariableResponse = GetContainerEnvironmentVariableResponses[keyof GetContainerEnvironmentVariableResponses];
+
+export type ExecCommandData = {
+    body: ContainerExecRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec';
+};
+
+export type ExecCommandErrors = {
+    /**
+     * Exec not enabled for this project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * Exec failed
+     */
+    500: unknown;
+};
+
+export type ExecCommandResponses = {
+    /**
+     * Command executed
+     */
+    200: ContainerExecResponse;
+};
+
+export type ExecCommandResponse = ExecCommandResponses[keyof ExecCommandResponses];
 
 export type GetContainerLogsByIdData = {
     body?: never;
@@ -100866,6 +101130,57 @@ export type StopContainerResponses = {
 };
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
+
+export type ContainerTerminalData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal';
+};
+
+export type ContainerTerminalErrors = {
+    /**
+     * Exec not enabled
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * The terminal could not be opened
+     */
+    500: unknown;
+    /**
+     * The container's node did not open the terminal
+     */
+    502: unknown;
+    /**
+     * The container's node did not answer in time
+     */
+    504: unknown;
+};
 
 export type GetEnvironmentCredentialDeliveryData = {
     body?: never;
@@ -121105,9 +121420,9 @@ export type StartUpdateErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `self_update` (`code`: `host_policy_denied`)
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Update unavailable or already running
      */

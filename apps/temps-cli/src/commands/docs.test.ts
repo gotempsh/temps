@@ -129,8 +129,8 @@ describe('generateDocs', () => {
     expect(projects.length).toBeGreaterThan(0)
     for (const line of projects) {
       const description = line.split(' | ')[1]
-      expect(description).toContain('&lt;project_id>:&lt;environment_id>')
-      expect(description).not.toMatch(/<project_id>/)
+      expect(description).toContain('\\<project_id>:\\<environment_id>')
+      expect(description).not.toMatch(/(^|[^\\])<project_id>/)
     }
   })
 

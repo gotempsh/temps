@@ -9,5 +9,5 @@ pub mod plugin_rules;
 pub mod private_ingress;
 mod second_factor_rules;
 
-pub use handler::{configure_routes, SettingsApiDoc, SettingsState};
+pub use handler::{configure_routes, ConsoleSelfUpdater, SettingsApiDoc, SettingsState};
 pub use plugin::ConfigPlugin;

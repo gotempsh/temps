@@ -114,7 +114,7 @@ test('a pipe in an option flag is escaped so it does not split the table row', (
 
 test('placeholders in mdx text are escaped outside code spans, so they do not open JSX tags', () => {
   expect(escapeForMdx('narrowed as <project_id>:<environment_id>')).toBe(
-    'narrowed as &lt;project_id>:&lt;environment_id>'
+    'narrowed as \\<project_id>:\\<environment_id>'
   )
   expect(escapeForMdx('run `temps data info <service>` first')).toBe(
     'run `temps data info <service>` first'
@@ -128,7 +128,25 @@ test('placeholders in mdx text are escaped outside code spans, so they do not op
   const mdx = generateMarkdown([info], 2, 'mdx')
   const markdown = generateMarkdown([info], 2, 'markdown')
   const outsideCode = mdx.replace(/`[^`]*`/g, '')
-  expect(outsideCode).not.toMatch(/<[A-Za-z_]/)
+  expect(outsideCode).not.toMatch(/(^|[^\\])<[A-Za-z_]/)
   expect(mdx).toContain('`--projects <projects>`')
   expect(markdown).toContain('each as <project_id>:<environment_id>')
+})
+
+test('placeholders and braces in descriptions are literal text in MDX', () => {
+  const parent = new Command('fixture').description('Make <member> the hub')
+  parent
+    .command('join')
+    .description('Named worker-<random>, see `temps join <node>`')
+    .option('--config <json>', 'Settings, e.g. {"path":"/healthz"} (<=1 MiB)')
+  const info = extractCommandInfo(parent)
+
+  const mdx = generateMarkdown([info], 2, 'mdx')
+  expect(mdx).toContain('Make \\<member> the hub')
+  expect(mdx).toContain('- `join` - Named worker-\\<random>, see `temps join <node>`')
+  expect(mdx).toContain('Settings, e.g. \\{"path":"/healthz"} (\\<=1 MiB)')
+
+  const markdown = generateMarkdown([info])
+  expect(markdown).toContain('Make <member> the hub')
+  expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
 })
