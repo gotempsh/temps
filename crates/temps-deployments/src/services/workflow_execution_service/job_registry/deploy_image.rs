@@ -179,6 +179,7 @@ impl FromJobRecord for DeployImageJob {
         // applies to the next deploy and an "allow and redeploy" sees it.
         .allowed_capabilities(project.container_capabilities())
         .read_only_root(project.read_only_root())
+        .refuse_root_images(project.refuse_root_images)
         .job_id(db_job.job_id.clone())
         .build_job_id(build_job_id)
         .target(DeploymentTarget::Docker {

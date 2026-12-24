@@ -1276,6 +1276,8 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "update_container_security",
     // Loosening it needs the owner's confirmation, as above.
     "update_read_only_root",
+    // Accepting images that run as root again needs it too.
+    "update_refuse_root_images",
     // ── Identical builds (reversible: `parallel` is today's behaviour) ──
     "update_identical_builds",
     // ── Container runtime control (reversible) ──
