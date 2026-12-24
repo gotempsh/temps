@@ -1073,7 +1073,12 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
         )
         .route(
             "/x/plugins/{name}/grants",
-            get(get_plugin_grants).put(put_plugin_grants),
+            get(get_plugin_grants)
+                .put(put_plugin_grants)
+                // Changed grants are always audited.
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
         )
         .route(
             "/x/plugins/services",

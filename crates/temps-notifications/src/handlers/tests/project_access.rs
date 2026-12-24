@@ -319,6 +319,7 @@ async fn act_on_provider(
                     Path(provider_id),
                     RequireAuth(auth),
                     Extension(test_request_metadata()),
+                    None,
                 )
                 .await,
             )
@@ -331,6 +332,7 @@ async fn act_on_provider(
                     Path(provider_id),
                     RequireAuth(auth),
                     Extension(test_request_metadata()),
+                    None,
                     Json(serde_json::from_value(body).expect("typed update parses")),
                 )
                 .await,
@@ -344,6 +346,7 @@ async fn act_on_provider(
                     Path(provider_id),
                     RequireAuth(auth),
                     Extension(test_request_metadata()),
+                    None,
                     Json(serde_json::from_value(body).expect("update parses")),
                 )
                 .await,
@@ -408,6 +411,7 @@ async fn a_provider_change_is_refused_when_its_routes_gain_a_project_after_the_c
                     Path(provider),
                     RequireAuth(test_auth_context()),
                     Extension(test_request_metadata()),
+                    None,
                     Json(
                         serde_json::from_value(serde_json::json!({"enabled": false}))
                             .expect("update parses"),

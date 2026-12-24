@@ -2135,7 +2135,9 @@ async fn an_older_binary_never_delivers_through_a_scoped_providers_starting_rout
                 name: Some("renamed-hook".to_string()),
                 config: None,
                 enabled: None,
-            },
+            }
+            .check_destination()
+            .await,
         )
         .await
         .expect("rename")
@@ -2203,13 +2205,23 @@ async fn provider_change_fixture(
 #[tokio::test]
 async fn a_provider_change_waits_for_a_route_save_in_progress_and_refuses() {
     use crate::error::NotificationError;
-    use crate::services::{ProviderChangeApproval, UpdateProviderRequest};
+    use crate::services::{
+        ProviderChangeApproval, ProviderChangeError, ProviderEditor, UpdateProviderRequest,
+    };
 
     let mut test_db = routing_test_database_or_skip!();
     let db = test_db.db.as_ref();
     let (providers, [provider, spare], [own, other], route) =
         provider_change_fixture(&test_db, "pending-route").await;
-    let approval = ProviderChangeApproval::Projects(vec![own]);
+    // Not even an account that may decide who receives security notifications
+    // changes a provider for a project it was not authorized for.
+    let editor = ProviderEditor {
+        name: "Ada".to_string(),
+        ip_address: None,
+        from_assistant: false,
+        approval: ProviderChangeApproval::Projects(vec![own]),
+        decides_security_destinations: true,
+    };
     let foreign_route = NotificationRoutingService::new(test_db.connection_arc())
         .create(CreateNotificationRoute {
             name: "of the other project".to_string(),
@@ -2244,21 +2256,20 @@ async fn a_provider_change_waits_for_a_route_save_in_progress_and_refuses() {
                 .execute_unprepared(route_save)
                 .await
                 .expect("the route save writes");
-            let (service, approval) = (providers.clone(), approval.clone());
+            let (service, editor) = (providers.clone(), editor.clone());
             let change = tokio::spawn(async move {
                 if delete {
-                    service
-                        .delete_provider_authorized(provider, &approval)
-                        .await
-                        .map(|_| ())
+                    service.remove_provider(provider, &editor).await.map(|_| ())
                 } else {
                     let update = UpdateProviderRequest {
                         name: None,
                         config: None,
                         enabled: Some(false),
-                    };
+                    }
+                    .check_destination()
+                    .await;
                     service
-                        .update_provider_authorized(provider, update, &approval)
+                        .change_provider(provider, None, update, &editor)
                         .await
                         .map(|_| ())
                 }
@@ -2271,7 +2282,7 @@ async fn a_provider_change_waits_for_a_route_save_in_progress_and_refuses() {
             pending.commit().await.expect("commit the route save");
             let refused = change.await.expect("the change ends");
             assert!(
-                matches!(refused, Err(NotificationError::ProviderProjectsChanged { provider_id }) if provider_id == provider),
+                matches!(refused, Err(ProviderChangeError::Write(NotificationError::ProviderProjectsChanged { provider_id })) if provider_id == provider),
                 "delete: {delete}, {route_save}: {refused:?}"
             );
             let kept = providers
@@ -2286,19 +2297,22 @@ async fn a_provider_change_waits_for_a_route_save_in_progress_and_refuses() {
 
     // With the projects it was approved for, the change goes through.
     let saved = providers
-        .update_provider_authorized(
+        .change_provider(
             provider,
+            None,
             UpdateProviderRequest {
                 name: None,
                 config: None,
                 enabled: Some(false),
-            },
-            &approval,
+            }
+            .check_destination()
+            .await,
+            &editor,
         )
         .await
         .expect("an approved change saves")
         .expect("the provider exists");
-    assert!(!saved.enabled);
+    assert!(!saved.provider.enabled);
     let neighbour = providers
         .get_provider(spare)
         .await
@@ -2364,7 +2378,7 @@ async fn route_filters_migration_applies_and_reverts() {
     let migrations = Migrator::migrations();
     let migration_index = migrations
         .iter()
-        .position(|migration| migration.name() == "m20261225_000002_notification_route_filters")
+        .position(|migration| migration.name() == "m20261225_000004_notification_route_filters")
         .expect("notification route filters migration must be registered");
     let migrations_to_remove = (migrations.len() - migration_index) as u32;
     let now = Utc::now();

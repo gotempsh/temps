@@ -16,6 +16,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use temps_core::UtcDateTime;
 use temps_entities::types::RoleType;
+use temps_entities::user_sign_in_networks;
 use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use totp_rs::{Algorithm, Builder};
@@ -610,6 +611,14 @@ impl From<temps_entities::roles::Model> for ServiceRole {
     }
 }
 
+/// An account after an update, with what the update replaced.
+#[derive(Debug)]
+pub struct UpdatedUser {
+    pub user: UserWithRoles,
+    /// The address before, when the update changed it.
+    pub previous_email: Option<String>,
+}
+
 pub struct UserService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -779,6 +788,19 @@ impl UserService {
         } else {
             Ok(false)
         }
+    }
+
+    /// Whether the user holds any of the roles that administer the instance
+    /// (`ADMINISTRATOR_ROLES`), which is wider than [`Self::is_admin`].
+    pub async fn holds_administrator_role(&self, user_id: i32) -> Result<bool, UserServiceError> {
+        use temps_core::security_events::ADMINISTRATOR_ROLES;
+        Ok(temps_entities::roles::Entity::find()
+            .inner_join(temps_entities::user_roles::Entity)
+            .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+            .filter(temps_entities::roles::Column::Name.is_in(ADMINISTRATOR_ROLES.iter().copied()))
+            .one(self.db.as_ref())
+            .await?
+            .is_some())
     }
 
     pub async fn is_admin(&self, user_id: i32) -> Result<bool, UserServiceError> {
@@ -1045,6 +1067,14 @@ impl UserService {
         user_update.email = Set(deleted_email);
 
         let deleted_user = user_update.update(&transaction).await?;
+        // The row stays, so the networks the account signed in from do not go
+        // with it by themselves. The update above comes first: a sign-in
+        // being remembered now holds the row until its network is stored, and
+        // one that comes later finds the account deleted.
+        user_sign_in_networks::Entity::delete_many()
+            .filter(user_sign_in_networks::Column::UserId.eq(user_id))
+            .exec(&transaction)
+            .await?;
         // A role the user's sign-in asked for does not wait for them to be
         // restored.
         crate::oidc_service::withdraw_role_request(&transaction, user_id).await?;
@@ -1158,6 +1188,19 @@ impl UserService {
         email_p: Option<String>,
         name_p: Option<String>,
     ) -> Result<UserWithRoles, UserServiceError> {
+        self.update_user_details(user_id, email_p, name_p)
+            .await
+            .map(|updated| updated.user)
+    }
+
+    /// [`Self::update_user`], also saying which address the account had when
+    /// the update changed it, read under the same lock.
+    pub async fn update_user_details(
+        &self,
+        user_id: i32,
+        email_p: Option<String>,
+        name_p: Option<String>,
+    ) -> Result<UpdatedUser, UserServiceError> {
         // The same rule `create_user` applies to a new username, checked
         // before touching the database.
         let name = name_p
@@ -1242,6 +1285,12 @@ impl UserService {
             }
         }
 
+        // A deleted account has no address in use to speak of, and an older
+        // address corrected to lower case still is the same mailbox.
+        let previous_email = email
+            .is_some()
+            .then(|| existing_user.email.clone())
+            .filter(|previous| !is_deleted && Some(previous.trim().to_lowercase()) != email);
         let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
         if let Some(stored_email) = &stored_email {
             user_update.email = Set(stored_email.clone());
@@ -1270,7 +1319,10 @@ impl UserService {
         transaction.commit().await?;
 
         info!(user_id, email_changed = email.is_some(), "Updated user");
-        Ok(user_with_roles)
+        Ok(UpdatedUser {
+            user: user_with_roles,
+            previous_email,
+        })
     }
 
     /// Reset another user's password to a freshly generated temporary one and
@@ -3200,6 +3252,61 @@ mod tests {
         }
     }
 
+    /// Deleting an account only marks it, so the networks it signed in from
+    /// are deleted with it here and not by the database. Another account that
+    /// signed in from the same network keeps its own.
+    #[tokio::test]
+    async fn deleting_a_user_forgets_the_networks_they_signed_in_from() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let mut ids = Vec::new();
+        for email in ["leaving@example.test", "staying@example.test"] {
+            let created = service
+                .create_user(
+                    "Administrator".to_string(),
+                    email.to_string(),
+                    Some("Password123!".to_string()),
+                    vec![RoleType::Admin],
+                    false,
+                )
+                .await
+                .unwrap();
+            ids.push(created.user.id);
+            user_sign_in_networks::Entity::insert(user_sign_in_networks::ActiveModel {
+                user_id: Set(created.user.id),
+                network_key: Set("as64500:PT".to_string()),
+                first_seen_at: Set(Utc::now()),
+                last_seen_at: Set(Utc::now()),
+            })
+            .exec_without_returning(db.db.as_ref())
+            .await
+            .unwrap();
+        }
+
+        service.delete_user(ids[0]).await.unwrap();
+
+        let kept: Vec<i32> = user_sign_in_networks::Entity::find()
+            .all(db.db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|network| network.user_id)
+            .collect();
+        assert_eq!(kept, [ids[1]]);
+        // Restored, the account has no known network until it signs in again.
+        service.restore_user(ids[0]).await.unwrap();
+        assert_eq!(
+            user_sign_in_networks::Entity::find()
+                .all(db.db.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn restoring_a_deleted_user_puts_back_their_original_email() {
         let Some(db) = email_update_db().await else {
@@ -3871,11 +3978,22 @@ mod tests {
         let solo = insert_legacy_account(&db, "Solo", "Solo@Example.test").await;
 
         let updated = service
-            .update_user(solo, Some("solo@example.test".to_string()), None)
+            .update_user_details(solo, Some("solo@example.test".to_string()), None)
             .await
             .expect("an address only this account holds is free for it to take");
-        assert_eq!(updated.user.email, "solo@example.test");
+        assert_eq!(updated.user.user.email, "solo@example.test");
         assert_eq!(stored_user(&db, solo).await.email, "solo@example.test");
+        // The same mailbox: nobody is told that their address was replaced.
+        assert_eq!(updated.previous_email, None);
+
+        let replaced = service
+            .update_user_details(solo, Some("other@example.test".to_string()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            replaced.previous_email.as_deref(),
+            Some("solo@example.test")
+        );
     }
 
     /// Reproduces the create side of #2448's case problem: `create_user`

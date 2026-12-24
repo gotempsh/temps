@@ -119,6 +119,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`analytics`](#analytics-alias-stats) - View project analytics
 - [`funnels`](#funnels-alias-funnel) - Manage analytics funnels for projects
 - [`notification-preferences`](#notification-preferences-alias-notif-prefs) - Manage notification preferences
+- [`security-notifications`](#security-notifications-alias-security-alerts) - Notify administrators when security-relevant changes happen
 - [`skills`](#skills-alias-skill) - Manage AI skill definitions (global or project-scoped)
 - [`mcp-servers`](#mcp-servers) - Manage MCP server definitions (global or project-scoped)
 - [`mcp`](#mcp) - Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)
@@ -21842,6 +21843,54 @@ Reset notification preferences to defaults
 |------|-------------|---------|----------|
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+## `security-notifications` (alias: `security-alerts`)
+
+Notify administrators when security-relevant changes happen
+
+**Subcommands:**
+
+- `show` (`get`) - List security notifications, whether each is sent and which destinations receive them
+- `enable` - Send the given security notifications (keys from `show`)
+- `disable` - Stop sending the given security notifications (keys from `show`)
+- `approve` - Send security notifications to the given destinations (keys from `show`)
+- `remove` - Stop sending security notifications to the given destinations (keys from `show`)
+
+### `security-notifications show` (alias: `get`)
+
+List security notifications, whether each is sent and which destinations receive them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `security-notifications enable`
+
+Send the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications enable <keys...>`
+
+### `security-notifications disable`
+
+Stop sending the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications disable <keys...>`
+
+### `security-notifications approve`
+
+Send security notifications to the given destinations (keys from `show`)
+
+**Usage:** `security-notifications approve <destinations...>`
+
+### `security-notifications remove`
+
+Stop sending security notifications to the given destinations (keys from `show`)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `security-notifications remove <destinations...>`
 
 ## `skills` (alias: `skill`)
 

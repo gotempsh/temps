@@ -85054,6 +85054,174 @@
         },
         "type": "object"
       },
+      "SecurityNotificationDestinationResponse": {
+        "description": "A place security notifications can be sent to: a notification provider, or\nTemps Cloud.",
+        "properties": {
+          "approved": {
+            "description": "Whether an administrator approved it to receive security\nnotifications. They say who did what, with the email address and the\nIP address of the account.",
+            "type": "boolean"
+          },
+          "destination_type": {
+            "description": "The provider type; `cloud` for Temps Cloud.",
+            "type": "string"
+          },
+          "enabled": {
+            "description": "Whether it delivers notifications at all.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Stable identifier: `provider:<id>`, or `temps_cloud`.",
+            "example": "provider:3",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "The notification provider; absent for Temps Cloud.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "destination_type",
+          "enabled",
+          "approved"
+        ],
+        "type": "object"
+      },
+      "SecurityNotificationEventResponse": {
+        "description": "One security notification and whether it is sent.",
+        "properties": {
+          "can_be_turned_off": {
+            "description": "`false` for the notifications that report changes to these settings\nand to the providers that receive security notifications.",
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Stable identifier of the notification.",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "severity": {
+            "description": "Severity it is sent at.",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When an administrator last changed it; absent when never changed.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "description",
+          "severity",
+          "enabled",
+          "can_be_turned_off"
+        ],
+        "type": "object"
+      },
+      "SecurityNotificationsResponse": {
+        "description": "The security notifications, who receives them, and what the\nnotifier has had to give up on since the server started.",
+        "properties": {
+          "configured": {
+            "description": "Whether an approved destination would receive them.",
+            "type": "boolean"
+          },
+          "destinations": {
+            "description": "Every destination that can be approved. Security notifications go to\nthe approved ones only; notification routes do not apply to them.",
+            "items": {
+              "$ref": "#/components/schemas/SecurityNotificationDestinationResponse"
+            },
+            "type": "array"
+          },
+          "dropped_events": {
+            "description": "Events not notified since the server started because the queue between\nthe audit log and the notifier was full or the notifier had stopped.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/SecurityNotificationEventResponse"
+            },
+            "type": "array"
+          },
+          "failed_events": {
+            "description": "Events since the server started whose notification failed with an\nerror.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partly_delivered_events": {
+            "description": "Notifications since the server started that some approved destinations\naccepted and others did not.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queue_capacity": {
+            "description": "Events the queue holds before it drops new ones.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "What is missing, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remembered_networks_per_account": {
+            "description": "Networks remembered per administrator for new-network sign-ins.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "setup_path": {
+            "description": "Console path that fixes it, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undelivered_events": {
+            "description": "Notifications since the server started that no destination accepted,\nor for which none was approved.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "configured",
+          "events",
+          "destinations",
+          "dropped_events",
+          "undelivered_events",
+          "partly_delivered_events",
+          "failed_events",
+          "queue_capacity",
+          "remembered_networks_per_account"
+        ],
+        "type": "object"
+      },
       "SelectOption": {
         "properties": {
           "description": {
@@ -103327,6 +103495,61 @@
         "required": [
           "signing_secret"
         ],
+        "type": "object"
+      },
+      "UpdateSecurityNotificationDestination": {
+        "additionalProperties": false,
+        "properties": {
+          "approved": {
+            "description": "Whether it receives security notifications.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Key of the destination, as listed by the GET endpoint.",
+            "example": "provider:3",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "approved"
+        ],
+        "type": "object"
+      },
+      "UpdateSecurityNotificationEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Key of the notification, as listed by the GET endpoint.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "UpdateSecurityNotificationsRequest": {
+        "additionalProperties": false,
+        "description": "The notifications and destinations to change. Ones not listed keep their\nsetting.",
+        "properties": {
+          "destinations": {
+            "items": {
+              "$ref": "#/components/schemas/UpdateSecurityNotificationDestination"
+            },
+            "type": "array"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/UpdateSecurityNotificationEvent"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "UpdateSelfRequest": {
@@ -160260,7 +160483,14 @@
             "description": "Invalid minimum severity or provider configuration"
           },
           "403": {
-            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -160367,7 +160597,14 @@
             "description": "Invalid minimum severity or provider configuration"
           },
           "403": {
-            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -160474,7 +160711,14 @@
             "description": "Invalid minimum severity or provider configuration"
           },
           "403": {
-            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -160590,7 +160834,14 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -160698,7 +160949,14 @@
             "description": "Invalid minimum severity or provider configuration"
           },
           "403": {
-            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -160742,7 +161000,14 @@
             "description": "Successfully deleted provider"
           },
           "403": {
-            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -160847,7 +161112,14 @@
             "description": "Invalid minimum severity or masked provider configuration"
           },
           "403": {
-            "description": "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -217028,6 +217300,137 @@
         ]
       }
     },
+    "/security-notifications": {
+      "get": {
+        "operationId": "get_security_notifications",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityNotificationsResponse"
+                }
+              }
+            },
+            "description": "Security notifications, their settings and destinations"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the security notifications and the destinations that receive them",
+        "tags": [
+          "Security Notifications"
+        ]
+      },
+      "put": {
+        "description": "The change is itself a security event: the approved destinations are\nnotified of it, one it removes included, and that notification cannot be\nturned off.",
+        "operationId": "update_security_notifications",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSecurityNotificationsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityNotificationsResponse"
+                }
+              }
+            },
+            "description": "The settings after the change"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unknown or repeated notification or destination, a notification that cannot be turned off, or nothing to change"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Turn security notifications on or off, and approve who receives them",
+        "tags": [
+          "Security Notifications"
+        ]
+      }
+    },
     "/service-access/capability": {
       "get": {
         "operationId": "general_access_capability",
@@ -232252,6 +232655,10 @@
     {
       "description": "User notification preferences and settings",
       "name": "Notification Preferences"
+    },
+    {
+      "description": "Which security events notify, and which destinations an administrator approved to receive them",
+      "name": "Security Notifications"
     },
     {
       "description": "DNS provider management endpoints",

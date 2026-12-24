@@ -40269,6 +40269,115 @@ export type SecurityHeadersSettings = {
     x_xss_protection?: string;
 };
 
+/**
+ * A place security notifications can be sent to: a notification provider, or
+ * Temps Cloud.
+ */
+export type SecurityNotificationDestinationResponse = {
+    /**
+     * Whether an administrator approved it to receive security
+     * notifications. They say who did what, with the email address and the
+     * IP address of the account.
+     */
+    approved: boolean;
+    /**
+     * The provider type; `cloud` for Temps Cloud.
+     */
+    destination_type: string;
+    /**
+     * Whether it delivers notifications at all.
+     */
+    enabled: boolean;
+    /**
+     * Stable identifier: `provider:<id>`, or `temps_cloud`.
+     */
+    key: string;
+    name: string;
+    /**
+     * The notification provider; absent for Temps Cloud.
+     */
+    provider_id?: number | null;
+};
+
+/**
+ * One security notification and whether it is sent.
+ */
+export type SecurityNotificationEventResponse = {
+    /**
+     * `false` for the notifications that report changes to these settings
+     * and to the providers that receive security notifications.
+     */
+    can_be_turned_off: boolean;
+    description: string;
+    enabled: boolean;
+    /**
+     * Stable identifier of the notification.
+     */
+    key: string;
+    label: string;
+    /**
+     * Severity it is sent at.
+     */
+    severity: string;
+    /**
+     * When an administrator last changed it; absent when never changed.
+     */
+    updated_at?: string | null;
+};
+
+/**
+ * The security notifications, who receives them, and what the
+ * notifier has had to give up on since the server started.
+ */
+export type SecurityNotificationsResponse = {
+    /**
+     * Whether an approved destination would receive them.
+     */
+    configured: boolean;
+    /**
+     * Every destination that can be approved. Security notifications go to
+     * the approved ones only; notification routes do not apply to them.
+     */
+    destinations: Array<SecurityNotificationDestinationResponse>;
+    /**
+     * Events not notified since the server started because the queue between
+     * the audit log and the notifier was full or the notifier had stopped.
+     */
+    dropped_events: number;
+    events: Array<SecurityNotificationEventResponse>;
+    /**
+     * Events since the server started whose notification failed with an
+     * error.
+     */
+    failed_events: number;
+    /**
+     * Notifications since the server started that some approved destinations
+     * accepted and others did not.
+     */
+    partly_delivered_events: number;
+    /**
+     * Events the queue holds before it drops new ones.
+     */
+    queue_capacity: number;
+    /**
+     * What is missing, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * Networks remembered per administrator for new-network sign-ins.
+     */
+    remembered_networks_per_account: number;
+    /**
+     * Console path that fixes it, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * Notifications since the server started that no destination accepted,
+     * or for which none was approved.
+     */
+    undelivered_events: number;
+};
+
 export type SelectOption = {
     description?: string | null;
     id: string;
@@ -48914,6 +49023,34 @@ export type UpdateSecretBody = {
      * removed; an empty value is rejected.
      */
     signing_secret: SecretString;
+};
+
+export type UpdateSecurityNotificationDestination = {
+    /**
+     * Whether it receives security notifications.
+     */
+    approved: boolean;
+    /**
+     * Key of the destination, as listed by the GET endpoint.
+     */
+    key: string;
+};
+
+export type UpdateSecurityNotificationEvent = {
+    enabled: boolean;
+    /**
+     * Key of the notification, as listed by the GET endpoint.
+     */
+    key: string;
+};
+
+/**
+ * The notifications and destinations to change. Ones not listed keep their
+ * setting.
+ */
+export type UpdateSecurityNotificationsRequest = {
+    destinations?: Array<UpdateSecurityNotificationDestination>;
+    events?: Array<UpdateSecurityNotificationEvent>;
 };
 
 export type UpdateSelfRequest = {
@@ -82382,9 +82519,9 @@ export type UpdateCloudflareProviderErrors = {
      */
     400: unknown;
     /**
-     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82398,6 +82535,8 @@ export type UpdateCloudflareProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateCloudflareProviderError = UpdateCloudflareProviderErrors[keyof UpdateCloudflareProviderErrors];
 
 export type UpdateCloudflareProviderResponses = {
     /**
@@ -82453,9 +82592,9 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     400: unknown;
     /**
-     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82469,6 +82608,8 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateNotificationEmailProviderError = UpdateNotificationEmailProviderErrors[keyof UpdateNotificationEmailProviderErrors];
 
 export type UpdateNotificationEmailProviderResponses = {
     /**
@@ -82524,9 +82665,9 @@ export type UpdateSlackProviderErrors = {
      */
     400: unknown;
     /**
-     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82540,6 +82681,8 @@ export type UpdateSlackProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateSlackProviderError = UpdateSlackProviderErrors[keyof UpdateSlackProviderErrors];
 
 export type UpdateSlackProviderResponses = {
     /**
@@ -82607,9 +82750,9 @@ export type UpdateTelegramProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82623,6 +82766,8 @@ export type UpdateTelegramProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateTelegramProviderError = UpdateTelegramProviderErrors[keyof UpdateTelegramProviderErrors];
 
 export type UpdateTelegramProviderResponses = {
     /**
@@ -82678,9 +82823,9 @@ export type UpdateWebhookProviderErrors = {
      */
     400: unknown;
     /**
-     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82694,6 +82839,8 @@ export type UpdateWebhookProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateWebhookProviderError = UpdateWebhookProviderErrors[keyof UpdateWebhookProviderErrors];
 
 export type UpdateWebhookProviderResponses = {
     /**
@@ -82718,9 +82865,9 @@ export type DeleteNotificationProviderData = {
 
 export type DeleteNotificationProviderErrors = {
     /**
-     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82734,6 +82881,8 @@ export type DeleteNotificationProviderErrors = {
      */
     500: unknown;
 };
+
+export type DeleteNotificationProviderError = DeleteNotificationProviderErrors[keyof DeleteNotificationProviderErrors];
 
 export type DeleteNotificationProviderResponses = {
     /**
@@ -82794,9 +82943,9 @@ export type UpdateNotificationProviderErrors = {
      */
     400: unknown;
     /**
-     * Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
@@ -82810,6 +82959,8 @@ export type UpdateNotificationProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateNotificationProviderError = UpdateNotificationProviderErrors[keyof UpdateNotificationProviderErrors];
 
 export type UpdateNotificationProviderResponses = {
     /**
@@ -116777,6 +116928,76 @@ export type ListSandboxInternalAddressesResponses = {
 };
 
 export type ListSandboxInternalAddressesResponse = ListSandboxInternalAddressesResponses[keyof ListSandboxInternalAddressesResponses];
+
+export type GetSecurityNotificationsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/security-notifications';
+};
+
+export type GetSecurityNotificationsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetSecurityNotificationsError = GetSecurityNotificationsErrors[keyof GetSecurityNotificationsErrors];
+
+export type GetSecurityNotificationsResponses = {
+    /**
+     * Security notifications, their settings and destinations
+     */
+    200: SecurityNotificationsResponse;
+};
+
+export type GetSecurityNotificationsResponse = GetSecurityNotificationsResponses[keyof GetSecurityNotificationsResponses];
+
+export type UpdateSecurityNotificationsData = {
+    body: UpdateSecurityNotificationsRequest;
+    path?: never;
+    query?: never;
+    url: '/security-notifications';
+};
+
+export type UpdateSecurityNotificationsErrors = {
+    /**
+     * Unknown or repeated notification or destination, a notification that cannot be turned off, or nothing to change
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type UpdateSecurityNotificationsError = UpdateSecurityNotificationsErrors[keyof UpdateSecurityNotificationsErrors];
+
+export type UpdateSecurityNotificationsResponses = {
+    /**
+     * The settings after the change
+     */
+    200: SecurityNotificationsResponse;
+};
+
+export type UpdateSecurityNotificationsResponse = UpdateSecurityNotificationsResponses[keyof UpdateSecurityNotificationsResponses];
 
 export type GeneralAccessCapabilityData = {
     body?: never;

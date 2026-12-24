@@ -78,6 +78,41 @@ pub enum TrustedProxyRangesIntent {
     Replace(Vec<String>),
 }
 
+/// The settings that decide who may administer the instance and how nodes
+/// join it, as stored at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SecuritySettingValues {
+    pub require_mfa_for_admins: bool,
+    pub require_mfa_for_all_users: bool,
+    pub require_mtls: bool,
+    pub legacy_shared_token_enabled: bool,
+}
+
+impl SecuritySettingValues {
+    pub fn of(settings: &AppSettings) -> Self {
+        Self {
+            require_mfa_for_admins: settings.require_mfa_for_admins,
+            require_mfa_for_all_users: settings.require_mfa_for_all_users,
+            require_mtls: settings.multi_node.require_mtls,
+            legacy_shared_token_enabled: settings.multi_node.legacy_shared_token_enabled,
+        }
+    }
+}
+
+/// Records a change of the security settings through the transaction that
+/// saves it, given the values before and after. Called only when they differ,
+/// right before the commit: when it fails nothing is saved, so such a change
+/// never exists without its record.
+pub type SecuritySettingsRecorder = Box<
+    dyn for<'t> FnOnce(
+            SecuritySettingValues,
+            SecuritySettingValues,
+            &'t sea_orm::DatabaseTransaction,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = temps_core::AuditResult<()>> + Send + 't>,
+        > + Send,
+>;
+
 /// Values from the locked row and the committed update, for accurate auditing.
 pub struct SettingsUpdateResult {
     pub previous_trusted_proxy_cidrs: Vec<String>,
@@ -86,6 +121,10 @@ pub struct SettingsUpdateResult {
     pub trusted_private_networks: Vec<String>,
     pub previous_unrouted_hosts: crate::UnroutedHostSettings,
     pub unrouted_hosts: crate::UnroutedHostSettings,
+    /// The security settings in the row this write locked, and as written:
+    /// what actually changed, even when another save committed in between.
+    pub previous_security: SecuritySettingValues,
+    pub security: SecuritySettingValues,
     /// Revision of the saved settings, when the write carried a
     /// [`SettingsRevisionCheck`].
     pub revision: Option<String>,
@@ -238,6 +277,14 @@ pub enum ConfigServiceError {
 
     #[error(transparent)]
     StaleRevision(temps_core::revision::StaleRevision),
+
+    /// The save changes a security setting and its audit record could not be
+    /// written, so nothing was saved.
+    #[error("Settings not saved: the audit record of a security settings change could not be written: {source}")]
+    SecurityChangeNotRecorded {
+        #[source]
+        source: temps_core::AuditError,
+    },
 
     #[error(
         "Platform settings (row 1) were saved again while this save was being prepared, so \
@@ -2205,6 +2252,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             trusted_private_networks_intent,
             proxy_intent,
             None,
+            None,
         )
         .await
     }
@@ -2213,7 +2261,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// [`SettingsRevisionCheck`]: a stale `expected` revision is refused with
     /// [`ConfigServiceError::StaleRevision`], a `merge_base` the row has
     /// moved past without one with [`ConfigServiceError::MergeBaseMoved`],
-    /// and nothing is written.
+    /// and nothing is written. A change of the security settings is recorded
+    /// through `record_security_change` (see [`SecuritySettingsRecorder`]).
     pub async fn update_settings_checked(
         &self,
         mut settings: AppSettings,
@@ -2221,6 +2270,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         trusted_private_networks_intent: TrustedPrivateNetworksIntent,
         proxy_intent: TrustedProxyRangesIntent,
         revision_check: Option<SettingsRevisionCheck>,
+        record_security_change: Option<SecuritySettingsRecorder>,
     ) -> Result<SettingsUpdateResult, ConfigServiceError> {
         let proxy_ranges = match proxy_intent {
             TrustedProxyRangesIntent::Unchanged => None,
@@ -2333,6 +2383,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             trusted_private_networks: settings.trusted_private_networks.clone(),
             previous_unrouted_hosts: locked_settings.unrouted_hosts.clone(),
             unrouted_hosts: settings.unrouted_hosts.clone(),
+            previous_security: SecuritySettingValues::of(&locked_settings),
+            security: SecuritySettingValues::default(),
             revision: None,
         };
         // Consent belongs to the SystemAdmin-only plugin endpoint. A generic
@@ -2587,10 +2639,21 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             None => settings.to_json(),
         };
         store_settings_document(&txn, existing, document).await?;
+        result.security = SecuritySettingValues::of(&settings);
         // Of exactly what is written, which is also what the next read sees.
         result.revision = revision_check
             .as_ref()
             .map(|check| (check.revision_of)(&settings));
+        if result.security != result.previous_security {
+            if let Some(record) = record_security_change {
+                if let Err(source) = record(result.previous_security, result.security, &txn).await {
+                    if let Err(rollback) = txn.rollback().await {
+                        warn!(%rollback, "Failed to roll back an unrecorded settings update");
+                    }
+                    return Err(ConfigServiceError::SecurityChangeNotRecorded { source });
+                }
+            }
+        }
 
         txn.commit().await?;
 
@@ -5527,6 +5590,7 @@ mod tests {
                 TrustedPrivateNetworksIntent::Unchanged,
                 TrustedProxyRangesIntent::Unchanged,
                 Some(check(base)),
+                None,
             )
             .await
         {
@@ -5557,6 +5621,7 @@ mod tests {
                     expected: None,
                     ..check(base_for_unconditional)
                 }),
+                None,
             )
             .await;
         assert!(
@@ -5585,6 +5650,7 @@ mod tests {
                 TrustedPrivateNetworksIntent::Unchanged,
                 TrustedProxyRangesIntent::Unchanged,
                 Some(check(stored)),
+                None,
             )
             .await
             .expect("a save on the current row");
@@ -7386,6 +7452,43 @@ mod tests {
             ["workers.example.test"]
         );
         assert_eq!(saved.unrouted_hosts, crate::UnroutedHostSettings::default());
+    }
+
+    /// A save that turns a security setting off reports the value in the row
+    /// it locked, even when its caller read the setting before another save
+    /// turned it on: the audit must see that change.
+    #[tokio::test]
+    async fn security_settings_are_reported_from_the_locked_row() {
+        let mut locked = settings_row("example.test");
+        locked.data["require_mfa_for_admins"] = serde_json::json!(true);
+        locked.data["require_mfa_for_all_users"] = serde_json::json!(true);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![locked]; 4])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = ConfigService::new(test_config(), db);
+        // The caller's copy, read before the other save, has it off.
+        let stale = AppSettings::default();
+        assert!(!stale.require_mfa_for_admins);
+        assert!(!stale.require_mfa_for_all_users);
+        let saved = service
+            .update_settings_with_proxy_intent(
+                stale,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+            )
+            .await
+            .unwrap();
+        assert!(saved.previous_security.require_mfa_for_admins);
+        assert!(!saved.security.require_mfa_for_admins);
+        assert!(saved.previous_security.require_mfa_for_all_users);
+        assert!(!saved.security.require_mfa_for_all_users);
     }
 
     #[tokio::test]
