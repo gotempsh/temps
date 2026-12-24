@@ -17,13 +17,15 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QuerySelect, Set,
-    TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QuerySelect, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 use utoipa::ToSchema;
+
+use crate::settings_guard::{store_settings_document, StoreSettingsError};
+use temps_core::settings_refusal::SettingsWriteRefusal;
 
 /// Key of the consent sub-document on the `settings` row.
 pub const PRIVATE_INGRESS_KEY: &str = "private_ingress";
@@ -220,6 +222,9 @@ pub enum PrivateIngressError {
     #[error("Failed to read or write the private ingress consent on settings row 1: {0}")]
     Database(#[from] DbErr),
 
+    #[error(transparent)]
+    ChangeRefused(#[from] SettingsWriteRefusal),
+
     #[error("Failed to serialize the private ingress consent for settings row 1: {0}")]
     Serialization(#[from] serde_json::Error),
 
@@ -237,6 +242,15 @@ pub enum PrivateIngressError {
         listen: String,
         updated_at: DateTime<Utc>,
     },
+}
+
+impl From<StoreSettingsError> for PrivateIngressError {
+    fn from(error: StoreSettingsError) -> Self {
+        match error {
+            StoreSettingsError::Refused(refusal) => Self::ChangeRefused(refusal),
+            StoreSettingsError::Database(error) => Self::Database(error),
+        }
+    }
 }
 
 /// Why node `0` serves no private address when its console and proxy run
@@ -366,7 +380,6 @@ impl PrivateIngressService {
         consent: Option<&PrivateIngressConsent>,
         create_only: bool,
     ) -> Result<Option<PrivateIngressConsent>, PrivateIngressError> {
-        let now = Utc::now();
         let value = consent.map(serde_json::to_value).transpose()?;
         let is_postgres = matches!(
             self.db.get_database_backend(),
@@ -406,20 +419,11 @@ impl PrivateIngressService {
                         }
                     }
                 }
-                let mut am: temps_entities::settings::ActiveModel = existing.into();
-                am.data = Set(data);
-                am.updated_at = Set(now);
-                am.update(&txn).await?;
+                store_settings_document(&txn, Some(existing), data).await?;
             }
             (None, Some(value)) => {
-                temps_entities::settings::ActiveModel {
-                    id: Set(1),
-                    data: Set(serde_json::json!({ PRIVATE_INGRESS_KEY: value })),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                }
-                .insert(&txn)
-                .await?;
+                let document = serde_json::json!({ PRIVATE_INGRESS_KEY: value });
+                store_settings_document(&txn, None, document).await?;
             }
             (None, None) => {}
         }
