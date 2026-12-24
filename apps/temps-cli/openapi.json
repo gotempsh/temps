@@ -224874,6 +224874,9 @@
           "403": {
             "description": "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"
           },
+          "409": {
+            "description": "The caller is an administrator who could not sign in again without a second factor"
+          },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
           },

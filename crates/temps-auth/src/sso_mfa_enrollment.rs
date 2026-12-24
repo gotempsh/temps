@@ -991,6 +991,65 @@ mod tests {
             .unwrap());
     }
 
+    /// With both rules on, an administrator who turned off their second factor
+    /// would be signed out and could not set one up again with a password, so
+    /// it is refused and stays. Anybody else can, and so can an administrator
+    /// once either rule is off.
+    #[tokio::test]
+    async fn an_administrator_both_rules_cover_keeps_their_second_factor() {
+        let both = serde_json::json!({
+            "require_mfa_for_all_users": true,
+            "require_mfa_for_admins": true,
+        });
+        let Some(fx) = fixture_with(both.clone()).await else {
+            return;
+        };
+        for (role, settings, allowed) in [
+            (RoleType::Admin, both.clone(), false),
+            (RoleType::User, both, true),
+            (
+                RoleType::Admin,
+                serde_json::json!({ "require_mfa_for_all_users": true }),
+                true,
+            ),
+            (
+                RoleType::Admin,
+                serde_json::json!({ "require_mfa_for_admins": true }),
+                true,
+            ),
+        ] {
+            let case = format!("{role:?} {settings}");
+            // Signed in before the factor and the rules, as a password alone
+            // starts no session afterwards.
+            fx.set_settings(serde_json::json!({})).await;
+            let user = fx.person(role).await;
+            let cookie = crate::http_test_support::session_cookie(&fx.state, user.id).await;
+            let secret = crate::mfa_guard::test_support::new_secret();
+            let mut enrolled: users::ActiveModel = user.clone().into();
+            enrolled.mfa_enabled = Set(true);
+            enrolled.mfa_secret = Set(Some(secret.clone()));
+            enrolled.update(fx.db.as_ref()).await.unwrap();
+            fx.set_settings(settings).await;
+            let (status, body) = send(
+                &fx.app,
+                "DELETE",
+                "/users/me/mfa",
+                Some(("cookie", &cookie)),
+                Some(serde_json::json!({ "code": totp_now(&secret) })),
+            )
+            .await;
+            let stored = fx.reload(user.id).await;
+            if allowed {
+                assert_eq!(status, StatusCode::NO_CONTENT, "{case}: {body}");
+                assert!(!stored.mfa_enabled, "{case}");
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                assert!(stored.mfa_enabled && stored.mfa_secret.is_some(), "{case}");
+                assert!(fx.reaches_the_console(&cookie).await, "{case}");
+            }
+        }
+    }
+
     /// The rule for administrators can be turned on while one of them is
     /// setting up a factor with a password. Neither step may finish then: not
     /// writing the new secret, nor confirming it. Single sign-on still may.

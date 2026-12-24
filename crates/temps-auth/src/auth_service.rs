@@ -2014,6 +2014,19 @@ pub(crate) async fn password_may_not_set_up_mfa_on<C: sea_orm::ConnectionTrait>(
         && settings.forbids_mfa_setup_with_password(holds_admin_role(conn, user_id).await?))
 }
 
+/// Whether turning off their second factor would keep the user out: with a
+/// factor required from everybody their sessions stop at once, and the rule
+/// for administrators keeps them from setting one up with a password again.
+pub(crate) async fn needs_to_keep_mfa_on<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    let settings = get_settings_on(conn).await?;
+    Ok(settings.require_mfa_for_all_users
+        && settings.require_mfa_for_admins
+        && settings.forbids_mfa_setup_with_password(holds_admin_role(conn, user_id).await?))
+}
+
 /// Whether the user holds the admin role, read through `conn`.
 async fn holds_admin_role<C: sea_orm::ConnectionTrait>(
     conn: &C,

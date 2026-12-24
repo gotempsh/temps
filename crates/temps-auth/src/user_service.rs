@@ -265,6 +265,11 @@ pub enum UserServiceError {
     PasswordMfaSetupForbidden { user_id: i32 },
 
     #[error(
+        "Administrator {user_id} may not turn off their second factor while this instance requires one from everybody and from administrators before they sign in: they would be signed out and could not set one up again with a password"
+    )]
+    MfaNeededToSignIn { user_id: i32 },
+
+    #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
     )]
     MfaLocked {
@@ -1779,6 +1784,9 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        if crate::auth_service::needs_to_keep_mfa_on(&transaction, user_id).await? {
+            return Err(UserServiceError::MfaNeededToSignIn { user_id });
+        }
 
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.mfa_secret = Set(None);
@@ -2783,7 +2791,9 @@ mod tests {
         let disabled = user(false, None);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![enabled], vec![disabled]])
+                .append_query_results([vec![enabled]])
+                .append_query_results([Vec::<temps_entities::settings::Model>::new()])
+                .append_query_results([vec![disabled]])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 2,

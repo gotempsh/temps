@@ -166,6 +166,12 @@ impl From<UserServiceError> for Problem {
                     .with_title("Enrolment Not Available")
                     .with_detail(err.to_string())
             }
+            UserServiceError::MfaNeededToSignIn { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("Second Factor Required")
+                .with_detail(format!(
+                    "{err}. To change your authenticator, turn one of the two rules off in \
+                     Settings → Security first."
+                )),
         }
     }
 }

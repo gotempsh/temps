@@ -3116,6 +3116,7 @@ async fn verify_and_enable_mfa(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"),
         (status = 400, description = "Invalid verification code"),
+        (status = 409, description = "The caller is an administrator who could not sign in again without a second factor"),
         (status = 429, description = "Second factor locked after repeated wrong codes"),
         (status = 500, description = "Internal server error")
     ),
