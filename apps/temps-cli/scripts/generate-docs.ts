@@ -17,6 +17,7 @@
 
 import type { Command } from 'commander'
 import { createProgram } from '../src/cli.js'
+import { escapeForMdx } from '../src/lib/mdx-escape.js'
 
 interface CommandInfo {
   name: string
@@ -95,17 +96,7 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
   }
 }
 
-// MDX reads `<` as the start of a JSX tag and `{` as an expression, so prose
-// with a placeholder such as `worker-<random>` would not compile. Inline code
-// is literal in MDX and stays as written.
-export function escapeForMdx(text: string): string {
-  return text
-    .split(/(`[^`]*`)/)
-    .map((part, index) =>
-      index % 2 === 1 ? part : part.replace(/[<{]/g, '\\$&')
-    )
-    .join('')
-}
+export { escapeForMdx }
 
 export function generateMarkdown(
   commands: CommandInfo[],

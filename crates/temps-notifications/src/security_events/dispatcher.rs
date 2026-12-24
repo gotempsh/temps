@@ -18,7 +18,7 @@ use std::time::Duration;
 use sea_orm::{DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement};
 use temps_core::notifications::{
     NotificationData, NotificationError as CoreNotificationError, NotificationPriority,
-    NotificationType,
+    NotificationSource, NotificationType,
 };
 use temps_core::retry::RetryConfig;
 use temps_core::security_events::{
@@ -737,6 +737,12 @@ fn build_notification(
         // Repeated alerts are normally batched for a while. A security event
         // must not be: one harmless event would hide the next one.
         bypass_throttling: true,
+        // About the instance, whatever project it touched: it goes to the
+        // approved destinations, and routes do not apply to it.
+        project_id: None,
+        environment_id: None,
+        source: Some(NotificationSource::Platform),
+        extra_sources: Vec::new(),
     }
 }
 

@@ -5,10 +5,13 @@ use crate::error::{
     config_parse_reason, retry_after, webhook_url_display, NotificationError, RequestFailure,
     Result,
 };
+use crate::routing::AuthorizedRouteProjects;
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
-use crate::types::{Notification, NotificationPriority, NotificationSeverity, NotificationType};
+use crate::types::{
+    Notification, NotificationPriority, NotificationSeverity, NotificationSource, NotificationType,
+};
 use crate::{
-    NotificationRouteError, NotificationRouteTestResult, NotificationRoutingService,
+    NotificationRouteError, NotificationRouteTestResult, NotificationRoutingService, RouteQuery,
     RouteTestDelivery, RouteTestDeliveryStatus,
 };
 use async_trait::async_trait;
@@ -2619,6 +2622,19 @@ pub struct NotificationService {
     cloud_retries: Arc<cloud_retry::CloudRetries>,
 }
 
+/// Whose notifications a provider change may act on, as the caller's access
+/// was checked before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderChangeApproval {
+    /// The caller may act on every project.
+    EveryProject,
+    /// The caller was checked for exactly these projects. The change is
+    /// refused ([`NotificationError::ProviderProjectsChanged`]) when a route
+    /// it acts on forwards any other, or every project, by the time it is
+    /// written.
+    Projects(Vec<i32>),
+}
+
 impl NotificationService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -2656,6 +2672,10 @@ impl NotificationService {
     /// One about a cron monitor also includes which: monitors of different
     /// projects can share a title, and the first failure of one must not be
     /// taken for a repeat of the other's.
+    /// Notifications that differ in project or source can go to different
+    /// routes too, so one is never throttled as a repeat of the other. A
+    /// scoped key starts with its scope, before the type: an unscoped key
+    /// starts with the type, so no free-form title can spell another scope.
     /// Rows stored under the older `type:priority:title` key no longer match,
     /// so after an upgrade each notification is sent once before throttling
     /// resumes.
@@ -2667,13 +2687,36 @@ impl NotificationService {
             notification.effective_severity(),
             notification.title
         );
-        match notification
+        let base = match notification
             .metadata
             .get(temps_core::notifications::CRON_MONITOR_ID_KEY)
         {
             Some(monitor) => format!("{key}:cron_monitor:{monitor}"),
             None => key,
+        };
+        if notification.project_id.is_none()
+            && notification.environment_id.is_none()
+            && notification.sources().is_empty()
+        {
+            return base;
         }
+        let part = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
+        format!(
+            "scope[project={},environment={},source={}]:{base}",
+            part(notification.project_id.map(|id| id.to_string())),
+            part(notification.environment_id.map(|id| id.to_string())),
+            part(
+                Some(
+                    notification
+                        .sources()
+                        .iter()
+                        .map(NotificationSource::as_str)
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
+                .filter(|sources| !sources.is_empty())
+            ),
+        )
     }
 
     /// The providers `notification` goes to: the enabled ones its routes
@@ -2687,7 +2730,10 @@ impl NotificationService {
     ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
         let db_providers = self
             .routing_service
-            .resolve_provider_models(notification.effective_severity())
+            .resolve_provider_models(
+                notification.effective_severity(),
+                &RouteQuery::for_notification(notification),
+            )
             .await?;
         let mut providers = vec![];
         for db_provider in db_providers {
@@ -2766,6 +2812,11 @@ impl NotificationService {
             NotificationPriority::Critical => Duration::minutes(15),
         }
     }
+
+    /// How long repeats of a notification no destination has accepted yet are
+    /// held back. Shorter than the five minutes after which callers retry an
+    /// alert that did not go out, so that retry is sent.
+    const UNACCEPTED_RETRY_DELAY: Duration = Duration::minutes(4);
 
     /// Returns the maximum gap between notifications for a given priority.
     /// Exponential backoff is clamped here so a long-running incident still
@@ -2996,6 +3047,12 @@ impl NotificationService {
             }
         })?;
         let next_allowed = Self::get_next_allowed_time(&notification.priority, previous_attempts);
+        // Repeats are held back for the whole gap only once a destination
+        // accepted this one ([`Self::hold_repeats_until`]). Until then a
+        // short gap applies, also when every destination fails or the caller
+        // gives up waiting: an alert nobody received must not keep its own
+        // retry quiet for a day.
+        let retry_allowed = next_allowed.min(now + Self::UNACCEPTED_RETRY_DELAY);
 
         // Create new notification record
         let new_notification = notifications::ActiveModel {
@@ -3008,7 +3065,7 @@ impl NotificationService {
             created_at: Set(now),
             batch_key: Set(batch_key_str.clone()),
             occurrence_count: Set(1),
-            next_allowed_at: Set(next_allowed),
+            next_allowed_at: Set(retry_allowed),
             ..Default::default()
         };
 
@@ -3049,10 +3106,19 @@ impl NotificationService {
             .get_enabled_providers(&notification, excluded_provider_kinds)
             .await
             .map_err(|source| NotificationError::ProviderResolution { source })?;
+        if providers.is_empty() {
+            // Nothing was tried, so there is nothing to retry soon.
+            self.hold_repeats_until(inserted.id, next_allowed).await;
+        }
         let mut accepted = 0;
         for provider in &providers {
             match provider.send(&notification).await {
-                Ok(()) => accepted += 1,
+                Ok(()) => {
+                    accepted += 1;
+                    if accepted == 1 {
+                        self.hold_repeats_until(inserted.id, next_allowed).await;
+                    }
+                }
                 Err(e) => error!("Failed to send notification via provider: {}", e),
             }
         }
@@ -3061,6 +3127,27 @@ impl NotificationService {
             row: Box::new(inserted),
             accepted,
         })
+    }
+
+    /// Hold back repeats of the notification recorded as row `id` until
+    /// `next_allowed`. When this cannot be saved the short gap the row was
+    /// recorded with stays, so a repeat goes out early rather than never.
+    async fn hold_repeats_until(&self, id: i32, next_allowed: DateTime<Utc>) {
+        if let Err(e) = notifications::Entity::update_many()
+            .col_expr(
+                notifications::Column::NextAllowedAt,
+                sea_orm::sea_query::Expr::value(next_allowed),
+            )
+            .filter(notifications::Column::Id.eq(id))
+            .exec(self.db.as_ref())
+            .await
+        {
+            warn!(
+                notification_row = id,
+                error = %e,
+                "Could not record when a notification may be repeated; a repeat may be sent early"
+            );
+        }
     }
 
     pub async fn is_configured(&self) -> Result<bool> {
@@ -3430,6 +3517,30 @@ impl NotificationService {
         p_config: T,
         p_enabled: bool,
     ) -> std::result::Result<notification_providers::Model, NotificationProviderCreateError> {
+        self.add_provider_scoped(
+            p_name,
+            p_provider_type,
+            p_config,
+            p_enabled,
+            &crate::routing::CatchAllScope::Global,
+        )
+        .await
+        .map(|(provider, _)| provider)
+    }
+
+    /// [`Self::add_provider`] whose starting route forwards only what
+    /// `scope` allows: every notification for a caller who may act on every
+    /// project, otherwise only the projects they may access. Returns whether
+    /// that route was created (not when `scope` has no project).
+    pub async fn add_provider_scoped<T: Serialize>(
+        &self,
+        p_name: String,
+        p_provider_type: String,
+        p_config: T,
+        p_enabled: bool,
+        scope: &crate::routing::CatchAllScope,
+    ) -> std::result::Result<(notification_providers::Model, bool), NotificationProviderCreateError>
+    {
         let config_value = serde_json::to_value(&p_config).map_err(|source| {
             NotificationProviderCreateError::Serialization {
                 provider_name: p_name.clone(),
@@ -3494,10 +3605,11 @@ impl NotificationService {
             }
         })?;
 
-        NotificationRoutingService::create_catch_all_route_for_provider(
+        let route_created = NotificationRoutingService::create_catch_all_route_for_provider(
             &transaction,
             provider.id,
             &provider.name,
+            scope,
         )
         .await
         .map_err(|source| NotificationProviderCreateError::CatchAllRoute {
@@ -3516,33 +3628,77 @@ impl NotificationService {
                 source,
             })?;
 
-        Ok(provider)
+        Ok((provider, route_created))
     }
 
-    /// The write alone: [`Self::change_provider`] also decides whether the
-    /// caller may change this provider, and tells the destinations it takes
-    /// away.
+    /// Updates the provider, whatever projects its routes forward, for a test
+    /// that is not about who may do it.
+    #[cfg(test)]
     pub(crate) async fn update_provider(
         &self,
         provider_id: i32,
         update: CheckedProviderUpdate,
     ) -> Result<Option<notification_providers::Model>> {
-        self.update_provider_checked(provider_id, None, update)
+        self.update_provider_authorized(provider_id, update, &ProviderChangeApproval::EveryProject)
             .await
     }
 
-    /// [`Self::update_provider`] for a type-specific endpoint: refuses, before
-    /// writing anything, a provider whose stored type is not `expected_type`.
-    /// The provider type never changes after creation, so the check made on
-    /// the row loaded here holds for the write that follows.
+    /// Updates the provider only if its routes still forward no project
+    /// beyond `approval`, compared under the locks the update holds.
+    ///
+    /// The write alone: [`Self::change_provider`] also decides whether the
+    /// caller may change this provider, and tells the destinations it takes
+    /// away.
+    pub(crate) async fn update_provider_authorized(
+        &self,
+        provider_id: i32,
+        update: CheckedProviderUpdate,
+        approval: &ProviderChangeApproval,
+    ) -> Result<Option<notification_providers::Model>> {
+        self.update_provider_checked(provider_id, None, update, approval)
+            .await
+    }
+
+    /// [`Self::update_provider_authorized`] for a type-specific endpoint:
+    /// refuses, before writing anything, a provider whose stored type is not
+    /// `expected_type`. The provider type never changes after creation, so the
+    /// check made on the row loaded here holds for the write that follows.
     pub(crate) async fn update_provider_of_type(
         &self,
         provider_id: i32,
         expected_type: &'static str,
         update: CheckedProviderUpdate,
+        approval: &ProviderChangeApproval,
     ) -> Result<Option<notification_providers::Model>> {
-        self.update_provider_checked(provider_id, Some(expected_type), update)
+        self.update_provider_checked(provider_id, Some(expected_type), update, approval)
             .await
+    }
+
+    /// Refuses a provider change whose routes now forward a project outside
+    /// `approval`. The provider's row must be locked `FOR UPDATE`; this locks
+    /// the routes, so neither can change before the write commits.
+    async fn ensure_provider_projects_approved<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        provider_id: i32,
+        approval: &ProviderChangeApproval,
+    ) -> Result<()> {
+        let ProviderChangeApproval::Projects(approved) = approval else {
+            return Ok(());
+        };
+        let routes =
+            NotificationRoutingService::lock_routes_using_provider(db, provider_id).await?;
+        let approved_only = routes.iter().all(|route| {
+            route.project_filter
+                && route
+                    .project_ids
+                    .iter()
+                    .all(|project_id| approved.contains(project_id))
+        });
+        if approved_only {
+            Ok(())
+        } else {
+            Err(NotificationError::ProviderProjectsChanged { provider_id })
+        }
     }
 
     async fn update_provider_checked(
@@ -3550,6 +3706,7 @@ impl NotificationService {
         provider_id: i32,
         expected_type: Option<&'static str>,
         update: CheckedProviderUpdate,
+        approval: &ProviderChangeApproval,
     ) -> Result<Option<notification_providers::Model>> {
         let CheckedProviderUpdate {
             update,
@@ -3633,6 +3790,22 @@ impl NotificationService {
                         "start the update",
                     ))?;
 
+            if matches!(approval, ProviderChangeApproval::Projects(_)) {
+                let locked = notification_providers::Entity::find_by_id(provider_id)
+                    .lock_exclusive()
+                    .one(&transaction)
+                    .await
+                    .map_err(NotificationError::provider_database(
+                        provider_id,
+                        "lock the configuration",
+                    ))?;
+                if locked.is_none() {
+                    return Ok(None);
+                }
+                Self::ensure_provider_projects_approved(&transaction, provider_id, approval)
+                    .await?;
+            }
+
             // Update the provider in the database
             let updated_provider = active_model.update(&transaction).await.map_err(
                 NotificationError::provider_database(provider_id, "save the update"),
@@ -3690,10 +3863,25 @@ impl NotificationService {
     /// insert needs the row) and then fails on the deleted provider instead of
     /// slipping in between.
     ///
+    /// Whatever projects its routes forward, for a test that is not about who
+    /// may do it.
+    #[cfg(test)]
+    pub(crate) async fn delete_provider(&self, provider_id: i32) -> Result<bool> {
+        self.delete_provider_authorized(provider_id, &ProviderChangeApproval::EveryProject)
+            .await
+    }
+
+    /// [`Self::delete_provider`] only if its routes still forward no project
+    /// beyond `approval`, compared under the locks the delete holds.
+    ///
     /// The write alone: [`Self::remove_provider`] also decides whether the
     /// caller may delete this provider, and tells the destinations it takes
     /// away.
-    pub(crate) async fn delete_provider(&self, provider_id: i32) -> Result<bool> {
+    pub(crate) async fn delete_provider_authorized(
+        &self,
+        provider_id: i32,
+        approval: &ProviderChangeApproval,
+    ) -> Result<bool> {
         let transaction = self
             .db
             .begin()
@@ -3714,6 +3902,8 @@ impl NotificationService {
         let Some(provider) = provider else {
             return Ok(false);
         };
+
+        Self::ensure_provider_projects_approved(&transaction, provider_id, approval).await?;
 
         let stranded = Self::routes_only_served_by(&transaction, provider_id).await?;
         if !stranded.is_empty() {
@@ -3880,14 +4070,87 @@ impl NotificationService {
 
     /// Destinations a notification at `severity` would reach with the current
     /// configuration: enabled providers on enabled routes covering that
-    /// severity, plus Temps Cloud when it delivers.
+    /// severity, plus Temps Cloud when it delivers. The caller names no
+    /// project or source, so routes filtered on them count as reachable.
     pub async fn destination_count(
         &self,
         severity: NotificationSeverity,
     ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(severity, &RouteQuery::any()).await
+    }
+
+    /// Destinations a notification at `severity` about exactly `scope` would
+    /// reach: routes filtered on another project, environment or source do
+    /// not count, nor do ones filtered on any when `scope` has none.
+    pub async fn scoped_destination_count(
+        &self,
+        severity: NotificationSeverity,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(severity, &RouteQuery::exactly(scope))
+            .await
+    }
+
+    /// [`Self::scoped_destination_count`] for several notifications, in the
+    /// order given, all counted on one snapshot of the routes
+    /// ([`NotificationRoutingService::provider_counts`]).
+    pub async fn scoped_destination_counts(
+        &self,
+        cases: &[(
+            NotificationSeverity,
+            temps_core::notifications::NotificationScope,
+        )],
+    ) -> std::result::Result<Vec<usize>, NotificationRouteError> {
+        let queries: Vec<(NotificationSeverity, RouteQuery)> = cases
+            .iter()
+            .map(|(severity, scope)| (*severity, RouteQuery::exactly(scope)))
+            .collect();
+        let cloud = usize::from(self.cloud_notifications_enabled());
+        Ok(self
+            .routing_service
+            .provider_counts(&queries)
+            .await?
+            .into_iter()
+            .map(|routed| routed + cloud)
+            .collect())
+    }
+
+    /// Whether a notification about exactly `scope`, at some severity, would
+    /// reach a destination: Temps Cloud, or an enabled provider on a route
+    /// whose project and source filters accept it.
+    pub async fn is_configured_for(
+        &self,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> std::result::Result<bool, NotificationRouteError> {
+        if self.cloud_notifications_enabled() {
+            return Ok(true);
+        }
+        self.routing_service
+            .has_routable_provider_for(&RouteQuery::exactly(scope))
+            .await
+    }
+
+    /// Destinations this exact notification would reach: routes filtered on
+    /// another project, environment or source do not count.
+    pub async fn notification_destination_count(
+        &self,
+        notification: &Notification,
+    ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(
+            notification.effective_severity(),
+            &RouteQuery::for_notification(notification),
+        )
+        .await
+    }
+
+    async fn destinations_for(
+        &self,
+        severity: NotificationSeverity,
+        query: &RouteQuery,
+    ) -> std::result::Result<usize, NotificationRouteError> {
         let routed = self
             .routing_service
-            .resolve_provider_models(severity)
+            .resolve_provider_models(severity, query)
             .await?
             .len();
         Ok(routed + usize::from(self.cloud_notifications_enabled()))
@@ -3918,7 +4181,34 @@ impl NotificationService {
         &self,
         route_id: i32,
     ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
-        let (route, providers) = self.routing_service.route_with_providers(route_id).await?;
+        self.test_route_checked(route_id, None).await
+    }
+
+    /// [`Self::test_route`] only if the route still forwards exactly what
+    /// `authorized` records, the projects the caller's access was checked
+    /// against: a route moved to other projects, or to every project, since
+    /// is refused ([`NotificationRouteError::ProjectsChanged`]) before
+    /// anything is sent.
+    pub async fn test_route_authorized(
+        &self,
+        route_id: i32,
+        authorized: &AuthorizedRouteProjects,
+    ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
+        self.test_route_checked(route_id, Some(authorized)).await
+    }
+
+    async fn test_route_checked(
+        &self,
+        route_id: i32,
+        authorized: Option<&AuthorizedRouteProjects>,
+    ) -> std::result::Result<NotificationRouteTestResult, NotificationRouteError> {
+        let (route, forwarded, providers) = self
+            .routing_service
+            .authorized_route_with_providers(route_id)
+            .await?;
+        if authorized.is_some_and(|authorized| forwarded != *authorized) {
+            return Err(NotificationRouteError::ProjectsChanged { route_id });
+        }
         let severity = NotificationRoutingService::parse_severity(&route.min_severity)?;
         let notification = Notification::new(
             format!("Temps test notification: route \"{}\"", route.name),
@@ -4019,6 +4309,7 @@ impl CoreNotificationService for NotificationService {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         match self.send_notification(notification).await {
@@ -4169,12 +4460,40 @@ impl CoreNotificationService for NotificationService {
     async fn destination_count(
         &self,
         severity: &str,
+        scope: &temps_core::notifications::NotificationScope,
     ) -> Result<Option<usize>, CoreNotificationError> {
         let severity = NotificationRoutingService::parse_severity(severity)
             .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))?;
-        self.destination_count(severity)
+        self.scoped_destination_count(severity, scope)
             .await
             .map(Some)
+            .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
+    }
+
+    async fn destination_counts(
+        &self,
+        cases: &[(String, temps_core::notifications::NotificationScope)],
+    ) -> Result<Vec<Option<usize>>, CoreNotificationError> {
+        let cases = cases
+            .iter()
+            .map(|(severity, scope)| {
+                NotificationRoutingService::parse_severity(severity)
+                    .map(|severity| (severity, *scope))
+                    .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.scoped_destination_counts(&cases)
+            .await
+            .map(|counts| counts.into_iter().map(Some).collect())
+            .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
+    }
+
+    async fn is_configured_for(
+        &self,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> Result<bool, CoreNotificationError> {
+        self.is_configured_for(scope)
+            .await
             .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
     }
 }
@@ -4246,6 +4565,10 @@ pub(crate) fn notification_from_core(notification_data: NotificationData) -> Not
         timestamp: notification_data.timestamp,
         metadata: notification_data.metadata,
         bypass_throttling: notification_data.bypass_throttling,
+        project_id: notification_data.project_id,
+        environment_id: notification_data.environment_id,
+        source: notification_data.source,
+        extra_sources: notification_data.extra_sources,
     }
 }
 
@@ -4632,6 +4955,7 @@ mod tests {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         }
     }
 
@@ -4902,9 +5226,11 @@ mod tests {
         let log = Arc::try_unwrap(db)
             .expect("service released the mock database")
             .into_transaction_log();
-        assert_eq!(log.len(), 5, "{log:?}");
+        assert_eq!(log.len(), 6, "{log:?}");
         assert!(log[2].statements()[0].sql.starts_with("INSERT"));
-        let update = &log[4].statements()[0];
+        // log[4] holds back repeats: nothing was tried, so nothing is retried soon.
+        assert!(log[4].statements()[0].sql.contains("next_allowed_at"));
+        let update = &log[5].statements()[0];
         assert!(update.sql.starts_with("UPDATE"));
         assert!(
             format!("{:?}", update.values).contains("episode_undelivered_at"),
@@ -4934,6 +5260,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: Default::default(),
             bypass_throttling: false,
+            ..Default::default()
         };
         let failing = service(MockManagedNotificationSender::failing());
         let working = service(MockManagedNotificationSender::new(true, true));
@@ -4949,6 +5276,82 @@ mod tests {
         );
         let delivered = working.send_notification_confirmed(data("delivered")).await;
         assert!(delivered.expect("send"));
+    }
+
+    /// When the newest notification titled `title` may be repeated, from now.
+    async fn repeat_allowed_in(db: &DatabaseConnection, title: &str) -> Duration {
+        let row = notifications::Entity::find()
+            .filter(notifications::Column::Title.eq(title))
+            .order_by_desc(notifications::Column::Id)
+            .one(db)
+            .await
+            .expect("read the notification")
+            .expect("the notification was recorded");
+        row.next_allowed_at - Utc::now()
+    }
+
+    /// A send no destination accepted, or that its caller gave up on, does
+    /// not hold back the retry for the hour (or day) an accepted one does.
+    #[tokio::test]
+    async fn a_send_nobody_accepted_is_retried_within_minutes() {
+        let test_db = test_database_or_skip!();
+        let service = |cloud: MockManagedNotificationSender| {
+            service_with_managed_sender(
+                test_db.db.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "unaccepted-send-test",
+                )),
+                Arc::new(cloud),
+            )
+        };
+        let data = |title: &str| NotificationData {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            message: "m".into(),
+            notification_type: temps_core::notifications::NotificationType::Warning,
+            priority: temps_core::notifications::NotificationPriority::Normal,
+            timestamp: Utc::now(),
+            ..Default::default()
+        };
+        let failing = service(MockManagedNotificationSender::failing());
+        let working = service(MockManagedNotificationSender::new(true, true));
+        let unconfigured = service(MockManagedNotificationSender::new(false, false));
+        let (failing, working, unconfigured): (
+            &dyn CoreNotificationService,
+            &dyn CoreNotificationService,
+            &dyn CoreNotificationService,
+        ) = (&failing, &working, &unconfigured);
+
+        let lost = failing.send_notification_confirmed(data("lost")).await;
+        assert!(!lost.expect("send"), "every destination failed");
+        let wait = repeat_allowed_in(&test_db.db, "lost").await;
+        assert!(
+            wait < Duration::minutes(5),
+            "retried by the next five-minute run, not in {wait}"
+        );
+
+        // The short gap over, the retry goes out, and now that somebody got
+        // it repeats wait the whole gap.
+        notifications::Entity::update_many()
+            .col_expr(
+                notifications::Column::NextAllowedAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - Duration::seconds(1)),
+            )
+            .filter(notifications::Column::Title.eq("lost"))
+            .exec(test_db.db.as_ref())
+            .await
+            .expect("let the short gap pass");
+        let retried = working.send_notification_confirmed(data("lost")).await;
+        assert!(retried.expect("send"), "the retry is not batched");
+        assert!(repeat_allowed_in(&test_db.db, "lost").await > Duration::hours(23));
+
+        // With no destination at all nothing was tried: the whole gap, so a
+        // server without providers does not record a row every few minutes.
+        let nowhere = unconfigured
+            .send_notification_confirmed(data("nowhere"))
+            .await;
+        assert!(!nowhere.expect("send"));
+        assert!(repeat_allowed_in(&test_db.db, "nowhere").await > Duration::hours(23));
     }
 
     /// Notifications routed at different severities never share a throttle
@@ -5048,6 +5451,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: Default::default(),
             bypass_throttling: false,
+            ..Default::default()
         };
         use temps_core::notifications::{NotificationPriority as P, NotificationType as T};
         let failing = "Cron monitor nightly is failing";
@@ -5264,8 +5668,16 @@ mod tests {
             let log = Arc::try_unwrap(db)
                 .expect("notification service released the mock database")
                 .into_transaction_log();
+            // One snapshot transaction that only reads the routes.
             assert_eq!(log.len(), 1, "provider discovery must be read-only");
-            let sql = &log[0].statements()[0].sql;
+            let statements: Vec<&str> = log[0]
+                .statements()
+                .iter()
+                .map(|statement| statement.sql.as_str())
+                .filter(|sql| !matches!(*sql, "BEGIN" | "COMMIT"))
+                .collect();
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let sql = statements[0];
             assert!(sql.starts_with("SELECT"));
             assert!(sql.contains("notification_routes"));
             assert!(!sql.contains("INSERT"));
@@ -5672,6 +6084,51 @@ mod tests {
         let notification = create_test_notification();
         let key = NotificationService::get_batch_key(&notification);
         assert_eq!(key, "Info:Normal:warning:Test Notification");
+    }
+
+    #[test]
+    fn batch_keys_keep_projects_and_sources_apart() {
+        let base = create_test_notification();
+        let project_a = create_test_notification()
+            .with_project(1, Some(10))
+            .with_source(crate::types::NotificationSource::Uptime);
+        let project_b = create_test_notification()
+            .with_project(2, Some(10))
+            .with_source(crate::types::NotificationSource::Uptime);
+        let other_source = create_test_notification()
+            .with_project(1, Some(10))
+            .with_source(crate::types::NotificationSource::ErrorTracking);
+        let keys: std::collections::HashSet<String> =
+            [&base, &project_a, &project_b, &other_source]
+                .into_iter()
+                .map(NotificationService::get_batch_key)
+                .collect();
+        assert_eq!(
+            keys.len(),
+            4,
+            "a notification routed elsewhere must not be throttled as a repeat: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn a_title_cannot_spell_another_notifications_scope() {
+        let scoped = create_test_notification()
+            .with_project(1, None)
+            .with_source(crate::types::NotificationSource::Uptime);
+        let mut forged = create_test_notification();
+        forged.title = format!("{}:project=1:source=uptime", forged.title);
+        let mut forged_prefix = create_test_notification();
+        forged_prefix.title =
+            "scope[project=1,environment=-,source=uptime]:Test Notification".into();
+        let keys: std::collections::HashSet<String> = [&scoped, &forged, &forged_prefix]
+            .into_iter()
+            .map(NotificationService::get_batch_key)
+            .collect();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert_eq!(
+            NotificationService::get_batch_key(&scoped),
+            "scope[project=1,environment=-,source=uptime]:Info:Normal:warning:Test Notification"
+        );
     }
 
     /// Helper: assert `actual` falls within `expected ± tolerance_secs`.
@@ -6662,6 +7119,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6702,6 +7160,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6740,6 +7199,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6794,6 +7254,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6837,6 +7298,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6882,6 +7344,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -7677,6 +8140,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_counts_leave_out_routes_filtered_on_another_project_or_source() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-scoped-destination-count-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        let provider = service
+            .add_provider(
+                "Uptime channel".to_string(),
+                "slack".to_string(),
+                serde_json::json!({
+                    "webhook_url": "https://hooks.slack.com/services/TEST/TEST/scoped",
+                    "channel": "#uptime"
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        let routing = NotificationRoutingService::new(test_db.connection_arc());
+        let route = routing
+            .list(1, 20)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|route| route.provider_ids == vec![provider.id])
+            .unwrap();
+        routing
+            .update(
+                route.id,
+                crate::UpdateNotificationRoute {
+                    sources: Some(vec!["uptime".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let database_down = temps_core::notifications::NotificationScope {
+            project_id: Some(4),
+            environment_id: None,
+            source: Some(temps_core::notifications::NotificationSource::Platform),
+        };
+        let uptime = temps_core::notifications::NotificationScope {
+            source: Some(temps_core::notifications::NotificationSource::Uptime),
+            ..database_down
+        };
+
+        assert_eq!(
+            service
+                .destination_count(NotificationSeverity::Critical)
+                .await
+                .unwrap(),
+            1,
+            "a caller that names no scope still counts the uptime route"
+        );
+        assert_eq!(
+            service
+                .scoped_destination_count(NotificationSeverity::Critical, &database_down)
+                .await
+                .unwrap(),
+            0,
+            "a platform alarm never reaches an uptime-only route"
+        );
+        assert!(!service.is_configured_for(&database_down).await.unwrap());
+        assert_eq!(
+            service
+                .scoped_destination_count(NotificationSeverity::Critical, &uptime)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(service.is_configured_for(&uptime).await.unwrap());
+
+        test_db.cleanup_all_tables().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn destination_count_only_counts_enabled_providers_routed_for_the_severity() {
         let test_db = test_database_or_skip!();
         let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
@@ -7738,6 +8278,7 @@ mod tests {
                     min_severity: Some("debug".to_string()),
                     max_severity: Some("warning".to_string()),
                     provider_ids: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -7761,6 +8302,39 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+
+        // A route narrowed to error tracking counts only for notifications of that source.
+        routing
+            .update(
+                route.id,
+                crate::UpdateNotificationRoute {
+                    sources: Some(vec!["error_tracking".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let alert = Notification::new("Error alert", "An error happened")
+            .with_severity(NotificationSeverity::Warning)
+            .with_source(crate::types::NotificationSource::ErrorTracking);
+        let uptime = Notification::new("Monitor down", "The monitor is down")
+            .with_severity(NotificationSeverity::Warning)
+            .with_source(crate::types::NotificationSource::Uptime);
+        assert_eq!(
+            service
+                .notification_destination_count(&alert)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service
+                .notification_destination_count(&uptime)
+                .await
+                .unwrap(),
+            0,
+            "a route filtered on another source is not a destination of this notification"
         );
     }
 
@@ -7889,7 +8463,7 @@ mod tests {
 
         for severity in [NotificationSeverity::Debug, NotificationSeverity::Emergency] {
             let resolved = routing
-                .resolve_provider_models(severity)
+                .resolve_provider_models(severity, &RouteQuery::any())
                 .await
                 .expect("catch-all route should resolve at both severity bounds");
             assert_eq!(resolved.len(), 1);
@@ -7911,7 +8485,7 @@ mod tests {
             .expect("disabled provider should be enableable")
             .expect("disabled provider should still exist");
         let resolved = routing
-            .resolve_provider_models(NotificationSeverity::Debug)
+            .resolve_provider_models(NotificationSeverity::Debug, &RouteQuery::any())
             .await
             .expect("the existing catch-all route should activate with its provider");
         assert_eq!(
@@ -8406,7 +8980,12 @@ mod tests {
         assert!(error.to_string().contains("https://localhost"), "{error}");
 
         let error = service
-            .update_provider_of_type(9, "webhook", found_here_too)
+            .update_provider_of_type(
+                9,
+                "webhook",
+                found_here_too,
+                &ProviderChangeApproval::EveryProject,
+            )
             .await
             .expect_err("the stored provider is a Slack one");
         assert!(
@@ -8450,6 +9029,7 @@ mod tests {
                 }
                 .check_destination()
                 .await,
+                &ProviderChangeApproval::EveryProject,
             )
             .await
             .expect_err("a Telegram update must not land on a Slack provider");
@@ -8491,6 +9071,7 @@ mod tests {
                 }
                 .check_destination()
                 .await,
+                &ProviderChangeApproval::EveryProject,
             )
             .await
             .expect("a missing provider is not an error");
@@ -8893,6 +9474,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_notification_route_assignment()
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let visible_keys: std::collections::HashSet<&str> = notification
@@ -8968,6 +9550,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_notification_route_assignment()
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let visible_keys: std::collections::HashSet<&str> = notification

@@ -5,6 +5,7 @@ import type { Command } from 'commander'
 import { writeFile } from 'node:fs/promises'
 import { createProgram } from '../cli.js'
 import { safeSecretFlags, safetyNotes } from '../lib/command-safety.js'
+import { escapeForMdx } from '../lib/mdx-escape.js'
 import { colors, newline, header } from '../ui/output.js'
 
 interface CommandInfo {
@@ -86,12 +87,6 @@ export function commandArguments(cmd: Command): string {
       return arg.required ? `<${name}>` : `[${name}]`
     })
     .join(' ')
-}
-
-function escapeForMdx(text: string): string {
-  // Wrap substrings containing curly braces in backticks so MDX
-  // doesn't interpret them as JSX expressions.
-  return text.replace(/('[^']*\{[^']*')/g, '`$1`')
 }
 
 function generateMarkdown(commands: CommandInfo[], level = 2, format: 'markdown' | 'mdx' = 'markdown'): string {

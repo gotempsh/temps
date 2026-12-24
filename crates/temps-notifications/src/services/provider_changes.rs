@@ -27,6 +27,9 @@ pub struct ProviderEditor {
     /// The change was asked for by the account's assistant, which acts on
     /// text others can write.
     pub from_assistant: bool,
+    /// The projects the account may change this provider for: a provider
+    /// whose routes forward another one is not changed.
+    pub approval: ProviderChangeApproval,
     /// Whether the account may decide who receives security notifications.
     /// Being allowed to edit providers, as ordinary users are, is not enough.
     pub decides_security_destinations: bool,
@@ -110,10 +113,13 @@ impl NotificationService {
         let receives_security_events = change.approved.is_some();
         let updated = match expected_type {
             Some(expected) => {
-                self.update_provider_of_type(provider_id, expected, update)
+                self.update_provider_of_type(provider_id, expected, update, &editor.approval)
                     .await?
             }
-            None => self.update_provider(provider_id, update).await?,
+            None => {
+                self.update_provider_authorized(provider_id, update, &editor.approval)
+                    .await?
+            }
         };
         let Some(provider) = updated else {
             return Ok(None);
@@ -135,7 +141,7 @@ impl NotificationService {
 
     /// Delete provider `provider_id` for `editor`, and tell the destinations
     /// that no longer receive security notifications after it. `None` when
-    /// there is no such provider. See [`Self::delete_provider`] for the
+    /// there is no such provider. See [`Self::delete_provider_authorized`] for the
     /// providers that cannot be deleted.
     pub async fn remove_provider(
         self: &Arc<Self>,
@@ -144,7 +150,10 @@ impl NotificationService {
     ) -> std::result::Result<Option<DeletedProvider>, ProviderChangeError> {
         let change = self.begin_provider_change(provider_id, editor).await?;
         let receives_security_events = change.approved.is_some();
-        if !self.delete_provider(provider_id).await? {
+        if !self
+            .delete_provider_authorized(provider_id, &editor.approval)
+            .await?
+        {
             return Ok(None);
         }
         self.finish_provider_change(
@@ -249,6 +258,7 @@ mod tests {
             name: "Ada".to_string(),
             ip_address: Some("203.0.113.7".to_string()),
             from_assistant: false,
+            approval: ProviderChangeApproval::EveryProject,
             decides_security_destinations: true,
         }
     }

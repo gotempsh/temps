@@ -128,6 +128,7 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
         NotificationError::ProviderNotFound { .. }
         | NotificationError::ProviderTypeMismatch { .. }
         | NotificationError::ProviderInUse { .. }
+        | NotificationError::ProviderProjectsChanged { .. }
         | NotificationError::UnsupportedProviderType { .. }
         | NotificationError::ProjectNotFound { .. }
         | NotificationError::ScanNotFound { .. }
