@@ -56,6 +56,12 @@ pub(super) const SECURITY_EMAIL_CONCURRENCY: usize = 3;
 /// uses it instead of asking the server for another.
 const SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Longest wait a server may ask for and still get a second try after it. The
+/// other recipients may have their message by then, and a notification that
+/// reached somebody is not sent by this provider again. Second tries are made
+/// one at a time, so a longer wait could use up the time of all of them.
+const LONGEST_SECOND_TRY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Whether an email provider writes to the administrators besides the
 /// recipients it lists.
 pub(super) enum Administrators<'a> {
@@ -498,10 +504,11 @@ fn message_limit(
 /// twice that: one the server never answers for does not keep the others from
 /// theirs. A message refused for a reason that can pass is tried once more, at
 /// once and after the others: a mail server that has one connection too many
-/// takes it then. One that cannot be sent whenever it is tried is not, nor one
-/// the server said how long to wait with. The waits between attempts are the
-/// dispatcher's. A message whose own request
-/// timed out counts as one that was not answered, and is not sent again.
+/// takes it then. When the server said how long to wait, that is kept if it is
+/// at most [`LONGEST_SECOND_TRY_WAIT`]; a longer wait, and those between
+/// attempts, are the dispatcher's. One that cannot be sent whenever it is
+/// tried is not tried again. A message whose own request timed out counts as
+/// one that was not answered, and is not sent again.
 ///
 /// `open` makes a sender, which is used for one message at a time and again
 /// for the next. One that did not answer in time is not used again: its
@@ -523,23 +530,24 @@ where
     let total = mailboxes.len();
     let deadline = tokio::time::Instant::now() + within * 2;
     let (open, send) = (&open, &send);
-    let attempt = |known: Option<S>, mailbox: String, again: bool, limit| async move {
+    let attempt = |known: Option<S>, mailbox: String, again: Option<std::time::Duration>, limit| async move {
         let accepted_before = known.is_some();
         let sender = match known.map_or_else(open, Ok) {
             Ok(sender) => sender,
             Err(error) => return (None, mailbox, again, Ok(Err(error))),
         };
-        if again {
-            tokio::time::sleep(SECOND_TRY_PAUSE).await;
+        if let Some(pause) = again {
+            tokio::time::sleep(pause).await;
         }
         let sent = tokio::time::timeout(limit, send(sender.clone(), mailbox.clone())).await;
         // Only a sender the server has accepted a message from is kept.
         let keep = accepted_before || matches!(sent, Ok(Ok(())));
         (keep.then_some(sender), mailbox, again, sent)
     };
-    let mut waiting: VecDeque<(String, bool)> = mailboxes
+    // Each with the pause before it when it is a second try.
+    let mut waiting: VecDeque<(String, Option<std::time::Duration>)> = mailboxes
         .into_iter()
-        .map(|mailbox| (mailbox, false))
+        .map(|mailbox| (mailbox, None))
         .collect();
     let mut idle: Vec<S> = Vec::new();
     let mut at_once = SECURITY_EMAIL_CONCURRENCY;
@@ -556,7 +564,7 @@ where
             );
             // Second tries come after every first one, and one at a time.
             let Some((mailbox, again)) =
-                waiting.pop_front_if(|(_, again)| !*again || sending.is_empty())
+                waiting.pop_front_if(|(_, again)| again.is_none() || sending.is_empty())
             else {
                 break;
             };
@@ -575,20 +583,24 @@ where
             // The sender's own time limit: the message may have arrived.
             Ok(Err(error)) if outcome_of(&error) == DeliveryOutcome::TimedOut => {}
             Ok(Err(error)) => {
-                let may_pass_now = matches!(
-                    outcome_of(&error),
-                    DeliveryOutcome::TryAgain { after: None }
-                );
+                let pause = match outcome_of(&error) {
+                    DeliveryOutcome::TryAgain { after } => {
+                        Some(after.unwrap_or_default().max(SECOND_TRY_PAUSE))
+                    }
+                    _ => None,
+                };
+                let second_try =
+                    pause.filter(|pause| again.is_none() && *pause <= LONGEST_SECOND_TRY_WAIT);
                 last_error = Some(error);
                 idle.extend(sender);
-                if again || !may_pass_now {
+                if second_try.is_none() {
                     refused += 1;
                 } else {
                     // Perhaps one connection too many for the server, which
                     // other mail of this account may also be using: send
                     // fewer at once, and this one again after the others.
                     at_once = at_once.saturating_sub(1).max(1);
-                    waiting.push_back((mailbox, true));
+                    waiting.push_back((mailbox, second_try));
                 }
             }
             Err(_) => {}
