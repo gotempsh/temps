@@ -121,6 +121,9 @@ export interface SecuritySettingsFormData {
   unrouted_allowed_hosts_text: string
   /** Edited by SecurityPage itself: how long a console sign-in lasts. */
   session_lifetime_hours: number
+  /** Edited by SecondFactorSettings. */
+  require_mfa_for_all_users: boolean
+  require_mfa_for_admins: boolean
 }
 
 interface SecuritySettingsProps {
