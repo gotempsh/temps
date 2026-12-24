@@ -578,8 +578,9 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
               }
             : pluginKeyBody(plugin, adapter.id, write)
         let { data, error } = await createApiKey({ client, body })
-        // A key never outlives the login that creates it: when the login ends
-        // sooner than the date asked for, the key ends with it.
+        // A key never outlives the login that creates it, nor the server's
+        // longest lifetime: when either ends sooner than the date asked for,
+        // the key ends then.
         const latest = latestExpiryAllowed(error)
         if (latest !== null) {
           ;({ data, error } = await createApiKey({ client, body: { ...body, expires_at: latest } }))
