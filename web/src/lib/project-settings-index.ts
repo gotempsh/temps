@@ -411,6 +411,8 @@ export const PROJECT_SETTINGS_INDEX: readonly ProjectSettingEntry[] = [
       'cap_add',
       'net_bind_service',
       'read-only root filesystem',
+      'run as root',
+      'non-root user',
       'read_only',
       'tmpfs',
       'setcap',

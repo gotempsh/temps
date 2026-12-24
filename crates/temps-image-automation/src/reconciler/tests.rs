@@ -842,7 +842,7 @@ async fn an_attempt_that_has_its_deployment_is_never_sent_again() {
         h.reconciler.scan(&claimed).await,
         ScanOutcome::Deployed { .. }
     ));
-    // What the consumer does in the transaction that creates the deployment.
+    // What the consumer does once the deployment is planned.
     h.db.execute_unprepared(
         "UPDATE environment_image_sources SET last_attempt_settled_at = now(), \
              last_attempted_at = now() - interval '2 days'",
@@ -855,6 +855,99 @@ async fn an_attempt_that_has_its_deployment_is_never_sent_again() {
         assert_eq!(h.reconciler.scan(&claimed).await, ScanOutcome::Unchanged);
     }
     assert_eq!(h.queue.image_jobs().len(), 1);
+}
+
+/// A project that refuses images that run as root fails the deployment of a
+/// followed image that does. The scanner asked once: the digest stays
+/// attempted, the environment keeps what it runs, and scan after scan asks
+/// for nothing more, until the registry serves another image.
+#[tokio::test]
+async fn a_followed_image_whose_deployment_was_refused_is_not_asked_for_again() {
+    let Some(test) = database().await else { return };
+    let registry = ScriptedRegistry::serving("latest", &digest('b'));
+    let h = harness(
+        test.connection_arc(),
+        registry.clone(),
+        RecordingQueue::new(),
+    );
+    h.db.execute_unprepared(&format!(
+        "UPDATE projects SET refuse_root_images = true WHERE id = {PROJECT}; \
+         INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+             image_name, created_at, updated_at) \
+         VALUES (7301, {PROJECT}, {ENVIRONMENT}, 'shop-1', 'completed', '{{}}'::jsonb, \
+             'ghcr.io/org/app@{}', now(), now()); \
+         UPDATE environments SET current_deployment_id = 7301 WHERE id = {ENVIRONMENT}",
+        digest('a')
+    ))
+    .await
+    .unwrap();
+    let source = saved_source(&h.sources).await;
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    let attempt = reload(&h.db, source.id)
+        .await
+        .last_attempt_seq
+        .expect("the attempt the scan recorded");
+
+    // The consumer created and planned the attempt's deployment, and the
+    // image job refused the image: the deployment failed with that reason and
+    // never became the environment's current one.
+    h.db.execute_unprepared(&format!(
+        "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+             context_vars, cancelled_reason, image_name, created_at, updated_at, finished_at) \
+         VALUES (7302, {PROJECT}, {ENVIRONMENT}, 'shop-2', 'failed', '{{}}'::jsonb, \
+             '{{\"image_source_id\": {}, \"image_attempt\": {attempt}}}'::jsonb, \
+             'This project refuses images that run as root', 'ghcr.io/org/app@{}', \
+             now(), now(), now()); \
+         UPDATE environment_image_sources SET last_attempt_settled_at = now(), \
+             last_attempted_at = now() - interval '2 days'",
+        source.id,
+        digest('b')
+    ))
+    .await
+    .unwrap();
+
+    for _ in 0..3 {
+        interval_passes(&h.db).await;
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        assert_eq!(h.reconciler.scan(&claimed).await, ScanOutcome::Unchanged);
+    }
+
+    assert_eq!(
+        h.queue.image_jobs().len(),
+        1,
+        "the refused image is asked for once, not on every scan"
+    );
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.last_attempted_digest, Some(digest('b')));
+    assert_eq!(
+        stored.consecutive_failures, 0,
+        "the scans themselves succeed, so nothing backs off or alarms"
+    );
+    let running: Option<i32> =
+        h.db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!("SELECT current_deployment_id FROM environments WHERE id = {ENVIRONMENT}"),
+        ))
+        .await
+        .unwrap()
+        .expect("the environment")
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(running, Some(7301), "the environment keeps what it runs");
+
+    // A new image is another attempt, asked for like any other.
+    registry.serve(Ok(Some(resolved("latest", &digest('c')))));
+    interval_passes(&h.db).await;
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    assert_eq!(h.queue.image_jobs().len(), 2);
 }
 
 /// A queue that keeps refusing is a failing scan like any other: each
