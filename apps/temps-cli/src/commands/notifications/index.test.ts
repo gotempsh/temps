@@ -561,6 +561,8 @@ describe('notification routes against a server without route filters', () => {
     // The printed retry names the version that was created, so it cannot
     // enable the route after someone lifted its filters.
     expect(output(run)).toContain(`--enabled true --expected-updated-at ${filteredRoute.updated_at}`)
+    // This key could not read routes, which the retry needs.
+    expect(output(run)).toContain('need a key or login that can read notification routes')
     expect(run.stdout).not.toContain('created successfully')
   })
 

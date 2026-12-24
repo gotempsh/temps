@@ -1687,8 +1687,10 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
       throw new Error(
         // The version is in the command too: run after someone changed the
         // route, it is refused again instead of enabling a route whose
-        // filters may be gone.
-        `Route ${data.id} was created disabled, with its filters, and could not be enabled (${getErrorMessage(enableError) ?? 'no response'}). Check it with: temps notifications routes show --id ${data.id}. If it is still disabled and as you created it, enable it with: temps notifications routes update --id ${data.id} --enabled true --expected-updated-at ${data.updated_at}`
+        // filters may be gone. Reached only when the server could not be
+        // asked what it supports, usually because this key may not read
+        // routes, and both commands need to read them.
+        `Route ${data.id} was created disabled, with its filters, and could not be enabled (${getErrorMessage(enableError) ?? 'no response'}). Check it with: temps notifications routes show --id ${data.id}. If it is still disabled and as you created it, enable it with: temps notifications routes update --id ${data.id} --enabled true --expected-updated-at ${data.updated_at}. Both need a key or login that can read notification routes.`
       )
     }
     if (!routeHasFilters(enabledRoute)) {
