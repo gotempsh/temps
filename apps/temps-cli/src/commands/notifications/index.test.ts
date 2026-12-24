@@ -525,8 +525,28 @@ describe('notification routes against a server without route filters', () => {
     })
     expect(run.error).toBeUndefined()
     expect(sentBodies(run, 'POST /notification-routes')).toEqual([expect.objectContaining({ enabled: false })])
-    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([{ enabled: true }])
+    // Enabled only as created: the update names the version the create returned.
+    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
+      { enabled: true, expected_updated_at: filteredRoute.updated_at },
+    ])
     expect(run.stdout).toContain('created successfully')
+  })
+
+  test('create that cannot probe leaves the route disabled when it was changed before it is enabled', async () => {
+    // Someone lifted the filters between the two calls: the server refuses an
+    // update naming the older version, so nothing is enabled for every project.
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': { ...filteredRoute, enabled: false },
+      'PUT /notification-routes/5': () =>
+        problem(409, { title: 'Notification route changed', detail: 'Notification route 5 was changed by someone else' }),
+    })
+    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
+      { enabled: true, expected_updated_at: filteredRoute.updated_at },
+    ])
+    expect(output(run)).toContain('left disabled')
+    expect(output(run)).toContain('was changed by someone else')
+    expect(run.stdout).not.toContain('created successfully')
   })
 
   test('create that cannot probe leaves the filtered route disabled when enabling it fails', async () => {

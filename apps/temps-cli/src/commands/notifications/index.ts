@@ -1670,10 +1670,13 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
     if (confirmed || !enabled) {
       return data
     }
+    // Enabled only as it was created: naming the version the server returned
+    // makes it refuse when someone changed the route in between (lifted its
+    // filters, say), instead of enabling whatever it is by now.
     const { data: enabledRoute, error: enableError } = await updateNotificationRoute({
       client,
       path: { id: data.id },
-      body: { enabled: true },
+      body: { enabled: true, expected_updated_at: data.updated_at },
     })
     if (enableError || !enabledRoute) {
       throw new Error(
