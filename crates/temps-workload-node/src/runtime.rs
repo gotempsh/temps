@@ -926,6 +926,14 @@ mod tests {
         /// The instances whose secret files are on the host: written by a
         /// create, deleted only by a remove, like the Docker driver's.
         secret_files: Mutex<std::collections::BTreeSet<String>>,
+        /// What each container was created with.
+        created_with: Mutex<HashMap<String, CreatedWith>>,
+    }
+
+    /// The secret file names and the volumes of one create.
+    struct CreatedWith {
+        secret_files: Vec<String>,
+        volumes: Vec<String>,
     }
 
     fn caps() -> &'static DriverCapabilities {
@@ -971,6 +979,17 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .insert(spec.name.clone());
+            self.created_with.lock().expect("lock").insert(
+                spec.name.clone(),
+                CreatedWith {
+                    secret_files: spec
+                        .secret_files
+                        .iter()
+                        .map(|file| file.name.clone())
+                        .collect(),
+                    volumes: attach.volumes.clone(),
+                },
+            );
             self.containers.lock().expect("lock").insert(
                 spec.name.clone(),
                 (InstanceState::Created, spec.env.clone()),
@@ -1066,6 +1085,8 @@ mod tests {
     struct FakeLink {
         up: std::sync::atomic::AtomicBool,
         responses: Mutex<Vec<StateResponse>>,
+        /// The secret files every instance's environment answer carries.
+        secret_files: Mutex<Vec<temps_workload::SecretFile>>,
     }
 
     #[async_trait]
@@ -1094,7 +1115,7 @@ mod tests {
                     ("DATABASE_URL".into(), SEEDED_IMPORTED.into()),
                     ("MODE".into(), "batch".into()),
                 ],
-                secret_files: Vec::new(),
+                secret_files: self.secret_files.lock().expect("lock").clone(),
             })
         }
     }
@@ -1194,6 +1215,7 @@ mod tests {
         let link = Arc::new(FakeLink {
             up: std::sync::atomic::AtomicBool::new(up),
             responses: Mutex::new(Vec::new()),
+            secret_files: Mutex::new(Vec::new()),
         });
         let runtime =
             NodeRuntime::open(5, dir, "temps", docker.clone(), link.clone()).expect("opened");
@@ -1256,9 +1278,15 @@ mod tests {
                 .push("/var/run/docker.sock:/var/run/docker.sock".into());
         }
         type Attach = fn(&mut Attachments);
-        let attached: [(&str, Attach); 7] = [
+        let attached: [(&str, Attach); 8] = [
             ("'/'", |a| a.volumes.push("/:/host".into())),
             ("/var/run/docker.sock", socket),
+            // Where credentials are delivered as files (ADR-137): the
+            // directory mounted there is this node's own, never one the
+            // control plane names.
+            ("/srv/other", |a| {
+                a.volumes.push("/srv/other:/run/secrets:ro".into())
+            }),
             ("'host'", |a| a.network.primary = Some("host".into())),
             ("container:x", |a| {
                 a.network.primary = Some("container:x".into())
@@ -1287,6 +1315,7 @@ mod tests {
             let outcome = runtime.reconcile().await;
             assert_eq!((outcome.created, outcome.errors), (0, 1), "{names}");
             assert!(docker.containers.lock().expect("lock").is_empty());
+            assert!(docker.secret_files.lock().expect("lock").is_empty());
             let report = &runtime.pending_reports().await[0];
             assert_eq!(report.phase, "failed", "{names}");
             assert_eq!(report.conditions[0].reason, "AttachmentRefused");
@@ -1342,6 +1371,41 @@ mod tests {
             assert_eq!(network.primary.as_deref(), Some(own), "{asked}");
             assert_eq!(network.optional, vec!["temps0".to_string()]);
         }
+    }
+
+    /// ADR-137 delivers an instance's credentials as files. They arrive with
+    /// its environment, never as an attachment, so the attachment check
+    /// (ADR-135) has nothing of theirs to refuse, and the volumes the driver
+    /// is given are the template's own: the host directory mounted at
+    /// `/run/secrets` is the driver's, on this node.
+    #[tokio::test]
+    async fn an_instance_given_its_credentials_as_files_passes_the_attachment_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, docker, link) = runtime(dir.path(), true);
+        *link.secret_files.lock().expect("lock") = vec![temps_workload::SecretFile {
+            name: "DATABASE_PASSWORD".into(),
+            value: SEEDED_IMPORTED.into(),
+        }];
+        let runtime = runtime.with_managed_networks(Arc::new(|| {
+            temps_workload::ManagedNetworks::new("temps-app", [])
+        }));
+        let mut replica = instance(11, 1, "pending");
+        replica.template.attachments.network.primary = Some("temps-app".into());
+        replica.template.attachments.volumes = vec!["temps-vol-environment-3-uploads:/data".into()];
+        runtime
+            .apply(full("100", vec![replica]))
+            .await
+            .expect("applied");
+
+        let outcome = runtime.reconcile().await;
+        assert_eq!((outcome.created, outcome.errors), (1, 0), "{outcome:?}");
+        let created = docker.created_with.lock().expect("lock");
+        let replica = created.values().next().expect("the replica");
+        assert_eq!(replica.secret_files, ["DATABASE_PASSWORD".to_string()]);
+        assert_eq!(
+            replica.volumes,
+            ["temps-vol-environment-3-uploads:/data".to_string()]
+        );
     }
 
     #[tokio::test]

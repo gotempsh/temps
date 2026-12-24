@@ -299,7 +299,14 @@ Temps network, and deployment instances mount named volumes. One check
 `POST /agent/services`, `POST /agent/services/workload` and the instances of
 the workload state stream. The host paths a worker does bind, a container's
 secret files and an ADR-079 socket grant, are its own and not part of a
-request.
+request. That holds when an environment delivers its credentials as files
+(ADR-137): they reach the worker as names and values beside the environment,
+never as an attachment, the worker writes them under its own secrets
+directory, named after the container, and mounts that directory read-only at
+`/run/secrets`. The check has nothing of theirs to refuse, and no request
+chooses what is mounted there: the deploy routes carry no mount at all, and
+on the routes that do, a path of the machine at `/run/secrets` is refused like
+anywhere else.
 
 The control plane names the app network as it calls its own, and a worker
 installed another way calls its own differently: a Compose install's is
