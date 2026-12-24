@@ -63,7 +63,7 @@ impl NotificationService {
                 Ok(()) => return Ok(true),
                 Err(error) => {
                     if !cloudflare.is_empty() {
-                        warn!("the SMTP providers did not accept an account notice; trying Cloudflare Email");
+                        warn!(%error, "the SMTP providers did not accept an account notice; trying Cloudflare Email");
                     }
                     last_error = Some(error);
                 }
