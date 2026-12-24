@@ -7,7 +7,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::services::cloud_retry::CloudRetries;
+use crate::services::cloud_retry::{tests::a_moment_apart, CloudRetries};
 
 /// A service whose only approved destination is Temps Cloud, away for the
 /// next `requests` requests, with `later_attempts` attempts a moment apart
@@ -27,11 +27,7 @@ fn service_with_cloud_away_for(
     }
     let mut service =
         service_with_managed_sender(Arc::new(db.into_connection()), encryption(), cloud.clone());
-    service.cloud_retries = Arc::new(CloudRetries::new(
-        vec![std::time::Duration::from_millis(5); later_attempts],
-        WITHIN,
-        8,
-    ));
+    service.cloud_retries = Arc::new(CloudRetries::new(a_moment_apart(later_attempts), WITHIN, 8));
     (service, cloud)
 }
 
@@ -80,11 +76,7 @@ async fn a_withdrawn_approval_ends_the_attempts() {
         .append_query_results([Vec::<security_notification_destinations::Model>::new()]);
     let mut service =
         service_with_managed_sender(Arc::new(db.into_connection()), encryption(), cloud.clone());
-    service.cloud_retries = Arc::new(CloudRetries::new(
-        vec![std::time::Duration::from_millis(5); 3],
-        WITHIN,
-        8,
-    ));
+    service.cloud_retries = Arc::new(CloudRetries::new(a_moment_apart(3), WITHIN, 8));
 
     let notification = notice();
     let attempt = service

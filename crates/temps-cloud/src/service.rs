@@ -69,6 +69,11 @@ impl CloudServiceError {
     pub fn is_backend_unavailable(&self) -> bool {
         matches!(self, Self::Client(CloudError::Unreachable { .. }))
     }
+
+    /// Whether the request was prepared for a link that has been replaced.
+    pub fn is_link_replaced(&self) -> bool {
+        matches!(self, Self::Client(CloudError::LinkReplaced))
+    }
 }
 
 /// Outcome of attempting to provision a Cloud-managed backup source as part
@@ -1932,13 +1937,15 @@ impl CloudService {
     }
 
     /// [`Self::send_notification`] as one request, for a caller that makes
-    /// the later attempts itself.
+    /// the later attempts itself. `request` was prepared for notification
+    /// `notification_id` and is sent only over the link it was prepared for.
     pub async fn send_notification_once(
         &self,
+        notification_id: &str,
         request: &ManagedNotificationRequest,
     ) -> Result<ManagedNotificationAccepted, CloudServiceError> {
         self.link
-            .send_notification_once(request)
+            .send_notification_once(notification_id, request)
             .await
             .map_err(CloudServiceError::Client)
     }

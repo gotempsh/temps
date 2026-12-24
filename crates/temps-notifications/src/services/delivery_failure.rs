@@ -84,6 +84,7 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
         NotificationError::Cloud(
             CloudNotificationError::Unavailable
             | CloudNotificationError::Delivery
+            | CloudNotificationError::LinkReplaced
             | CloudNotificationError::Pseudonymization,
         ) => DeliveryOutcome::GaveUp,
 

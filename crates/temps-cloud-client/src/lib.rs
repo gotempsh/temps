@@ -229,6 +229,13 @@ pub enum CloudError {
     #[error("Managed Cloud feature '{feature}' is disabled in local settings")]
     FeatureDisabled { feature: &'static str },
 
+    /// The link was replaced after the request was prepared for it. Sending it
+    /// now would hand what belongs to one account to another.
+    #[error(
+        "This instance was linked to Temps Cloud again after the request was prepared; it is not sent over the new link"
+    )]
+    LinkReplaced,
+
     #[error("Enrollment was refused: {detail}")]
     EnrollmentRefused { detail: String },
 

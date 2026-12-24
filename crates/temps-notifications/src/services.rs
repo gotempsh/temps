@@ -1202,6 +1202,10 @@ pub enum CloudNotificationError {
     Unavailable,
     #[error("The managed notification provider could not accept the notification")]
     Delivery,
+    /// The notification was prepared for a link that is gone. The next one
+    /// may be another account's, which it is not for.
+    #[error("The instance was linked to Temps Cloud again since the notification was prepared")]
+    LinkReplaced,
 }
 
 impl CloudNotificationError {
@@ -1212,6 +1216,8 @@ impl CloudNotificationError {
     fn of(error: &temps_cloud::CloudServiceError) -> Self {
         if error.is_backend_unavailable() {
             Self::Unavailable
+        } else if error.is_link_replaced() {
+            Self::LinkReplaced
         } else {
             Self::Delivery
         }
@@ -1232,9 +1238,11 @@ trait ManagedNotificationSender: Send + Sync {
         request: &ManagedNotificationRequest,
     ) -> std::result::Result<(), CloudNotificationError>;
     /// Send `request` as one request, for a caller that makes the later
-    /// attempts itself ([`cloud_retry`]).
+    /// attempts itself ([`cloud_retry`]). `request` was prepared for
+    /// notification `notification_id`; a link made since does not take it.
     async fn send_managed_notification_once(
         &self,
+        notification_id: &str,
         request: &ManagedNotificationRequest,
     ) -> std::result::Result<(), CloudNotificationError>;
 }
@@ -1270,9 +1278,10 @@ impl ManagedNotificationSender for CloudService {
 
     async fn send_managed_notification_once(
         &self,
+        notification_id: &str,
         request: &ManagedNotificationRequest,
     ) -> std::result::Result<(), CloudNotificationError> {
-        self.send_notification_once(request)
+        self.send_notification_once(notification_id, request)
             .await
             .map(|_| ())
             .map_err(|error| CloudNotificationError::of(&error))
@@ -1466,14 +1475,16 @@ impl TempsCloudProvider {
         })
     }
 
-    /// [`NotificationProvider::send`] as one request, for
-    /// [`cloud_retry`], which makes the later attempts.
+    /// Send `request`, prepared by [`Self::request`] for notification
+    /// `notification_id`, as one request: for [`cloud_retry`], which makes
+    /// the later attempts with the same one.
     async fn send_once(
         &self,
-        notification: &Notification,
+        notification_id: &str,
+        request: &ManagedNotificationRequest,
     ) -> std::result::Result<(), CloudNotificationError> {
         self.cloud
-            .send_managed_notification_once(&self.request(notification)?)
+            .send_managed_notification_once(notification_id, request)
             .await
     }
 
@@ -4519,6 +4530,8 @@ mod tests {
         fail_delivery: bool,
         /// How many more requests find Temps Cloud away.
         away_for: std::sync::atomic::AtomicUsize,
+        /// What identifiers are keyed with; another link has another.
+        link: Mutex<&'static str>,
         /// Every request made, the ones that found it away included.
         pub(super) calls: std::sync::atomic::AtomicUsize,
         pub(super) pseudonym_inputs: Mutex<Vec<String>>,
@@ -4533,6 +4546,9 @@ mod tests {
                 available,
                 fail_delivery: false,
                 away_for: std::sync::atomic::AtomicUsize::new(0),
+                link: Mutex::new(
+                    "8f1d1f5408e49b72e91fe5f10f6c11075b0fd7806ab9c2f49625a4ec638c2ea9",
+                ),
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 pseudonym_inputs: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
@@ -4553,6 +4569,12 @@ mod tests {
                 away_for: std::sync::atomic::AtomicUsize::new(requests),
                 ..Self::new(true, true)
             }
+        }
+
+        /// The instance is linked again, to another account.
+        pub(super) fn link_again(&self) {
+            *self.link.lock().unwrap() =
+                "1b0c7d3e5f92a4866bd0e1f7a3c5928d4e6f708192a3b4c5d6e7f8091a2b3c4d";
         }
 
         /// One request, as the backend answers it.
@@ -4602,7 +4624,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(notification_id.to_string());
-            Ok("8f1d1f5408e49b72e91fe5f10f6c11075b0fd7806ab9c2f49625a4ec638c2ea9".to_string())
+            Ok(self.link.lock().unwrap().to_string())
         }
 
         /// Like the client: three requests at most, one after the other.
@@ -4621,8 +4643,12 @@ mod tests {
 
         async fn send_managed_notification_once(
             &self,
+            _notification_id: &str,
             request: &ManagedNotificationRequest,
         ) -> std::result::Result<(), CloudNotificationError> {
+            if request.source_notification_id != *self.link.lock().unwrap() {
+                return Err(CloudNotificationError::LinkReplaced);
+            }
             self.request(request)
         }
     }

@@ -23,8 +23,15 @@ fn notice() -> Notification {
     )
 }
 
+/// One attempt and `later_attempts` more, a moment apart.
+pub(in crate::services) fn a_moment_apart(later_attempts: usize) -> RetryConfig {
+    RetryConfig::new(later_attempts as u32 + 1)
+        .with_base_delay(SOON)
+        .with_max_delay(SOON)
+}
+
 fn retries(later_attempts: usize) -> CloudRetries {
-    CloudRetries::new(vec![SOON; later_attempts], WITHIN, MAX_WAITING)
+    CloudRetries::new(a_moment_apart(later_attempts), WITHIN, MAX_WAITING)
 }
 
 async fn approved() -> StillReceives {
@@ -54,11 +61,10 @@ async fn a_copy_temps_cloud_could_not_take_is_delivered_once_when_it_is_back() {
     assert_eq!(retries.settled(&notification.id).await, None);
     assert_eq!(cloud.calls.load(Ordering::SeqCst), 5);
     assert_eq!(cloud.requests.lock().unwrap().len(), 1);
-    let source_ids = cloud.pseudonym_inputs.lock().unwrap();
-    assert_eq!(source_ids.len(), 5);
-    assert!(
-        source_ids.iter().all(|id| *id == notification.id),
-        "every attempt must carry the notification's own ID: {source_ids:?}"
+    assert_eq!(
+        *cloud.pseudonym_inputs.lock().unwrap(),
+        [notification.id],
+        "every attempt sends the request prepared for the first, with its one source ID"
     );
 }
 
@@ -143,7 +149,11 @@ async fn nothing_is_sent_once_temps_cloud_no_longer_receives() {
 #[tokio::test]
 async fn one_more_copy_than_may_wait_is_given_up() {
     let cloud = Arc::new(MockManagedNotificationSender::away_for(usize::MAX));
-    let retries = CloudRetries::new(vec![Duration::from_secs(600)], WITHIN, 1);
+    let retries = CloudRetries::new(
+        RetryConfig::new(2).with_base_delay(Duration::from_secs(10)),
+        WITHIN,
+        1,
+    );
 
     let first = retries
         .send(&provider(&cloud), &notice(), WITHIN, approved)
@@ -155,12 +165,36 @@ async fn one_more_copy_than_may_wait_is_given_up() {
     assert_eq!(second, DeliveryOutcome::GaveUp);
 }
 
+/// The instance is linked to another account while a copy waits: what
+/// happened under the first account is not sent to the second.
+#[tokio::test]
+async fn a_copy_waiting_while_the_instance_is_linked_again_is_not_sent() {
+    let cloud = Arc::new(MockManagedNotificationSender::away_for(1));
+    let retries = retries(3);
+    let notification = notice();
+    let linked_again = cloud.clone();
+    let still_receives = move || {
+        linked_again.link_again();
+        approved()
+    };
+
+    let first = retries
+        .send(&provider(&cloud), &notification, WITHIN, still_receives)
+        .await;
+    assert_eq!(first, DeliveryOutcome::StillTrying);
+    assert_eq!(retries.settled(&notification.id).await, Some(false));
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
+    assert!(cloud.requests.lock().unwrap().is_empty());
+}
+
 /// The attempts span a short outage and stay within a couple of minutes.
 #[test]
 fn the_attempts_span_a_short_outage_and_no_more() {
-    let span: Duration = LATER_ATTEMPTS.iter().sum();
-    assert!(span >= Duration::from_secs(30), "{span:?}");
-    let longest = span + ATTEMPT_TIMEOUT * (LATER_ATTEMPTS.len() as u32 + 1);
+    let attempts = attempts();
+    let waits: Vec<u64> = (0..attempts.max_attempts - 1)
+        .map(|made| attempts.compute_delay(made).as_secs())
+        .collect();
+    assert_eq!(waits, [2, 4, 8, 16, 30]);
+    let longest = Duration::from_secs(waits.iter().sum()) + ATTEMPT_TIMEOUT * attempts.max_attempts;
     assert!(longest <= Duration::from_secs(180), "{longest:?}");
-    assert!(LATER_ATTEMPTS.len() <= 6);
 }

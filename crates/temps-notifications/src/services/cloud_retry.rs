@@ -15,8 +15,8 @@
 //!   have their answer from the first one, and the events queued behind this
 //!   one do not wait. The dispatcher asks [`CloudRetries::settled`] what came
 //!   of them, so the event is counted as what it finally was;
-//! * it is bounded: [`LATER_ATTEMPTS`] says how many attempts and how far
-//!   apart, each has [`ATTEMPT_TIMEOUT`], and at most [`MAX_WAITING`]
+//! * it is bounded: [`attempts`] says how many attempts and how far apart,
+//!   each has [`ATTEMPT_TIMEOUT`], and at most [`MAX_WAITING`]
 //!   notifications wait at once, each a few kilobytes;
 //! * only a failure that can pass is tried again: Temps Cloud could not be
 //!   reached, said it is busy or failing, or did not answer in time. A
@@ -26,7 +26,11 @@
 //!   each, so an attempt whose answer was lost is not repeated by the next;
 //! * before every later attempt, whether Temps Cloud still receives security
 //!   notifications is read again: nothing is sent to it once an administrator
-//!   took that away.
+//!   took that away;
+//! * every attempt sends the request that was prepared for the first one, and
+//!   only over the link it was prepared for. An instance linked again in the
+//!   meantime may belong to another account, and what happened before is not
+//!   for that one.
 //!
 //! What is waiting is in memory, like the queue of events itself: a restart
 //! within that minute loses the copy still waiting.
@@ -36,6 +40,8 @@ use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use temps_cloud_protocol::ManagedNotificationRequest;
+use temps_core::retry::RetryConfig;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -43,15 +49,13 @@ use super::{CloudNotificationError, TempsCloudProvider};
 use crate::security_events::destinations::DeliveryOutcome;
 use crate::types::Notification;
 
-/// How long each attempt after the first waits for the one before it. Five
-/// more attempts, the last a minute after the first failed.
-const LATER_ATTEMPTS: [Duration; 5] = [
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(16),
-    Duration::from_secs(30),
-];
+/// The first attempt and five more, 2, 4, 8, 16 and 30 seconds apart: the
+/// last a minute after the first failed.
+fn attempts() -> RetryConfig {
+    RetryConfig::new(6)
+        .with_base_delay(Duration::from_secs(2))
+        .with_max_delay(Duration::from_secs(30))
+}
 
 /// Longest one attempt may take. Above the client's own limit for a request,
 /// so that normally the client says what went wrong.
@@ -76,7 +80,7 @@ pub(super) enum StillReceives {
 /// The security notifications still being sent to Temps Cloud. Dropping it
 /// stops them.
 pub(super) struct CloudRetries {
-    waits: Vec<Duration>,
+    attempts: RetryConfig,
     attempt_timeout: Duration,
     most_waiting: usize,
     /// By notification ID: the later attempts, which answer whether one of
@@ -98,7 +102,7 @@ impl Drop for CloudRetries {
 
 impl Default for CloudRetries {
     fn default() -> Self {
-        Self::new(LATER_ATTEMPTS.to_vec(), ATTEMPT_TIMEOUT, MAX_WAITING)
+        Self::new(attempts(), ATTEMPT_TIMEOUT, MAX_WAITING)
     }
 }
 
@@ -112,28 +116,31 @@ enum Attempt {
 
 async fn attempt(
     cloud: &TempsCloudProvider,
-    notification: &Notification,
+    notification_id: &str,
+    request: &ManagedNotificationRequest,
     within: Duration,
 ) -> Attempt {
-    match tokio::time::timeout(within, cloud.send_once(notification)).await {
+    match tokio::time::timeout(within, cloud.send_once(notification_id, request)).await {
         Ok(Ok(())) => Attempt::Accepted,
         // No answer in time may mean it arrived. The same source ID makes
         // asking again safe.
         Ok(Err(CloudNotificationError::Unavailable)) | Err(_) => Attempt::NotNow,
         Ok(Err(
-            error @ (CloudNotificationError::Delivery | CloudNotificationError::Pseudonymization),
+            error @ (CloudNotificationError::Delivery
+            | CloudNotificationError::LinkReplaced
+            | CloudNotificationError::Pseudonymization),
         )) => Attempt::Refused(error),
     }
 }
 
 impl CloudRetries {
     pub(super) fn new(
-        waits: Vec<Duration>,
+        attempts: RetryConfig,
         attempt_timeout: Duration,
         most_waiting: usize,
     ) -> Self {
         Self {
-            waits,
+            attempts,
             attempt_timeout,
             most_waiting,
             waiting: Mutex::new(HashMap::new()),
@@ -154,26 +161,34 @@ impl CloudRetries {
         F: Fn() -> Fut + Send + 'static,
         Fut: Future<Output = StillReceives> + Send + 'static,
     {
-        match attempt(cloud, notification, within.min(self.attempt_timeout)).await {
+        let give_up = |error: CloudNotificationError| {
+            warn!(
+                notification_id = %notification.id,
+                %error,
+                "a security notification was not sent to Temps Cloud; it is not tried again"
+            );
+            DeliveryOutcome::GaveUp
+        };
+        let request = match cloud.request(notification) {
+            Ok(request) => request,
+            Err(error) => return give_up(error),
+        };
+        let first = within.min(self.attempt_timeout);
+        match attempt(cloud, &notification.id, &request, first).await {
             Attempt::Accepted => return DeliveryOutcome::Accepted,
-            Attempt::Refused(error) => {
-                warn!(
-                    notification_id = %notification.id,
-                    %error,
-                    "Temps Cloud refused a security notification; it is not sent again"
-                );
-                return DeliveryOutcome::GaveUp;
-            }
+            Attempt::Refused(error) => return give_up(error),
             Attempt::NotNow => {}
         }
-        if self.waits.is_empty() {
+        let later_attempts = self.attempts.max_attempts.saturating_sub(1);
+        if later_attempts == 0 {
             return DeliveryOutcome::GaveUp;
         }
-        let later = later_attempts(
-            self.waits.clone(),
+        let later = make_later_attempts(
+            self.attempts.clone(),
             self.attempt_timeout,
             cloud.clone(),
-            notification.clone(),
+            notification.id.clone(),
+            request,
             still_receives,
         );
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
@@ -192,8 +207,11 @@ impl CloudRetries {
         waiting.insert(notification.id.clone(), tokio::spawn(later));
         warn!(
             notification_id = %notification.id,
-            later_attempts = self.waits.len(),
-            within_secs = self.waits.iter().sum::<Duration>().as_secs(),
+            later_attempts,
+            within_secs = (0..later_attempts)
+                .map(|made| self.attempts.compute_delay(made))
+                .sum::<Duration>()
+                .as_secs(),
             "Temps Cloud could not take a security notification; it is sent again"
         );
         DeliveryOutcome::StillTrying
@@ -212,11 +230,12 @@ impl CloudRetries {
     }
 }
 
-async fn later_attempts<F, Fut>(
-    waits: Vec<Duration>,
+async fn make_later_attempts<F, Fut>(
+    attempts: RetryConfig,
     attempt_timeout: Duration,
     cloud: TempsCloudProvider,
-    notification: Notification,
+    notification_id: String,
+    request: ManagedNotificationRequest,
     still_receives: F,
 ) -> bool
 where
@@ -224,24 +243,23 @@ where
     Fut: Future<Output = StillReceives> + Send + 'static,
 {
     let first_failed = Instant::now();
-    let attempts = waits.len() + 1;
-    for (made, wait) in waits.into_iter().enumerate() {
-        tokio::time::sleep(wait).await;
+    for made in 0..attempts.max_attempts.saturating_sub(1) {
+        tokio::time::sleep(attempts.compute_delay(made)).await;
         match still_receives().await {
             StillReceives::Yes => {}
             StillReceives::Unknown => continue,
             StillReceives::No => {
                 info!(
-                    notification_id = %notification.id,
+                    notification_id = %notification_id,
                     "Temps Cloud no longer receives security notifications; the one waiting for it is not sent"
                 );
                 return false;
             }
         }
-        match attempt(&cloud, &notification, attempt_timeout).await {
+        match attempt(&cloud, &notification_id, &request, attempt_timeout).await {
             Attempt::Accepted => {
                 info!(
-                    notification_id = %notification.id,
+                    notification_id = %notification_id,
                     attempt = made + 2,
                     after_secs = first_failed.elapsed().as_secs(),
                     "Temps Cloud accepted a security notification it could not take at first"
@@ -250,10 +268,10 @@ where
             }
             Attempt::Refused(error) => {
                 warn!(
-                    notification_id = %notification.id,
+                    notification_id = %notification_id,
                     attempt = made + 2,
                     %error,
-                    "Temps Cloud refused a security notification; it is not sent again"
+                    "a security notification waiting for Temps Cloud was not sent; it is not tried again"
                 );
                 return false;
             }
@@ -261,8 +279,8 @@ where
         }
     }
     warn!(
-        notification_id = %notification.id,
-        attempts,
+        notification_id = %notification_id,
+        attempts = attempts.max_attempts,
         after_secs = first_failed.elapsed().as_secs(),
         "Temps Cloud accepted a security notification in none of the attempts; it is not sent again"
     );
@@ -270,4 +288,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

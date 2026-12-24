@@ -891,6 +891,7 @@ mod tests {
 
         async fn send_managed_notification_once(
             &self,
+            _notification_id: &str,
             request: &ManagedNotificationRequest,
         ) -> std::result::Result<(), CloudNotificationError> {
             self.send_managed_notification(request).await
