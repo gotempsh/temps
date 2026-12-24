@@ -28617,6 +28617,13 @@
             "format": "int32",
             "type": "integer"
           },
+          "image_digest": {
+            "description": "The digest part of `resolved_image` (`sha256:…`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "image_user": {
             "description": "The `USER` the image declares, as written (`nodejs`, `10001:10001`).\n`null` when it declares none (it then runs as root) or the deployment\nwas not checked.",
             "type": [
@@ -28651,6 +28658,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "resolved_image": {
+            "description": "The registry image this deployment runs, by digest\n(`registry.example.com/team/app@sha256:…`). A tag it was deployed by\nwas looked up once; restarts, replicas, other nodes, rollbacks and\npromotions all use this. `null` for an image built or uploaded here,\nuntil the image is pulled, and for deployments older than the field.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "runs_as_root": {

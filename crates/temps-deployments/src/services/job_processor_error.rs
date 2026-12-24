@@ -8,6 +8,12 @@ pub enum JobProcessorError {
     QueueError(String),
     PipelineError(String),
     DatabaseError(String),
+    /// Loading the deployment a new one repeats failed.
+    RepeatedDeployment {
+        deployment_id: i32,
+        project_id: i32,
+        source: sea_orm::DbErr,
+    },
     FailoverRecoverySemaphoreClosed {
         project_id: i32,
         environment_id: Option<i32>,
@@ -39,6 +45,14 @@ impl std::fmt::Display for JobProcessorError {
             JobProcessorError::QueueError(msg) => write!(f, "Queue error: {}", msg),
             JobProcessorError::PipelineError(msg) => write!(f, "Pipeline error: {}", msg),
             JobProcessorError::DatabaseError(msg) => write!(f, "Database error: {}", msg),
+            JobProcessorError::RepeatedDeployment {
+                deployment_id,
+                project_id,
+                source,
+            } => write!(
+                f,
+                "Could not load deployment {deployment_id} of project {project_id} to repeat its image: {source}"
+            ),
             JobProcessorError::FailoverRecoverySemaphoreClosed {
                 project_id,
                 environment_id,
@@ -72,4 +86,11 @@ impl std::fmt::Display for JobProcessorError {
     }
 }
 
-impl std::error::Error for JobProcessorError {}
+impl std::error::Error for JobProcessorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            JobProcessorError::RepeatedDeployment { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
