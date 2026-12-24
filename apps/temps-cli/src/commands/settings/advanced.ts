@@ -300,7 +300,25 @@ export function registerAdvancedSettingsCommands(settings: Command): void {
     .command('weekly-digest')
     .description('Generate and send the weekly digest now')
     .option('--json', 'Output in JSON format')
-    .action(simpleRead('weekly digest', () => triggerWeeklyDigest({ client }), 'Weekly digest triggered'))
+    .action(sendWeeklyDigest)
+}
+
+/**
+ * Send the weekly digest now. The server answers 200 also when it sent none
+ * (no section had anything to include, or no destination received it), and says
+ * why: that is a failure here, so that a script can tell.
+ */
+async function sendWeeklyDigest(options: JsonOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const result = await withSpinner('Sending the weekly digest...', async () => {
+    const { data, error } = await triggerWeeklyDigest({ client })
+    if (error || !data) fail('Could not send the weekly digest', error)
+    return data
+  })
+  if (options.json) json(result)
+  if (!result.success) throw new Error(`The weekly digest was not sent: ${result.message}`)
+  if (!options.json) success(result.message)
 }
 
 /** An action that calls one endpoint and prints its response as fields, or JSON. */
