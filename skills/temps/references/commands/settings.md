@@ -316,7 +316,7 @@ Oidc commands
 - `create-provider` - Create oidc provider
 - `get-provider` - Show one oidc provider
 - `delete-provider` - Delete oidc provider
-- `update-provider` - Update oidc provider
+- `update-provider` - Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client ID) signs in other people: its linked users are unlinked and signed out, so that change is refused, with their number, until you add --unlink-users
 - `list-role-mappings` - List oidc role mappings
 - `create-role-mapping` - Create oidc role mapping
 - `test-provider` - Test oidc provider
@@ -355,6 +355,8 @@ Create oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | A sign-in never gains admin access by itself: a privileged role from its claims waits for an administrator, and it links to an existing admin account only once that account allows it (defaults true) | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Defaults false | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -390,7 +392,9 @@ Delete oidc provider
 
 #### `settings oidc update-provider`
 
-Update oidc provider
+Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client ID) signs in other people: its linked users are unlinked and signed out, so that change is refused, with their number, until you add --unlink-users
+
+**With `--unlink-users`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Usage:** `settings oidc update-provider <provider-id> [options]`
 
@@ -412,8 +416,12 @@ Update oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | Body field confirm_privileged_roles | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Body field trust_idp_email | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
+| `--unlink-users` | Accept that this change unlinks and signs out every linked user, who link again at their next sign-in. Administrators of a provider that confirms admin access link again only once they or another administrator allow it | - | No |
+| `--no-unlink-users` | Set unlink_users to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

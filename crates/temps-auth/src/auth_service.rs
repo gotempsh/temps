@@ -87,6 +87,22 @@ pub enum AuthError {
         "User {user_id} enabled MFA after the first factor was checked; a session needs the second factor"
     )]
     MfaRequired { user_id: i32 },
+    #[error(
+        "User {user_id} holds the admin role without a second factor and require_mfa_for_admins is on; a session needs an enrolment first"
+    )]
+    MfaEnrolmentRequired { user_id: i32 },
+}
+
+/// See [`AuthService::sso_second_factor_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SsoSecondFactor {
+    /// The user has a second factor: the sign-in waits for a code from it.
+    Verify,
+    /// `require_mfa_for_admins` applies and the user has none: the sign-in
+    /// waits for an enrolment.
+    Enrol,
+    /// The sign-in completes without a second factor.
+    NotRequired,
 }
 
 /// Whether the caller of [`AuthService::create_session_in_transaction`] has
@@ -125,6 +141,20 @@ pub enum MfaChallengeError {
     VerificationClock { user_id: i32, reason: String },
     #[error("MFA verifier could not run for user {user_id}: {reason}")]
     VerifierUnavailable { user_id: i32, reason: String },
+    /// The challenge was verified but the session it earns could not be
+    /// issued, so the step was rolled back and the challenge is not spent.
+    /// An `AuthError::Unauthorized` source means the single sign-on provider
+    /// that issued the challenge was revoked.
+    #[error("Verified MFA challenge for user {user_id} could not issue its session: {source}")]
+    SessionCreation {
+        user_id: i32,
+        /// The account's email, for the failed-login audit; the step rolled
+        /// back, so the caller has no user model to read it from. Kept out of
+        /// the message so it is not logged with the error.
+        email: String,
+        #[source]
+        source: Box<AuthError>,
+    },
     #[error("Failed to {operation} for MFA challenge (user {user_id:?}): {source}")]
     Database {
         operation: &'static str,
@@ -212,6 +242,12 @@ impl PasswordTokenPurpose {
             PasswordTokenPurpose::EmailReset => "email-reset:",
             PasswordTokenPurpose::FirstLogin => "first-login:",
         }
+    }
+
+    /// Whether `stored`, a `users.password_reset_token` value, was minted for
+    /// this purpose.
+    pub(crate) fn is_stored(self, stored: &str) -> bool {
+        stored.starts_with(self.prefix())
     }
 
     /// The value persisted in `users.password_reset_token` for `token`.
@@ -306,9 +342,24 @@ impl AuthService {
         if second_factor == SecondFactor::NotPresented && user.mfa_enabled {
             return Err(AuthError::MfaRequired { user_id });
         }
+        // The sign-in, by password or single sign-on, decided whether
+        // `require_mfa_for_admins` applies before it asked for this session.
+        // A role confirmation that granted admin in the meantime ended the
+        // user's sessions under the exclusive lock this shared lock waits
+        // for, but this one did not exist yet, so the policy is checked again
+        // here against the roles as they are now.
+        if second_factor == SecondFactor::NotPresented
+            && admin_needs_second_factor_on(transaction, &user).await?
+        {
+            return Err(AuthError::MfaEnrolmentRequired { user_id });
+        }
 
         let session_token = self.generate_session_token();
-        let expires_at = Utc::now() + Duration::days(7);
+        let now = Utc::now();
+        // Read through this transaction's connection: asking the pool for a
+        // second one while this transaction holds one would wait out the
+        // acquire timeout on a one-connection pool.
+        let expires_at = now + session_lifetime_on(transaction).await?;
 
         let new_session = temps_entities::sessions::ActiveModel {
             user_id: Set(user_id),
@@ -317,6 +368,7 @@ impl AuthService {
             // Fully authenticated session, not an MFA challenge.
             mfa_pending: Set(false),
             mfa_pending_origin: Set(issuer.map(str::to_owned)),
+            created_at: Set(Some(now)),
             ..Default::default()
         };
 
@@ -415,10 +467,16 @@ impl AuthService {
     /// sibling subdomain cannot plant one of the same name for the console's
     /// host; see [`crate::auth_cookies`]. The pending-challenge cookie is
     /// cleared at the same time, under both names.
+    ///
+    /// The cookie lives as long as the longest session the instance can be
+    /// configured to issue; the session row's `expires_at`, set from
+    /// `session_lifetime_hours`, is what ends the session.
     pub fn create_session_cookie(&self, session_token: &str, is_https: bool) -> HeaderMap {
         let session_cookie =
             crate::auth_cookies::builder(crate::auth_cookies::SESSION, session_token, is_https)
-                .max_age(cookie::time::Duration::days(7))
+                .max_age(cookie::time::Duration::hours(i64::from(
+                    temps_config::SESSION_LIFETIME_HOURS_MAX,
+                )))
                 .build();
 
         debug!("Setting session cookie (token redacted)");
@@ -551,6 +609,53 @@ impl AuthService {
         }))
     }
 
+    /// The user a pending single sign-on challenge belongs to, when that
+    /// user has no second factor yet: the challenge an SSO sign-in opens for
+    /// an administrator who must enrol before it completes (see
+    /// `oidc_handler::complete_oidc_login`).
+    ///
+    /// Same filters as `verify_mfa_challenge` (token, not expired,
+    /// `mfa_pending`), plus an `oidc:` origin: a password sign-in never opens
+    /// an enrolment challenge, so its challenge cannot start one.
+    pub(crate) async fn sso_enrolment_challenge_user(
+        &self,
+        session_token: &str,
+    ) -> Result<crate::sso_mfa_enrollment::EnrolmentChallenge, sea_orm::DbErr> {
+        use crate::sso_mfa_enrollment::EnrolmentChallenge;
+        let Some(challenge) = temps_entities::sessions::Entity::find()
+            .filter(
+                temps_entities::sessions::Column::SessionToken
+                    .eq(stored_session_token(session_token)),
+            )
+            .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+            .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+            .one(self.db.as_ref())
+            .await?
+        else {
+            return Ok(EnrolmentChallenge::Missing);
+        };
+        if !challenge
+            .mfa_pending_origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("oidc:"))
+        {
+            return Ok(EnrolmentChallenge::NotSso {
+                user_id: challenge.user_id,
+            });
+        }
+        let Some(user) = temps_entities::users::Entity::find_by_id(challenge.user_id)
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?
+        else {
+            return Ok(EnrolmentChallenge::Missing);
+        };
+        if user.mfa_enabled {
+            return Ok(EnrolmentChallenge::AlreadyEnrolled { user_id: user.id });
+        }
+        Ok(EnrolmentChallenge::Ready(Box::new(user)))
+    }
+
     // Verifies the MFA code
     pub async fn verify_mfa_challenge(
         &self,
@@ -564,6 +669,10 @@ impl AuthService {
 
     /// Keep the verified challenge's origin until the final session is issued.
     /// OIDC MFA checks its issuing provider in the session-creation transaction.
+    /// The sign-in path uses [`Self::complete_mfa_sign_in`], which issues the
+    /// session in the transaction that spends the challenge; tests use this
+    /// to exercise session creation on its own.
+    #[cfg(test)]
     pub(crate) async fn create_session_after_mfa(
         &self,
         user: &temps_entities::users::Model,
@@ -594,6 +703,22 @@ impl AuthService {
         second_factor: SecondFactor,
     ) -> Result<String, AuthError> {
         let transaction = self.db.begin().await?;
+        let token = self
+            .create_session_on(&transaction, user_id, origin, second_factor)
+            .await?;
+        transaction.commit().await?;
+        Ok(token)
+    }
+
+    /// Issue a full session inside `transaction`. A session for a single
+    /// sign-on origin is refused when its provider is gone or disabled.
+    async fn create_session_on(
+        &self,
+        transaction: &sea_orm::DatabaseTransaction,
+        user_id: i32,
+        origin: Option<&str>,
+        second_factor: SecondFactor,
+    ) -> Result<String, AuthError> {
         if let Some(origin) = origin.filter(|origin| origin.starts_with("oidc")) {
             // Bind to the immutable issuer recorded on the challenge, never
             // the user's mutable provider ID. Old unbound challenges expire
@@ -609,7 +734,7 @@ impl AuthService {
                 })?;
             let provider = temps_entities::oidc_providers::Entity::find_by_id(provider_id)
                 .lock_shared()
-                .one(&transaction)
+                .one(transaction)
                 .await?;
             if !provider.is_some_and(|provider| provider.enabled) {
                 return Err(AuthError::Unauthorized(
@@ -620,16 +745,13 @@ impl AuthService {
         // Check and insert commit together under the provider lock. Query or
         // insert failure rolls back; teardown either wins first or deletes
         // this committed session after acquiring its exclusive provider lock.
-        let token = self
-            .create_session_in_transaction(
-                user_id,
-                origin.filter(|origin| origin.starts_with("oidc:")),
-                second_factor,
-                &transaction,
-            )
-            .await?;
-        transaction.commit().await?;
-        Ok(token)
+        self.create_session_in_transaction(
+            user_id,
+            origin.filter(|origin| origin.starts_with("oidc:")),
+            second_factor,
+            transaction,
+        )
+        .await
     }
 
     /// Spend a pending sign-in challenge with a TOTP code or, once MFA is
@@ -651,224 +773,71 @@ impl AuthService {
         session_token: &str,
         code: &str,
     ) -> Result<(temps_entities::users::Model, Option<String>), MfaChallengeError> {
-        let session_token = session_token.to_owned();
-        let code = code.to_owned();
-        let encryption = self.encryption_service.clone();
-        let outcome = self
-            .db
-            .transaction::<_, ChallengeOutcome, MfaChallengeError>(|transaction| {
-                Box::pin(async move {
-                    // Get the user from the temporary session. Require mfa_pending so a
-                    // real (fully authenticated) session token can never be spent as an
-                    // MFA challenge -- the discriminator cuts both ways.
-                    let pending = temps_entities::sessions::Entity::find()
-                        .filter(
-                            temps_entities::sessions::Column::SessionToken
-                                .eq(stored_session_token(&session_token)),
-                        )
-                        .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
-                        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
-                        .one(transaction)
-                        .await
-                        .map_err(|source| MfaChallengeError::Database {
-                            operation: "load the pending session",
-                            user_id: None,
-                            source,
-                        })?
-                        .ok_or(MfaChallengeError::InvalidOrExpiredSession)?;
+        let transaction = self.begin_challenge().await?;
+        let (transaction, user, origin) =
+            spend_mfa_challenge(transaction, &self.encryption_service, session_token, code).await?;
+        commit_challenge(transaction, user.id).await?;
+        Ok((user, origin))
+    }
 
-                    let user = temps_entities::users::Entity::find_by_id(pending.user_id)
-                        .lock_exclusive()
-                        .one(transaction)
-                        .await
-                        .map_err(|source| MfaChallengeError::Database {
-                            operation: "load the challenge user",
-                            user_id: Some(pending.user_id),
-                            source,
-                        })?
-                        .ok_or(MfaChallengeError::UserNotFound {
-                            user_id: pending.user_id,
-                        })?;
-                    let user_id = user.id;
-
-                    // Re-read the challenge now that the user lock serializes every
-                    // writer: its failure count is current, and a challenge a
-                    // concurrent request already spent or discarded is gone.
-                    let session = temps_entities::sessions::Entity::find_by_id(pending.id)
-                        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
-                        .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
-                        .lock_exclusive()
-                        .one(transaction)
-                        .await
-                        .map_err(|source| MfaChallengeError::Database {
-                            operation: "lock the pending session",
-                            user_id: Some(user_id),
-                            source,
-                        })?
-                        .ok_or(MfaChallengeError::InvalidOrExpiredSession)?;
-                    if session.mfa_failed_attempts
-                        >= crate::mfa_guard::MAX_FAILED_ATTEMPTS_PER_CHALLENGE
-                    {
-                        return Err(MfaChallengeError::InvalidOrExpiredSession);
-                    }
-
-                    let now = Utc::now();
-                    let guard = crate::mfa_guard::load_guard(transaction, user_id)
-                        .await
-                        .map_err(MfaChallengeError::from_guard)?;
-                    if let Some(retry_after_seconds) = guard.lockout_remaining_seconds(now) {
-                        return Ok(ChallengeOutcome::Locked {
-                            user_id,
-                            retry_after_seconds,
-                        });
-                    }
-
-                    // Recovery codes stand in for an enrolled authenticator; they can
-                    // never confirm a first-time enrolment.
-                    let allow_recovery_codes = user.mfa_enabled;
-                    let factor = crate::mfa_guard::check_factor(
-                        &encryption,
-                        &user,
-                        guard.last_totp_step,
-                        &code,
-                        allow_recovery_codes,
-                        now,
-                    )
-                    .await
-                    .map_err(MfaChallengeError::from_guard)?;
-
-                    let Some(factor) = factor else {
-                        crate::mfa_guard::record_failure(transaction, user_id, &guard, now)
-                            .await
-                            .map_err(MfaChallengeError::from_guard)?;
-                        let attempts = session.mfa_failed_attempts.saturating_add(1);
-                        if attempts >= crate::mfa_guard::MAX_FAILED_ATTEMPTS_PER_CHALLENGE {
-                            temps_entities::sessions::Entity::delete_by_id(session.id)
-                                .exec(transaction)
-                                .await
-                                .map_err(|source| MfaChallengeError::Database {
-                                    operation: "discard the exhausted pending session",
-                                    user_id: Some(user_id),
-                                    source,
-                                })?;
-                            warn!(
-                                user_id,
-                                attempts, "MFA challenge discarded after repeated wrong codes"
-                            );
-                            return Ok(ChallengeOutcome::Exhausted { user_id });
-                        } else {
-                            let mut challenge: temps_entities::sessions::ActiveModel =
-                                session.into();
-                            challenge.mfa_failed_attempts = Set(attempts);
-                            challenge.update(transaction).await.map_err(|source| {
-                                MfaChallengeError::Database {
-                                    operation: "count a wrong code on the pending session",
-                                    user_id: Some(user_id),
-                                    source,
-                                }
-                            })?;
-                        }
-                        return Ok(ChallengeOutcome::Rejected { user_id });
-                    };
-
-                    let mut verified_user = crate::mfa_guard::record_success(
-                        transaction,
-                        &encryption,
-                        user,
-                        &guard,
-                        &factor,
-                        now,
-                    )
-                    .await
-                    .map_err(MfaChallengeError::from_guard)?;
-                    if matches!(
-                        factor,
-                        crate::mfa_guard::AcceptedFactor::RecoveryCode { .. }
-                    ) {
-                        info!(user_id, "MFA challenge satisfied with a recovery code");
-                    }
-
-                    if !verified_user.mfa_enabled {
-                        let mut user_update: temps_entities::users::ActiveModel =
-                            verified_user.into();
-                        user_update.mfa_enabled = Set(true);
-                        verified_user =
-                            user_update.update(transaction).await.map_err(|source| {
-                                MfaChallengeError::Database {
-                                    operation: "enable MFA for the challenge user",
-                                    user_id: Some(user_id),
-                                    source,
-                                }
-                            })?;
-                        // Sessions created before the second factor existed must not
-                        // outlive its enrolment. The challenge itself is consumed below.
-                        let revoked = crate::user_service::revoke_sessions_except(
-                            transaction,
-                            user_id,
-                            Some(session.id),
-                        )
-                        .await
-                        .map_err(|source| MfaChallengeError::Database {
-                            operation: "revoke sessions and ingress login grants that predate MFA enrolment",
-                            user_id: Some(user_id),
-                            source,
-                        })?;
-                        info!(
-                            user_id,
-                            revoked_sessions = revoked.sessions,
-                            revoked_ingress_grants = revoked.ingress_grants,
-                            "MFA enabled at sign-in; other sessions and ingress login grants revoked"
-                        );
-                    }
-
-                    // Consume the challenge in the same transaction as enrollment so a
-                    // failed update never strands the user without a retryable challenge.
-                    let deletion = temps_entities::sessions::Entity::delete_many()
-                        .filter(temps_entities::sessions::Column::Id.eq(session.id))
-                        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
-                        .exec(transaction)
-                        .await
-                        .map_err(|source| MfaChallengeError::Database {
-                            operation: "consume the verified pending session",
-                            user_id: Some(user_id),
-                            source,
-                        })?;
-                    if deletion.rows_affected != 1 {
-                        return Err(MfaChallengeError::InvalidOrExpiredSession);
-                    }
-
-                    Ok(ChallengeOutcome::Verified(
-                        Box::new(verified_user),
-                        session.mfa_pending_origin,
-                    ))
-                })
-            })
+    /// Spend a pending sign-in challenge and issue the full session it earns,
+    /// in one transaction under the user's exclusive row lock.
+    ///
+    /// Anything that revokes the user's sessions (a single sign-on link reset,
+    /// a password change, an administrator's sign-out) takes that lock too,
+    /// and deletes the pending challenge with the rest. So it either commits
+    /// first, and the challenge is gone, or it commits after this, and its
+    /// sweep sees and deletes the session issued here. Spending the challenge
+    /// and creating the session in separate transactions left a window in
+    /// which a revocation could land between them and miss the new session.
+    ///
+    /// A failure to issue the session rolls the whole step back: the
+    /// challenge is not spent, and no session exists. A challenge issued by
+    /// single sign-on is also refused when its provider was revoked
+    /// ([`MfaChallengeError::SessionCreation`] wrapping
+    /// [`AuthError::Unauthorized`]).
+    ///
+    /// The challenge's provider row is locked before the user and challenge
+    /// rows, the order every other sign-in path and provider teardown take
+    /// them in. Teardown locks the provider and then deletes the provider's
+    /// challenges, so locking the challenge first and the provider second
+    /// would let the two wait on each other.
+    pub(crate) async fn complete_mfa_sign_in(
+        &self,
+        session_token: &str,
+        code: &str,
+    ) -> Result<(temps_entities::users::Model, String), MfaChallengeError> {
+        let transaction = self.begin_challenge().await?;
+        lock_challenge_provider(&transaction, session_token).await?;
+        let (transaction, user, origin) =
+            spend_mfa_challenge(transaction, &self.encryption_service, session_token, code).await?;
+        let session = self
+            .create_session_on(
+                &transaction,
+                user.id,
+                origin.as_deref(),
+                SecondFactor::Verified,
+            )
             .await
-            .map_err(|error| match error {
-                sea_orm::TransactionError::Transaction(error) => error,
-                sea_orm::TransactionError::Connection(source) => MfaChallengeError::Database {
-                    operation: "run the MFA challenge transaction",
-                    user_id: None,
-                    source,
-                },
+            .map_err(|source| MfaChallengeError::SessionCreation {
+                user_id: user.id,
+                email: user.email.clone(),
+                source: Box::new(source),
             })?;
+        commit_challenge(transaction, user.id).await?;
+        Ok((user, session))
+    }
 
-        match outcome {
-            ChallengeOutcome::Verified(user, origin) => Ok((*user, origin)),
-            ChallengeOutcome::Rejected { user_id } => {
-                Err(MfaChallengeError::InvalidCode { user_id })
-            }
-            ChallengeOutcome::Exhausted { user_id } => {
-                Err(MfaChallengeError::ChallengeExhausted { user_id })
-            }
-            ChallengeOutcome::Locked {
-                user_id,
-                retry_after_seconds,
-            } => Err(MfaChallengeError::LockedOut {
-                user_id,
-                retry_after_seconds,
-            }),
-        }
+    /// Open the transaction a sign-in challenge is spent in.
+    async fn begin_challenge(&self) -> Result<sea_orm::DatabaseTransaction, MfaChallengeError> {
+        self.db
+            .begin()
+            .await
+            .map_err(|source| MfaChallengeError::Database {
+                operation: "start the MFA challenge transaction",
+                user_id: None,
+                source,
+            })
     }
 
     // Register a new user with email/password
@@ -1083,11 +1052,10 @@ impl AuthService {
 
         // SOC2 hardening (bherila/temps#32): operators can require MFA
         // enrollment for Admin-role accounts via the `require_mfa_for_admins`
-        // setting. This check only runs in the password-login path -- SSO/OIDC
-        // logins go through `OidcService::resolve_user` +
-        // `oidc_handler::complete_oidc_login`, which never call this method,
-        // so federated logins are unaffected by design (see doc comment on
-        // `AppSettings::require_mfa_for_admins`).
+        // setting. This is the password-login half; SSO/OIDC logins enforce it
+        // in `oidc_handler::complete_oidc_login` through
+        // `sso_second_factor_step`, where the administrator enrols before a
+        // session is issued (see `AppSettings::require_mfa_for_admins`).
         //
         // A settings-lookup failure must never block login for the whole
         // instance (this runs on every successful password login, not just
@@ -1398,27 +1366,28 @@ impl AuthService {
             .map_err(Into::into)
     }
 
-    pub async fn requires_mfa_enrollment(&self, user_id: i32) -> Result<bool, UserAuthError> {
-        let settings = self.get_settings().await?;
-        if !settings.require_mfa_for_admins {
-            return Ok(false);
+    /// The second-factor step a single sign-on of `user` takes before it
+    /// gets a session: verify the factor the user has, enrol one because
+    /// `require_mfa_for_admins` applies to them, or none.
+    pub(crate) async fn sso_second_factor_step(
+        &self,
+        user: &temps_entities::users::Model,
+    ) -> Result<SsoSecondFactor, UserAuthError> {
+        if user.mfa_enabled {
+            return Ok(SsoSecondFactor::Verify);
         }
+        if self.requires_mfa_enrollment(user.id).await? {
+            return Ok(SsoSecondFactor::Enrol);
+        }
+        Ok(SsoSecondFactor::NotRequired)
+    }
 
+    pub async fn requires_mfa_enrollment(&self, user_id: i32) -> Result<bool, UserAuthError> {
         let user = temps_entities::users::Entity::find_by_id(user_id)
             .one(self.db.as_ref())
             .await?
             .ok_or(UserAuthError::UserNotFound)?;
-        if user.mfa_enabled {
-            return Ok(false);
-        }
-
-        self.user_service()
-            .is_admin(user_id)
-            .await
-            .map_err(|error| UserAuthError::RoleLookup {
-                user_id,
-                reason: error.to_string(),
-            })
+        Ok(admin_needs_second_factor_on(self.db.as_ref(), &user).await?)
     }
 
     /// In-app password change for an authenticated user.
@@ -1689,14 +1658,364 @@ impl AuthService {
 
     /// Get the application settings
     async fn get_settings(&self) -> Result<temps_config::AppSettings, sea_orm::DbErr> {
-        let record = temps_entities::settings::Entity::find_by_id(1)
-            .one(self.db.as_ref())
-            .await?;
-
-        Ok(record
-            .map(|r| temps_config::AppSettings::from_json(r.data))
-            .unwrap_or_default())
+        get_settings_on(self.db.as_ref()).await
     }
+}
+
+/// Run [`spend_challenge`] in `transaction`. A verified challenge returns
+/// that transaction still open, for the caller to finish and commit; every
+/// other outcome commits its counters here and returns the matching error.
+async fn spend_mfa_challenge(
+    transaction: sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
+    session_token: &str,
+    code: &str,
+) -> Result<
+    (
+        sea_orm::DatabaseTransaction,
+        temps_entities::users::Model,
+        Option<String>,
+    ),
+    MfaChallengeError,
+> {
+    // An error drops the transaction, which rolls it back.
+    let outcome = spend_challenge(&transaction, encryption, session_token, code).await?;
+    let (user_id, error) = match outcome {
+        ChallengeOutcome::Verified(user, origin) => return Ok((transaction, *user, origin)),
+        ChallengeOutcome::Rejected { user_id } => {
+            (user_id, MfaChallengeError::InvalidCode { user_id })
+        }
+        ChallengeOutcome::Exhausted { user_id } => {
+            (user_id, MfaChallengeError::ChallengeExhausted { user_id })
+        }
+        ChallengeOutcome::Locked {
+            user_id,
+            retry_after_seconds,
+        } => (
+            user_id,
+            MfaChallengeError::LockedOut {
+                user_id,
+                retry_after_seconds,
+            },
+        ),
+    };
+    commit_challenge(transaction, user_id).await?;
+    Err(error)
+}
+
+/// Take a shared lock on the provider that issued a single sign-on
+/// challenge, before anything else in the transaction is locked. The
+/// challenge row is read without a lock just to learn its origin, which is
+/// set when the challenge is issued and never changes. A missing challenge
+/// is reported here as [`MfaChallengeError::InvalidOrExpiredSession`], what
+/// [`spend_challenge`] would report; one that is not from single sign-on
+/// locks nothing, and [`spend_challenge`] still checks expiry and the rest.
+async fn lock_challenge_provider(
+    transaction: &sea_orm::DatabaseTransaction,
+    session_token: &str,
+) -> Result<(), MfaChallengeError> {
+    let origin = temps_entities::sessions::Entity::find()
+        .filter(
+            temps_entities::sessions::Column::SessionToken.eq(stored_session_token(session_token)),
+        )
+        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+        .one(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "read the pending session's origin",
+            user_id: None,
+            source,
+        })?
+        .ok_or(MfaChallengeError::InvalidOrExpiredSession)?
+        .mfa_pending_origin;
+    let Some(provider_id) = origin
+        .as_deref()
+        .and_then(|origin| origin.strip_prefix("oidc:"))
+        .and_then(|id| id.parse::<i32>().ok())
+    else {
+        return Ok(());
+    };
+    temps_entities::oidc_providers::Entity::find_by_id(provider_id)
+        .lock_shared()
+        .one(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "lock the challenge's single sign-on provider",
+            user_id: None,
+            source,
+        })?;
+    Ok(())
+}
+
+/// Commit a sign-in challenge transaction.
+async fn commit_challenge(
+    transaction: sea_orm::DatabaseTransaction,
+    user_id: i32,
+) -> Result<(), MfaChallengeError> {
+    transaction
+        .commit()
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "commit the MFA challenge transaction",
+            user_id: Some(user_id),
+            source,
+        })
+}
+
+/// One step of a pending sign-in challenge inside `transaction`: load it,
+/// check the code, count a failure or spend the challenge. Rejections are
+/// `Ok` outcomes so the caller commits their counters before reporting them.
+async fn spend_challenge(
+    transaction: &sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
+    session_token: &str,
+    code: &str,
+) -> Result<ChallengeOutcome, MfaChallengeError> {
+    // Get the user from the temporary session. Require mfa_pending so a
+    // real (fully authenticated) session token can never be spent as an
+    // MFA challenge -- the discriminator cuts both ways.
+    let pending = temps_entities::sessions::Entity::find()
+        .filter(
+            temps_entities::sessions::Column::SessionToken.eq(stored_session_token(session_token)),
+        )
+        .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+        .one(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "load the pending session",
+            user_id: None,
+            source,
+        })?
+        .ok_or(MfaChallengeError::InvalidOrExpiredSession)?;
+
+    let user = temps_entities::users::Entity::find_by_id(pending.user_id)
+        .lock_exclusive()
+        .one(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "load the challenge user",
+            user_id: Some(pending.user_id),
+            source,
+        })?
+        .ok_or(MfaChallengeError::UserNotFound {
+            user_id: pending.user_id,
+        })?;
+    let user_id = user.id;
+
+    // Re-read the challenge now that the user lock serializes every
+    // writer: its failure count is current, and a challenge a
+    // concurrent request already spent or discarded is gone.
+    let session = temps_entities::sessions::Entity::find_by_id(pending.id)
+        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+        .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+        .lock_exclusive()
+        .one(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "lock the pending session",
+            user_id: Some(user_id),
+            source,
+        })?
+        .ok_or(MfaChallengeError::InvalidOrExpiredSession)?;
+    if session.mfa_failed_attempts >= crate::mfa_guard::MAX_FAILED_ATTEMPTS_PER_CHALLENGE {
+        return Err(MfaChallengeError::InvalidOrExpiredSession);
+    }
+
+    let now = Utc::now();
+    let guard = crate::mfa_guard::load_guard(transaction, user_id)
+        .await
+        .map_err(MfaChallengeError::from_guard)?;
+    if let Some(retry_after_seconds) = guard.lockout_remaining_seconds(now) {
+        return Ok(ChallengeOutcome::Locked {
+            user_id,
+            retry_after_seconds,
+        });
+    }
+
+    // Recovery codes stand in for an enrolled authenticator; they can
+    // never confirm a first-time enrolment.
+    let allow_recovery_codes = user.mfa_enabled;
+    let factor = crate::mfa_guard::check_factor(
+        encryption,
+        &user,
+        guard.last_totp_step,
+        code,
+        allow_recovery_codes,
+        now,
+    )
+    .await
+    .map_err(MfaChallengeError::from_guard)?;
+
+    let Some(factor) = factor else {
+        crate::mfa_guard::record_failure(transaction, user_id, &guard, now)
+            .await
+            .map_err(MfaChallengeError::from_guard)?;
+        let attempts = session.mfa_failed_attempts.saturating_add(1);
+        if attempts >= crate::mfa_guard::MAX_FAILED_ATTEMPTS_PER_CHALLENGE {
+            temps_entities::sessions::Entity::delete_by_id(session.id)
+                .exec(transaction)
+                .await
+                .map_err(|source| MfaChallengeError::Database {
+                    operation: "discard the exhausted pending session",
+                    user_id: Some(user_id),
+                    source,
+                })?;
+            warn!(
+                user_id,
+                attempts, "MFA challenge discarded after repeated wrong codes"
+            );
+            return Ok(ChallengeOutcome::Exhausted { user_id });
+        } else {
+            let mut challenge: temps_entities::sessions::ActiveModel = session.into();
+            challenge.mfa_failed_attempts = Set(attempts);
+            challenge
+                .update(transaction)
+                .await
+                .map_err(|source| MfaChallengeError::Database {
+                    operation: "count a wrong code on the pending session",
+                    user_id: Some(user_id),
+                    source,
+                })?;
+        }
+        return Ok(ChallengeOutcome::Rejected { user_id });
+    };
+
+    let mut verified_user =
+        crate::mfa_guard::record_success(transaction, encryption, user, &guard, &factor, now)
+            .await
+            .map_err(MfaChallengeError::from_guard)?;
+    if matches!(
+        factor,
+        crate::mfa_guard::AcceptedFactor::RecoveryCode { .. }
+    ) {
+        info!(user_id, "MFA challenge satisfied with a recovery code");
+    }
+
+    if !verified_user.mfa_enabled {
+        let mut user_update: temps_entities::users::ActiveModel = verified_user.into();
+        user_update.mfa_enabled = Set(true);
+        verified_user = user_update.update(transaction).await.map_err(|source| {
+            MfaChallengeError::Database {
+                operation: "enable MFA for the challenge user",
+                user_id: Some(user_id),
+                source,
+            }
+        })?;
+        // Sessions created before the second factor existed must not
+        // outlive its enrolment. The challenge itself is consumed below.
+        let revoked =
+            crate::user_service::revoke_sessions_except(transaction, user_id, Some(session.id))
+                .await
+                .map_err(|source| MfaChallengeError::Database {
+                    operation:
+                        "revoke sessions and ingress login grants that predate MFA enrolment",
+                    user_id: Some(user_id),
+                    source,
+                })?;
+        info!(
+            user_id,
+            revoked_sessions = revoked.sessions,
+            revoked_ingress_grants = revoked.ingress_grants,
+            "MFA enabled at sign-in; other sessions and ingress login grants revoked"
+        );
+    }
+
+    // Consume the challenge in the same transaction as enrollment so a
+    // failed update never strands the user without a retryable challenge.
+    let deletion = temps_entities::sessions::Entity::delete_many()
+        .filter(temps_entities::sessions::Column::Id.eq(session.id))
+        .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+        .exec(transaction)
+        .await
+        .map_err(|source| MfaChallengeError::Database {
+            operation: "consume the verified pending session",
+            user_id: Some(user_id),
+            source,
+        })?;
+    if deletion.rows_affected != 1 {
+        return Err(MfaChallengeError::InvalidOrExpiredSession);
+    }
+
+    Ok(ChallengeOutcome::Verified(
+        Box::new(verified_user),
+        session.mfa_pending_origin,
+    ))
+}
+
+/// Whether `require_mfa_for_admins` keeps `user` from a session without a
+/// second factor: it is on, the user has none, and holds the admin role
+/// (the same rule as [`AuthService::requires_mfa_enrollment`]), read through
+/// `conn` so a caller holding the user's row lock sees the roles as of now.
+async fn admin_needs_second_factor_on<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user: &temps_entities::users::Model,
+) -> Result<bool, sea_orm::DbErr> {
+    if user.mfa_enabled {
+        return Ok(false);
+    }
+    // The role before the setting: only an administrator's sign-in depends
+    // on the settings being readable.
+    let role = crate::user_service::current_session_role(conn, user.id).await?;
+    if role != crate::permissions::Role::Admin {
+        return Ok(false);
+    }
+    Ok(get_settings_on(conn).await?.require_mfa_for_admins)
+}
+
+/// The application settings, read through `conn`.
+pub(crate) async fn get_settings_on<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+) -> Result<temps_config::AppSettings, sea_orm::DbErr> {
+    let record = temps_entities::settings::Entity::find_by_id(1)
+        .one(conn)
+        .await?;
+    Ok(record
+        .map(|r| temps_config::AppSettings::from_json(r.data))
+        .unwrap_or_default())
+}
+
+/// How long a session issued now lasts (`session_lifetime_hours`), read
+/// through `conn` so a caller inside a transaction needs no second pool
+/// connection.
+///
+/// A settings read failure does not fail the sign-in, the same contract as
+/// the other sign-in settings reads, but it issues the shortest lifetime an
+/// administrator can configure: falling back to the default could hand out a
+/// session that outlives a shorter limit the administrator set, and a stored
+/// expiry cannot be shortened later.
+///
+/// Failing to open the savepoint is an error: the transaction it belongs to
+/// is then unusable (a lost connection, or an earlier statement aborted it),
+/// so there is no session to give a lifetime to.
+async fn session_lifetime_on<C>(conn: &C) -> Result<Duration, sea_orm::DbErr>
+where
+    C: sea_orm::ConnectionTrait + TransactionTrait,
+{
+    // Inside a savepoint: on Postgres a statement that fails server-side
+    // (a missing table, a permission error) aborts the whole enclosing
+    // transaction, and the session insert after it would fail too. Rolling
+    // back to the savepoint leaves the caller's transaction usable.
+    let savepoint = conn.begin().await?;
+    let hours = match get_settings_on(&savepoint).await {
+        Ok(settings) => {
+            if let Err(error) = savepoint.commit().await {
+                warn!(%error, "Could not release the session lifetime savepoint");
+            }
+            settings.effective_session_lifetime_hours()
+        }
+        Err(error) => {
+            warn!(
+                %error,
+                "Could not read the session lifetime setting; issuing the shortest allowed lifetime"
+            );
+            if let Err(error) = savepoint.rollback().await {
+                warn!(%error, "Could not roll back the session lifetime savepoint");
+            }
+            temps_config::SESSION_LIFETIME_HOURS_MIN
+        }
+    };
+    Ok(Duration::hours(i64::from(hours)))
 }
 
 /// An Argon2 hash of a random secret nobody knows, produced with the same
@@ -1862,8 +2181,6 @@ pub enum UserAuthError {
     CredentialsChanged { user_id: i32 },
     #[error("New password must differ from the temporary password")]
     SamePassword,
-    #[error("Failed to determine roles for user {user_id}: {reason}")]
-    RoleLookup { user_id: i32, reason: String },
 }
 
 /// Detect a Postgres unique-constraint violation regardless of the specific
@@ -2237,6 +2554,67 @@ mod tests {
         assert_eq!(sent[0].to, ["old@example.test"]);
     }
 
+    /// A failed settings read issues the shortest lifetime an administrator
+    /// can configure, never the default, which could outlive a shorter limit.
+    #[tokio::test]
+    async fn an_unreadable_session_lifetime_issues_the_shortest_one() {
+        let failing = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("settings unavailable".into())])
+            .into_connection();
+        assert_eq!(
+            session_lifetime_on(&failing).await.unwrap(),
+            Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN))
+        );
+
+        let configured = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings::Model {
+                id: 1,
+                data: serde_json::json!({ "session_lifetime_hours": 12 }),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }]])
+            .into_connection();
+        assert_eq!(
+            session_lifetime_on(&configured).await.unwrap(),
+            Duration::hours(12)
+        );
+    }
+
+    /// On Postgres a failed statement aborts its transaction. A settings
+    /// read that fails server-side must not take the session insert after it
+    /// down with it: the sign-in still gets a session, with the shortest
+    /// lifetime.
+    #[tokio::test]
+    async fn a_settings_read_failing_inside_the_sign_in_transaction_still_issues_a_session() {
+        let Some((db, auth_service)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let user = create_test_user(&db.db, "lifetime@example.com", "password123").await;
+        sea_orm::ConnectionTrait::execute_unprepared(
+            db.db.as_ref(),
+            "ALTER TABLE settings RENAME TO settings_unavailable",
+        )
+        .await
+        .unwrap();
+
+        let token = auth_service
+            .create_session(user.id)
+            .await
+            .expect("the failed settings read must not abort the sign-in transaction");
+        let session = sessions::Entity::find()
+            .filter(sessions::Column::SessionToken.eq(stored_session_token(&token)))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the session was written");
+        // Both stored timestamps come from the same clock reading.
+        let issued_at = session.created_at.expect("a new session has an issue time");
+        assert_eq!(
+            session.expires_at - issued_at,
+            Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN))
+        );
+    }
+
     #[tokio::test]
     async fn failed_oidc_mfa_provider_check_never_inserts_a_session() {
         let db = Arc::new(
@@ -2264,6 +2642,411 @@ mod tests {
             !format!("{transactions:?}").contains("INSERT"),
             "failed provider checks must never create authenticated sessions"
         );
+    }
+
+    /// `complete_mfa_sign_in` spends the challenge and issues the session in
+    /// one transaction under the user lock: a session that cannot be issued
+    /// leaves the challenge unspent, and a revocation holding the user lock
+    /// (a single sign-on link reset, a password change) either deletes the
+    /// challenge first or sees the session this issues; nothing slips
+    /// between the two.
+    #[tokio::test]
+    async fn completing_a_challenge_issues_its_session_in_the_same_transaction() {
+        let Some((db, auth)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let oidc = crate::oidc_service::OidcService::new(
+            db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "mfa-oidc-test",
+            )),
+            Arc::new(crate::UserService::new(
+                db.db.clone(),
+                crate::mfa_guard::test_support::encryption(),
+            )),
+        );
+        let provider = oidc
+            .upsert_managed_cloud_provider(crate::oidc_service::ManagedCloudOidcConfig {
+                issuer: "https://cloud.example.com".into(),
+                client_id: "client".into(),
+                client_secret: "test-secret".into(),
+            })
+            .await
+            .expect("provider is provisioned");
+        let user =
+            create_test_user_with_mfa(&db.db, "mfa-atomic@example.com", "Password123!", true).await;
+        let secret = user.mfa_secret.clone().unwrap();
+        let origin = format!("oidc:{}", provider.id);
+        let full_sessions = || async {
+            sessions::Entity::find()
+                .filter(sessions::Column::UserId.eq(user.id))
+                .filter(sessions::Column::MfaPending.eq(false))
+                .count(db.db.as_ref())
+                .await
+                .unwrap()
+        };
+        let challenge_exists = |token: String| {
+            let conn = db.db.clone();
+            async move {
+                sessions::Entity::find()
+                    .filter(sessions::Column::SessionToken.eq(stored_session_token(&token)))
+                    .filter(sessions::Column::MfaPending.eq(true))
+                    .one(conn.as_ref())
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+
+        // Success: the session exists and the challenge is spent.
+        let pending = auth.create_mfa_session(user.id, &origin).await.unwrap();
+        let (signed_in, token) = auth
+            .complete_mfa_sign_in(&pending, &current_totp_code(&secret))
+            .await
+            .expect("a valid code signs in");
+        assert_eq!(signed_in.id, user.id);
+        assert!(auth.verify_session(&token).await.is_ok());
+        assert!(!challenge_exists(pending.clone()).await);
+        assert_eq!(full_sessions().await, 1);
+
+        // The session cannot be issued (its provider was disabled without a
+        // teardown): the whole step rolls back and the challenge stays.
+        let next_code =
+            crate::mfa_guard::test_support::code_at(&secret, Utc::now() + Duration::seconds(30));
+        let mut disabled: temps_entities::oidc_providers::ActiveModel = provider.clone().into();
+        disabled.enabled = Set(false);
+        disabled.update(db.db.as_ref()).await.unwrap();
+        let pending = auth.create_mfa_session(user.id, &origin).await.unwrap();
+        let err = auth
+            .complete_mfa_sign_in(&pending, &next_code)
+            .await
+            .expect_err("a revoked provider issues no session");
+        assert!(
+            matches!(
+                &err,
+                MfaChallengeError::SessionCreation { user_id, email, source }
+                    if *user_id == user.id
+                        && *email == user.email
+                        && matches!(**source, AuthError::Unauthorized(_))
+            ),
+            "{err:?}"
+        );
+        assert!(
+            challenge_exists(pending.clone()).await,
+            "the challenge is not spent when its session cannot be issued"
+        );
+        assert_eq!(full_sessions().await, 1);
+
+        // A revocation holding the user lock while the challenge is being
+        // completed deletes the challenge first; no session survives it.
+        let mut enabled: temps_entities::oidc_providers::ActiveModel = provider.into();
+        enabled.enabled = Set(true);
+        enabled.update(db.db.as_ref()).await.unwrap();
+        let revocation = db.db.begin().await.unwrap();
+        users::Entity::find_by_id(user.id)
+            .lock_exclusive()
+            .one(&revocation)
+            .await
+            .unwrap();
+        let revocation_pid = crate::test_locks::backend_pid(&revocation).await;
+        let (completed, ()) =
+            tokio::join!(auth.complete_mfa_sign_in(&pending, &next_code), async {
+                crate::test_locks::wait_until_blocked_by(
+                    db.db.as_ref(),
+                    revocation_pid,
+                    crate::test_locks::REACHES_LOCK_WITHIN,
+                )
+                .await;
+                crate::user_service::revoke_sessions_except(&revocation, user.id, None)
+                    .await
+                    .unwrap();
+                revocation.commit().await.unwrap();
+            });
+        assert!(
+            matches!(completed, Err(MfaChallengeError::InvalidOrExpiredSession)),
+            "{completed:?}"
+        );
+        assert_eq!(
+            full_sessions().await,
+            0,
+            "no session outlives the revocation"
+        );
+    }
+
+    /// The same for a password sign-in: a single sign-on role confirmation
+    /// that grants admin between the password check and the session leaves no
+    /// admin session without a second factor.
+    #[tokio::test]
+    async fn a_password_session_rechecks_the_admin_second_factor_rule_under_the_user_lock() {
+        let Some((db, auth)) = setup_test_env_with_mfa_setting(true).await else {
+            return;
+        };
+        let users_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        users_service.initialize_roles().await.unwrap();
+        let admin_role = temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the admin role is seeded");
+        let user =
+            create_test_user_with_mfa(&db.db, "password-member@example.com", "Password123!", false)
+                .await;
+        let session_count = || async {
+            sessions::Entity::find()
+                .filter(sessions::Column::UserId.eq(user.id))
+                .count(db.db.as_ref())
+                .await
+                .unwrap()
+        };
+
+        // Not an admin: the rule does not apply.
+        auth.create_session(user.id)
+            .await
+            .expect("a member without a second factor signs in");
+        assert_eq!(session_count().await, 1);
+
+        let confirmation = db.db.begin().await.unwrap();
+        users::Entity::find_by_id(user.id)
+            .lock_exclusive()
+            .one(&confirmation)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        temps_entities::user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(admin_role.id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&confirmation)
+        .await
+        .unwrap();
+        let confirmation_pid = crate::test_locks::backend_pid(&confirmation).await;
+        let (signed_in, ()) = tokio::join!(auth.create_session(user.id), async {
+            crate::test_locks::wait_until_blocked_by(
+                db.db.as_ref(),
+                confirmation_pid,
+                crate::test_locks::REACHES_LOCK_WITHIN,
+            )
+            .await;
+            confirmation.commit().await.unwrap();
+        });
+        assert!(
+            matches!(signed_in, Err(AuthError::MfaEnrolmentRequired { user_id }) if user_id == user.id),
+            "{signed_in:?}"
+        );
+        assert_eq!(session_count().await, 1, "no admin session was issued");
+    }
+
+    /// A connection that cannot open the savepoint is no reason to hand out
+    /// the default seven days: the sign-in fails instead.
+    #[tokio::test]
+    async fn an_unusable_transaction_issues_no_session_lifetime() {
+        let Some((db, _auth)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let aborted = db.db.begin().await.unwrap();
+        sea_orm::ConnectionTrait::execute_unprepared(&aborted, "SELECT 1/0")
+            .await
+            .expect_err("the failed statement aborts the transaction");
+        session_lifetime_on(&aborted)
+            .await
+            .expect_err("no lifetime is made up for it");
+    }
+
+    /// A single sign-on that decided no second factor was needed checks
+    /// `require_mfa_for_admins` again when it writes its session, under the
+    /// user lock: a role confirmation granting admin meanwhile (which holds
+    /// that lock exclusively and ends the user's sessions) leaves the sign-in
+    /// without a session instead of with an admin session and no second
+    /// factor.
+    #[tokio::test]
+    async fn an_sso_session_rechecks_the_admin_second_factor_rule_under_the_user_lock() {
+        let Some((db, auth)) = setup_test_env_with_mfa_setting(true).await else {
+            return;
+        };
+        let oidc = crate::oidc_service::OidcService::new(
+            db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "mfa-oidc-test",
+            )),
+            Arc::new(crate::UserService::new(
+                db.db.clone(),
+                crate::mfa_guard::test_support::encryption(),
+            )),
+        );
+        let provider = oidc
+            .upsert_managed_cloud_provider(crate::oidc_service::ManagedCloudOidcConfig {
+                issuer: "https://cloud.example.com".into(),
+                client_id: "client".into(),
+                client_secret: "test-secret".into(),
+            })
+            .await
+            .expect("provider is provisioned");
+        crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        )
+        .initialize_roles()
+        .await
+        .unwrap();
+        let admin_role = temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the admin role is seeded");
+        let user =
+            create_test_user_with_mfa(&db.db, "sso-member@example.com", "Password123!", false)
+                .await;
+        let full_sessions = || async {
+            sessions::Entity::find()
+                .filter(sessions::Column::UserId.eq(user.id))
+                .filter(sessions::Column::MfaPending.eq(false))
+                .count(db.db.as_ref())
+                .await
+                .unwrap()
+        };
+
+        // Not an admin: the rule does not apply.
+        auth.create_oidc_session(user.id, provider.id)
+            .await
+            .expect("a member without a second factor signs in");
+        assert_eq!(full_sessions().await, 1);
+
+        // A confirmation granting admin holds the user lock while this
+        // sign-in asks for its session, and commits first.
+        let confirmation = db.db.begin().await.unwrap();
+        users::Entity::find_by_id(user.id)
+            .lock_exclusive()
+            .one(&confirmation)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        temps_entities::user_roles::ActiveModel {
+            user_id: Set(user.id),
+            role_id: Set(admin_role.id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&confirmation)
+        .await
+        .unwrap();
+        let confirmation_pid = crate::test_locks::backend_pid(&confirmation).await;
+        let (signed_in, ()) = tokio::join!(auth.create_oidc_session(user.id, provider.id), async {
+            crate::test_locks::wait_until_blocked_by(
+                db.db.as_ref(),
+                confirmation_pid,
+                crate::test_locks::REACHES_LOCK_WITHIN,
+            )
+            .await;
+            confirmation.commit().await.unwrap();
+        });
+        assert!(
+            matches!(signed_in, Err(AuthError::MfaEnrolmentRequired { user_id }) if user_id == user.id),
+            "{signed_in:?}"
+        );
+        assert_eq!(
+            full_sessions().await,
+            1,
+            "no admin session without a second factor"
+        );
+
+        // Once the user has a second factor, a session needs the code, as
+        // before.
+        let mut enrolled: users::ActiveModel = user.clone().into();
+        enrolled.mfa_enabled = Set(true);
+        enrolled.update(db.db.as_ref()).await.unwrap();
+        assert!(matches!(
+            auth.create_oidc_session(user.id, provider.id).await,
+            Err(AuthError::MfaRequired { .. })
+        ));
+    }
+
+    /// Provider teardown locks the provider row and then deletes its pending
+    /// challenges. Completing a challenge locks that provider before the
+    /// challenge row, so the two queue behind each other instead of each
+    /// holding the lock the other needs: the teardown commits and the code
+    /// arriving meanwhile finds its challenge gone.
+    #[tokio::test]
+    async fn completing_a_challenge_during_provider_teardown_waits_for_it() {
+        let Some((db, auth)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let oidc = crate::oidc_service::OidcService::new(
+            db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "mfa-oidc-test",
+            )),
+            Arc::new(crate::UserService::new(
+                db.db.clone(),
+                crate::mfa_guard::test_support::encryption(),
+            )),
+        );
+        let provider = oidc
+            .upsert_managed_cloud_provider(crate::oidc_service::ManagedCloudOidcConfig {
+                issuer: "https://cloud.example.com".into(),
+                client_id: "client".into(),
+                client_secret: "test-secret".into(),
+            })
+            .await
+            .expect("provider is provisioned");
+        let user =
+            create_test_user_with_mfa(&db.db, "mfa-teardown@example.com", "Password123!", true)
+                .await;
+        let secret = user.mfa_secret.clone().unwrap();
+        let origin = format!("oidc:{}", provider.id);
+        let pending = auth.create_mfa_session(user.id, &origin).await.unwrap();
+        let code = current_totp_code(&secret);
+
+        // The teardown's order: the provider row exclusively, then the
+        // provider's challenges.
+        let teardown = db.db.begin().await.unwrap();
+        temps_entities::oidc_providers::Entity::find_by_id(provider.id)
+            .lock_exclusive()
+            .one(&teardown)
+            .await
+            .unwrap();
+        let teardown_pid = crate::test_locks::backend_pid(&teardown).await;
+        let (completed, torn_down) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(auth.complete_mfa_sign_in(&pending, &code), async {
+                    crate::test_locks::wait_until_blocked_by(
+                        db.db.as_ref(),
+                        teardown_pid,
+                        crate::test_locks::REACHES_LOCK_WITHIN,
+                    )
+                    .await;
+                    sessions::Entity::delete_many()
+                        .filter(sessions::Column::MfaPendingOrigin.eq(origin.clone()))
+                        .exec(&teardown)
+                        .await?;
+                    let mut disabled: temps_entities::oidc_providers::ActiveModel =
+                        provider.clone().into();
+                    disabled.enabled = Set(false);
+                    disabled.update(&teardown).await?;
+                    teardown.commit().await
+                })
+            })
+            .await
+            .expect("neither side waits on the other forever");
+        torn_down.expect("the teardown commits; it is not chosen as a deadlock victim");
+        assert!(
+            matches!(completed, Err(MfaChallengeError::InvalidOrExpiredSession)),
+            "the code finds its challenge deleted: {completed:?}"
+        );
+        let sessions = sessions::Entity::find()
+            .filter(sessions::Column::UserId.eq(user.id))
+            .count(db.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(sessions, 0, "no session or challenge survives the teardown");
     }
 
     #[tokio::test]
@@ -4139,6 +4922,7 @@ mod tests {
             step_up_expires_at: None,
             mfa_pending_origin: Some("password".to_string()),
             mfa_failed_attempts: 0,
+            created_at: None,
         };
         // Query order: pending challenge, user (locked), challenge re-read
         // under the user lock, guard row (absent). Exec order: guard upsert

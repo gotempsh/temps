@@ -224,6 +224,10 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
         operations: &[
             op("USER_CREATED", "created a user with an administrator role"),
             op("ROLE_ASSIGNED", "gave a user an administrator role"),
+            op(
+                "SSO_ROLE_ELEVATION_CONFIRMED",
+                "confirmed the administrator role a user's sign-in asked for",
+            ),
         ],
         condition: SecurityEventCondition::AdministratorRole {
             fields: &["assigned_roles", "role"],

@@ -9,7 +9,12 @@
 import type { Command } from 'commander'
 import {
   changePasswordSelf,
+  confirmSsoRoleElevation,
   disableMfa,
+  dismissSsoRoleElevation,
+  listSsoRoleElevations,
+  resetUserSsoLink,
+  revokeUserSessions,
   setupMfa,
   updateSelf,
   updateUser,
@@ -74,5 +79,38 @@ export function registerUsersEndpoints(program: Command): void {
       name: { kind: 'string', help: "Deprecated: the old name of 'username', still accepted" },
       username: { kind: 'string', help: "The new username, as in 'CreateUserRequest'" },
     },
+  })
+
+  endpoint(group, revokeUserSessions, {
+    name: "sessions revoke",
+    description: "Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)",
+    path: { user_id: 'int' },
+    confirm: "This signs the user out of every session.",
+  })
+
+  endpoint(group, resetUserSsoLink, {
+    name: "sso-link reset",
+    description: "Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in",
+    path: { user_id: 'int', provider_id: 'int' },
+    confirm: "This unlinks the user's identity at that provider and signs them out.",
+  })
+
+  endpoint(group, listSsoRoleElevations, {
+    name: "role-requests list",
+    description: "List privileged roles single sign-on asked for and is holding for an administrator to confirm",
+    query: { page: 'int', page_size: 'int' },
+  })
+
+  endpoint(group, confirmSsoRoleElevation, {
+    name: "role-requests confirm",
+    description: "Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)",
+    path: { user_id: 'int', request_id: 'string' },
+    confirm: "This grants the requested privileged role and removes every other role the user holds. Any change to their roles revokes their ingress login grants, and a newly granted role also signs them out everywhere.",
+  })
+
+  endpoint(group, dismissSsoRoleElevation, {
+    name: "role-requests dismiss",
+    description: "Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)",
+    path: { user_id: 'int', request_id: 'string' },
   })
 }
