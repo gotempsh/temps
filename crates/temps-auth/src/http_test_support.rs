@@ -36,6 +36,58 @@ impl temps_core::AuditLogger for NoopAudit {
     }
 }
 
+/// One audit record as [`RecordingAudit`] saw it.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedAudit {
+    pub operation_type: String,
+    pub user_id: Option<i32>,
+    pub data: serde_json::Value,
+}
+
+/// Keeps every audit record written through it, for tests that assert what
+/// a handler audits.
+#[derive(Default)]
+pub(crate) struct RecordingAudit {
+    events: std::sync::Mutex<Vec<RecordedAudit>>,
+}
+
+impl RecordingAudit {
+    pub(crate) fn events(&self) -> Vec<RecordedAudit> {
+        self.events
+            .lock()
+            .expect("recorded audit mutex is not poisoned")
+            .clone()
+    }
+
+    /// Each recorded operation type with its serialized payload, in order.
+    pub(crate) fn payloads(&self) -> Vec<(String, serde_json::Value)> {
+        let events = self.events().into_iter();
+        events
+            .map(|event| (event.operation_type, event.data))
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl temps_core::AuditLogger for RecordingAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn temps_core::audit::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        let data = serde_json::from_str(&operation.serialize()?)
+            .expect("audit operation serializes to valid JSON");
+        self.events
+            .lock()
+            .expect("recorded audit mutex is not poisoned")
+            .push(RecordedAudit {
+                operation_type: operation.operation_type(),
+                user_id: operation.user_id(),
+                data,
+            });
+        Ok(())
+    }
+}
+
 struct NoopNotifications;
 
 #[async_trait::async_trait]
@@ -106,37 +158,17 @@ impl temps_core::notifications::NotificationService for RecordingEmails {
     }
 }
 
-/// Keeps every audited operation with the payload it would store.
-#[derive(Default)]
-pub(crate) struct RecordingAudit {
-    events: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
-}
-
-impl RecordingAudit {
-    /// Each recorded operation type with its serialized payload, in order.
-    pub(crate) fn events(&self) -> Vec<(String, serde_json::Value)> {
-        self.events.lock().unwrap().clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl temps_core::AuditLogger for RecordingAudit {
-    async fn create_audit_log(
-        &self,
-        operation: &dyn temps_core::audit::AuditOperation,
-    ) -> temps_core::AuditResult<()> {
-        let payload = serde_json::from_str(&operation.serialize()?).unwrap();
-        self.events
-            .lock()
-            .unwrap()
-            .push((operation.operation_type(), payload));
-        Ok(())
-    }
-}
-
 /// Auth state over `db` with no-op audit, notification and telemetry sinks.
 pub(crate) fn auth_state(db: Arc<DatabaseConnection>) -> Arc<AuthState> {
     auth_state_with_audit(db, Arc::new(NoopAudit))
+}
+
+/// [`auth_state`] whose audit records are kept in `audit`.
+pub(crate) fn recording_auth_state(
+    db: Arc<DatabaseConnection>,
+    audit: Arc<RecordingAudit>,
+) -> Arc<AuthState> {
+    auth_state_with_audit(db, audit)
 }
 
 /// [`auth_state`] writing its audit rows to `audit`.

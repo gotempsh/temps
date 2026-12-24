@@ -1528,7 +1528,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "device poll: {polled}");
             let minted = polled["api_key"].as_str().unwrap().to_string();
 
-            let events = audit.events();
+            let events = audit.payloads();
             let (_, key_audit) = events
                 .iter()
                 .find(|(operation, _)| operation == "API_KEY_CREATED")
@@ -1627,7 +1627,7 @@ mod tests {
             .await;
             assert_ne!(status, StatusCode::OK, "the approval must fail: {approved}");
 
-            let events = audit.events();
+            let events = audit.payloads();
             let (_, key_audit) = events
                 .iter()
                 .find(|(operation, _)| operation == "API_KEY_CREATED")
