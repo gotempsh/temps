@@ -152,6 +152,10 @@ impl TempsPlugin for ConfigPlugin {
             ),
             audit_service: audit_service.clone(),
         });
+        let outbound_state = Arc::new(crate::outbound::OutboundHandlerState {
+            config_service: config_service.clone(),
+            audit_service: audit_service.clone(),
+        });
 
         // Create SettingsState
         let settings_state = Arc::new(SettingsState {
@@ -173,7 +177,8 @@ impl TempsPlugin for ConfigPlugin {
             .merge(
                 crate::private_ingress::configure_private_ingress_routes()
                     .with_state(private_ingress_state),
-            );
+            )
+            .merge(crate::outbound::configure_outbound_routes().with_state(outbound_state));
 
         Some(PluginRoutes::new(routes))
     }
@@ -182,6 +187,7 @@ impl TempsPlugin for ConfigPlugin {
         let mut doc = SettingsApiDoc::openapi();
         doc.merge(crate::onboarding::OnboardingApiDoc::openapi());
         doc.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
+        doc.merge(crate::outbound::OutboundApiDoc::openapi());
         Some(doc)
     }
 }
@@ -223,6 +229,7 @@ mod tests {
         let mut expected = SettingsApiDoc::openapi();
         expected.merge(crate::onboarding::OnboardingApiDoc::openapi());
         expected.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
+        expected.merge(crate::outbound::OutboundApiDoc::openapi());
         assert_eq!(
             schema.paths.paths.keys().collect::<Vec<_>>(),
             expected.paths.paths.keys().collect::<Vec<_>>()
@@ -230,6 +237,11 @@ mod tests {
         assert!(schema.paths.paths.contains_key("/settings"));
         assert!(schema.paths.paths.contains_key("/settings/onboarding"));
         assert!(schema.paths.paths.contains_key("/settings/private-ingress"));
+        assert!(schema
+            .paths
+            .paths
+            .contains_key("/settings/outbound-connections"));
+        assert!(schema.paths.paths.contains_key("/settings/private-server"));
         assert!(schema
             .paths
             .paths

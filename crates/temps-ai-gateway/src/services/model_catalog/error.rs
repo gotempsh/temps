@@ -40,6 +40,10 @@ pub enum ModelCatalogError {
     #[error("A model catalog refresh is already running; wait for it to finish")]
     RefreshInProgress,
 
+    /// Only the public catalog is stopped: an operator's own source is not.
+    #[error("{0}. Set a catalog source of your own to refresh from it")]
+    PrivateServer(#[from] temps_core::outbound::OutboundBlocked),
+
     #[error("Model catalog database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }

@@ -61,6 +61,7 @@ pub mod notifications;
 pub mod nullable;
 pub mod on_demand;
 pub mod openapi;
+pub mod outbound;
 pub mod pagination;
 pub mod payload_blobs;
 pub mod plugin;
