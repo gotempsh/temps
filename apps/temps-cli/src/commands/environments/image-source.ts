@@ -22,7 +22,7 @@ import { call, confirmRisk, fail, parseIntegerFlag } from '../../lib/command-kit
 import { withSpinner } from '../../ui/spinner.js'
 import { ValidationError } from '../../utils/errors.js'
 import { formatRelativeTime, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
-import { connect, resolveTarget } from './workload.js'
+import { connect, resolveTarget, type Target } from './workload.js'
 
 const POLICIES: PolicyKind[] = ['tag', 'semver', 'alphabetical', 'numerical']
 
@@ -245,6 +245,17 @@ function printSource(name: string, source: ImageSourceResponse): void {
   newline()
 }
 
+/**
+ * The environment a command names. Every request these commands make carries
+ * the project and the environment together, and the server answers 404 for
+ * an environment of another project, so a numeric ID can stand without the
+ * project's list of environments, which a key limited to one environment is
+ * refused.
+ */
+function resolveImageSourceTarget(project: string | undefined, environment: string): Promise<Target> {
+  return resolveTarget(project, environment, { idWhenListRefused: true })
+}
+
 interface SourcePath {
   project_id: number
   environment_id: number
@@ -293,7 +304,7 @@ async function write<T>(
 
 async function showCmd(environment: string, options: TargetOptions): Promise<void> {
   await connect()
-  const target = await resolveTarget(options.project, environment)
+  const target = await resolveImageSourceTarget(options.project, environment)
   const status = await fetchStatus({ project_id: target.projectId, environment_id: target.environmentId })
   if (options.json) {
     json(status)
@@ -311,7 +322,7 @@ async function showCmd(environment: string, options: TargetOptions): Promise<voi
 async function setCmd(environment: string, options: SetOptions): Promise<void> {
   const body = buildImageSourceRequest(options)
   await connect()
-  const target = await resolveTarget(options.project, environment)
+  const target = await resolveImageSourceTarget(options.project, environment)
   const path = { project_id: target.projectId, environment_id: target.environmentId }
   const name = `${target.projectSlug}/${target.environmentSlug}`
   // Replaces the source that is there now, and only that one.
@@ -329,7 +340,7 @@ async function setCmd(environment: string, options: SetOptions): Promise<void> {
 
 async function syncCmd(environment: string, options: SyncOptions): Promise<void> {
   await connect()
-  const target = await resolveTarget(options.project, environment)
+  const target = await resolveImageSourceTarget(options.project, environment)
   const redeploy = options.redeploy ?? false
   const path = { project_id: target.projectId, environment_id: target.environmentId }
   const name = `${target.projectSlug}/${target.environmentSlug}`
@@ -351,7 +362,7 @@ async function syncCmd(environment: string, options: SyncOptions): Promise<void>
 
 async function pauseCmd(environment: string, options: TargetOptions, paused: boolean): Promise<void> {
   await connect()
-  const target = await resolveTarget(options.project, environment)
+  const target = await resolveImageSourceTarget(options.project, environment)
   const path = { project_id: target.projectId, environment_id: target.environmentId }
   const name = `${target.projectSlug}/${target.environmentSlug}`
   const status = await fetchStatus(path)
@@ -373,7 +384,7 @@ async function pauseCmd(environment: string, options: TargetOptions, paused: boo
 
 async function removeCmd(environment: string, options: RemoveOptions): Promise<void> {
   await connect()
-  const target = await resolveTarget(options.project, environment)
+  const target = await resolveImageSourceTarget(options.project, environment)
   const path = { project_id: target.projectId, environment_id: target.environmentId }
   const name = `${target.projectSlug}/${target.environmentSlug}`
   const status = await fetchStatus(path)
