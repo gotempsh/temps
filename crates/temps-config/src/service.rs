@@ -83,6 +83,7 @@ pub enum TrustedProxyRangesIntent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SecuritySettingValues {
     pub require_mfa_for_admins: bool,
+    pub require_mfa_for_all_users: bool,
     pub require_mtls: bool,
     pub legacy_shared_token_enabled: bool,
 }
@@ -91,6 +92,7 @@ impl SecuritySettingValues {
     pub fn of(settings: &AppSettings) -> Self {
         Self {
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            require_mfa_for_all_users: settings.require_mfa_for_all_users,
             require_mtls: settings.multi_node.require_mtls,
             legacy_shared_token_enabled: settings.multi_node.legacy_shared_token_enabled,
         }
@@ -7459,6 +7461,7 @@ mod tests {
     async fn security_settings_are_reported_from_the_locked_row() {
         let mut locked = settings_row("example.test");
         locked.data["require_mfa_for_admins"] = serde_json::json!(true);
+        locked.data["require_mfa_for_all_users"] = serde_json::json!(true);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Sqlite)
                 .append_query_results(vec![vec![locked]; 4])
@@ -7472,6 +7475,7 @@ mod tests {
         // The caller's copy, read before the other save, has it off.
         let stale = AppSettings::default();
         assert!(!stale.require_mfa_for_admins);
+        assert!(!stale.require_mfa_for_all_users);
         let saved = service
             .update_settings_with_proxy_intent(
                 stale,
@@ -7483,6 +7487,8 @@ mod tests {
             .unwrap();
         assert!(saved.previous_security.require_mfa_for_admins);
         assert!(!saved.security.require_mfa_for_admins);
+        assert!(saved.previous_security.require_mfa_for_all_users);
+        assert!(!saved.security.require_mfa_for_all_users);
     }
 
     #[tokio::test]

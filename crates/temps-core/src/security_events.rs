@@ -396,7 +396,7 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
     SecurityEventRule {
         key: "security_settings_changed",
         label: "Security settings changed",
-        description: "Second-factor enforcement for administrators, mutual TLS for worker nodes or the legacy shared node token is changed.",
+        description: "Who needs a second factor to sign in, mutual TLS for worker nodes or the legacy shared node token is changed.",
         severity: SecurityEventSeverity::Critical,
         operations: &[op(
             SECURITY_SETTINGS_OPERATION,

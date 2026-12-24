@@ -551,6 +551,11 @@ fn security_setting_changes(
             next.require_mfa_for_admins,
         ),
         (
+            "require_mfa_for_all_users",
+            previous.require_mfa_for_all_users,
+            next.require_mfa_for_all_users,
+        ),
+        (
             "multi_node.require_mtls",
             previous.require_mtls,
             next.require_mtls,
@@ -9862,9 +9867,13 @@ mod tests {
     /// the security notifications announce.
     #[test]
     fn the_security_settings_record_names_both_values_and_is_announced() {
-        let previous = AppSettings::default();
+        let previous = AppSettings {
+            require_mfa_for_all_users: true,
+            ..AppSettings::default()
+        };
         let mut next = previous.clone();
         next.require_mfa_for_admins = true;
+        next.require_mfa_for_all_users = false;
         next.multi_node.require_mtls = false;
         next.multi_node.legacy_shared_token_enabled = false;
         let values = temps_config::SecuritySettingValues::of;
@@ -9885,6 +9894,7 @@ mod tests {
                 "multi_node.legacy_shared_token_enabled": {"from": true, "to": false},
                 "multi_node.require_mtls": {"from": true, "to": false},
                 "require_mfa_for_admins": {"from": false, "to": true},
+                "require_mfa_for_all_users": {"from": true, "to": false},
             })
         );
         let event =
@@ -9898,7 +9908,8 @@ mod tests {
             event.details[0].1,
             "multi_node.legacy_shared_token_enabled: {from: yes, to: no}, \
              multi_node.require_mtls: {from: yes, to: no}, \
-             require_mfa_for_admins: {from: no, to: yes}"
+             require_mfa_for_admins: {from: no, to: yes}, \
+             require_mfa_for_all_users: {from: yes, to: no}"
         );
     }
 
