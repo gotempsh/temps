@@ -265,8 +265,11 @@ impl DeployImageJob {
             .admit_replica_image(request, context, assignment)
             .await?;
 
+        // Asked about the image the container is created from: the image ID
+        // the admission check let through when there is one, which the tag
+        // may no longer name, and the tag otherwise.
         let checked_image = self
-            .require_non_root_image(image_store, image_tag, &node_name, context)
+            .require_non_root_image(image_store, &request.image_name, &node_name, context)
             .await?;
 
         let replica = CreatedReplica {

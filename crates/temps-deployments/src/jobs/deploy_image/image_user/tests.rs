@@ -793,9 +793,14 @@ impl Replica {
 /// Deploy one replica on a node whose image store is `store`, with a job
 /// whose control plane holds a version of the image that runs as uid 1000.
 async fn deploy_replica(refuse: bool, store: Option<FakeImageStore>) -> Replica {
-    let deployer = Arc::new(TrackingMockContainerDeployer::new());
     let mut job = job(FakeImageStore::with_user(Some("1000")), None, true);
     job.config.refuse_root_images = refuse;
+    deploy_replica_of(job, store).await
+}
+
+/// Deploy one replica of `job` on a node whose image store is `store`.
+async fn deploy_replica_of(mut job: DeployImageJob, store: Option<FakeImageStore>) -> Replica {
+    let deployer = Arc::new(TrackingMockContainerDeployer::new());
     job.config.health_check_timeout_secs = 1;
     let created: Arc<dyn temps_deployer::ContainerDeployer> = deployer.clone();
     let context = context_with(Arc::new(CapturedLog::default()));
@@ -848,6 +853,54 @@ async fn a_replica_is_refused_over_its_own_nodes_copy_before_it_is_created() {
     // On, an image with a user starts.
     let store = FakeImageStore::with_user(Some("nodejs")).file("/etc/passwd", PASSWD);
     let replica = deploy_replica(true, Some(store)).await;
+    assert_eq!(replica.created(), 1, "{}", replica.error);
+    assert!(replica.may_be_kept);
+}
+
+/// Lets every image through, as a plugin whose rule the image meets does.
+struct Admits;
+
+#[async_trait]
+impl temps_deployer::image_admission::ImageAdmission for Admits {
+    async fn admit(
+        &self,
+        _request: &temps_deployer::image_admission::ImageAdmissionRequest,
+    ) -> Result<
+        temps_deployer::image_admission::ImageAdmissionDecision,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Ok(temps_deployer::image_admission::ImageAdmissionDecision::Admit)
+    }
+}
+
+/// A replica whose image was admitted is created from the image ID that was
+/// checked, not from its tag. The user that counts is that image's: what the
+/// tag names by then says nothing about the container.
+#[tokio::test]
+async fn an_admitted_replica_is_refused_over_the_image_it_is_created_from() {
+    // The ID the control plane's store gives the tag, which is admitted.
+    const ADMITTED: &str = "sha256:my-app:1";
+    let admitted_job = || {
+        let mut job = refusing(job(FakeImageStore::with_user(Some("1000")), None, true));
+        job.image_admission = Some(Arc::new(Admits));
+        job
+    };
+
+    // The admitted image runs as root; the tag has come to name one that
+    // does not.
+    let node = FakeImageStore::with_user(Some("nodejs"))
+        .file("/etc/passwd", PASSWD)
+        .image_with_user(ADMITTED, None);
+    let replica = deploy_replica_of(admitted_job(), Some(node)).await;
+    assert!(replica.error.contains("runs as root"), "{}", replica.error);
+    assert!(replica.error.contains(ADMITTED), "{}", replica.error);
+    assert_eq!(replica.created(), 0);
+
+    // The other way round, the admitted image is the one that starts.
+    let node = FakeImageStore::with_user(None)
+        .file("/etc/passwd", PASSWD)
+        .image_with_user(ADMITTED, Some("nodejs"));
+    let replica = deploy_replica_of(admitted_job(), Some(node)).await;
     assert_eq!(replica.created(), 1, "{}", replica.error);
     assert!(replica.may_be_kept);
 }
