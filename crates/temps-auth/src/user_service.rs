@@ -251,6 +251,14 @@ pub enum UserServiceError {
     #[error("User {user_id} has no MFA enrolled, so there is nothing to reset")]
     MfaNotEnrolled { user_id: i32 },
 
+    #[error("Session {session_id} of user {user_id} not found or already ended")]
+    SessionNotFound { user_id: i32, session_id: i32 },
+
+    #[error(
+        "The single sign-on challenge of user {user_id} ended before their second factor could be prepared; sign in again"
+    )]
+    SsoChallengeEnded { user_id: i32 },
+
     #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
     )]
@@ -331,6 +339,87 @@ pub async fn current_session_role<C: sea_orm::ConnectionTrait>(
     } else {
         crate::permissions::Role::User
     })
+}
+
+/// Names of the stored roles that administer the instance. A single sign-on
+/// neither links an identity to an account that holds one nor grants one
+/// without a decision by someone already signed in.
+pub(crate) const PRIVILEGED_ROLE_NAMES: [&str; 2] = ["admin", "platform_admin"];
+
+/// Whether `user_id` currently holds any of [`PRIVILEGED_ROLE_NAMES`]. One
+/// joined query, read from the database on every call like
+/// [`current_session_role`].
+pub(crate) async fn holds_privileged_role<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::{JoinType, PaginatorTrait, RelationTrait};
+    let grants = temps_entities::user_roles::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::Role.def(),
+        )
+        .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+        .filter(temps_entities::roles::Column::Name.is_in(PRIVILEGED_ROLE_NAMES))
+        .count(conn)
+        .await?;
+    Ok(grants > 0)
+}
+
+/// Hold off every other change that takes an administrator away until this
+/// transaction ends: an SSO role sync, an administrator removing the role,
+/// or deleting a user. Without it two administrators losing the role at the
+/// same moment would each see the other still holding it.
+///
+/// Taken on the `admin` role's row, after the user's row, by all of them. The
+/// weaker `NO KEY UPDATE` strength does not hold up granting the role, whose
+/// foreign key check only needs the key to stay.
+pub(crate) async fn lock_admin_removals<C: sea_orm::ConnectionTrait>(
+    txn: &C,
+) -> Result<(), sea_orm::DbErr> {
+    temps_entities::roles::Entity::find()
+        .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .lock(sea_orm::sea_query::LockType::NoKeyUpdate)
+        .one(txn)
+        .await?;
+    Ok(())
+}
+
+/// Whether anyone other than `user_id` is an active administrator: holds the
+/// `admin` role and is not deleted. Takes [`lock_admin_removals`] first, so
+/// the answer holds until the transaction ends.
+pub(crate) async fn another_active_admin<C: sea_orm::ConnectionTrait>(
+    txn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::{JoinType, PaginatorTrait, RelationTrait};
+    lock_admin_removals(txn).await?;
+    let others = temps_entities::user_roles::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::Role.def(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::User.def(),
+        )
+        .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .filter(temps_entities::user_roles::Column::UserId.ne(user_id))
+        .filter(temps_entities::users::Column::DeletedAt.is_null())
+        .count(txn)
+        .await?;
+    Ok(others > 0)
+}
+
+/// What re-authenticates the caller of an MFA enrolment.
+#[derive(Clone, Copy)]
+enum MfaSetupReauth<'a> {
+    /// The account's current password, when it has one.
+    CurrentPassword(Option<&'a str>),
+    /// A pending sign-in challenge opened by single sign-on, keyed by its
+    /// token. The caller checks it first; setup checks again that it is
+    /// still live under the lock it writes under.
+    SsoSignInChallenge(&'a str),
 }
 
 // Add a new struct for MFA setup data
@@ -536,7 +625,7 @@ where
 
 /// What [`revoke_sessions_except`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RevokedAccess {
+pub struct RevokedAccess {
     /// Console sessions (full or pending) deleted.
     pub sessions: u64,
     /// Temps-login ingress grants revoked.
@@ -696,8 +785,10 @@ impl UserService {
         user_with_roles_in(self.db.as_ref(), user_id).await
     }
 
-    /// Grant `role_type` to `user_id` and return the user with every role
-    /// they now hold. The grant and the read-back are one transaction: when
+    /// An administrator's grant of `role_type` to `user_id`: returns the user
+    /// with every role they now hold. A role request from single sign-on that
+    /// was waiting is withdrawn: confirming it later would replace the roles
+    /// just decided. The grant and the read-back are one transaction: when
     /// the read fails the grant is rolled back, so a caller is never told an
     /// assignment failed while it is in fact stored.
     pub async fn assign_role_returning_user(
@@ -712,7 +803,10 @@ impl UserService {
                 UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
             })?;
         let txn = self.db.begin().await?;
+        // The lock a sign-in recording a role request and a confirmation
+        // take, so neither lands between the grant and the withdrawal.
         temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
@@ -726,6 +820,7 @@ impl UserService {
         }
         .insert(&txn)
         .await?;
+        crate::oidc_service::withdraw_role_request(&txn, user_id).await?;
         let updated = user_with_roles_in(&txn, user_id).await?;
         txn.commit().await?;
         info!("Assigned role {} to user {}", role.id, user_id);
@@ -872,163 +967,35 @@ impl UserService {
         roles: Vec<RoleType>,
         must_change_password: bool,
     ) -> Result<UserWithRoles, UserServiceError> {
-        let now = Utc::now();
-
-        let username = username.trim().to_string();
-        let username_chars = username.chars().count();
-        if !(1..=MAX_USER_NAME_CHARS).contains(&username_chars)
-            || username.chars().any(char::is_control)
-        {
-            return Err(UserServiceError::Validation(format!(
-                "Name must contain between 1 and {MAX_USER_NAME_CHARS} characters"
-            )));
-        }
-
-        let email = normalize_user_email(&email).ok_or_else(|| {
-            UserServiceError::Validation("A valid email address is required".to_string())
-        })?;
-
-        if roles.is_empty() {
-            return Err(UserServiceError::Validation(
-                "At least one valid role is required".to_string(),
-            ));
-        }
-
-        let mut role_names = std::collections::HashSet::new();
-        if roles.iter().any(|role| !role_names.insert(role.as_str())) {
-            return Err(UserServiceError::Validation(
-                "Duplicate roles are not allowed".to_string(),
-            ));
-        }
-
-        if must_change_password && password.is_none() {
-            return Err(UserServiceError::Validation(
-                "A temporary password is required when first-login password change is enabled"
-                    .to_string(),
-            ));
-        }
-
-        // Hash password if provided using Argon2 (same as auth_service for consistency)
-        let password_hash = if let Some(pwd) = password {
-            // Validate password complexity
-            crate::auth_service::validate_password_complexity(&pwd)
-                .map_err(|e| UserServiceError::Validation(e.to_string()))?;
-            debug!("Hashing password with Argon2 for user: {}", username);
-            use argon2::PasswordHasher;
-
-            let argon2 = argon2::Argon2::default();
-            let hash = argon2
-                .hash_password(pwd.as_bytes())
-                .map_err(|e| {
-                    error!(
-                        "Failed to hash password with Argon2 for user {}: {}",
-                        username, e
-                    );
-                    UserServiceError::Internal(format!("Failed to hash password: {}", e))
-                })?
-                .to_string();
-            Some(hash)
-        } else {
-            warn!(
-                "No password provided for user: {} - password_hash will be NULL",
-                username
-            );
-            None
-        };
-
+        let new_user = NewUser::prepare(username, email, password, roles, must_change_password)?;
         let transaction = self.db.begin().await?;
-
-        // Resolve every role before writing the user. This both produces a
-        // precise error and prevents a missing role from creating an account
-        // that cannot be administered as intended.
-        let mut resolved_roles = Vec::with_capacity(roles.len());
-        for role_type in roles {
-            let role = temps_entities::roles::Entity::find()
-                .filter(temps_entities::roles::Column::Name.eq(role_type.as_str()))
-                .one(&transaction)
-                .await?
-                .ok_or_else(|| {
-                    UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
-                });
-
-            match role {
-                Ok(role) => resolved_roles.push(role),
-                Err(error) => {
-                    transaction.rollback().await.map_err(|rollback_error| {
-                        UserServiceError::Database {
-                            reason: format!(
-                                "failed to roll back user creation after {error}: {rollback_error}"
-                            ),
-                        }
-                    })?;
-                    return Err(error);
-                }
-            }
-        }
-
-        // The unique index compares case-sensitively; an account an older
-        // release stored as `Someone@…` must still block `someone@…`.
-        if let Some(holder) = other_user_with_email(&transaction, None, &email).await? {
-            warn!(
-                holder_user_id = holder.id,
-                "Refusing to create user: another account already holds the email"
-            );
-            return Err(UserServiceError::EmailTaken { email });
-        }
-
-        // Create the user and all role assignments atomically. If any write
-        // fails, dropping the uncommitted transaction rolls back every write.
-        let new_user = temps_entities::users::ActiveModel {
-            name: Set(username.clone()),
-            email: Set(email.clone()),
-            deleted_at: Set(None),
-            mfa_enabled: Set(false),
-            mfa_secret: Set(None),
-            mfa_recovery_codes: Set(None),
-            password_hash: Set(password_hash),
-            email_verified: Set(false),
-            email_verification_token: Set(None),
-            email_verification_expires: Set(None),
-            password_reset_token: Set(None),
-            password_reset_expires: Set(None),
-            must_change_password: Set(must_change_password),
-            ..Default::default()
-        };
-
-        let user = new_user
-            .insert(&transaction)
-            .await
-            .map_err(|error| email_taken_or(error, &email))?;
-
         // Build the response from the records already resolved inside this
         // transaction. Once commit succeeds there must be no fallible read
         // that can turn a successfully-created account into an HTTP 500.
-        let response_roles = resolved_roles
-            .iter()
-            .cloned()
-            .map(ServiceRole::from)
-            .collect();
-
-        // Assign roles
-        for role in resolved_roles {
-            let new_user_role = temps_entities::user_roles::ActiveModel {
-                user_id: Set(user.id),
-                role_id: Set(role.id),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            };
-
-            new_user_role.insert(&transaction).await?;
-        }
-
+        let (user, roles) = new_user.insert_on(&transaction).await?;
         transaction.commit().await?;
 
         info!("Created new user with id: {}", user.id);
         Ok(UserWithRoles {
             user: ServiceUser::from(user),
-            roles: response_roles,
+            roles: roles.into_iter().map(ServiceRole::from).collect(),
         })
+    }
+
+    /// [`Self::create_user`] inside the caller's transaction, for an account
+    /// that signs in without a password. On an error the caller must not
+    /// commit.
+    pub(crate) async fn create_passwordless_user_on<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        username: String,
+        email: String,
+        role: RoleType,
+    ) -> Result<temps_entities::users::Model, UserServiceError> {
+        let (user, _) = NewUser::prepare(username, email, None, vec![role], false)?
+            .insert_on(conn)
+            .await?;
+        Ok(user)
     }
 
     pub async fn delete_user(
@@ -1052,6 +1019,8 @@ impl UserService {
             return Err(UserServiceError::AlreadyDeleted(user_id));
         }
 
+        lock_admin_removals(&transaction).await?;
+
         // Soft delete the user by setting deleted_at and changing email to prevent duplicates
         let now = Utc::now();
         let deleted_email = deleted_user_email(now.timestamp(), &user.email);
@@ -1061,6 +1030,9 @@ impl UserService {
         user_update.email = Set(deleted_email);
 
         let deleted_user = user_update.update(&transaction).await?;
+        // A role the user's sign-in asked for does not wait for them to be
+        // restored.
+        crate::oidc_service::withdraw_role_request(&transaction, user_id).await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id)
             .await
             .map_err(|e| UserServiceError::IngressGrantRevocation {
@@ -1093,8 +1065,21 @@ impl UserService {
 
         // Delete the user_role entry. Losing a role can take away the
         // permission a Temps-login ingress grant was minted on, so the
-        // user's grants are revoked in the same transaction.
+        // user's grants are revoked in the same transaction. So is a role
+        // request from single sign-on that was waiting: confirming it later
+        // would undo this decision. The user's row lock, which a sign-in
+        // recording a request and a confirmation take, orders the three.
         let transaction = self.db.begin().await?;
+        temps_entities::users::Entity::find_by_id(user_id_val)
+            .select_only()
+            .column(temps_entities::users::Column::Id)
+            .lock_exclusive()
+            .into_tuple::<i32>()
+            .one(&transaction)
+            .await?;
+        if role_type == RoleType::Admin {
+            lock_admin_removals(&transaction).await?;
+        }
         let delete_result = temps_entities::user_roles::Entity::delete_many()
             .filter(temps_entities::user_roles::Column::UserId.eq(user_id_val))
             .filter(temps_entities::user_roles::Column::RoleId.eq(role.id))
@@ -1109,6 +1094,7 @@ impl UserService {
             )));
         }
 
+        crate::oidc_service::withdraw_role_request(&transaction, user_id_val).await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id_val)
             .await
             .map_err(|e| UserServiceError::IngressGrantRevocation {
@@ -1452,6 +1438,28 @@ impl UserService {
         user_id: i32,
         current_password: Option<&str>,
     ) -> Result<MfaSetupData, UserServiceError> {
+        self.setup_mfa_with(user_id, MfaSetupReauth::CurrentPassword(current_password))
+            .await
+    }
+
+    /// [`Self::setup_mfa`] for a user who has just signed in through single
+    /// sign-on and must enrol before their sign-in completes: the identity
+    /// provider's sign-in, held as a pending challenge, stands in for the
+    /// password re-check. Callers verify that challenge first.
+    pub(crate) async fn setup_mfa_at_sso_sign_in(
+        &self,
+        user_id: i32,
+        challenge_token: &str,
+    ) -> Result<MfaSetupData, UserServiceError> {
+        self.setup_mfa_with(user_id, MfaSetupReauth::SsoSignInChallenge(challenge_token))
+            .await
+    }
+
+    async fn setup_mfa_with(
+        &self,
+        user_id: i32,
+        reauth: MfaSetupReauth<'_>,
+    ) -> Result<MfaSetupData, UserServiceError> {
         // Serialize setup per user and cap total Argon2 work across accounts.
         // This guard is acquired before any database or CPU work so repeated
         // requests cannot amplify password hashing for one account.
@@ -1471,8 +1479,15 @@ impl UserService {
 
         // Re-authenticate via current password before generating any new
         // credentials. Accounts with no password set (SSO-only) skip this
-        // check entirely — there is nothing to re-verify.
-        if let Some(hash) = &initial_user.password_hash {
+        // check entirely — there is nothing to re-verify, and so does an
+        // enrolment the caller holds a fresh SSO sign-in challenge for.
+        let current_password = match reauth {
+            MfaSetupReauth::CurrentPassword(current_password) => Some(current_password),
+            MfaSetupReauth::SsoSignInChallenge(_) => None,
+        };
+        if let (Some(current_password), Some(hash)) =
+            (current_password, &initial_user.password_hash)
+        {
             let provided = current_password
                 .filter(|p| !p.is_empty())
                 .ok_or(UserServiceError::CurrentPasswordRequired { user_id })?;
@@ -1519,6 +1534,39 @@ impl UserService {
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
         if user.mfa_enabled {
             return Err(UserServiceError::MfaAlreadyEnabled(user_id));
+        }
+        // An enrolment authorized by a single sign-on challenge writes only
+        // while that challenge is still live: waiting for the setup permit
+        // and generating the candidate take time, and a challenge revoked
+        // (a link reset, a provider teardown) or expired meanwhile no longer
+        // authorizes anything. The challenge row is held `FOR SHARE` until
+        // this commits: a revocation that deletes it first is waited for and
+        // the row is then gone, and one that comes later waits for this
+        // commit. That holds whether or not the revocation takes the user
+        // lock (provider teardown does not).
+        if let MfaSetupReauth::SsoSignInChallenge(token) = reauth {
+            let live = temps_entities::sessions::Entity::find()
+                .filter(
+                    temps_entities::sessions::Column::SessionToken
+                        .eq(crate::auth_service::stored_session_token(token)),
+                )
+                .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+                .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+                .lock_shared()
+                .one(&transaction)
+                .await?
+                // Expiry is judged once the lock is held: the read can wait
+                // on a revocation that then rolls back, and a cutoff taken
+                // before that wait would accept a challenge that expired
+                // during it.
+                .is_some_and(|challenge| challenge.expires_at > Utc::now());
+            if !live {
+                warn!(
+                    user_id,
+                    "MFA enrolment refused: its single sign-on challenge ended while the second factor was prepared"
+                );
+                return Err(UserServiceError::SsoChallengeEnded { user_id });
+            }
         }
 
         // Only the encrypted seed is persisted; the plaintext goes back to the
@@ -1765,6 +1813,181 @@ fn email_taken_or(error: sea_orm::DbErr, email: &str) -> UserServiceError {
     }
 }
 
+/// An account checked and ready to be written.
+struct NewUser {
+    username: String,
+    email: String,
+    password_hash: Option<String>,
+    roles: Vec<RoleType>,
+    must_change_password: bool,
+}
+
+impl NewUser {
+    /// Check what the caller asked for and hash the password, which takes
+    /// long enough to keep out of the transaction that writes the account.
+    fn prepare(
+        username: String,
+        email: String,
+        password: Option<String>,
+        roles: Vec<RoleType>,
+        must_change_password: bool,
+    ) -> Result<Self, UserServiceError> {
+        let username = username.trim().to_string();
+        let username_chars = username.chars().count();
+        if !(1..=MAX_USER_NAME_CHARS).contains(&username_chars)
+            || username.chars().any(char::is_control)
+        {
+            return Err(UserServiceError::Validation(format!(
+                "Name must contain between 1 and {MAX_USER_NAME_CHARS} characters"
+            )));
+        }
+
+        let email = normalize_user_email(&email).ok_or_else(|| {
+            UserServiceError::Validation("A valid email address is required".to_string())
+        })?;
+
+        if roles.is_empty() {
+            return Err(UserServiceError::Validation(
+                "At least one valid role is required".to_string(),
+            ));
+        }
+
+        let mut role_names = std::collections::HashSet::new();
+        if roles.iter().any(|role| !role_names.insert(role.as_str())) {
+            return Err(UserServiceError::Validation(
+                "Duplicate roles are not allowed".to_string(),
+            ));
+        }
+
+        if must_change_password && password.is_none() {
+            return Err(UserServiceError::Validation(
+                "A temporary password is required when first-login password change is enabled"
+                    .to_string(),
+            ));
+        }
+
+        // Hash password if provided using Argon2 (same as auth_service for consistency)
+        let password_hash = if let Some(pwd) = password {
+            // Validate password complexity
+            crate::auth_service::validate_password_complexity(&pwd)
+                .map_err(|e| UserServiceError::Validation(e.to_string()))?;
+            debug!("Hashing password with Argon2 for user: {}", username);
+            use argon2::PasswordHasher;
+
+            let argon2 = argon2::Argon2::default();
+            let hash = argon2
+                .hash_password(pwd.as_bytes())
+                .map_err(|e| {
+                    error!(
+                        "Failed to hash password with Argon2 for user {}: {}",
+                        username, e
+                    );
+                    UserServiceError::Internal(format!("Failed to hash password: {}", e))
+                })?
+                .to_string();
+            Some(hash)
+        } else {
+            warn!(
+                "No password provided for user: {} - password_hash will be NULL",
+                username
+            );
+            None
+        };
+
+        Ok(Self {
+            username,
+            email,
+            password_hash,
+            roles,
+            must_change_password,
+        })
+    }
+
+    /// Write the account and its roles through `conn`. The caller's
+    /// transaction makes it all or nothing: on an error it must not commit.
+    async fn insert_on<C: sea_orm::ConnectionTrait>(
+        self,
+        conn: &C,
+    ) -> Result<
+        (
+            temps_entities::users::Model,
+            Vec<temps_entities::roles::Model>,
+        ),
+        UserServiceError,
+    > {
+        let Self {
+            username,
+            email,
+            password_hash,
+            roles,
+            must_change_password,
+        } = self;
+        let now = Utc::now();
+
+        // Resolve every role before writing the user. This both produces a
+        // precise error and prevents a missing role from creating an account
+        // that cannot be administered as intended.
+        let mut resolved_roles = Vec::with_capacity(roles.len());
+        for role_type in roles {
+            let role = temps_entities::roles::Entity::find()
+                .filter(temps_entities::roles::Column::Name.eq(role_type.as_str()))
+                .one(conn)
+                .await?
+                .ok_or_else(|| {
+                    UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
+                })?;
+            resolved_roles.push(role);
+        }
+
+        // The unique index compares case-sensitively; an account an older
+        // release stored as `Someone@…` must still block `someone@…`.
+        if let Some(holder) = other_user_with_email(conn, None, &email).await? {
+            warn!(
+                holder_user_id = holder.id,
+                "Refusing to create user: another account already holds the email"
+            );
+            return Err(UserServiceError::EmailTaken { email });
+        }
+
+        let new_user = temps_entities::users::ActiveModel {
+            name: Set(username.clone()),
+            email: Set(email.clone()),
+            deleted_at: Set(None),
+            mfa_enabled: Set(false),
+            mfa_secret: Set(None),
+            mfa_recovery_codes: Set(None),
+            password_hash: Set(password_hash),
+            email_verified: Set(false),
+            email_verification_token: Set(None),
+            email_verification_expires: Set(None),
+            password_reset_token: Set(None),
+            password_reset_expires: Set(None),
+            must_change_password: Set(must_change_password),
+            ..Default::default()
+        };
+
+        let user = new_user
+            .insert(conn)
+            .await
+            .map_err(|error| email_taken_or(error, &email))?;
+
+        // Assign roles
+        for role in &resolved_roles {
+            let new_user_role = temps_entities::user_roles::ActiveModel {
+                user_id: Set(user.id),
+                role_id: Set(role.id),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+
+            new_user_role.insert(conn).await?;
+        }
+
+        Ok((user, resolved_roles))
+    }
+}
+
 /// The account other than `except_user_id` that already holds `email`,
 /// compared case-insensitively.
 ///
@@ -1827,6 +2050,9 @@ async fn user_with_roles_in<C: sea_orm::ConnectionTrait>(
         roles: roles.into_iter().map(|r| r.into()).collect(),
     })
 }
+
+mod sessions;
+pub use sessions::UserSessionView;
 
 #[cfg(test)]
 mod tests {
@@ -1906,6 +2132,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             }]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_errors([DbErr::Custom("connection reset".to_string())])
             .into_connection();
         let db = Arc::new(db);
@@ -1941,6 +2168,7 @@ mod tests {
             .append_query_results([vec![role(RoleType::Admin)]])
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![grant.clone()]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![grant]])
             .append_query_results([vec![role(RoleType::Admin)]])
