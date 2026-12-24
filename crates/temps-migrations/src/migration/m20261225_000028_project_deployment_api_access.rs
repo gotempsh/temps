@@ -1,0 +1,206 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What a project's deployments may do in the Temps API, and a send-only
+//! telemetry token of their own.
+//!
+//! `project_deployment_api_access` holds a project's choice. A project without
+//! a row has full access, as before, so nothing changes for the projects that
+//! exist when this runs. The insert trigger records the instance's default for
+//! projects created later, whichever code path creates them; with no default
+//! chosen, or one it does not know, it writes nothing and the new project has
+//! full access too.
+//!
+//! `deployment_tokens.managed_purpose` marks a token Temps mints for one
+//! purpose: `telemetry` is the one the OTLP exporter of a deployment
+//! authenticates with. One per project and environment. It is not
+//! `auto_injected`, so it is never handed out as `TEMPS_API_TOKEN`.
+//!
+//! `down` deletes the telemetry tokens along with the column. Kept, they would
+//! look like the deploy pipeline's own API token to the backfill of
+//! `m20261222_000001` if that one is reverted and applied again. A running
+//! deployment then sends no telemetry until it is deployed again.
+
+use sea_orm_migration::prelude::*;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "
+                CREATE TABLE IF NOT EXISTS project_deployment_api_access (
+                    project_id integer PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                    mode text NOT NULL CHECK (mode IN ('none', 'features', 'full')),
+                    features jsonb NOT NULL DEFAULT '[]'::jsonb,
+                    updated_at timestamptz NOT NULL DEFAULT now()
+                );
+
+                ALTER TABLE deployment_tokens
+                    ADD COLUMN IF NOT EXISTS managed_purpose text;
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_deployment_tokens_one_managed_per_scope
+                    ON deployment_tokens
+                        (project_id, COALESCE(environment_id, 0), managed_purpose)
+                    WHERE managed_purpose IS NOT NULL;
+
+                CREATE OR REPLACE FUNCTION set_new_project_deployment_api_access()
+                RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+                BEGIN
+                    EXECUTE format(
+                        'INSERT INTO %1$I.project_deployment_api_access (project_id, mode)
+                         SELECT $1, data::jsonb ->> ''default_deployment_api_access''
+                         FROM %1$I.settings
+                         WHERE id = 1
+                           AND data::jsonb ->> ''default_deployment_api_access''
+                               IN (''none'', ''features'')
+                         ON CONFLICT (project_id) DO NOTHING',
+                        TG_TABLE_SCHEMA
+                    ) USING NEW.id;
+                    RETURN NEW;
+                END;
+                $$;
+
+                DROP TRIGGER IF EXISTS new_project_deployment_api_access ON projects;
+                CREATE TRIGGER new_project_deployment_api_access
+                    AFTER INSERT ON projects FOR EACH ROW
+                    EXECUTE FUNCTION set_new_project_deployment_api_access();
+                ",
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "
+                DROP TRIGGER IF EXISTS new_project_deployment_api_access ON projects;
+                DROP FUNCTION IF EXISTS set_new_project_deployment_api_access();
+                DROP TABLE IF EXISTS project_deployment_api_access;
+                DO $$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'deployment_tokens'
+                          AND column_name = 'managed_purpose'
+                    ) THEN
+                        DELETE FROM deployment_tokens WHERE managed_purpose IS NOT NULL;
+                    END IF;
+                END $$;
+                DROP INDEX IF EXISTS idx_deployment_tokens_one_managed_per_scope;
+                ALTER TABLE deployment_tokens DROP COLUMN IF EXISTS managed_purpose;
+                ",
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    async fn modes(db: &impl ConnectionTrait) -> Vec<(i32, String)> {
+        db.query_all(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT project_id, mode FROM project_deployment_api_access ORDER BY project_id",
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "project_id").unwrap(),
+                row.try_get("", "mode").unwrap(),
+            )
+        })
+        .collect()
+    }
+
+    /// Projects that exist keep full access, and so does a new one until the
+    /// instance's default says otherwise; an unknown default never stops a
+    /// project from being created. Applying it twice changes nothing, and
+    /// `down` takes the telemetry tokens with it and leaves the others.
+    #[tokio::test]
+    async fn only_new_projects_follow_the_default_and_down_keeps_other_tokens() {
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping deployment API access migration test: Docker unavailable");
+            return;
+        }
+        let test = temps_test_utils::TestDatabase::new().await.unwrap();
+        let db = test.connection_arc();
+        db.execute_unprepared(
+            "CREATE TABLE projects (id integer PRIMARY KEY);
+             CREATE TABLE settings (id integer PRIMARY KEY, data json NOT NULL);
+             CREATE TABLE deployment_tokens
+                 (id integer PRIMARY KEY, project_id integer, environment_id integer);
+             INSERT INTO projects (id) VALUES (10);
+             INSERT INTO deployment_tokens VALUES (1, 10, 5);",
+        )
+        .await
+        .unwrap();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.up(&manager).await.unwrap();
+        db.execute_unprepared("INSERT INTO projects (id) VALUES (20)")
+            .await
+            .unwrap();
+        assert!(modes(db.as_ref()).await.is_empty());
+
+        db.execute_unprepared(
+            r#"INSERT INTO settings VALUES (1, '{"default_deployment_api_access":"features"}');
+               INSERT INTO projects (id) VALUES (30);
+               UPDATE settings SET data = '{"default_deployment_api_access":"none"}';
+               INSERT INTO projects (id) VALUES (40);
+               UPDATE settings SET data = '{"default_deployment_api_access":"full"}';
+               INSERT INTO projects (id) VALUES (50);
+               UPDATE settings SET data = '{"default_deployment_api_access":"later"}';
+               INSERT INTO projects (id) VALUES (60);"#,
+        )
+        .await
+        .unwrap();
+        let expected = vec![(30, "features".to_string()), (40, "none".to_string())];
+        assert_eq!(modes(db.as_ref()).await, expected);
+
+        db.execute_unprepared(
+            "INSERT INTO deployment_tokens (id, project_id, environment_id, managed_purpose)
+             VALUES (2, 10, 5, 'telemetry')",
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.execute_unprepared(
+                "INSERT INTO deployment_tokens (id, project_id, environment_id, managed_purpose)
+                 VALUES (3, 10, 5, 'telemetry')",
+            )
+            .await
+            .is_err(),
+            "one telemetry token per environment"
+        );
+
+        Migration.up(&manager).await.unwrap();
+        assert_eq!(modes(db.as_ref()).await, expected);
+
+        Migration.down(&manager).await.unwrap();
+        let left: Vec<i32> = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM deployment_tokens",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get("", "id").unwrap())
+            .collect();
+        assert_eq!(left, vec![1]);
+        Migration.down(&manager).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+    }
+}

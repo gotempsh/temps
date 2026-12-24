@@ -3,4 +3,5 @@
 
 pub mod audit;
 pub mod ci_dispatch;
+pub mod deployment_api_access;
 pub mod deployment_tokens;

@@ -205,7 +205,32 @@ A backup you have never restored is a hope, not a backup. Before you rely on it:
 - **Least privilege.** Use the `reader` or `api_reader` role for read-only integrations, or the `custom` role with only the permissions a pipeline needs. A key can never be granted permissions its creator does not have.
 - **Expiry.** Keys expire after 90 days unless you set another `expires_at`. Prefer shorter lifetimes for CI keys.
 - **Rotate and revoke.** Rotate a key with `POST /api/api-keys/{id}/rotate`, or deactivate it, from **Settings → API Keys**. Each key's page shows when it was last used, so you can find and remove unused ones.
-- **Deployment tokens.** Each project gets an automatically generated token, injected into its containers as `TEMPS_API_TOKEN`. It has full access to that project and does not expire. Treat it as a secret of the application, and rotate it from the project's deployment tokens if it leaks.
+- **Deployment tokens.** Each environment gets an automatically generated token, injected into its containers as `TEMPS_API_TOKEN`. It has full access to that project and does not expire until you limit it, below. Treat it as a secret of the application, and rotate it from the project's deployment tokens if it leaks.
+
+### Limit what an app may do {{ anchor: true, id: 'deployment-api-access' }}
+
+Choose what a project's apps may do in the Temps API under **Project settings → Deployment tokens**, or with the CLI:
+
+```bash
+# What the apps may do now, and the features Temps has seen them use
+temps projects deployment-access --project my-app
+
+# Only feature flags and email
+temps projects deployment-access --project my-app --features flags,email
+
+# No TEMPS_API_TOKEN at all
+temps projects deployment-access --project my-app --mode none
+```
+
+The choice applies to running apps at once, so a feature you left out stops working right away and works again as soon as you add it. After `none`, the variable itself disappears on the next deploy. A token you revoked stays revoked. Changing one token by hand still works, and lasts until you save the project's choice again.
+
+Traces, metrics and logs do not depend on it. Every environment has a second token for them, which can only send telemetry. It is in `OTEL_EXPORTER_OTLP_HEADERS` from the next deploy, and is listed among the project's deployment tokens, where you can deactivate it.
+
+Temps can tell from its own records that a project uses feature flags, email or the AI gateway. Check the code for the others (visitors, analytics, errors, KV and Blob) before you limit them. Uploading source maps during a build needs full access. Without it, set `SENTRY_AUTH_TOKEN` in the project to a full-access token you made for that.
+
+Projects that existed before this choice, and new ones, start with full access. To start new projects with less, change **Settings → Security → App access to the Temps API**.
+
+These credentials are separate and keep their own permissions: a `TEMPS_API_TOKEN` you set yourself, a workspace sandbox's token, an agent run's token, and the tokens and API keys people create.
 
 ---
 

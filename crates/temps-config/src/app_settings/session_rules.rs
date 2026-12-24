@@ -4,7 +4,8 @@
 //! How long a console session lasts, who needs a second factor to get one,
 //! and when a settings change makes signing in easier.
 
-use super::AppSettings;
+use super::{AppSettings, DeploymentApiAccess};
+use serde::Deserialize;
 
 /// Console session lifetime when none is configured: 7 days.
 pub const DEFAULT_SESSION_LIFETIME_HOURS: u32 = 168;
@@ -44,7 +45,7 @@ fn readable_idle_limit(settings: &serde_json::Value) -> Option<u32> {
 /// 7-day default over an unrelated bad section would hand out sessions far
 /// longer than an administrator's limit, so a value that is itself unreadable
 /// reads as the shortest lifetime. Nor may such a section switch off the MFA
-/// rules.
+/// rules, or widen what new projects' deployments may do in the Temps API.
 pub(super) fn readable_sign_in_rules(settings: &serde_json::Value) -> AppSettings {
     let mfa_rule = |name: &str| {
         settings
@@ -53,6 +54,13 @@ pub(super) fn readable_sign_in_rules(settings: &serde_json::Value) -> AppSetting
             .unwrap_or_default()
     };
     AppSettings {
+        // Dropping this would let an unrelated save give every new project's
+        // deployments full access again. A name nobody knows is full access,
+        // as the trigger on `projects` reads it.
+        default_deployment_api_access: settings
+            .get("default_deployment_api_access")
+            .and_then(|access| DeploymentApiAccess::deserialize(access).ok())
+            .unwrap_or_default(),
         session_lifetime_hours: match settings.get("session_lifetime_hours") {
             None | Some(serde_json::Value::Null) => default_session_lifetime_hours(),
             Some(hours) => hours

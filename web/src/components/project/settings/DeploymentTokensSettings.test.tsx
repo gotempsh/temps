@@ -95,6 +95,16 @@ test('says which token deploys inject, and that an inactive or expired one stops
   }
 })
 
+test('says what the telemetry token is for, and what deactivating it stops', () => {
+  const telemetry = { auto_injected: false, managed_purpose: 'telemetry' }
+  expect(injectedTokenNote({ ...telemetry, is_active: true })).toContain(
+    'nothing else'
+  )
+  expect(injectedTokenNote({ ...telemetry, is_active: false })).toContain(
+    'not accepted'
+  )
+})
+
 test('says what deleting the injected token leads to on the next deploy', () => {
   const projectWide = {
     auto_injected: true,

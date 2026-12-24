@@ -13,7 +13,8 @@ const TEST_ENCRYPTION_KEY: &str =
 
 /// Set up a test environment with Docker-based PostgreSQL.
 /// Returns None if Docker is not available (test should skip gracefully).
-async fn setup_test_env() -> Option<(TestDatabase, DeploymentTokenService, projects::Model)> {
+pub(crate) async fn setup_test_env(
+) -> Option<(TestDatabase, DeploymentTokenService, projects::Model)> {
     let db = match TestDatabase::with_migrations().await {
         Ok(db) => db,
         Err(e) => {
@@ -952,6 +953,7 @@ fn test_token_response_structure() {
         created_by: Some(1),
         auto_injected: false,
         unused: false,
+        managed_purpose: None,
     };
 
     assert_eq!(response.id, 1);
@@ -968,6 +970,7 @@ fn issued(outcome: DeploymentTokenForDeploy) -> IssuedDeploymentToken {
         DeploymentTokenForDeploy::Withheld { token_id, reason } => {
             panic!("token {token_id} was withheld: {reason}")
         }
+        DeploymentTokenForDeploy::TurnedOff => panic!("the project gives no API token"),
     }
 }
 
@@ -1606,7 +1609,7 @@ async fn other_project_scope(
     (project, environment, deployment)
 }
 
-async fn environment_with_deployment(
+pub(super) async fn environment_with_deployment(
     db: &TestDatabase,
     project_id: i32,
     name: &str,
@@ -2139,6 +2142,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         created_by: None,
         sandbox_id: None,
         auto_injected: false,
+        managed_purpose: None,
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)

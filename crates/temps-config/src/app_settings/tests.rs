@@ -1198,6 +1198,49 @@ fn require_mfa_for_admins_round_trips_through_json() {
     assert!(back.require_mfa_for_admins);
 }
 
+/// The stored name is what the trigger on `projects` reads
+/// (`m20261225_000028`), and settings saved before it existed keep giving new
+/// projects full access.
+#[test]
+fn the_default_deployment_api_access_is_full_and_stored_by_name() {
+    use temps_entities::project_deployment_api_access::DeploymentApiAccess;
+    let legacy = AppSettings::from_json(serde_json::json!({ "preview_domain": "localho.st" }));
+    assert_eq!(
+        legacy.default_deployment_api_access,
+        DeploymentApiAccess::Full
+    );
+    for (access, stored) in [
+        (DeploymentApiAccess::Full, "full"),
+        (DeploymentApiAccess::Features, "features"),
+        (DeploymentApiAccess::NoToken, "none"),
+    ] {
+        let json = AppSettings {
+            default_deployment_api_access: access,
+            ..AppSettings::default()
+        }
+        .to_json();
+        assert_eq!(json["default_deployment_api_access"], stored);
+        assert_eq!(
+            AppSettings::from_json(json).default_deployment_api_access,
+            access
+        );
+    }
+
+    // An unrelated section that does not parse keeps the stored choice, so
+    // the next save cannot give new projects full access again.
+    for (stored, expected) in [
+        ("none", DeploymentApiAccess::NoToken),
+        ("features", DeploymentApiAccess::Features),
+        ("later", DeploymentApiAccess::Full),
+    ] {
+        let settings = AppSettings::from_json(serde_json::json!({
+            "default_deployment_api_access": stored,
+            "trusted_proxy_cidrs": 42
+        }));
+        assert_eq!(settings.default_deployment_api_access, expected, "{stored}");
+    }
+}
+
 #[test]
 fn observability_compression_defaults_to_24_hours() {
     let compression = ObservabilityCompressionSettings::default();

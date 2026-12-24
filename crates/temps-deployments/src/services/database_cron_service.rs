@@ -2083,7 +2083,7 @@ impl DatabaseCronConfigService {
                          {reason}; sending the cron request without an Authorization header"
                     );
                 }
-                Ok(None) => {
+                Ok(Some(DeploymentTokenForDeploy::TurnedOff) | None) => {
                     info!(
                         cron_id = cron.id,
                         project_id = cron.project_id,

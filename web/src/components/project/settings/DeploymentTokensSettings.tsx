@@ -62,6 +62,7 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import type { DeploymentTokenResponse } from '@/api/client/types.gen'
 import { dayCount, expiryRequired } from '@/lib/credential-limits'
+import { DeploymentApiAccessCard } from './DeploymentApiAccessCard'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenDeleteConsequences,
@@ -325,6 +326,8 @@ export function DeploymentTokensSettings({
           </Button>
         }
       />
+      <DeploymentApiAccessCard projectId={project.id} />
+
       <div>
         {revealedToken && (
           <div className="mb-4 rounded-md border border-amber-300 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-950/40">
