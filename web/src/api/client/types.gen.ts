@@ -3553,8 +3553,8 @@ export type AppSettings = {
      * password or through single sign-on, before a session is issued. A
      * session that began without a second factor stops working, and its
      * owner signs in again. API keys, deployment tokens and existing CLI
-     * logins are not sign-ins and keep working; a new `temps login` is approved
-     * in a console session, so it needs the second factor too. Defaults to off.
+     * logins are not sign-ins and keep working; a new one approved in the
+     * browser needs the second factor too. Defaults to off.
      *
      * `require_mfa_for_admins` stays the stricter rule for administrators:
      * with both on, an administrator without a second factor cannot set one
@@ -3811,7 +3811,7 @@ export type AppSettingsResponse = {
      * When enabled, everybody needs a second factor to sign in. Whoever has
      * none sets it up while signing in, and sessions that began without one
      * stop working. API keys and existing CLI logins are not affected; a new
-     * `temps login` is approved in a console session, so it needs one too.
+     * one approved in the browser needs one too.
      */
     require_mfa_for_all_users: boolean;
     /**
@@ -52778,8 +52778,8 @@ export type AppSettingsWritable = {
      * password or through single sign-on, before a session is issued. A
      * session that began without a second factor stops working, and its
      * owner signs in again. API keys, deployment tokens and existing CLI
-     * logins are not sign-ins and keep working; a new `temps login` is approved
-     * in a console session, so it needs the second factor too. Defaults to off.
+     * logins are not sign-ins and keep working; a new one approved in the
+     * browser needs the second factor too. Defaults to off.
      *
      * `require_mfa_for_admins` stays the stricter rule for administrators:
      * with both on, an administrator without a second factor cannot set one
@@ -123529,7 +123529,7 @@ export type ResetUserMfaErrors = {
      */
     404: unknown;
     /**
-     * User is deleted, or has no MFA enrolled
+     * User is deleted, has no MFA enrolled, or is the only administrator who can sign in
      */
     409: unknown;
     /**
