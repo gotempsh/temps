@@ -15099,7 +15099,7 @@ export type DnsRecordResponse = {
 };
 
 /**
- * Result of a single DNS record creation
+ * What setup did with a single DNS record
  */
 export type DnsRecordSetupResult = {
     /**
@@ -15119,7 +15119,9 @@ export type DnsRecordSetupResult = {
      */
     record_type: string;
     /**
-     * Whether the record was created successfully
+     * Whether the record is in place: created now, or already there. A record
+     * that is there without its effect (another value conflicts with it, or
+     * it is disabled or proxied) is not in place; `message` says why
      */
     success: boolean;
 };
@@ -42685,7 +42687,7 @@ export type SetupDnsResponse = {
      */
     message: string;
     /**
-     * Number of records that were successfully created
+     * Number of records created now, without those already in place
      */
     records_created: number;
     /**
@@ -42693,7 +42695,7 @@ export type SetupDnsResponse = {
      */
     results: Array<DnsRecordSetupResult>;
     /**
-     * Overall success status
+     * Whether every record is in place
      */
     success: boolean;
     /**

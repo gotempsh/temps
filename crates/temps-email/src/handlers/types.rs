@@ -494,14 +494,16 @@ pub struct SetupDnsRequest {
     pub dns_provider_id: i32,
 }
 
-/// Result of a single DNS record creation
+/// What setup did with a single DNS record
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DnsRecordSetupResult {
     /// Record type (TXT, CNAME, MX)
     pub record_type: String,
     /// Record name
     pub name: String,
-    /// Whether the record was created successfully
+    /// Whether the record is in place: created now, or already there. A record
+    /// that is there without its effect (another value conflicts with it, or
+    /// it is disabled or proxied) is not in place; `message` says why
     pub success: bool,
     /// Whether the operation was automatic or manual
     pub automatic: bool,
@@ -512,9 +514,9 @@ pub struct DnsRecordSetupResult {
 /// Response from DNS setup operation
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SetupDnsResponse {
-    /// Overall success status
+    /// Whether every record is in place
     pub success: bool,
-    /// Number of records that were successfully created
+    /// Number of records created now, without those already in place
     pub records_created: u32,
     /// Total number of records attempted
     pub total_records: u32,
