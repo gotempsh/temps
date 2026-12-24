@@ -175,7 +175,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 
 **Subcommands:**
 
-- `secrets` - Manage project secrets — mounted into the deployed container as files at /run/secrets/<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
+- `secrets` - Manage project secrets — mounted into the deployed container as files at /run/secrets/\<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
 - `list` (`ls`) - List all services
 - `create` (`new`) - Create a new service (git-based or manual deployment); add it to a project with `project-groups add`
 - `cloudflare-capability` (`delivery-capability`) - Show whether Cloudflare/Bunny delivery is ready and which one new services get by default
@@ -217,13 +217,13 @@ Manage services: each one deployable app (the console calls these Services). To 
 
 ### `projects secrets`
 
-Manage project secrets — mounted into the deployed container as files at /run/secrets/<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
+Manage project secrets — mounted into the deployed container as files at /run/secrets/\<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
 
 **Subcommands:**
 
 - `get` - Show one project secret's metadata (the value is never returned)
 - `list` (`ls`) - List secrets for a project (values are never returned)
-- `create` (`add`) - Create a project secret (mounted at /run/secrets/<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
+- `create` (`add`) - Create a project secret (mounted at /run/secrets/\<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
 - `update` - Update a project secret (a redeploy is required for running containers to pick it up)
 - `delete` (`rm`) - Delete a project secret
 
@@ -254,14 +254,14 @@ List secrets for a project (values are never returned)
 
 #### `projects secrets create` (alias: `add`)
 
-Create a project secret (mounted at /run/secrets/<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
+Create a project secret (mounted at /run/secrets/\<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `-k, --key <key>` | Secret key — becomes the filename at /run/secrets/<KEY>. Letters, digits, underscore; must start with a letter or underscore. | - | Yes |
+| `-k, --key <key>` | Secret key — becomes the filename at /run/secrets/\<KEY>. Letters, digits, underscore; must start with a letter or underscore. | - | Yes |
 | `-v, --value <value>` | Secret value on the command line (<=1 MiB; visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file | - | No |
 | `-e, --environment <name>` | Scope to one environment (repeatable; default: all) | `` | No |
 | `-s, --service <name>` | Docker Compose service allowed to read this secret (repeatable; default: every service). Ignored for non-Compose projects, which deploy a single container. | `` | No |
@@ -615,11 +615,11 @@ Create a new project from a template
 | `--memory-request <n>` | Memory request override in MiB | - | No |
 | `--private` | Whether to make the repository private (defaults to true) | - | No |
 | `--no-private` | Set private to false | - | No |
-| `--project-name <value>` | Name for the new project [required] | - | No |
+| `--project-name <value>` | Name for the new project [required] | - | Yes |
 | `--repository-name <value>` | Name for the new repository to create | - | No |
 | `--repository-owner <value>` | Owner/organization for the new repository (defaults to authenticated user) | - | No |
 | `--storage-service-ids <n>` | External storage service IDs to attach to the project (repeatable) | - | No |
-| `--template-slug <value>` | Template slug to use as the base [required] | - | No |
+| `--template-slug <value>` | Template slug to use as the base [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -656,8 +656,8 @@ Update compose security
 | `--no-acknowledge-legacy-migration` | Set acknowledge_legacy_migration to false | - | No |
 | `--acknowledge-risks` | Body field acknowledge_risks | - | No |
 | `--no-acknowledge-risks` | Set acknowledge_risks to false | - | No |
-| `--expected-policy <json>` | Policy read by the editor; compared while holding the project lock (JSON) [required] | - | No |
-| `--policy <json>` | Body field policy (JSON) [required] | - | No |
+| `--expected-policy <json>` | Policy read by the editor; compared while holding the project lock (JSON) [required] | - | Yes |
+| `--policy <json>` | Body field policy (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -671,7 +671,7 @@ Update automatic deployment setting for a project
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--automatic-deploy` | Body field automatic_deploy [required] | - | No |
+| `--automatic-deploy` | Body field automatic_deploy [required] | - | Yes |
 | `--no-automatic-deploy` | Set automatic_deploy to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -708,7 +708,7 @@ Change which PostgreSQL login the project will use on its next deployment
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--enabled` | Use a login scoped to this project [required] | - | No |
+| `--enabled` | Use a login scoped to this project [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -794,8 +794,8 @@ Add a new environment domain
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--domain <value>` | Body field domain [required] | - | No |
-| `--is-primary` | Body field is_primary [required] | - | No |
+| `--domain <value>` | Body field domain [required] | - | Yes |
+| `--is-primary` | Body field is_primary [required] | - | Yes |
 | `--no-is-primary` | Set is_primary to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -822,7 +822,7 @@ Rename the auto-managed subdomain for an environment
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--subdomain <value>` | New subdomain label [required] | - | No |
+| `--subdomain <value>` | New subdomain label [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -886,8 +886,8 @@ Update service template runtime
 | `--cpu-limit <n>` | Body field cpuLimit | - | No |
 | `--cpu-request <n>` | Body field cpuRequest | - | No |
 | `--exposed-port <n>` | Body field exposedPort | - | No |
-| `--health-check-path <value>` | Body field healthCheckPath [required] | - | No |
-| `--image-ref <value>` | Body field imageRef [required] | - | No |
+| `--health-check-path <value>` | Body field healthCheckPath [required] | - | Yes |
+| `--image-ref <value>` | Body field imageRef [required] | - | Yes |
 | `--memory-limit <n>` | Body field memoryLimit | - | No |
 | `--memory-request <n>` | Body field memoryRequest | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -915,7 +915,7 @@ Upgrade project service template
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--environment-variables <json>` | Values for inputs introduced by the target release (JSON) | - | No |
-| `--target-version <value>` | Optimistic target selected from the preview [required] | - | No |
+| `--target-version <value>` | Optimistic target selected from the preview [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1224,7 +1224,7 @@ Get the latest deployment URL and screenshot location for multiple projects
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-ids <value>` | Comma-separated project IDs [required] | - | No |
+| `--project-ids <value>` | Comma-separated project IDs [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `deployments list-managed-environment-variables`
@@ -1235,7 +1235,7 @@ List the environment variables generated by Temps for a deployment preset
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--preset <value>` | Framework preset used to select public browser variable names [required] | - | No |
+| `--preset <value>` | Framework preset used to select public browser variable names [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `deployments metrics`
@@ -1256,7 +1256,7 @@ Fetch a time-series range for a single metric on a deployment
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--metric <value>` | Metric name, e.g. '"pg.connections_active"' [required] | - | No |
+| `--metric <value>` | Metric name, e.g. '"pg.connections_active"' [required] | - | Yes |
 | `--range <value>` | Time window: '"1h"' \| '"6h"' \| '"24h"' \| '"7d"' | - | No |
 | `--start-time <value>` | Explicit window start (ISO 8601) | - | No |
 | `--end-time <value>` | Explicit window end (ISO 8601) | - | No |
@@ -1270,7 +1270,7 @@ Enable or disable OTLP metric ingestion for a deployment
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--enabled` | Whether to enable ('true') or disable ('false') metric ingestion [required] | - | No |
+| `--enabled` | Whether to enable ('true') or disable ('false') metric ingestion [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--path <value>` | Prometheus scrape path (optional, defaults to '/metrics') | - | No |
 | `--port <n>` | Prometheus scrape port (optional) | - | No |
@@ -1354,7 +1354,7 @@ Move this environment's Compose stack to another node
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--acknowledge-data-loss` | The stack starts on the new node with empty volumes; the data on its current home is kept there but not copied | - | No |
 | `--no-acknowledge-data-loss` | Set acknowledge_data_loss to false | - | No |
-| `--node-id <n>` | The node to move the stack to; '0' is the control plane [required] | - | No |
+| `--node-id <n>` | The node to move the stack to; '0' is the control plane [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1424,7 +1424,7 @@ Execute a deployment operation (deploy, mark_complete, take_screenshot)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--operation <value>` | Body field operation [required] | - | No |
+| `--operation <value>` | Body field operation [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1449,7 +1449,7 @@ Promote a deployment to another environment
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--target-environment-id <n>` | Target environment ID to promote the deployment to [required] | - | No |
+| `--target-environment-id <n>` | Target environment ID to promote the deployment to [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -1554,7 +1554,7 @@ Register an external Docker image
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--digest <value>` | Image digest (sha256:...) | - | No |
-| `--image-ref <value>` | Docker image reference (e.g., "ghcr.io/org/app:v1.0") [required] | - | No |
+| `--image-ref <value>` | Docker image reference (e.g., "ghcr.io/org/app:v1.0") [required] | - | Yes |
 | `--metadata <json>` | Additional metadata (JSON) | - | No |
 | `--tag <value>` | Image tag | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -1604,7 +1604,7 @@ Push an external Docker image
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--image-ref <value>` | Body field image_ref [required] | - | No |
+| `--image-ref <value>` | Body field image_ref [required] | - | Yes |
 | `--metadata <json>` | Body field metadata (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -1930,8 +1930,8 @@ Update certificate settings
 | `--alert-days <n>` | Override the instance SSL expiry warning threshold; null inherits it | - | No |
 | `--alerts-enabled` | Override instance SSL expiry alerts; null inherits it | - | No |
 | `--no-alerts-enabled` | Set alerts_enabled to false | - | No |
-| `--challenge-type <value>` | Validation method for future ACME orders [required] | - | No |
-| `--renewal-days <n>` | Start ACME renewal this many days before expiry (1–90) [required] | - | No |
+| `--challenge-type <value>` | Validation method for future ACME orders [required] | - | Yes |
+| `--renewal-days <n>` | Start ACME renewal this many days before expiry (1–90) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2634,8 +2634,8 @@ Check which permissions a pasted Cloudflare API token has
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--hostname <value>` | A hostname the token is meant to serve, when the zone is not known: the longest zone the token reaches... | - | No |
-| `--token-stdin` | The token, as pasted [required] (read from stdin) | - | No |
-| `--token-file <path>` | The token, as pasted [required] (read from a file) | - | No |
+| `--token-stdin` | The token, as pasted [required] (read from stdin) | - | Yes |
+| `--token-file <path>` | The token, as pasted [required] (read from a file) | - | Yes |
 | `--zone <value>` | The zone the token is meant for | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -2660,7 +2660,7 @@ Turn a tunnel's environment hosts on or off
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--confirm <value>` | The 'confirm_token' of the list that was shown and accepted: turning on publishes every host in it,... | - | No |
-| `--enabled` | Body field enabled [required] | - | No |
+| `--enabled` | Body field enabled [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -2689,8 +2689,8 @@ Carry out one option of a stored plan
 | `--answers <json>` | Answers to the option's fields by key. 'address', when given, must be the plan's; 'dns_provider_id' takes... (JSON) | - | No |
 | `--confirmed` | The user saw and accepted the option's 'confirmation' | - | No |
 | `--no-confirmed` | Set confirmed to false | - | No |
-| `--option <value>` | Which option of the plan to carry out (one of: existing_tunnel, direct_managed_dns, new_tunnel, new_tunnel_with_token, direct_manual_dns, private_worker, tailscale_serve, tailscale_service, tailscale_service_with_credential, tunnel_environment_hosts) [required] | - | No |
-| `--plan-id <value>` | The plan this acts on, from 'POST …/reachability/plan' [required] | - | No |
+| `--option <value>` | Which option of the plan to carry out (one of: existing_tunnel, direct_managed_dns, new_tunnel, new_tunnel_with_token, direct_manual_dns, private_worker, tailscale_serve, tailscale_service, tailscale_service_with_credential, tunnel_environment_hosts) [required] | - | Yes |
+| `--plan-id <value>` | The plan this acts on, from 'POST …/reachability/plan' [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2754,8 +2754,8 @@ Answer a conflict: a DNS record someone else changed while the run was setting i
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--decision <value>` | A user's answer to a conflict (ADR 064 D4), journaled with the entry (one of: keep, overwrite) [required] | - | No |
-| `--key <value>` | The journal entry in conflict [required] | - | No |
+| `--decision <value>` | A user's answer to a conflict (ADR 064 D4), journaled with the entry (one of: keep, overwrite) [required] | - | Yes |
+| `--key <value>` | The journal entry in conflict [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2803,14 +2803,14 @@ Create ingress login grant
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--host <value>` | The hostname, without a port [required] | - | No |
+| `--host <value>` | The hostname, without a port [required] | - | Yes |
 | `--next <value>` | Path on the host to return to | - | No |
-| `--owner-id <n>` | Body field owner_id [required] | - | No |
-| `--owner-kind <value>` | 'environment' or 'sandbox' (a sandbox preview host) [required] | - | No |
+| `--owner-id <n>` | Body field owner_id [required] | - | Yes |
+| `--owner-kind <value>` | 'environment' or 'sandbox' (a sandbox preview host) [required] | - | Yes |
 | `--port <n>` | The port the visitor reached the host on, when the proxy's request carries one (it leaves out the scheme's... | - | No |
-| `--scheme <value>` | 'http' or 'https': how the visitor reached the host [required] | - | No |
-| `--sig <value>` | Body field sig [required] | - | No |
-| `--ts <n>` | Unix seconds the proxy signed the request at [required] | - | No |
+| `--scheme <value>` | 'http' or 'https': how the visitor reached the host [required] | - | Yes |
+| `--sig <value>` | Body field sig [required] | - | Yes |
+| `--ts <n>` | Unix seconds the proxy signed the request at [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -2867,9 +2867,9 @@ Update runtime health
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--enabled` | Body field enabled [required] | - | No |
+| `--enabled` | Body field enabled [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
-| `--paused` | Body field paused [required] | - | No |
+| `--paused` | Body field paused [required] | - | Yes |
 | `--no-paused` | Set paused to false | - | No |
 | `--required-healthy <n>` | Body field required_healthy | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -3137,8 +3137,8 @@ Complete connection reauthorization
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--code <value>` | Empty when the user cancelled at the provider; the state is still consumed [required] | - | No |
-| `--state <value>` | Body field state [required] | - | No |
+| `--code <value>` | Empty when the user cancelled at the provider; the state is still consumed [required] | - | Yes |
+| `--state <value>` | Body field state [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -3161,11 +3161,11 @@ Create a new git provider configuration
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--config <json>` | Body field config (JSON) [required] | - | No |
+| `--config <json>` | Body field config (JSON) [required] | - | Yes |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--provider-type <value>` | Body field provider_type [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--provider-type <value>` | Body field provider_type [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -3189,11 +3189,11 @@ Create a GitLab OAuth provider
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--base-url <value>` | Body field base_url | - | No |
-| `--client-id <value>` | Body field client_id [required] | - | No |
-| `--client-secret-stdin` | A credential [required] (read from stdin) | - | No |
-| `--client-secret-file <path>` | A credential [required] (read from a file) | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--redirect-uri <value>` | Body field redirect_uri [required] | - | No |
+| `--client-id <value>` | Body field client_id [required] | - | Yes |
+| `--client-secret-stdin` | A credential [required] (read from stdin) | - | Yes |
+| `--client-secret-file <path>` | A credential [required] (read from a file) | - | Yes |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--redirect-uri <value>` | Body field redirect_uri [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -3278,7 +3278,7 @@ Parse a compose file's services for a connected repository, live
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--branch <value>` | Git branch to check (defaults to repository's default branch) | - | No |
-| `--path <value>` | Compose file path to fetch and parse [required] | - | No |
+| `--path <value>` | Compose file path to fetch and parse [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `providers git get-repository-compose-preview <repository-id>`
@@ -3293,7 +3293,7 @@ Render a redacted effective Compose preview for a connected repository
 | `--compose-override <value>` | Body field composeOverride | - | No |
 | `--environment-id <n>` | Environment whose variables resolve '${VAR}'; defaults to the project's production environment | - | No |
 | `--excluded-services <value>` | Body field excludedServices (repeatable) | - | No |
-| `--path <value>` | Body field path [required] | - | No |
+| `--path <value>` | Body field path [required] | - | Yes |
 | `--preview-policy <json>` | Advisory preview only (JSON) | - | No |
 | `--project-id <n>` | The project this Compose file deploys | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -3481,7 +3481,7 @@ Create an empty repository through one of your git connections
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--description <value>` | Short description, up to 350 characters | - | No |
-| `--name <value>` | Repository name: letters, digits, '-', '_' and '.', up to 100 characters [required] | - | No |
+| `--name <value>` | Repository name: letters, digits, '-', '_' and '.', up to 100 characters [required] | - | Yes |
 | `--owner <value>` | Account or organization to create it under | - | No |
 | `--private` | Whether the repository is private | - | No |
 | `--no-private` | Set private to false | - | No |
@@ -3498,8 +3498,8 @@ Commit files to a repository through one of your git connections
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--branch <value>` | Branch to commit to | - | No |
-| `--files <json>` | Files to add or overwrite (1-100, at most 5 MiB in total) (JSON) [required] | - | No |
-| `--message <value>` | Commit message (at most 500 bytes) [required] | - | No |
+| `--files <json>` | Files to add or overwrite (1-100, at most 5 MiB in total) (JSON) [required] | - | Yes |
+| `--message <value>` | Commit message (at most 500 bytes) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -3514,8 +3514,8 @@ Open a pull request through one of your git connections
 |------|-------------|---------|----------|
 | `--base-branch <value>` | Branch to merge into | - | No |
 | `--body-body <value>` | Body field body | - | No |
-| `--head-branch <value>` | Branch holding the changes [required] | - | No |
-| `--title <value>` | Body field title [required] | - | No |
+| `--head-branch <value>` | Branch holding the changes [required] | - | Yes |
+| `--title <value>` | Body field title [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -3566,7 +3566,7 @@ Look up one branch of a public repository exactly, even past the branch listing'
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--base-url <value>` | HTTPS/443 origin of a self-hosted GitLab instance | - | No |
-| `--name <value>` | Branch name to look up [required] | - | No |
+| `--name <value>` | Branch name to look up [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `providers public-repos get-compose-services <provider> <owner> <repo>`
@@ -3579,7 +3579,7 @@ Parse a compose file's services for a public repository (supports GitHub and Git
 |------|-------------|---------|----------|
 | `--base-url <value>` | HTTPS/443 origin of a self-hosted GitLab instance | - | No |
 | `--branch <value>` | Branch to read the compose file from (default: repository's default branch) | - | No |
-| `--path <value>` | Compose file path to fetch and parse (from the 'compose_files' list '/preset' already returned, or a... [required] | - | No |
+| `--path <value>` | Compose file path to fetch and parse (from the 'compose_files' list '/preset' already returned, or a... [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `providers public-repos get-compose-preview <provider> <owner> <repo>`
@@ -3594,7 +3594,7 @@ Render a redacted effective Compose preview for a public repository
 | `--branch <value>` | Body field branch | - | No |
 | `--compose-override <value>` | Body field composeOverride | - | No |
 | `--excluded-services <value>` | Body field excludedServices (repeatable) | - | No |
-| `--path <value>` | Body field path [required] | - | No |
+| `--path <value>` | Body field path [required] | - | Yes |
 | `--preview-policy <json>` | Advisory preview only (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -3634,7 +3634,7 @@ Get repository branches
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--connection-id <n>` | Git provider connection ID (required when multiple connections have the same repo) [required] | - | No |
+| `--connection-id <n>` | Git provider connection ID (required when multiple connections have the same repo) [required] | - | Yes |
 | `--fresh` | Force fetch fresh data, bypassing cache (default: false) | - | No |
 | `--no-fresh` | Set fresh to false | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -3647,8 +3647,8 @@ Look up one branch of a repository exactly, even past the branch listing's cap (
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--connection-id <n>` | Git provider connection ID [required] | - | No |
-| `--name <value>` | Branch name to look up [required] | - | No |
+| `--connection-id <n>` | Git provider connection ID [required] | - | Yes |
+| `--name <value>` | Branch name to look up [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `providers repos get-repository-tags <owner> <repo>`
@@ -3659,7 +3659,7 @@ Get repository tags
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--connection-id <n>` | Git provider connection ID (required when multiple connections have the same repo) [required] | - | No |
+| `--connection-id <n>` | Git provider connection ID (required when multiple connections have the same repo) [required] | - | Yes |
 | `--fresh` | Force fetch fresh data, bypassing cache (default: false) | - | No |
 | `--no-fresh` | Set fresh to false | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4051,14 +4051,14 @@ Test S3 connectivity against a prospective source configuration (before creating
 |------|-------------|---------|----------|
 | `--access-key-id <value>` | Access key ID of the bucket's credentials, for example 'AKIA...' on AWS; filled from --backing-service-id when omitted | - | No |
 | `--backing-service-id <n>` | Managed RustFS/S3 service that supplies this destination | - | No |
-| `--bucket-name <value>` | Body field bucket_name [required] | - | No |
-| `--bucket-path <value>` | Body field bucket_path [required] | - | No |
+| `--bucket-name <value>` | Body field bucket_name [required] | - | Yes |
+| `--bucket-path <value>` | Body field bucket_path [required] | - | Yes |
 | `--endpoint <value>` | Optional endpoint for S3-compatible services like MinIO or RustFS, with or without a scheme | - | No |
 | `--force-path-style` | Whether to use path-style addressing (default: true) | - | No |
 | `--no-force-path-style` | Set force_path_style to false | - | No |
 | `--is-default` | When true, make this the default source (will swap out any existing default) | - | No |
 | `--no-is-default` | Set is_default to false | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--region <value>` | Bucket region; defaults to us-east-1 for a managed store | - | No |
 | `--secret-key-stdin` | Secret access key that goes with the access key ID; filled from --backing-service-id when omitted (read from stdin) | - | No |
 | `--secret-key-file <path>` | Secret access key that goes with the access key ID; filled from --backing-service-id when omitted (read from a file) | - | No |
@@ -4176,7 +4176,7 @@ Attach one or more external services to a backup schedule
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--service-ids <n>` | External service ids to attach (repeatable) [required] | - | No |
+| `--service-ids <n>` | External service ids to attach (repeatable) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4265,8 +4265,8 @@ Back up one of the project's databases now
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--service-id <n>` | The database server (external service) the database is on [required] | - | No |
-| `--database <value>` | The database to back up, as listed by `temps backups database list` [required] | - | No |
+| `--service-id <n>` | The database server (external service) the database is on [required] | - | Yes |
+| `--database <value>` | The database to back up, as listed by `temps backups database list` [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4315,7 +4315,7 @@ Restore a dump into a new database on the same server (replacing one only with -
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--target-database <value>` | Database to restore into; default '<database>_restored_<timestamp>' | - | No |
+| `--target-database <value>` | Database to restore into; default '\<database>_restored_\<timestamp>' | - | No |
 | `--overwrite` | Replace the target if it exists (only the project's own, unshared database) | - | No |
 | `--no-overwrite` | Set overwrite to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -4379,10 +4379,10 @@ Back up one of the project's databases on a schedule
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--service-id <n>` | The database server (external service) the database is on [required] | - | No |
-| `--database <value>` | The database to back up [required] | - | No |
-| `--cron-expression <value>` | Cron with a leading seconds field, at most hourly, e.g. '0 0 3 * * *' [required] | - | No |
-| `--retention-days <n>` | Days to keep each dump (1 to 3650) [required] | - | No |
+| `--service-id <n>` | The database server (external service) the database is on [required] | - | Yes |
+| `--database <value>` | The database to back up [required] | - | Yes |
+| `--cron-expression <value>` | Cron with a leading seconds field, at most hourly, e.g. '0 0 3 * * *' [required] | - | Yes |
+| `--retention-days <n>` | Days to keep each dump (1 to 3650) [required] | - | Yes |
 | `--enabled` | Start enabled (default true) | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -4642,7 +4642,7 @@ Create a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs | - | No |
-| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id> (default: every project) | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as \<project_id>:\<environment_id> (default: every project) | - | No |
 | `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform (default: every kind) | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false, default: true) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4661,7 +4661,7 @@ Update a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs (replaces the current set) | - | No |
-| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id>; replaces the current filter, "" forwards every project | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as \<project_id>:\<environment_id>; replaces the current filter, "" forwards every project | - | No |
 | `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform; replaces the current filter, "" forwards every kind | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
 | `--expected-updated-at <time>` | Change the route only if it was last saved at this time (its updated_at in `routes show --json`); refused when someone saved it since | - | No |
@@ -4687,7 +4687,7 @@ Check whether a notification of the given severity would be delivered
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--severity <value>` | Severity of the notification to check: debug, info, warning, error, critical or emergency [required] | - | No |
+| `--severity <value>` | Severity of the notification to check: debug, info, warning, error, critical or emergency [required] | - | Yes |
 | `--project-id <n>` | Project the notification would be about; absent, it carries no project and routes filtered by project do not cover it | - | No |
 | `--environment-id <n>` | Environment of the project the notification would be about | - | No |
 | `--without-environment` | The notification carries no environment (a metric rule saved without one, a platform alarm), so routes narrowed to an environment do not cover it | - | No |
@@ -4713,10 +4713,10 @@ Create a new Cloudflare Email Sending notification provider
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--config <json>` | Configuration for a Cloudflare Email Sending notification provider (JSON) [required] | - | No |
+| `--config <json>` | Configuration for a Cloudflare Email Sending notification provider (JSON) [required] | - | Yes |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4745,10 +4745,10 @@ Create a new Email notification provider
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--config <json>` | Request-side SMTP config (JSON) [required] | - | No |
+| `--config <json>` | Request-side SMTP config (JSON) [required] | - | Yes |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4761,10 +4761,10 @@ Create a new Webhook notification provider
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--config <json>` | Configuration for a generic webhook notification provider (JSON) [required] | - | No |
+| `--config <json>` | Configuration for a generic webhook notification provider (JSON) [required] | - | Yes |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -5537,7 +5537,7 @@ Plan restore
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--mode <value>` | Body field mode (one of: in_place, new_service, pitr) [required] | - | No |
+| `--mode <value>` | Body field mode (one of: in_place, new_service, pitr) [required] | - | Yes |
 | `--name <value>` | Name for the new service | - | No |
 | `--parameter-overrides <json>` | Optional parameter overrides (port, docker_image, database) (JSON) | - | No |
 | `--new-service-name <value>` | Required when 'to_new_service' is true | - | No |
@@ -5607,7 +5607,7 @@ Copy a database from an external server into a database of this service (Postgre
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Service ID to import into | - | Yes |
-| `--target <name>` | Database that receives the data (created if missing; for Redis, the resource name, usually <project>_<environment>) | - | Yes |
+| `--target <name>` | Database that receives the data (created if missing; for Redis, the resource name, usually \<project>_\<environment>) | - | Yes |
 | `--source-url-env <var>` | Name of an environment variable holding the source connection string (recommended: keeps the password out of shell history) | - | No |
 | `--source-url <url>` | Source connection string (visible in shell history and the process list; prefer --source-url-env) | - | No |
 | `--replace` | Drop the target database first if it already holds data (DESTRUCTIVE) | - | No |
@@ -5870,7 +5870,7 @@ Begin adding a single new member to a running cluster
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--node-id <n>` | Target worker node ID | - | No |
-| `--role <value>` | Member role [required] | - | No |
+| `--role <value>` | Member role [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -5914,7 +5914,7 @@ Copy every bucket of another managed S3 service into this one
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--source-service-id <n>` | Managed S3 service to copy from (RustFS or Garage) [required] | - | No |
+| `--source-service-id <n>` | Managed S3 service to copy from (RustFS or Garage) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -6039,7 +6039,7 @@ Change which database a linked project reads from this service, for example one 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--database-provisioning-mode <value>` | project_environment (one database per environment), project (one for the whole project) or custom (the name in --custom-database-name) (one of: project_environment, project, custom) [required] | - | No |
+| `--database-provisioning-mode <value>` | project_environment (one database per environment), project (one for the whole project) or custom (the name in --custom-database-name) (one of: project_environment, project, custom) [required] | - | Yes |
 | `--custom-database-name <value>` | The database every environment reads, in custom mode: lowercase letters, digits and _ | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -6053,7 +6053,7 @@ Update service tls
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--mode <value>` | The new mode. 'required' is rejected until it is supported (one of: off, available, required) [required] | - | No |
+| `--mode <value>` | The new mode. 'required' is rejected until it is supported (one of: off, available, required) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -6106,7 +6106,7 @@ Change a database's workload mode (internal, operator-only)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--mode <value>` | Body field mode (one of: legacy, shadow, enforce) [required] | - | No |
+| `--mode <value>` | Body field mode (one of: legacy, shadow, enforce) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -6142,7 +6142,7 @@ Reset all statistics accumulated by 'pg_stat_statements' for a Postgres service
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--confirm` | Must be 'true' to acknowledge the global, irreversible reset [required] | - | No |
+| `--confirm` | Must be 'true' to acknowledge the global, irreversible reset [required] | - | Yes |
 | `--no-confirm` | Set confirm to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -6228,10 +6228,10 @@ Start a new PostgreSQL major-version upgrade for a service
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--from-image <value>` | Body field from_image [required] | - | No |
-| `--from-version <value>` | Body field from_version [required] | - | No |
-| `--to-image <value>` | Body field to_image [required] | - | No |
-| `--to-version <value>` | Body field to_version [required] | - | No |
+| `--from-image <value>` | Body field from_image [required] | - | Yes |
+| `--from-version <value>` | Body field from_version [required] | - | Yes |
+| `--to-image <value>` | Body field to_image [required] | - | Yes |
+| `--to-version <value>` | Body field to_version [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -6611,17 +6611,17 @@ Create oidc provider
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--client-id <value>` | Body field client_id [required] | - | No |
-| `--client-secret-stdin` | A credential [required] (read from stdin) | - | No |
-| `--client-secret-file <path>` | A credential [required] (read from a file) | - | No |
+| `--client-id <value>` | Body field client_id [required] | - | Yes |
+| `--client-secret-stdin` | A credential [required] (read from stdin) | - | Yes |
+| `--client-secret-file <path>` | A credential [required] (read from a file) | - | Yes |
 | `--default-role <value>` | Body field default_role | - | No |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--group-claim <value>` | Body field group_claim | - | No |
-| `--issuer-url <value>` | Body field issuer_url [required] | - | No |
+| `--issuer-url <value>` | Body field issuer_url [required] | - | Yes |
 | `--jit-provisioning` | Body field jit_provisioning | - | No |
 | `--no-jit-provisioning` | Set jit_provisioning to false | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
@@ -6704,9 +6704,9 @@ Create oidc role mapping
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--idp-group <value>` | Body field idp_group [required] | - | No |
-| `--priority <n>` | Body field priority [required] | - | No |
-| `--role <value>` | Body field role [required] | - | No |
+| `--idp-group <value>` | Body field idp_group [required] | - | Yes |
+| `--priority <n>` | Body field priority [required] | - | Yes |
+| `--role <value>` | Body field role [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -6897,7 +6897,7 @@ Disable mfa
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--code <value>` | Body field code [required] | - | No |
+| `--code <value>` | Body field code [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |
@@ -6925,7 +6925,7 @@ Verify and enable mfa
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--code <value>` | Body field code [required] | - | No |
+| `--code <value>` | Body field code [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -6938,11 +6938,11 @@ Change password self
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--current-password-stdin` | Body field current_password [required] (read from stdin) | - | No |
-| `--current-password-file <path>` | Body field current_password [required] (read from a file) | - | No |
+| `--current-password-stdin` | Body field current_password [required] (read from stdin) | - | Yes |
+| `--current-password-file <path>` | Body field current_password [required] (read from a file) | - | Yes |
 | `--mfa-code <value>` | TOTP code (or recovery code) | - | No |
-| `--new-password-stdin` | Body field new_password [required] (read from stdin) | - | No |
-| `--new-password-file <path>` | Body field new_password [required] (read from a file) | - | No |
+| `--new-password-stdin` | Body field new_password [required] (read from stdin) | - | Yes |
+| `--new-password-file <path>` | Body field new_password [required] (read from a file) | - | Yes |
 | `--revoke-other-sessions` | When true, every session OTHER than the one making this request is revoked | - | No |
 | `--no-revoke-other-sessions` | Set revoke_other_sessions to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -7496,8 +7496,8 @@ Serve a path of one service's domains from another service (e.g. /api → backen
 **Subcommands:**
 
 - `list` (`ls`) - List path routes and how each applies per environment
-- `add` - Send requests under <prefix> on <source>'s domains to <target>, e.g. `routes add shop web /api api`
-- `remove` (`rm`) - Stop routing <prefix>; <source> serves it itself again
+- `add` - Send requests under \<prefix> on \<source>'s domains to \<target>, e.g. `routes add shop web /api api`
+- `remove` (`rm`) - Stop routing \<prefix>; \<source> serves it itself again
 
 #### `project-groups routes list <group>` (alias: `ls`)
 
@@ -7511,7 +7511,7 @@ List path routes and how each applies per environment
 
 #### `project-groups routes add <group> <source> <prefix> <target>`
 
-Send requests under <prefix> on <source>'s domains to <target>, e.g. `routes add shop web /api api`
+Send requests under \<prefix> on \<source>'s domains to \<target>, e.g. `routes add shop web /api api`
 
 **Options:**
 
@@ -7522,7 +7522,7 @@ Send requests under <prefix> on <source>'s domains to <target>, e.g. `routes add
 
 #### `project-groups routes remove <group> <source> <prefix>` (alias: `rm`)
 
-Stop routing <prefix>; <source> serves it itself again
+Stop routing \<prefix>; \<source> serves it itself again
 
 **Options:**
 
@@ -7984,7 +7984,7 @@ Get monitor-based health summaries for multiple projects in a single query
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-ids <value>` | Comma-separated list of project IDs [required] | - | No |
+| `--project-ids <value>` | Comma-separated list of project IDs [required] | - | Yes |
 | `--environment-id <n>` | Select one environment within the authorized projects; defaults to production | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -8053,9 +8053,9 @@ Create cron monitor
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--config <json>` | Body field config (JSON) [required] | - | No |
+| `--config <json>` | Body field config (JSON) [required] | - | Yes |
 | `--environment-id <n>` | Body field environment_id | - | No |
-| `--slug <value>` | Body field slug [required] | - | No |
+| `--slug <value>` | Body field slug [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -8188,7 +8188,7 @@ Create http check
 | `--interval-seconds <n>` | Body field interval_seconds | - | No |
 | `--kind <value>` | 'http' (default) calls an endpoint; 'local' reads expiring items (certificates, SSH certificates, OpenPGP... (one of: http, local) | - | No |
 | `--local <json>` | Body field local (JSON) | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--secret-id <n>` | Project secret to check | - | No |
 | `--spec <json>` | This is a declarative HTTP recipe, never executable code (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -8249,7 +8249,7 @@ Set http check enabled
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--enabled` | Body field enabled [required] | - | No |
+| `--enabled` | Body field enabled [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -8272,7 +8272,7 @@ Update http check
 | `--interval-seconds <n>` | Body field interval_seconds | - | No |
 | `--kind <value>` | 'http' (default) calls an endpoint; 'local' reads expiring items (certificates, SSH certificates, OpenPGP... (one of: http, local) | - | No |
 | `--local <json>` | Body field local (JSON) | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--secret-id <n>` | Project secret to check | - | No |
 | `--spec <json>` | This is a declarative HTTP recipe, never executable code (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -8612,7 +8612,7 @@ Fetch a time-series range for a single container resource metric (recorded by th
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--metric <value>` | Dotted metric name, e.g. 'container.cpu_percent' or 'container.memory_used_bytes' [required] | - | No |
+| `--metric <value>` | Dotted metric name, e.g. 'container.cpu_percent' or 'container.memory_used_bytes' [required] | - | Yes |
 | `--range <value>` | Time window: '1h', '6h', '24h', or '7d' (defaults to '1h') | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -8972,12 +8972,12 @@ Mesh hub: a member that relays between members that cannot reach each other (two
 
 **Subcommands:**
 
-- `set` - Make <member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
+- `set` - Make \<member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
 - `unset` - Remove the hub: relayed pairs go back to trying the direct path
 
 ##### `nodes mesh hub set <member>`
 
-Make <member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
+Make \<member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
 
 **Options:**
 
@@ -9031,7 +9031,7 @@ Start pairing the node at --address. Prints the one command to run on it; the co
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--address <ip[:port]>` | The node's public IP (and mesh port, if not the default) | - | Yes |
-| `--name <name>` | Name the node registers under (default: worker-<random>) | - | No |
+| `--name <name>` | Name the node registers under (default: worker-\<random>) | - | No |
 | `--json` | Output in JSON format (includes the command, which holds a secret) | - | No |
 
 #### `nodes pair cancel <id>`
@@ -9079,7 +9079,7 @@ Add the server at --host. Shows its SSH host key to confirm first (or pass --hos
 | `--passphrase-stdin` | Read the private key passphrase from stdin (not with --password-stdin) | - | No |
 | `--password-stdin` | Read the password from stdin (default: prompt for it) | - | No |
 | `--host-key <fingerprint>` | The SHA256:… host key fingerprint you verified (see `nodes ssh host-key`) | - | No |
-| `--name <name>` | Name the node registers under (default: worker-<random>) | - | No |
+| `--name <name>` | Name the node registers under (default: worker-\<random>) | - | No |
 | `--node-address <ip[:port]>` | The server's public address for WireGuard, if not the one SSH connects to | - | No |
 | `--no-wait` | Return once started instead of following the progress | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -9289,7 +9289,7 @@ Ingress tunnels: publish apps on workers with no open ports or certificates. App
 - `create` - Create a tunnel for a managed zone and run it on workers. The zone must already be managed by the DNS provider (dns-providers domains add); workers must allow ingress
 - `hostnames` - List hostnames tunnels publish or could publish, with their state and why
 - `explain` - Explain how a hostname reaches visitors: which tunnel carries it, or why none does
-- `route` - Choose how a hostname reaches visitors: through a tunnel (--tunnel <id>), whichever tunnel covers it (--automatic), or no tunnel (--off)
+- `route` - Choose how a hostname reaches visitors: through a tunnel (--tunnel \<id>), whichever tunnel covers it (--automatic), or no tunnel (--off)
 - `publish` - Set what a tunnel publishes: every app under its domain (--all) or only chosen hostnames (--chosen)
 - `nodes` - Set the workers a tunnel runs on (an empty list stops it everywhere)
 - `links` - Show a tunnel's live connections to the provider: data centre, age, worker
@@ -9330,7 +9330,7 @@ Create a tunnel for a managed zone and run it on workers. The zone must already 
 | `--domain <domain>` | Zone (or subdomain of one) whose apps it publishes | - | Yes |
 | `--node <ids...>` | Worker node ids to run it on | - | Yes |
 | `--provider <kind>` | Tunnel provider kind | `cloudflare_tunnel` | No |
-| `--host-suffix <suffix>` | Name environment hosts <label>-<suffix>.<domain>, one level under the zone | - | No |
+| `--host-suffix <suffix>` | Name environment hosts \<label>-\<suffix>.\<domain>, one level under the zone | - | No |
 | `--secrets-file <path>` | JSON object of the provider's credential fields by key (- reads stdin) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -9356,7 +9356,7 @@ Explain how a hostname reaches visitors: which tunnel carries it, or why none do
 
 ### `tunnels route <hostname>`
 
-Choose how a hostname reaches visitors: through a tunnel (--tunnel <id>), whichever tunnel covers it (--automatic), or no tunnel (--off)
+Choose how a hostname reaches visitors: through a tunnel (--tunnel \<id>), whichever tunnel covers it (--automatic), or no tunnel (--off)
 
 **Options:**
 
@@ -9513,7 +9513,7 @@ Create a new deployment token for a project
 | `--deployment-id <n>` | Optional deployment ID - if set, token is scoped to a specific deployment | - | No |
 | `--environment-id <n>` | Optional environment ID - if not set, token applies to all environments | - | No |
 | `--expires-at <value>` | Body field expires_at | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--permissions <value>` | List of permissions (e.g., ["visitors:enrich", "emails:send"]) If not provided, defaults to full access (repeatable) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -9641,7 +9641,7 @@ List error groups for a project
 | `--end-date <date>` | Filter by end date (ISO 8601) | - | No |
 | `--sort-by <field>` | Sort by field (e.g., total_count, last_seen, first_seen) | - | No |
 | `--sort-order <order>` | Sort order: asc or desc | - | No |
-| `--assignee <who>` | Only groups assigned to: me (you or your teams), none, user:<id> or team:<id> | - | No |
+| `--assignee <who>` | Only groups assigned to: me (you or your teams), none, user:\<id> or team:\<id> | - | No |
 | `--search <text>` | Only groups whose title, type or message contains this text | - | No |
 | `--saved-search <id>` | Apply a saved search; flags given here override its filters | - | No |
 | `--type <type>` | Only errors, or only performance issues found in traces: error or performance | - | No |
@@ -9918,7 +9918,7 @@ Save a set of list filters under a name
 | `--shared` | Share with everyone who can open the project | - | No |
 | `--status <status>` | unresolved, resolved or ignored | - | No |
 | `--environment-id <id>` | An environment of the project | - | No |
-| `--assignee <who>` | me, none, user:<id> or team:<id> | - | No |
+| `--assignee <who>` | me, none, user:\<id> or team:\<id> | - | No |
 | `--search <text>` | Text in the title, type or message | - | No |
 | `--sort-by <field>` | last_seen, first_seen, total_count or events_in_range | - | No |
 | `--sort-order <order>` | asc or desc | - | No |
@@ -10149,7 +10149,7 @@ Rules that assign new error groups by the path of the failing code
 **Subcommands:**
 
 - `list` (`ls`) - List the project's ownership rules in the order they are tried
-- `set` - Replace the ownership rules with those in a file: one "<pattern> <user-id>" per line
+- `set` - Replace the ownership rules with those in a file: one "\<pattern> \<user-id>" per line
 
 #### `errors ownership list` (alias: `ls`)
 
@@ -10164,7 +10164,7 @@ List the project's ownership rules in the order they are tried
 
 #### `errors ownership set`
 
-Replace the ownership rules with those in a file: one "<pattern> <user-id>" per line
+Replace the ownership rules with those in a file: one "\<pattern> \<user-id>" per line
 
 **Options:**
 
@@ -10443,7 +10443,7 @@ Ask autofix to reproduce and fix an error group
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--error-group-id <n>` | The error group to fix [required] | - | No |
+| `--error-group-id <n>` | The error group to fix [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -10468,7 +10468,7 @@ Record the decision on a fix waiting for review
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--decision <value>` | 'merged' (you merged the pull request), 'applied' (you applied the patch) or 'rejected' [required] | - | No |
+| `--decision <value>` | 'merged' (you merged the pull request), 'applied' (you applied the patch) or 'rejected' [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -10518,7 +10518,7 @@ Pause or resume autofix for the project
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--paused` | Body field paused [required] | - | No |
+| `--paused` | Body field paused [required] | - | Yes |
 | `--no-paused` | Set paused to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -10566,7 +10566,7 @@ Start an autofixer analysis run for the given error group
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--branch <value>` | Branch to clone instead of the project's main branch | - | No |
-| `--error-group-id <n>` | Body field error_group_id [required] | - | No |
+| `--error-group-id <n>` | Body field error_group_id [required] | - | Yes |
 | `--max-turns <n>` | Per-run turn cap applied to every phase (1–200) | - | No |
 | `--model <value>` | Model id for the chosen provider. 'None' uses the provider's saved default model | - | No |
 | `--provider <value>` | AI provider id ("claude_cli", "codex_cli", "opencode"). 'None' uses the platform default provider | - | No |
@@ -10595,7 +10595,7 @@ Append a user message to the run's context field
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--message <value>` | Body field message [required] | - | No |
+| `--message <value>` | Body field message [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -10695,12 +10695,12 @@ Create a new alert rule
 | `--error-level-filter <value>` | Optional error type/level filter | - | No |
 | `--min-event-count <n>` | Fire only for a group with at least this many events (1 to 1000000) | - | No |
 | `--min-level <value>` | Fire only for an event at this level or more severe: fatal, error, warning, info, debug | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--notification-priority <value>` | Notification priority: Low, Normal, High, Critical | - | No |
 | `--open-issue` | Also open an issue in the project's repository when the rule fires, once per group | - | No |
 | `--no-open-issue` | Set open_issue to false | - | No |
 | `--trigger-config <json>` | Trigger-specific configuration (e.g., {"count": 100, "window_minutes": 60} for frequency) (JSON) | - | No |
-| `--trigger-type <value>` | Trigger type: new_issue, regression, frequency, new_user, user_count, status_change [required] | - | No |
+| `--trigger-type <value>` | Trigger type: new_issue, regression, frequency, new_user, user_count, status_change [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -10853,7 +10853,7 @@ Update project feedback
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--status <value>` | Body field status [required] | - | No |
+| `--status <value>` | Body field status [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -11016,8 +11016,8 @@ Change the project's N+1 query detector thresholds
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--n-plus-one-min-repeats <n>` | Queries in a row that make an N+1 (2 to 100) [required] | - | No |
-| `--n-plus-one-min-total-ms <n>` | Milliseconds the loop must add up to (0 to 60000) [required] | - | No |
+| `--n-plus-one-min-repeats <n>` | Queries in a row that make an N+1 (2 to 100) [required] | - | Yes |
+| `--n-plus-one-min-total-ms <n>` | Milliseconds the loop must add up to (0 to 60000) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -11127,7 +11127,7 @@ Query a metric with time bucketing and aggregation
 | `--metric-name <name>` | Metric to query (see "temps metrics names") | - | No |
 | `--service-name <name>` | Filter by service name | - | No |
 | `--environment <name>` | Filter by deployment environment name | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 24h, 7d) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 24h, 7d) | `24h` | No |
 | `--start-time <iso>` | Explicit window start (RFC 3339) — overrides --period | - | No |
 | `--end-time <iso>` | Explicit window end (RFC 3339) — overrides --period | - | No |
 | `--bucket-interval <interval>` | Bucket size, e.g. "5 minutes", "1 hour" | - | No |
@@ -11500,7 +11500,7 @@ Query trace summaries — one row per trace with span count, error count, root s
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--trace-id <value>` | Filter by trace ID | - | No |
 | `--service-name <value>` | Filter by service name | - | No |
 | `--status <value>` | Filter by status (OK, ERROR) | - | No |
@@ -11527,7 +11527,7 @@ Query trace spans with optional filters
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--trace-id <value>` | Filter by trace ID | - | No |
 | `--service-name <value>` | Filter by service name | - | No |
 | `--status <value>` | Filter by status (OK, ERROR, UNSET) | - | No |
@@ -11902,12 +11902,12 @@ Create access service general
 | `--no-clear-credential` | Set clear_credential to false | - | No |
 | `--credential-stdin` | A credential (read from stdin) | - | No |
 | `--credential-file <path>` | A credential (read from a file) | - | No |
-| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
+| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--expected-version <n>` | Required for updates; omit for creation | - | No |
-| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
+| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | Yes |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | Yes |
 | `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -11946,12 +11946,12 @@ Update access service general
 | `--no-clear-credential` | Set clear_credential to false | - | No |
 | `--credential-stdin` | A credential (read from stdin) | - | No |
 | `--credential-file <path>` | A credential (read from a file) | - | No |
-| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
+| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--expected-version <n>` | Required for updates; omit for creation | - | No |
-| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
+| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | Yes |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | Yes |
 | `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -12011,12 +12011,12 @@ Create access session general
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
-| `--bundle-version <n>` | Body field bundle_version [required] | - | No |
-| `--consumer <json>` | Body field consumer (JSON) [required] | - | No |
-| `--request-id <value>` | Stable for retries of this approval [required] | - | No |
-| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--bundle-id <value>` | Body field bundle_id [required] | - | Yes |
+| `--bundle-version <n>` | Body field bundle_version [required] | - | Yes |
+| `--consumer <json>` | Body field consumer (JSON) [required] | - | Yes |
+| `--request-id <value>` | Stable for retries of this approval [required] | - | Yes |
+| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | Yes |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12060,8 +12060,8 @@ Create access vault general
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12097,8 +12097,8 @@ Update access vault general
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12125,9 +12125,9 @@ Create access bundle general
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | Yes |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12152,9 +12152,9 @@ Update access bundle general
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | Yes |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12296,8 +12296,8 @@ Create access vault
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12323,8 +12323,8 @@ Update access vault
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | Existing services in this project (repeatable) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12352,9 +12352,9 @@ Create access bundle
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | Yes |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12369,9 +12369,9 @@ Update access bundle
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--expected-version <n>` | Body field expected_version | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--service-ids <value>` | A selection of this vault's services, not an authorization grant (repeatable) [required] | - | Yes |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12385,12 +12385,12 @@ Create access session
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
-| `--bundle-version <n>` | Body field bundle_version [required] | - | No |
-| `--consumer <json>` | Body field consumer (JSON) [required] | - | No |
-| `--request-id <value>` | Stable for retries of this approval [required] | - | No |
-| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--bundle-id <value>` | Body field bundle_id [required] | - | Yes |
+| `--bundle-version <n>` | Body field bundle_version [required] | - | Yes |
+| `--consumer <json>` | Body field consumer (JSON) [required] | - | Yes |
+| `--request-id <value>` | Stable for retries of this approval [required] | - | Yes |
+| `--services <json>` | Exact policies the operator reviewed, one per bundle service (maximum 16) (JSON) [required] | - | Yes |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12474,9 +12474,9 @@ Issue an agent key (tkv_) for one bundle of a vault; the key is shown once
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--name <value>` | Body field name [required] | - | No |
-| `--bundle-id <value>` | Body field bundle_id [required] | - | No |
-| `--expires-at <value>` | When the key stops working (RFC 3339), at most 90 days ahead [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--bundle-id <value>` | Body field bundle_id [required] | - | Yes |
+| `--expires-at <value>` | When the key stops working (RFC 3339), at most 90 days ahead [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12567,7 +12567,7 @@ Show pipeline counter trends over time (received/stored/dropped per signal)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--period <period>` | Time period: 1h, 6h, 24h, 7d (server presets), or today/<n>h/<n>d resolved locally | `24h` | No |
+| `--period <period>` | Time period: 1h, 6h, 24h, 7d (server presets), or today/\<n>h/\<n>d resolved locally | `24h` | No |
 | `--start-time <iso>` | Explicit window start (RFC 3339) — overrides --period | - | No |
 | `--end-time <iso>` | Explicit window end (RFC 3339) — overrides --period | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12593,7 +12593,7 @@ List alert rules for a project (newest first, paginated)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--page <n>` | Page number (default: 1) | - | No |
 | `--page-size <n>` | Page size (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12606,23 +12606,23 @@ Create a new alert rule for a project
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--aggregation <value>` | One of 'avg\|sum\|min\|max\|count\|rate\|p50\|p90\|p95\|p99' [required] | - | No |
-| `--detection-config <json>` | The detector: a discriminated union keyed by 'kind' (JSON) [required] | - | No |
+| `--aggregation <value>` | One of 'avg\|sum\|min\|max\|count\|rate\|p50\|p90\|p95\|p99' [required] | - | Yes |
+| `--detection-config <json>` | The detector: a discriminated union keyed by 'kind' (JSON) [required] | - | Yes |
 | `--dynamic-alerts` | When true (and 'group_by' is set) fire one independent alarm per breaching series | - | No |
 | `--no-dynamic-alerts` | Set dynamic_alerts to false | - | No |
-| `--enabled` | Body field enabled [required] | - | No |
+| `--enabled` | Body field enabled [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
-| `--for-duration-secs <n>` | Body field for_duration_secs [required] | - | No |
+| `--for-duration-secs <n>` | Body field for_duration_secs [required] | - | Yes |
 | `--group-by <value>` | Label keys to break the metric down by, e.g. '["endpoint","region"]' (repeatable) | - | No |
 | `--grouped-notification-threshold <n>` | When more than this many series transition to firing in the same tick, only the first gets the expensive... | - | No |
 | `--label-filters <json>` | AND-combined label equality filters: '[["key","value"],…]' (JSON) | - | No |
 | `--max-series <n>` | Cardinality cap for dynamic alerting: at most this many series (top by '\|value\|') | - | No |
 | `--metric-name <value>` | The OTel metric to watch | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--project-id <n>` | Body field project_id [required] | - | No |
-| `--severity <value>` | One of 'info\|warning\|critical' [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--project-id <n>` | Body field project_id [required] | - | Yes |
+| `--severity <value>` | One of 'info\|warning\|critical' [required] | - | Yes |
 | `--source <json>` | What the rule watches: the metric above (the default), or the number of log lines matching a saved search... (JSON) | - | No |
-| `--window-secs <n>` | Body field window_secs [required] | - | No |
+| `--window-secs <n>` | Body field window_secs [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12635,13 +12635,13 @@ Backtest an anomaly detector over a time range without saving a rule
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--aggregation <value>` | One of 'avg\|sum\|min\|max\|count\|rate\|p50\|p90\|p95\|p99' [required] | - | No |
-| `--detection-config <json>` | The detector to backtest. 'static' and 'anomaly' are supported — the kinds the evaluator actually runs (JSON) [required] | - | No |
+| `--aggregation <value>` | One of 'avg\|sum\|min\|max\|count\|rate\|p50\|p90\|p95\|p99' [required] | - | Yes |
+| `--detection-config <json>` | The detector to backtest. 'static' and 'anomaly' are supported — the kinds the evaluator actually runs (JSON) [required] | - | Yes |
 | `--end-time <value>` | RFC 3339; defaults to now | - | No |
-| `--metric-name <value>` | Body field metric_name [required] | - | No |
-| `--project-id <n>` | Body field project_id [required] | - | No |
+| `--metric-name <value>` | Body field metric_name [required] | - | Yes |
+| `--project-id <n>` | Body field project_id [required] | - | Yes |
 | `--start-time <value>` | RFC 3339; defaults to 7 days before 'end_time' | - | No |
-| `--window-secs <n>` | Body field window_secs [required] | - | No |
+| `--window-secs <n>` | Body field window_secs [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12654,7 +12654,7 @@ Delete an alert rule
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Owning project ID (scopes the delete) [required] | - | No |
+| `--project-id <n>` | Owning project ID (scopes the delete) [required] | - | Yes |
 | `-y, --yes` | Do not ask for confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -12666,7 +12666,7 @@ Fetch a single alert rule by id
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Owning project ID (scopes the lookup) [required] | - | No |
+| `--project-id <n>` | Owning project ID (scopes the lookup) [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `otel alerts update <id>`
@@ -12677,7 +12677,7 @@ Update an alert rule's fields
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Owning project ID (scopes the update) [required] | - | No |
+| `--project-id <n>` | Owning project ID (scopes the update) [required] | - | Yes |
 | `--aggregation <value>` | Body field aggregation | - | No |
 | `--detection-config <json>` | The typed detector definition stored (as jsonb) in 'metric_alert_rules.detection_config' (JSON) | - | No |
 | `--dynamic-alerts` | Toggles per-series ("dynamic") alerting (absent = leave unchanged) | - | No |
@@ -12729,7 +12729,7 @@ List dashboards for a project (newest first, paginated)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--page <n>` | Page number (default: 1) | - | No |
 | `--page-size <n>` | Page size (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12742,9 +12742,9 @@ Create a new dashboard for a project
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--layout <json>` | The typed layout persisted (as JSONB) in 'metric_dashboards.layout' (JSON) [required] | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--project-id <n>` | Body field project_id [required] | - | No |
+| `--layout <json>` | The typed layout persisted (as JSONB) in 'metric_dashboards.layout' (JSON) [required] | - | Yes |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--project-id <n>` | Body field project_id [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -12757,7 +12757,7 @@ Delete a dashboard
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Owning project ID (scopes the delete) [required] | - | No |
+| `--project-id <n>` | Owning project ID (scopes the delete) [required] | - | Yes |
 | `-y, --yes` | Do not ask for confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -12769,7 +12769,7 @@ Fetch a single dashboard by id
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Owning project ID (scopes the lookup) [required] | - | No |
+| `--project-id <n>` | Owning project ID (scopes the lookup) [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `otel dashboards update <id>`
@@ -12780,7 +12780,7 @@ Update a dashboard's name and/or layout
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Owning project ID (scopes the update) [required] | - | No |
+| `--project-id <n>` | Owning project ID (scopes the update) [required] | - | Yes |
 | `--layout <json>` | The typed layout persisted (as JSONB) in 'metric_dashboards.layout' (JSON) | - | No |
 | `--name <value>` | Body field name | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -12804,7 +12804,7 @@ Query GenAI trace summaries — traces containing spans with 'gen_ai.*' attribut
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--service-name <value>` | Filter by service name | - | No |
 | `--gen-ai-system <value>` | Filter by AI system (openai, anthropic, etc.) | - | No |
 | `--gen-ai-model <value>` | Filter by model (gpt-6.2-sol, claude-sonnet-5-5, etc.) | - | No |
@@ -12888,7 +12888,7 @@ Query log records with optional filters
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Filter by environment ID | - | No |
 | `--severity <value>` | Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL) | - | No |
 | `--service-name <value>` | Filter by service name | - | No |
@@ -13360,7 +13360,7 @@ Record which flags a running app actually evaluated
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--keys <value>` | Flag keys evaluated since the last report (repeatable) [required] | - | No |
+| `--keys <value>` | Flag keys evaluated since the last report (repeatable) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -13610,7 +13610,7 @@ Read rows from an entity
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--path <path>` | Container path, slash-separated (e.g. mydb/public) | - | Yes |
-| `--filter <json>` | Backend-specific filter as JSON (SQL: '{"where":"id > 5"}'). See: temps data info <service> | - | No |
+| `--filter <json>` | Backend-specific filter as JSON (SQL: '{"where":"id > 5"}'). See: temps data info \<service> | - | No |
 | `--limit <n>` | Maximum rows to return (default: 20) | - | No |
 | `--offset <n>` | Rows to skip (default: 0) | - | No |
 | `--sort-by <field>` | Field to sort by | - | No |
@@ -14071,8 +14071,8 @@ Move a domain between projects without deleting its route or certificate
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--target-environment-id <n>` | Body field target_environment_id [required] | - | No |
-| `--target-project-id <n>` | Body field target_project_id [required] | - | No |
+| `--target-environment-id <n>` | Body field target_environment_id [required] | - | Yes |
+| `--target-project-id <n>` | Body field target_project_id [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -14308,7 +14308,7 @@ Apply a hostname mode to a managed domain (persist + optional DNS sync + route r
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--adopt-records <json>` | Conflicting records, from the preview's 'conflicts', that the user confirmed the sync may adopt — one... (JSON) | - | No |
-| `--mode <value>` | Target mode to apply: '"standard"' or '"flat"' [required] | - | No |
+| `--mode <value>` | Target mode to apply: '"standard"' or '"flat"' [required] | - | Yes |
 | `--skip-records <json>` | Conflicting hostnames, from the preview's 'conflicts', that the user chose to leave untouched: the sync... (JSON) | - | No |
 | `--sync-dns` | Also reconcile the provider's DNS zone for the affected hostnames | - | No |
 | `--no-sync-dns` | Set sync_dns to false | - | No |
@@ -14324,7 +14324,7 @@ Preview the impact of switching a managed domain's hostname mode
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--mode <value>` | Target mode: standard\|flat [required] | - | No |
+| `--mode <value>` | Target mode: standard\|flat [required] | - | Yes |
 | `--sync` | Include DNS record changes | - | No |
 | `--no-sync` | Set sync to false | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -14786,10 +14786,10 @@ Check a Cloudflare Access token, then save it sealed
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--account-id <value>` | Body field account_id [required] | - | No |
-| `--name <value>` | A name to tell tokens apart [required] | - | No |
-| `--token-stdin` | Checked, then sealed; never returned [required] (read from stdin) | - | No |
-| `--token-file <path>` | Checked, then sealed; never returned [required] (read from a file) | - | No |
+| `--account-id <value>` | Body field account_id [required] | - | Yes |
+| `--name <value>` | A name to tell tokens apart [required] | - | Yes |
+| `--token-stdin` | Checked, then sealed; never returned [required] (read from stdin) | - | Yes |
+| `--token-file <path>` | Checked, then sealed; never returned [required] (read from a file) | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -14802,9 +14802,9 @@ Check which Cloudflare Access permissions a pasted token has: Access: Apps and P
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--account-id <value>` | The Cloudflare account the Access applications live in (32 hex characters, from the dashboard URL or the... [required] | - | No |
-| `--token-stdin` | The token, as pasted [required] (read from stdin) | - | No |
-| `--token-file <path>` | The token, as pasted [required] (read from a file) | - | No |
+| `--account-id <value>` | The Cloudflare account the Access applications live in (32 hex characters, from the dashboard URL or the... [required] | - | Yes |
+| `--token-stdin` | The token, as pasted [required] (read from stdin) | - | Yes |
+| `--token-file <path>` | The token, as pasted [required] (read from a file) | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -15131,7 +15131,7 @@ Manage network policy for workloads: rules, egress/ingress profiles and the effe
 **Subcommands:**
 
 - `rules` - Manage network policy rules
-- `effective` - Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. <kind> is one of deployment, sandbox, service, function, job; <id> is the environment id for a deployment
+- `effective` - Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. \<kind> is one of deployment, sandbox, service, function, job; \<id> is the environment id for a deployment
 - `profile` - Manage a workload's egress and ingress profile
 - `environment` - Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
 - `settings` - Instance-wide network policy settings
@@ -15185,8 +15185,8 @@ Create a network policy rule
 | `--subject-kind <kind>` | Workload kind (deployment, sandbox, service, function, job) | - | Yes |
 | `--subject-id <id>` | Environment id for a deployment; the row id for other kinds | - | Yes |
 | `--direction <direction>` | Traffic direction (egress, ingress) | - | Yes |
-| `--peer-kind <kind>` | Peer type: service (by id), workload (<kind>/<id>) or cidr. host rules are refused until a node runs the shared egress proxy | - | Yes |
-| `--peer <ref>` | Peer reference: a service id, <kind>/<id>, or a CIDR | - | Yes |
+| `--peer-kind <kind>` | Peer type: service (by id), workload (\<kind>/\<id>) or cidr. host rules are refused until a node runs the shared egress proxy | - | Yes |
+| `--peer <ref>` | Peer reference: a service id, \<kind>/\<id>, or a CIDR | - | Yes |
 | `--action <action>` | What to do with matching traffic (allow, deny) | - | Yes |
 | `--protocol <protocol>` | tcp, udp, any (default tcp) | - | No |
 | `--port <port>` | Port, or the start of a range. Omit for every port | - | No |
@@ -15207,7 +15207,7 @@ Delete a network policy rule (link rules are removed by unlinking instead)
 
 ### `network-policy effective <kind> <id>`
 
-Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. <kind> is one of deployment, sandbox, service, function, job; <id> is the environment id for a deployment
+Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. \<kind> is one of deployment, sandbox, service, function, job; \<id> is the environment id for a deployment
 
 **Options:**
 
@@ -15293,7 +15293,7 @@ Set node mode
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--mode <value>` | Body field mode [required] | - | No |
+| `--mode <value>` | Body field mode [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -15471,7 +15471,7 @@ Get the top pages accessed by a specific AI agent over a time window
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--agent <value>` | Canonical agent name to filter by (e.g. 'ChatGPT-User', 'ClaudeBot') [required] | - | No |
+| `--agent <value>` | Canonical agent name to filter by (e.g. 'ChatGPT-User', 'ClaudeBot') [required] | - | Yes |
 | `--project-id <n>` | Filter by project ID | - | No |
 | `--environment-id <n>` | Filter by environment ID | - | No |
 | `--start-time <value>` | Start time (ISO 8601) | - | No |
@@ -15519,7 +15519,7 @@ Get user-traffic health summaries for multiple projects (last 1 hour)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-ids <value>` | Comma-separated list of project IDs [required] | - | No |
+| `--project-ids <value>` | Comma-separated list of project IDs [required] | - | Yes |
 | `--start-time <value>` | Optional start time (ISO 8601) | - | No |
 | `--end-time <value>` | Optional end time (ISO 8601) | - | No |
 | `--is-bot` | Filter by bot detection | - | No |
@@ -15580,7 +15580,7 @@ Search log lines across projects (newest first)
 | `--node <id>` | Worker node ID, repeatable | `` | No |
 | `--deploy <id>` | Deployment ID | - | No |
 | `--text <substring>` | Case-insensitive message substring match | - | No |
-| `--attr <pred>` | Attribute predicate, repeatable: <key>=<value>, <key>!=<value>, <key>^=<prefix>, <key>><value>, <key><<value>, or <key>? for "exists" (requires the ClickHouse line index) | `` | No |
+| `--attr <pred>` | Attribute predicate, repeatable: \<key>=\<value>, \<key>!=\<value>, \<key>^=\<prefix>, \<key>>\<value>, \<key><\<value>, or \<key>? for "exists" (requires the ClickHouse line index) | `` | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs facets`
@@ -15592,7 +15592,7 @@ Distinct values and counts per field for the same filter scope
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--field <name>` | Facet field, repeatable: env, service, level, stream, project, external_service, node, deploy, container (default: env, service, level, node, deploy) | `` | No |
-| `--attr-keys <keys>` | Comma-separated label names and/or attr:<name> (e.g. worker,attr:cache) — routes to the attribute-aware endpoint, which requires the ClickHouse line index | - | No |
+| `--attr-keys <keys>` | Comma-separated label names and/or attr:\<name> (e.g. worker,attr:cache) — routes to the attribute-aware endpoint, which requires the ClickHouse line index | - | No |
 | `--limit <n>` | Max values per key when using --attr-keys or --attr (default 50, cap 1000) | - | No |
 | `--since <duration>` | Relative window ending now, e.g. 30m, 6h, 7d (default: 1h) | - | No |
 | `--start-time <iso>` | Window start (ISO 8601); overrides --since | - | No |
@@ -15608,7 +15608,7 @@ Distinct values and counts per field for the same filter scope
 | `--node <id>` | Worker node ID, repeatable | `` | No |
 | `--deploy <id>` | Deployment ID | - | No |
 | `--text <substring>` | Case-insensitive message substring match | - | No |
-| `--attr <pred>` | Attribute predicate, repeatable: <key>=<value>, <key>!=<value>, <key>^=<prefix>, <key>><value>, <key><<value>, or <key>? for "exists" (requires the ClickHouse line index) | `` | No |
+| `--attr <pred>` | Attribute predicate, repeatable: \<key>=\<value>, \<key>!=\<value>, \<key>^=\<prefix>, \<key>>\<value>, \<key><\<value>, or \<key>? for "exists" (requires the ClickHouse line index) | `` | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs attributes`
@@ -15634,7 +15634,7 @@ Attribute keys observed in the window, most common first (requires the ClickHous
 | `--node <id>` | Worker node ID, repeatable | `` | No |
 | `--deploy <id>` | Deployment ID | - | No |
 | `--text <substring>` | Case-insensitive message substring match | - | No |
-| `--attr <pred>` | Attribute predicate, repeatable: <key>=<value>, <key>!=<value>, <key>^=<prefix>, <key>><value>, <key><<value>, or <key>? for "exists" (requires the ClickHouse line index) | `` | No |
+| `--attr <pred>` | Attribute predicate, repeatable: \<key>=\<value>, \<key>!=\<value>, \<key>^=\<prefix>, \<key>>\<value>, \<key><\<value>, or \<key>? for "exists" (requires the ClickHouse line index) | `` | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs histogram`
@@ -15646,7 +15646,7 @@ Line counts bucketed over time, optionally split by a label or attribute (requir
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--bucket-secs <n>` | Bucket width in seconds (default 60) | - | No |
-| `--group-by <key>` | One label name or attr:<name> to split series by | - | No |
+| `--group-by <key>` | One label name or attr:\<name> to split series by | - | No |
 | `--max-groups <n>` | Max series before folding the rest into "other" (default 8) | - | No |
 | `--since <duration>` | Relative window ending now, e.g. 30m, 6h, 7d (default: 1h) | - | No |
 | `--start-time <iso>` | Window start (ISO 8601); overrides --since | - | No |
@@ -15662,7 +15662,7 @@ Line counts bucketed over time, optionally split by a label or attribute (requir
 | `--node <id>` | Worker node ID, repeatable | `` | No |
 | `--deploy <id>` | Deployment ID | - | No |
 | `--text <substring>` | Case-insensitive message substring match | - | No |
-| `--attr <pred>` | Attribute predicate, repeatable: <key>=<value>, <key>!=<value>, <key>^=<prefix>, <key>><value>, <key><<value>, or <key>? for "exists" (requires the ClickHouse line index) | `` | No |
+| `--attr <pred>` | Attribute predicate, repeatable: \<key>=\<value>, \<key>!=\<value>, \<key>^=\<prefix>, \<key>>\<value>, \<key><\<value>, or \<key>? for "exists" (requires the ClickHouse line index) | `` | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs aggregate`
@@ -15673,8 +15673,8 @@ Group-by aggregation over lines (requires the ClickHouse line index)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--group-by <keys>` | Comma-separated label names and/or attr:<name> | - | Yes |
-| `--metric <spec>` | count \| count_distinct:<k> \| avg:<k> \| p50:<k> \| p95:<k> \| p99:<k> \| max:<k> \| sum:<k> | - | Yes |
+| `--group-by <keys>` | Comma-separated label names and/or attr:\<name> | - | Yes |
+| `--metric <spec>` | count \| count_distinct:\<k> \| avg:\<k> \| p50:\<k> \| p95:\<k> \| p99:\<k> \| max:\<k> \| sum:\<k> | - | Yes |
 | `--limit <n>` | Max rows returned (default 50, cap 1000) | - | No |
 | `--since <duration>` | Relative window ending now, e.g. 30m, 6h, 7d (default: 1h) | - | No |
 | `--start-time <iso>` | Window start (ISO 8601); overrides --since | - | No |
@@ -15690,7 +15690,7 @@ Group-by aggregation over lines (requires the ClickHouse line index)
 | `--node <id>` | Worker node ID, repeatable | `` | No |
 | `--deploy <id>` | Deployment ID | - | No |
 | `--text <substring>` | Case-insensitive message substring match | - | No |
-| `--attr <pred>` | Attribute predicate, repeatable: <key>=<value>, <key>!=<value>, <key>^=<prefix>, <key>><value>, <key><<value>, or <key>? for "exists" (requires the ClickHouse line index) | `` | No |
+| `--attr <pred>` | Attribute predicate, repeatable: \<key>=\<value>, \<key>!=\<value>, \<key>^=\<prefix>, \<key>>\<value>, \<key><\<value>, or \<key>? for "exists" (requires the ClickHouse line index) | `` | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs capabilities`
@@ -15744,7 +15744,7 @@ Save a log search
 | `--node <id>` | Node id, repeatable | `` | No |
 | `--deploy <id>` | Deployment id | - | No |
 | `--text <needle>` | Text the message must contain | - | No |
-| `--attr <predicate>` | Attribute predicate, repeatable: key=value, key!=value, key^=prefix, key>n, key<n, key? | `` | No |
+| `--attr <predicate>` | Attribute predicate, repeatable: key=value, key!=value, key^=prefix, key>n, key\<n, key? | `` | No |
 | `--time-range <range>` | Range the search opens with: 15m, 1h, 6h, 24h, 7d, 30d (default 1h) | - | No |
 | `--pinned` | Pin it to the top of the list | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -15770,7 +15770,7 @@ Chart a saved search over time: matching lines per bucket, or a numeric field
 | `--project <slug\|id>` | Project (defaults to the linked project) | - | No |
 | `--since <duration>` | Window ending now, e.g. 30m, 6h, 1d (default 1h) | - | No |
 | `--bucket-secs <n>` | Bucket width in seconds (default 60) | - | No |
-| `--metric <spec>` | count (default), or avg\|sum\|max\|p50\|p95\|p99\|count_distinct:<attribute> | - | No |
+| `--metric <spec>` | count (default), or avg\|sum\|max\|p50\|p95\|p99\|count_distinct:\<attribute> | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs keys`
@@ -15826,9 +15826,9 @@ Get context lines surrounding a specific log line
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--timestamp <value>` | Target line timestamp (RFC 3339) [required] | - | No |
-| `--container-id <value>` | Target line container ID [required] | - | No |
-| `--line-id <value>` | Target line_id, as a decimal string [required] | - | No |
+| `--timestamp <value>` | Target line timestamp (RFC 3339) [required] | - | Yes |
+| `--container-id <value>` | Target line container ID [required] | - | Yes |
+| `--line-id <value>` | Target line_id, as a decimal string [required] | - | Yes |
 | `--lines <n>` | Context lines before and after (default: 25, max 50) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -15840,8 +15840,8 @@ Global log aggregate
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-time <value>` | Window start (RFC 3339) [required] | - | No |
-| `--end-time <value>` | Window end (RFC 3339) [required] | - | No |
+| `--start-time <value>` | Window start (RFC 3339) [required] | - | Yes |
+| `--end-time <value>` | Window end (RFC 3339) [required] | - | Yes |
 | `--source <value>` | Source kind (default: all) (one of: collected, application, service) | - | No |
 | `--projects <value>` | Project selectors (repeatable) (repeatable) | - | No |
 | `--external-services <value>` | External service selectors (repeatable) (repeatable) | - | No |
@@ -15852,10 +15852,10 @@ Global log aggregate
 | `--container-ids <value>` | Container ids (repeatable) (repeatable) | - | No |
 | `--node-ids <n>` | Node ids (repeatable) (repeatable) | - | No |
 | `--deploy-id <n>` | Deployment id | - | No |
-| `--group-by <value>` | Comma-separated label names and/or attr:<name> [required] | - | No |
-| `--metric <value>` | count \| count_distinct:<k> \| avg:<k> \| p50:<k> \| p95:<k> \| p99:<k> \| max:<k> \| sum:<k> [required] | - | No |
+| `--group-by <value>` | Comma-separated label names and/or attr:\<name> [required] | - | Yes |
+| `--metric <value>` | count \| count_distinct:\<k> \| avg:\<k> \| p50:\<k> \| p95:\<k> \| p99:\<k> \| max:\<k> \| sum:\<k> [required] | - | Yes |
 | `--limit <n>` | Max rows returned (default 50, cap 1000) | - | No |
-| `--attr <value>` | Repeatable attribute predicate: <key><op><value> or <key>? (repeatable) [required] | - | No |
+| `--attr <value>` | Repeatable attribute predicate: \<key>\<op>\<value> or \<key>? (repeatable) [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs global-attribute-keys`
@@ -15866,8 +15866,8 @@ Global log attribute keys
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-time <value>` | Window start (RFC 3339) [required] | - | No |
-| `--end-time <value>` | Window end (RFC 3339) [required] | - | No |
+| `--start-time <value>` | Window start (RFC 3339) [required] | - | Yes |
+| `--end-time <value>` | Window end (RFC 3339) [required] | - | Yes |
 | `--source <value>` | Source kind (default: all) (one of: collected, application, service) | - | No |
 | `--projects <value>` | Project selectors (repeatable) (repeatable) | - | No |
 | `--external-services <value>` | External service selectors (repeatable) (repeatable) | - | No |
@@ -15899,8 +15899,8 @@ Global log facets attrs
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-time <value>` | Window start (RFC 3339) [required] | - | No |
-| `--end-time <value>` | Window end (RFC 3339) [required] | - | No |
+| `--start-time <value>` | Window start (RFC 3339) [required] | - | Yes |
+| `--end-time <value>` | Window end (RFC 3339) [required] | - | Yes |
 | `--source <value>` | Source kind (default: all) (one of: collected, application, service) | - | No |
 | `--projects <value>` | Project selectors (repeatable) (repeatable) | - | No |
 | `--external-services <value>` | External service selectors (repeatable) (repeatable) | - | No |
@@ -15911,8 +15911,8 @@ Global log facets attrs
 | `--container-ids <value>` | Container ids (repeatable) (repeatable) | - | No |
 | `--node-ids <n>` | Node ids (repeatable) (repeatable) | - | No |
 | `--deploy-id <n>` | Deployment id | - | No |
-| `--keys <value>` | Comma-separated label names or attr:<name> [required] | - | No |
-| `--attr <value>` | Repeatable attribute predicate: <key><op><value> or <key>? (repeatable) [required] | - | No |
+| `--keys <value>` | Comma-separated label names or attr:\<name> [required] | - | Yes |
+| `--attr <value>` | Repeatable attribute predicate: \<key>\<op>\<value> or \<key>? (repeatable) [required] | - | Yes |
 | `--limit <n>` | Max values per key (default/cap 1000) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -15924,8 +15924,8 @@ Global log histogram
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-time <value>` | Window start (RFC 3339) [required] | - | No |
-| `--end-time <value>` | Window end (RFC 3339) [required] | - | No |
+| `--start-time <value>` | Window start (RFC 3339) [required] | - | Yes |
+| `--end-time <value>` | Window end (RFC 3339) [required] | - | Yes |
 | `--source <value>` | Source kind (default: all) (one of: collected, application, service) | - | No |
 | `--projects <value>` | Project selectors (repeatable) (repeatable) | - | No |
 | `--external-services <value>` | External service selectors (repeatable) (repeatable) | - | No |
@@ -15937,9 +15937,9 @@ Global log histogram
 | `--node-ids <n>` | Node ids (repeatable) (repeatable) | - | No |
 | `--deploy-id <n>` | Deployment id | - | No |
 | `--bucket-secs <n>` | Bucket width in seconds (default 60) | - | No |
-| `--group-by <value>` | One label name or attr:<name> to split series by | - | No |
+| `--group-by <value>` | One label name or attr:\<name> to split series by | - | No |
 | `--max-groups <n>` | Max series before folding the rest into "other" (default 8) | - | No |
-| `--attr <value>` | Repeatable attribute predicate: <key><op><value> or <key>? (repeatable) [required] | - | No |
+| `--attr <value>` | Repeatable attribute predicate: \<key>\<op>\<value> or \<key>? (repeatable) [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `logs ingest`
@@ -15971,10 +15971,10 @@ Live tail logs via Server-Sent Events
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <value>` | Project ID [required] | - | No |
-| `--service <value>` | Service name [required] | - | No |
-| `--env <value>` | Environment [required] | - | No |
-| `--levels <value>` | Optional level filters (repeatable) [required] | - | No |
+| `--project-id <value>` | Project ID [required] | - | Yes |
+| `--service <value>` | Service name [required] | - | Yes |
+| `--env <value>` | Environment [required] | - | Yes |
+| `--levels <value>` | Optional level filters (repeatable) [required] | - | Yes |
 | `--text <value>` | Optional text filter | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -15987,7 +15987,7 @@ Purge all logs for a project before a given timestamp
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--before <value>` | Delete all logs before this timestamp (ISO 8601) [required] | - | No |
+| `--before <value>` | Delete all logs before this timestamp (ISO 8601) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |
@@ -16001,7 +16001,7 @@ Search one project's (or one database's) log lines, newest first, with a cursor 
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID (0 with --external-service-id searches a database's logs) [required] | - | No |
+| `--project-id <n>` | Project ID (0 with --external-service-id searches a database's logs) [required] | - | Yes |
 | `--external-service-id <n>` | Search this external service's (database's) logs instead | - | No |
 | `--start-time <value>` | Window start (RFC 3339; default: 1 hour ago) | - | No |
 | `--end-time <value>` | Window end (RFC 3339; default: now) | - | No |
@@ -16765,7 +16765,7 @@ Set or clear the heading an incident shows on published status pages
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--public-title <value>` | New public heading [required] | - | No |
+| `--public-title <value>` | New public heading [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -17426,7 +17426,7 @@ Mute this alarm's scope: new alarms of the same type, deployment, container, ser
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | No |
+| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -17481,7 +17481,7 @@ Mute a system alarm's scope: new alarms of the same type and scope are not raise
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | No |
+| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -18211,7 +18211,7 @@ View project analytics
 - `error-impact` - Errors ranked by the paying customers, persons and visitors they reach, with revenue at risk
 - `page-speed` - Whether visitors with slow page loads (LCP) convert less, per page
 - `experiments` - A/B tests on a flag's variants: results and safety checks that can stop them
-- `ai-cost` - AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
+- `ai-cost` - AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:\<user id>')
 - `incident-impact` - Visitors, conversions and revenue an alarm or incident cost, against the same hours of earlier weeks
 - `what-changed` - Why a metric moved: deploys, flag changes, incidents, errors, routes and channels ranked as causes
 - `compare` - Visitors, sessions, page views and bounce rate against the previous period of the same length
@@ -18403,7 +18403,7 @@ List conversions with visitors, rate and revenue in a period
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 7d, 30d, 3m) | `30d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 7d, 30d, 3m) | `30d` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
@@ -18466,7 +18466,7 @@ Where the visitors who converted came from
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--goal-id <id>` | Conversion ID (see list) | - | Yes |
 | `--by <dimension>` | One of channel, referrer, utm_source, utm_medium, utm_campaign, page, country, device_type, browser, operating_system | `channel` | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 7d, 30d, 3m) | `30d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 7d, 30d, 3m) | `30d` | No |
 | `--limit <n>` | Rows (default: 10, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -18886,7 +18886,7 @@ Change automatic stop and the safety thresholds
 
 ### `analytics ai-cost`
 
-AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
+AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:\<user id>')
 
 **Options:**
 
@@ -18942,7 +18942,7 @@ Visitors, sessions, page views and bounce rate against the previous period of th
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 24h, 7d, 30d); at most 366 days | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 24h, 7d, 30d); at most 366 days | `24h` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
@@ -19110,7 +19110,7 @@ Show analytics dashboard overview
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 | `--deployment-id <n>` | Only this deployment (an ID) | - | No |
@@ -19124,7 +19124,7 @@ Show breakdown by dimension: pages, referrers, browsers, os, devices, countries,
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -19147,7 +19147,7 @@ Show the outbound links visitors clicked (outbound_click events)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -19161,7 +19161,7 @@ Show the files visitors downloaded (file_download events)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -19175,7 +19175,7 @@ Show pages visitors could not find: 404s Temps answered and not_found events
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -19189,7 +19189,7 @@ Show funnel conversion metrics for all funnels
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 | `--country-code <value>` | Only visitors from this country (ISO code, e.g. DE) | - | No |
@@ -19203,7 +19203,7 @@ Show real-user Web Vitals and optional dimension breakdowns
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (ignored with --start-date/--end-date) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (ignored with --start-date/--end-date) | `7d` | No |
 | `--start-date <date>` | Explicit window start (RFC 3339; requires --end-date) | - | No |
 | `--end-date <date>` | Explicit window end (RFC 3339; requires --start-date) | - | No |
 | `--environment-id <id>` | Restrict samples to one environment ID | - | No |
@@ -19231,7 +19231,7 @@ Check if performance metrics exist for a project
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics ai-agents`
@@ -19243,7 +19243,7 @@ Show AI crawler / provider breakdown (web /analytics/ai-agents)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 24h, 7d, 30d) | `24h` | No |
 | `--limit <n>` | Number of rows to fetch (default: 20, max: 100) | - | No |
 | `--group-by <mode>` | Group rows by "agent" (default) or "provider" | `agent` | No |
 | `--path <path>` | Restrict to one URL path (e.g. /docs) | - | No |
@@ -19259,7 +19259,7 @@ Show pages crawled by AI agents, with distinct-agent counts
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 24h, 7d, 30d) | `24h` | No |
 | `--limit <n>` | Number of pages to fetch (default: 20, max: 100) | - | No |
 | `--path <path>` | Restrict to one URL path (returns just that row) | - | No |
 | `--with-agents` | Also fetch and render the per-agent split for each page (slower) | - | No |
@@ -19275,7 +19275,7 @@ Show which agents/providers crawled a single page (e.g. /docs)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 24h, 7d, 30d) | `24h` | No |
 | `--limit <n>` | Number of rows to fetch (default: 50, max: 100) | - | No |
 | `--group-by <mode>` | Group rows by "agent" (default) or "provider" | `agent` | No |
 | `--json` | Output in JSON format | - | No |
@@ -19291,7 +19291,7 @@ Show API traffic timeseries (requests, errors, latency) from /api-analytics/time
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics api-routes`
@@ -19304,7 +19304,7 @@ Show top API routes by request count from /api-analytics/routes
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--limit <n>` | Number of routes to return (default: 20, max: 100) | - | No |
 | `--offset <n>` | Number of ranked routes to skip (default: 0) | - | No |
 | `--sort-by <metric>` | Sort by requests, latency_avg, or error_rate | `requests` | No |
@@ -19322,7 +19322,7 @@ Show top API callers by client IP from /api-analytics/callers
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--limit <n>` | Number of callers to return (default: 20, max: 100) | - | No |
 | `--offset <n>` | Number of ranked callers to skip (default: 0) | - | No |
 | `--sort-by <metric>` | Sort by requests or error_rate | `requests` | No |
@@ -19397,7 +19397,7 @@ Show an AI-generated summary of API traffic from /api-analytics/summary (require
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--refresh` | Generate a fresh summary instead of the cached one | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19438,7 +19438,7 @@ Get detailed active visitors
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--deployment-id <n>` | Deployment ID (optional) | - | No |
 | `--window-minutes <n>` | Time window in minutes for active visitors (default: 5) | - | No |
@@ -19452,11 +19452,11 @@ Get detailed analytics for a specific event
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--event-name <value>` | Event name to get details for [required] | - | No |
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--event-name <value>` | Event name to get details for [required] | - | Yes |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Start date (ISO 8601) [required] | - | No |
-| `--end-date <value>` | End date (ISO 8601) [required] | - | No |
+| `--start-date <value>` | Start date (ISO 8601) [required] | - | Yes |
+| `--end-date <value>` | End date (ISO 8601) [required] | - | Yes |
 | `--bucket-interval <value>` | Bucket interval: hour, day, week, month (default: auto) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19468,11 +19468,11 @@ Get paginated list of raw occurrences of a specific event, including custom JSON
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--event-name <value>` | Event name to list occurrences for [required] | - | No |
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--event-name <value>` | Event name to list occurrences for [required] | - | Yes |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Start date (ISO 8601) [required] | - | No |
-| `--end-date <value>` | End date (ISO 8601) [required] | - | No |
+| `--start-date <value>` | Start date (ISO 8601) [required] | - | Yes |
+| `--end-date <value>` | End date (ISO 8601) [required] | - | Yes |
 | `--page <n>` | Page number (1-based, default: 1) | - | No |
 | `--per-page <n>` | Items per page (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -19485,11 +19485,11 @@ Get paginated list of visitors who triggered a specific event
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--event-name <value>` | Event name to list visitors for [required] | - | No |
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--event-name <value>` | Event name to list visitors for [required] | - | Yes |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Start date (ISO 8601) [required] | - | No |
-| `--end-date <value>` | End date (ISO 8601) [required] | - | No |
+| `--start-date <value>` | Start date (ISO 8601) [required] | - | Yes |
+| `--end-date <value>` | End date (ISO 8601) [required] | - | Yes |
 | `--page <n>` | Page number (1-based, default: 1) | - | No |
 | `--per-page <n>` | Items per page (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -19502,9 +19502,9 @@ Get analytics events count
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--limit <n>` | Maximum number of results to return | - | No |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--custom-events-only` | Only return custom events, excluding system events like page_view, page_leave, heartbeat (default: true) | - | No |
@@ -19520,8 +19520,8 @@ Get general statistics across all projects for a time frame
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
+| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
 | `--project-ids <n>` | Optional: Filter by specific project IDs (comma-separated) (repeatable) | - | No |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--include-project-breakdown` | Whether to include per-project breakdown (default: false) | - | No |
@@ -19539,8 +19539,8 @@ Get global analytics
 | `--facet <value>` | Query parameter facet (one of: summary, traffic, pages, events, breakdown, speed) | - | No |
 | `--project-id <n>` | Query parameter project_id | - | No |
 | `--environment-id <n>` | Query parameter environment_id | - | No |
-| `--start-date <value>` | Query parameter start_date [required] | - | No |
-| `--end-date <value>` | Query parameter end_date [required] | - | No |
+| `--start-date <value>` | Query parameter start_date [required] | - | Yes |
+| `--end-date <value>` | Query parameter end_date [required] | - | Yes |
 | `--search <value>` | Query parameter search | - | No |
 | `--dimension <value>` | Query parameter dimension | - | No |
 | `--device <value>` | Query parameter device | - | No |
@@ -19570,7 +19570,7 @@ Check analytics has events
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19582,7 +19582,7 @@ Get list of currently live visitors from visitor table
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--window-minutes <n>` | Time window in minutes for live visitors (default: 5) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -19595,10 +19595,10 @@ Get page flow analytics: entry pages, exit pages, drop-off points, and page tran
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Start date in ISO 8601 format [required] | - | No |
-| `--end-date <value>` | End date in ISO 8601 format [required] | - | No |
+| `--start-date <value>` | Start date in ISO 8601 format [required] | - | Yes |
+| `--end-date <value>` | End date in ISO 8601 format [required] | - | Yes |
 | `--limit <n>` | Max entry/exit pages to return (default: 20, max: 100) | - | No |
 | `--transitions-limit <n>` | Max page transitions to return (default: 50, max: 200) | - | No |
 | `--min-views-for-dropoff <n>` | Minimum views for drop-off analysis (default: 5) | - | No |
@@ -19612,11 +19612,11 @@ Get page hourly sessions
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--page-path <value>` | The page path to get sessions for [required] | - | No |
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--page-path <value>` | The page path to get sessions for [required] | - | Yes |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-time <value>` | Start time in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--end-time <value>` | End time in format YYYY-MM-DD HH:MM:SS [required] | - | No |
+| `--start-time <value>` | Start time in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--end-time <value>` | End time in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
 | `--bucket-interval <value>` | Bucket interval: 'hour', 'day', 'week', or 'month' (default: auto-determined based on range) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19628,11 +19628,11 @@ Get detailed analytics for a specific page path Returns visitors, page views, ac
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--page-path <value>` | The page path to get details for (URL-encoded) [required] | - | No |
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--page-path <value>` | The page path to get details for (URL-encoded) [required] | - | Yes |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Start date in ISO 8601 format [required] | - | No |
-| `--end-date <value>` | End date in ISO 8601 format [required] | - | No |
+| `--start-date <value>` | Start date in ISO 8601 format [required] | - | Yes |
+| `--end-date <value>` | End date in ISO 8601 format [required] | - | Yes |
 | `--bucket-interval <value>` | Bucket interval for time series: 'hour', 'day', 'week', 'month' (default: auto based on date range) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19644,11 +19644,11 @@ Get individual visitor sessions for a specific page path
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--page-path <value>` | The page path to get visitors for (URL-encoded) [required] | - | No |
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--page-path <value>` | The page path to get visitors for (URL-encoded) [required] | - | Yes |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Start date in ISO 8601 format [required] | - | No |
-| `--end-date <value>` | End date in ISO 8601 format [required] | - | No |
+| `--start-date <value>` | Start date in ISO 8601 format [required] | - | Yes |
+| `--end-date <value>` | End date in ISO 8601 format [required] | - | Yes |
 | `--page <n>` | Page number (1-based, default: 1) | - | No |
 | `--per-page <n>` | Items per page (default: 50, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -19661,11 +19661,11 @@ Get page paths sparklines
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-time <value>` | Start time in ISO 8601 format [required] | - | No |
-| `--end-time <value>` | End time in ISO 8601 format [required] | - | No |
-| `--page-paths <value>` | Comma-separated list of page paths [required] | - | No |
+| `--start-time <value>` | Start time in ISO 8601 format [required] | - | Yes |
+| `--end-time <value>` | End time in ISO 8601 format [required] | - | Yes |
+| `--page-paths <value>` | Comma-separated list of page paths [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics get-recent-activity`
@@ -19676,7 +19676,7 @@ Get recent activity events for real-time activity feed
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--since-id <n>` | Return events with ID greater than this (cursor-based polling) | - | No |
 | `--limit <n>` | Max events to return (default: 50, max: 100) | - | No |
@@ -19690,7 +19690,7 @@ Get detailed information about a specific session including events and request l
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19702,7 +19702,7 @@ Get analytics session events
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS | - | No |
 | `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS | - | No |
@@ -19718,7 +19718,7 @@ Get session logs
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS | - | No |
 | `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS | - | No |
@@ -19734,9 +19734,9 @@ Get filter dropdown contents for the visitors page
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--include-crawlers` | Include crawlers (default: false) | - | No |
 | `--no-include-crawlers` | Set include_crawlers to false | - | No |
@@ -19759,9 +19759,9 @@ Get list of visitors with summary information
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | No |
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--start-date <value>` | Start date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--end-date <value>` | End date in format YYYY-MM-DD HH:MM:SS [required] | - | Yes |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--include-crawlers` | Include crawlers (default: false) | - | No |
 | `--no-include-crawlers` | Set include_crawlers to false | - | No |
@@ -19785,7 +19785,7 @@ Get visitor by GUID with geolocation data
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19797,7 +19797,7 @@ Get visitor by numeric ID with geolocation data
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19809,7 +19809,7 @@ Get detailed information about a specific visitor by numeric ID
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19822,7 +19822,7 @@ Identify a visitor of the token's own project (ADR 109 D4)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--traits <json>` | Traits merged into the visitor's 'custom_data' at the top level; a key set to 'null' is removed (JSON) | - | No |
-| `--user-id <value>` | The app's own id for the person (database id, UUID, email) [required] | - | No |
+| `--user-id <value>` | The app's own id for the person (database id, UUID, email) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -19835,7 +19835,7 @@ Get visitor record from database
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics get-visitor-journey <visitor-id>`
@@ -19846,7 +19846,7 @@ Get the complete visitor journey: all events across all sessions, grouped by ses
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID [required] | - | No |
+| `--project-id <n>` | Project ID [required] | - | Yes |
 | `--limit-sessions <n>` | Maximum number of sessions to return (default: 50) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -19858,7 +19858,7 @@ Get all sessions for a specific visitor by numeric ID
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
 | `--limit <n>` | Maximum number of sessions to return (default: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -19871,7 +19871,7 @@ Get visitor statistics
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Project ID or slug [required] | - | No |
+| `--project-id <n>` | Project ID or slug [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics events`
@@ -19898,9 +19898,9 @@ Get dashboard analytics for multiple projects in a single batch request
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-ids <value>` | Comma-separated list of project IDs [required] | - | No |
-| `--start-date <value>` | Start date for filtering [required] | - | No |
-| `--end-date <value>` | End date for filtering [required] | - | No |
+| `--project-ids <value>` | Comma-separated list of project IDs [required] | - | Yes |
+| `--start-date <value>` | Start date for filtering [required] | - | Yes |
+| `--end-date <value>` | End date for filtering [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `analytics events get-active-visitors`
@@ -19925,8 +19925,8 @@ Get event type breakdown
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--start-date <value>` | Start date for filtering events [required] | - | No |
-| `--end-date <value>` | End date for filtering events [required] | - | No |
+| `--start-date <value>` | Start date for filtering events [required] | - | Yes |
+| `--end-date <value>` | End date for filtering events [required] | - | Yes |
 | `--environment-id <n>` | Filter by environment ID | - | No |
 | `--aggregation-level <value>` | Aggregation level: events, sessions, or visitors (default: events) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -19940,10 +19940,10 @@ Record an analytics event via the console API with explicit project ID
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--deployment-id <n>` | Deployment ID to attribute the event to [required] | - | No |
-| `--environment-id <n>` | Environment ID to attribute the event to [required] | - | No |
+| `--deployment-id <n>` | Deployment ID to attribute the event to [required] | - | Yes |
+| `--environment-id <n>` | Environment ID to attribute the event to [required] | - | Yes |
 | `--event-data <json>` | Arbitrary JSON event data (JSON) | - | No |
-| `--event-name <value>` | Event name (e.g. "purchase", "signup", custom event names) [required] | - | No |
+| `--event-name <value>` | Event name (e.g. "purchase", "signup", custom event names) [required] | - | Yes |
 | `--request-path <value>` | Page path context (defaults to "/") | - | No |
 | `--request-query <value>` | Query string context | - | No |
 | `--session-id <value>` | Encrypted '_temps_sid' cookie value from the user's browser | - | No |
@@ -19961,9 +19961,9 @@ Get property timeline by grouping events by a column over time
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--start-date <value>` | Start date in '%Y-%m-%d %H:%M:%S' format [required] | - | No |
-| `--end-date <value>` | End date in '%Y-%m-%d %H:%M:%S' format [required] | - | No |
-| `--group-by <value>` | Column to group by (channel, device_type, browser, etc.) [required] | - | No |
+| `--start-date <value>` | Start date in '%Y-%m-%d %H:%M:%S' format [required] | - | Yes |
+| `--end-date <value>` | End date in '%Y-%m-%d %H:%M:%S' format [required] | - | Yes |
+| `--group-by <value>` | Column to group by (channel, device_type, browser, etc.) [required] | - | Yes |
 | `--environment-id <n>` | Filter by environment ID | - | No |
 | `--deployment-id <n>` | Filter by deployment ID | - | No |
 | `--event-name <value>` | Filter by event name | - | No |
@@ -19982,8 +19982,8 @@ Get events timeline
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--start-date <value>` | Start date for filtering events [required] | - | No |
-| `--end-date <value>` | End date for filtering events [required] | - | No |
+| `--start-date <value>` | Start date for filtering events [required] | - | Yes |
+| `--end-date <value>` | End date for filtering events [required] | - | Yes |
 | `--environment-id <n>` | Filter by environment ID | - | No |
 | `--event-name <value>` | Filter by specific event name | - | No |
 | `--bucket-size <value>` | Bucket size: hour, day, or week (auto-detected if not specified) | - | No |
@@ -20010,8 +20010,8 @@ Get hourly visits
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--start-date <value>` | Start date for filtering visits [required] | - | No |
-| `--end-date <value>` | End date for filtering visits [required] | - | No |
+| `--start-date <value>` | Start date for filtering visits [required] | - | Yes |
+| `--end-date <value>` | End date for filtering visits [required] | - | Yes |
 | `--environment-id <n>` | Filter by environment ID | - | No |
 | `--aggregation-level <value>` | Aggregation level: events (page views), sessions (unique sessions), or visitors (unique visitors) -... | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -20060,16 +20060,16 @@ Save activity settings
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--application-context <value>` | Body field application_context [required] | - | No |
-| `--categories <json>` | Body field categories (JSON) [required] | - | No |
-| `--daily-enabled` | Body field daily_enabled [required] | - | No |
+| `--application-context <value>` | Body field application_context [required] | - | Yes |
+| `--categories <json>` | Body field categories (JSON) [required] | - | Yes |
+| `--daily-enabled` | Body field daily_enabled [required] | - | Yes |
 | `--no-daily-enabled` | Set daily_enabled to false | - | No |
 | `--environment-id <n>` | Body field environment_id | - | No |
 | `--goal-title <value>` | Short operator-facing label for the selected analysis goal | - | No |
 | `--min-page-paths <n>` | Body field min_page_paths | - | No |
 | `--min-sessions <n>` | Body field min_sessions | - | No |
-| `--property-keys <value>` | Only these event-property keys may be sent to the provider (repeatable) [required] | - | No |
-| `--share-activity-with-ai` | Explicit permission to send the selected analytics fields to the configured AI provider [required] | - | No |
+| `--property-keys <value>` | Only these event-property keys may be sent to the provider (repeatable) [required] | - | Yes |
+| `--share-activity-with-ai` | Explicit permission to send the selected analytics fields to the configured AI provider [required] | - | Yes |
 | `--no-share-activity-with-ai` | Set share_activity_with_ai to false | - | No |
 | `--source-domain <value>` | Body field source_domain | - | No |
 | `--source-url <value>` | Body field source_url | - | No |
@@ -20087,9 +20087,9 @@ Suggest activity goals
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--environment-id <n>` | Body field environment_id | - | No |
-| `--share-with-ai` | Body field share_with_ai [required] | - | No |
+| `--share-with-ai` | Body field share_with_ai [required] | - | Yes |
 | `--no-share-with-ai` | Set share_with_ai to false | - | No |
-| `--url <value>` | Body field url [required] | - | No |
+| `--url <value>` | Body field url [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -20104,11 +20104,11 @@ Preview activity report
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--environment-id <n>` | Body field environment_id | - | No |
-| `--goal <value>` | Body field goal [required] | - | No |
+| `--goal <value>` | Body field goal [required] | - | Yes |
 | `--min-page-paths <n>` | Body field min_page_paths | - | No |
 | `--min-sessions <n>` | Body field min_sessions | - | No |
 | `--property-keys <value>` | Body field property_keys (repeatable) | - | No |
-| `--share-activity-with-ai` | Body field share_activity_with_ai [required] | - | No |
+| `--share-activity-with-ai` | Body field share_activity_with_ai [required] | - | Yes |
 | `--no-share-activity-with-ai` | Set share_activity_with_ai to false | - | No |
 | `--source-domain <value>` | Body field source_domain | - | No |
 | `--source-url <value>` | Body field source_url | - | No |
@@ -20203,9 +20203,9 @@ Add a traffic filter
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--kind <value>` | What a traffic filter matches on (one of: referrer, ip, asn, country) [required] | - | No |
+| `--kind <value>` | What a traffic filter matches on (one of: referrer, ip, asn, country) [required] | - | Yes |
 | `--note <value>` | Why the filter exists, for whoever reviews it later | - | No |
-| `--value <value>` | A domain or URL ('referrer'), an IP address or CIDR range ('ip'), a network number with or without the... [required] | - | No |
+| `--value <value>` | A domain or URL ('referrer'), an IP address or CIDR range ('ip'), a network number with or without the... [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -20232,8 +20232,8 @@ Return the top callers (by client IP, ranked by request count) in a project's AP
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Window start (ISO 8601) [required] | - | No |
-| `--end-date <value>` | Window end (ISO 8601) [required] | - | No |
+| `--start-date <value>` | Window start (ISO 8601) [required] | - | Yes |
+| `--end-date <value>` | Window end (ISO 8601) [required] | - | Yes |
 | `--limit <n>` | Max callers to return (default: 20, max: 100) | - | No |
 | `--offset <n>` | Ranked callers to skip (default: 0) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -20248,8 +20248,8 @@ Return the top routes (by request count) in a project's API traffic, grouped by 
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--environment-id <n>` | Environment ID (optional) | - | No |
-| `--start-date <value>` | Window start (ISO 8601) [required] | - | No |
-| `--end-date <value>` | Window end (ISO 8601) [required] | - | No |
+| `--start-date <value>` | Window start (ISO 8601) [required] | - | Yes |
+| `--end-date <value>` | Window end (ISO 8601) [required] | - | Yes |
 | `--limit <n>` | Max routes to return (default: 20, max: 100) | - | No |
 | `--offset <n>` | Ranked routes to skip (default: 0) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -20451,7 +20451,7 @@ Manage AI skill definitions (global or project-scoped)
 - `create` (`add`) - Create a new skill definition. Use @path for content from a file, directory, or tar.gz
 - `update` - Update an existing skill definition
 - `delete` (`rm`) - Delete a skill definition
-- `import` - Import a skill from a public GitHub repository (skills.sh-compatible). Source: <owner>/<repo> or <owner>/<repo>/<skill-name>
+- `import` - Import a skill from a public GitHub repository (skills.sh-compatible). Source: \<owner>/\<repo> or \<owner>/\<repo>/\<skill-name>
 
 ### `skills list` (alias: `ls`)
 
@@ -20509,7 +20509,7 @@ Delete a skill definition
 
 ### `skills import <source>`
 
-Import a skill from a public GitHub repository (skills.sh-compatible). Source: <owner>/<repo> or <owner>/<repo>/<skill-name>
+Import a skill from a public GitHub repository (skills.sh-compatible). Source: \<owner>/\<repo> or \<owner>/\<repo>/\<skill-name>
 
 **Options:**
 
@@ -21314,12 +21314,12 @@ Create access service
 | `--no-clear-credential` | Set clear_credential to false | - | No |
 | `--credential-stdin` | A credential (read from stdin) | - | No |
 | `--credential-file <path>` | A credential (read from a file) | - | No |
-| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
+| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--expected-version <n>` | Required for updates; omit for creation | - | No |
-| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
+| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | Yes |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | Yes |
 | `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -21349,12 +21349,12 @@ Update access service
 | `--no-clear-credential` | Set clear_credential to false | - | No |
 | `--credential-stdin` | A credential (read from stdin) | - | No |
 | `--credential-file <path>` | A credential (read from a file) | - | No |
-| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | No |
+| `--enabled` | Allows requests to be saved; does not enable a network connection [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--expected-version <n>` | Required for updates; omit for creation | - | No |
-| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | No |
+| `--max-ttl-seconds <n>` | Maximum lifetime of a request, between 60 and 86400 seconds [required] | - | Yes |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--policy <json>` | Exact destination and request scope (JSON) [required] | - | Yes |
 | `--vault-id <value>` | Add a newly created service to this vault in the same transaction | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -21382,9 +21382,9 @@ Request service grant
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--service-id <value>` | Body field service_id [required] | - | No |
-| `--service-version <n>` | Body field service_version [required] | - | No |
-| `--ttl-seconds <n>` | Absolute expiry is calculated at creation, even if the broker is unavailable [required] | - | No |
+| `--service-id <value>` | Body field service_id [required] | - | Yes |
+| `--service-version <n>` | Body field service_version [required] | - | Yes |
+| `--ttl-seconds <n>` | Absolute expiry is calculated at creation, even if the broker is unavailable [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21398,10 +21398,10 @@ Approve service grant
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--request-id <value>` | Body field request_id [required] | - | No |
-| `--service-id <value>` | Body field service_id [required] | - | No |
-| `--service-version <n>` | Body field service_version [required] | - | No |
-| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | No |
+| `--request-id <value>` | Body field request_id [required] | - | Yes |
+| `--service-id <value>` | Body field service_id [required] | - | Yes |
+| `--service-version <n>` | Body field service_version [required] | - | Yes |
+| `--ttl-seconds <n>` | Body field ttl_seconds [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21415,7 +21415,7 @@ Revoke service grant
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--expected-version <n>` | Body field expected_version [required] | - | No |
+| `--expected-version <n>` | Body field expected_version [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |
@@ -21470,7 +21470,7 @@ Allow another project to call this project's internal addresses
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--caller-environment-id <n>` | Only this environment of the calling project; omit for every environment, present and future | - | No |
-| `--caller-project-id <n>` | The project whose workloads may call [required] | - | No |
+| `--caller-project-id <n>` | The project whose workloads may call [required] | - | Yes |
 | `--description <value>` | Why the grant exists, up to 200 characters | - | No |
 | `--target-environment-id <n>` | The environment of this project that may be called; omit for every environment, present and future | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -21501,7 +21501,7 @@ Allow one of your sandboxes to call this project's internal addresses
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--description <value>` | Why the grant exists, up to 200 characters | - | No |
-| `--sandbox-id <value>` | Public id of one of your sandboxes [required] | - | No |
+| `--sandbox-id <value>` | Public id of one of your sandboxes [required] | - | Yes |
 | `--target-environment-id <n>` | The environment of this project that may be called; omit for every environment, present and future | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -21576,8 +21576,8 @@ Request sandbox service
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--service-id <value>` | Body field service_id [required] | - | No |
-| `--service-version <n>` | Body field service_version [required] | - | No |
+| `--service-id <value>` | Body field service_id [required] | - | Yes |
+| `--service-version <n>` | Body field service_version [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21591,9 +21591,9 @@ Approve sandbox service
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--expected-version <n>` | Body field expected_version [required] | - | No |
+| `--expected-version <n>` | Body field expected_version [required] | - | Yes |
 | `--expires-at <value>` | Omit for the sandbox lifetime | - | No |
-| `--service-version <n>` | Body field service_version [required] | - | No |
+| `--service-version <n>` | Body field service_version [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21607,7 +21607,7 @@ Revoke sandbox service
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--expected-version <n>` | Body field expected_version [required] | - | No |
+| `--expected-version <n>` | Body field expected_version [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |
@@ -21654,7 +21654,7 @@ Turn keeping one host's sandbox image prepared on or off
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--keep-prepared` | Keep this host's default sandbox image pulled, re-pulling it when an upgrade changes the default. 'false'... [required] | - | No |
+| `--keep-prepared` | Keep this host's default sandbox image pulled, re-pulling it when an upgrade changes the default. 'false'... [required] | - | Yes |
 | `--no-keep-prepared` | Set keep_prepared to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -21721,7 +21721,7 @@ Run a command the '@vercel/sandbox' way: without --wait it returns the started c
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--command <value>` | Program to run [required] | - | No |
+| `--command <value>` | Program to run [required] | - | Yes |
 | `--args <value>` | Argument (repeatable, in order) (repeatable) | - | No |
 | `--cwd <value>` | Working directory inside the sandbox | - | No |
 | `--env <json>` | Environment variables as a JSON object, e.g. {"NODE_ENV":"test"} (JSON) | - | No |
@@ -21752,7 +21752,7 @@ List dir
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Absolute path of a directory inside the sandbox [required] | - | No |
+| `--path <value>` | Absolute path of a directory inside the sandbox [required] | - | Yes |
 | `--page <n>` | 1-based page (default 1) | - | No |
 | `--page-size <n>` | Entries per page (default 20, max 100) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21765,7 +21765,7 @@ Batch-write multiple files in a single request
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--files <json>` | List of files to write (JSON) [required] | - | No |
+| `--files <json>` | List of files to write (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21814,7 +21814,7 @@ Mint a shareable link to a sandbox preview
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--path <value>` | Path the recipient lands on | - | No |
-| `--port <n>` | Port inside the sandbox the preview serves on [required] | - | No |
+| `--port <n>` | Port inside the sandbox the preview serves on [required] | - | Yes |
 | `--ttl-seconds <n>` | How long the link stays usable, in seconds | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -21828,7 +21828,7 @@ Grow a Firecracker sandbox's root disk
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--disk-size-mb <n>` | New root disk size in MB [required] | - | No |
+| `--disk-size-mb <n>` | New root disk size in MB [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21909,7 +21909,7 @@ Trigger a workflow and stream its output
 |------|-------------|---------|----------|
 | `-p, --project <slug>` | Project slug (auto-detect from .temps/config.json) | - | No |
 | `-c, --context <text>` | Free-form user context passed to the workflow (e.g. a bug description) | - | No |
-| `-f, --from-file <path>` | Run an ephemeral workflow from a local YAML file (no server-side persistence). Mutually exclusive with <slug>. | - | No |
+| `-f, --from-file <path>` | Run an ephemeral workflow from a local YAML file (no server-side persistence). Mutually exclusive with \<slug>. | - | No |
 | `-e, --error-group <id>` | Link this run to an error group id. The workflow will see the error type, message, and stack trace via the usual {{error_type}} / {{error_message}} template fields. Works with both committed slugs and --from-file. | - | No |
 | `--cpu <cores>` | CPU cores for the ephemeral sandbox (0.1–4.0). Overrides the YAML value. Only applies with --from-file. | - | No |
 | `--memory <mb>` | Memory limit in MB for the ephemeral sandbox (128–8192). Overrides the YAML value. Only applies with --from-file. | - | No |
@@ -22178,9 +22178,9 @@ Create workflow grant
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--action <value>` | Body field action (one of: start, event) [required] | - | No |
-| `--resource <value>` | Body field resource [required] | - | No |
-| `--source-environment-id <n>` | Body field source_environment_id [required] | - | No |
+| `--action <value>` | Body field action (one of: start, event) [required] | - | Yes |
+| `--resource <value>` | Body field resource [required] | - | Yes |
+| `--source-environment-id <n>` | Body field source_environment_id [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -22243,17 +22243,17 @@ Update workflow settings
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--drain-timeout-secs <n>` | Opt-in deploy drain: pause new invocations and wait for running attempts | - | No |
 | `--host-service <value>` | Compose service hosting the workflow handler; 'None': the main service | - | No |
-| `--inline-payload-limit-bytes <n>` | Body field inline_payload_limit_bytes [required] | - | No |
-| `--invocation-deadline-secs <n>` | Body field invocation_deadline_secs [required] | - | No |
-| `--lease-secs <n>` | Body field lease_secs [required] | - | No |
+| `--inline-payload-limit-bytes <n>` | Body field inline_payload_limit_bytes [required] | - | Yes |
+| `--invocation-deadline-secs <n>` | Body field invocation_deadline_secs [required] | - | Yes |
+| `--lease-secs <n>` | Body field lease_secs [required] | - | Yes |
 | `--managed-store-service-id <n>` | Managed PostgreSQL journal for new runs; existing runs keep their store | - | No |
-| `--max-active-runs <n>` | Body field max_active_runs [required] | - | No |
-| `--max-concurrent-runs <n>` | Body field max_concurrent_runs [required] | - | No |
-| `--max-journal-bytes-per-run <n>` | Body field max_journal_bytes_per_run [required] | - | No |
-| `--max-payload-bytes <n>` | Body field max_payload_bytes [required] | - | No |
-| `--max-steps-per-run <n>` | Body field max_steps_per_run [required] | - | No |
-| `--retention-days <n>` | Body field retention_days [required] | - | No |
-| `--stuck-after-failures <n>` | Body field stuck_after_failures [required] | - | No |
+| `--max-active-runs <n>` | Body field max_active_runs [required] | - | Yes |
+| `--max-concurrent-runs <n>` | Body field max_concurrent_runs [required] | - | Yes |
+| `--max-journal-bytes-per-run <n>` | Body field max_journal_bytes_per_run [required] | - | Yes |
+| `--max-payload-bytes <n>` | Body field max_payload_bytes [required] | - | Yes |
+| `--max-steps-per-run <n>` | Body field max_steps_per_run [required] | - | Yes |
+| `--retention-days <n>` | Body field retention_days [required] | - | Yes |
+| `--stuck-after-failures <n>` | Body field stuck_after_failures [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -22280,7 +22280,7 @@ Shred workflow project key
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--confirm-key-id <value>` | Exact key UUID, confirming that its retained payloads become unreadable [required] | - | No |
+| `--confirm-key-id <value>` | Exact key UUID, confirming that its retained payloads become unreadable [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -22332,7 +22332,7 @@ App send workflow event
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--key <value>` | Narrows delivery to runs waiting on this key | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--payload <json>` | Body field payload (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -22348,7 +22348,7 @@ App send granted event
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--key <value>` | Narrows delivery to runs waiting on this key | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--payload <json>` | Body field payload (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -22365,7 +22365,7 @@ App start granted workflow
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--idempotency-key <value>` | A second start with the same key returns the first run | - | No |
 | `--body-input <json>` | Body field input (JSON) | - | No |
-| `--workflow <value>` | Body field workflow [required] | - | No |
+| `--workflow <value>` | Body field workflow [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -22380,7 +22380,7 @@ App start workflow run
 |------|-------------|---------|----------|
 | `--idempotency-key <value>` | A second start with the same key returns the first run | - | No |
 | `--body-input <json>` | Body field input (JSON) | - | No |
-| `--workflow <value>` | Body field workflow [required] | - | No |
+| `--workflow <value>` | Body field workflow [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -22498,7 +22498,7 @@ Create a new revenue integration
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--provider <value>` | Registered provider name, e.g. "stripe" [required] | - | No |
+| `--provider <value>` | Registered provider name, e.g. "stripe" [required] | - | Yes |
 | `--signing-secret-stdin` | Signing secret from the provider's dashboard; leave it out to get the webhook URL first and set it with update-secret (read from stdin) | - | No |
 | `--signing-secret-file <path>` | Signing secret from the provider's dashboard; leave it out to get the webhook URL first and set it with update-secret (read from a file) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -22573,8 +22573,8 @@ Set or replace the signing secret without rotating the webhook URL
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--signing-secret-stdin` | New signing secret from the provider's dashboard [required] (read from stdin) | - | No |
-| `--signing-secret-file <path>` | New signing secret from the provider's dashboard [required] (read from a file) | - | No |
+| `--signing-secret-stdin` | New signing secret from the provider's dashboard [required] (read from stdin) | - | Yes |
+| `--signing-secret-file <path>` | New signing secret from the provider's dashboard [required] (read from a file) | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23003,7 +23003,7 @@ Start a chat with the Temps assistant
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--ai-model <value>` | Model id to start with; defaults to the provider's default model | - | No |
-| `--ai-provider <value>` | An AI-gateway provider id ('gateway_key:<id>') | - | No |
+| `--ai-provider <value>` | An AI-gateway provider id ('gateway_key:\<id>') | - | No |
 | `--project-id <n>` | A project the chat is about | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -23061,7 +23061,7 @@ Rename user conversation
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--title <value>` | New human-facing title [required] | - | No |
+| `--title <value>` | New human-facing title [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23086,8 +23086,8 @@ Start uploading a file in chunks, for clients behind a small request-size limit
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--mime-type <value>` | Content type the browser reported, if any | - | No |
-| `--name <value>` | File name as the user knows it; unsafe characters are replaced [required] | - | No |
-| `--size-bytes <n>` | Size of the whole file in bytes [required] | - | No |
+| `--name <value>` | File name as the user knows it; unsafe characters are replaced [required] | - | Yes |
+| `--size-bytes <n>` | Size of the whole file in bytes [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23111,8 +23111,8 @@ Append the next chunk of an upload
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--offset <n>` | Where this chunk starts in the file: the bytes received so far [required] | - | No |
-| `--chunk <path>` | Body field chunk [required] | - | No |
+| `--offset <n>` | Where this chunk starts in the file: the bytes received so far [required] | - | Yes |
+| `--chunk <path>` | Body field chunk [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23135,7 +23135,7 @@ Upload user conversation attachment
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--file <path>` | Body field file [required] | - | No |
+| `--file <path>` | Body field file [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23148,7 +23148,7 @@ Get user conversation attachment
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--name <value>` | Query parameter name [required] | - | No |
+| `--name <value>` | Query parameter name [required] | - | Yes |
 | `-o, --output <path>` | Where to write the reply (default: stdout) | `-` | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -23214,10 +23214,10 @@ Submit a turn to a user-owned conversation
 |------|-------------|---------|----------|
 | `--ai-model <value>` | Optional next-turn model, one advertised by the conversation's provider (or by 'ai_provider' when that is set) | - | No |
 | `--ai-permission-mode <value>` | Optional next-turn permission mode for the pinned provider harness | - | No |
-| `--ai-provider <value>` | Optional AI gateway provider ('gateway_key:<id>') for this and later turns | - | No |
+| `--ai-provider <value>` | Optional AI gateway provider ('gateway_key:\<id>') for this and later turns | - | No |
 | `--ai-thinking-level <value>` | Optional next-turn thinking level | - | No |
 | `--attachments <json>` | Opaque references returned by the conversation attachment endpoint (JSON) | - | No |
-| `--content <value>` | Body field content [required] | - | No |
+| `--content <value>` | Body field content [required] | - | Yes |
 | `--page-context <value>` | Optional, client-supplied description of the page/entity the user is currently viewing (e.g. a trace in a... | - | No |
 | `--turn-id <value>` | Client-generated opaque idempotency key for this turn | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -23252,7 +23252,7 @@ Update user permission mode
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--permission-mode <value>` | Provider permission mode to persist [required] | - | No |
+| `--permission-mode <value>` | Provider permission mode to persist [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23265,7 +23265,7 @@ Resolve user permission
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--decision <json>` | The user's decision for a pending permission request (JSON) [required] | - | No |
+| `--decision <json>` | The user's decision for a pending permission request (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23345,8 +23345,8 @@ Both sides of one changed file: as last committed, and as it is now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--repo <value>` | The repository root, absolute or relative to the work directory [required] | - | No |
-| `--path <value>` | The file, relative to the repository root [required] | - | No |
+| `--repo <value>` | The repository root, absolute or relative to the work directory [required] | - | Yes |
+| `--path <value>` | The file, relative to the repository root [required] | - | Yes |
 | `--old-path <value>` | The path before a rename, relative to the repository root | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -23371,7 +23371,7 @@ One file of the chat's sandbox, for the viewer
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Absolute, or relative to the sandbox work directory [required] | - | No |
+| `--path <value>` | Absolute, or relative to the sandbox work directory [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `ai chat list-sandbox-files <public-id>`
@@ -23393,7 +23393,7 @@ Let the chat's sandbox use a project's database
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | The project whose services the sandbox may use [required] | - | No |
+| `--project-id <n>` | The project whose services the sandbox may use [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23419,7 +23419,7 @@ Let the chat's sandbox use one service, whether or not it belongs to a project
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <n>` | A project the service is linked to | - | No |
-| `--service-id <n>` | The service the sandbox may use [required] | - | No |
+| `--service-id <n>` | The service the sandbox may use [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23463,8 +23463,8 @@ Provide the credential the assistant asked for
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--value-stdin` | The credential [required] (read from stdin) | - | No |
-| `--value-file <path>` | The credential [required] (read from a file) | - | No |
+| `--value-stdin` | The credential [required] (read from stdin) | - | Yes |
+| `--value-file <path>` | The credential [required] (read from a file) | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23620,7 +23620,7 @@ Set the user's default for every chat that does not set its own mode
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--mode <value>` | What happens after each answer (one of: off, ask, always) [required] | - | No |
+| `--mode <value>` | What happens after each answer (one of: off, ask, always) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23634,8 +23634,8 @@ Find the current user's existing chat for a context (returns 'null' if none yet)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--context-type <value>` | Query parameter context_type [required] | - | No |
-| `--context-id <value>` | Query parameter context_id [required] | - | No |
+| `--context-type <value>` | Query parameter context_type [required] | - | Yes |
+| `--context-id <value>` | Query parameter context_id [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `ai chat create-conversation`
@@ -23651,8 +23651,8 @@ Get-or-create the current user's private chat for a context
 | `--ai-permission-mode <value>` | Body field ai_permission_mode | - | No |
 | `--ai-provider <value>` | Provider pinned to this conversation | - | No |
 | `--ai-thinking-level <value>` | Body field ai_thinking_level | - | No |
-| `--context-id <value>` | The entity id (ints stringified) [required] | - | No |
-| `--context-type <value>` | e.g. '"deployment"' [required] | - | No |
+| `--context-id <value>` | The entity id (ints stringified) [required] | - | Yes |
+| `--context-type <value>` | e.g. '"deployment"' [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23690,7 +23690,7 @@ Rename a conversation (set its human-facing title)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--title <value>` | New human-facing title [required] | - | No |
+| `--title <value>` | New human-facing title [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23718,10 +23718,10 @@ Submit a user message and start a server-owned turn
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--ai-model <value>` | Optional next-turn model, one advertised by the conversation's provider (or by 'ai_provider' when that is set) | - | No |
 | `--ai-permission-mode <value>` | Optional next-turn permission mode for the pinned provider harness | - | No |
-| `--ai-provider <value>` | Optional AI gateway provider ('gateway_key:<id>') for this and later turns | - | No |
+| `--ai-provider <value>` | Optional AI gateway provider ('gateway_key:\<id>') for this and later turns | - | No |
 | `--ai-thinking-level <value>` | Optional next-turn thinking level | - | No |
 | `--attachments <json>` | Opaque references returned by the conversation attachment endpoint (JSON) | - | No |
-| `--content <value>` | Body field content [required] | - | No |
+| `--content <value>` | Body field content [required] | - | Yes |
 | `--page-context <value>` | Optional, client-supplied description of the page/entity the user is currently viewing (e.g. a trace in a... | - | No |
 | `--turn-id <value>` | Client-generated opaque idempotency key for this turn | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -23748,7 +23748,7 @@ Update permission mode
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--permission-mode <value>` | Provider permission mode to persist [required] | - | No |
+| `--permission-mode <value>` | Provider permission mode to persist [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23762,7 +23762,7 @@ Resolve permission
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--decision <json>` | The user's decision for a pending permission request (JSON) [required] | - | No |
+| `--decision <json>` | The user's decision for a pending permission request (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23901,7 +23901,7 @@ Create application
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--description <value>` | Body field description | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--project-ids <n>` | Body field project_ids (repeatable) | - | No |
 | `--starter-project <json>` | Body field starter_project (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -23938,7 +23938,7 @@ Rename an AI application
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--name <value>` | New name shown for the application [required] | - | No |
+| `--name <value>` | New name shown for the application [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -23988,8 +23988,8 @@ Create thread artifact
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--kind <value>` | Body field kind [required] | - | No |
-| `--payload <json>` | Body field payload (JSON) [required] | - | No |
+| `--kind <value>` | Body field kind [required] | - | Yes |
+| `--payload <json>` | Body field payload (JSON) [required] | - | Yes |
 | `--title <value>` | Body field title | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -24013,10 +24013,10 @@ Bind application git connection
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--connection-id <n>` | Body field connectionId [required] | - | No |
-| `--project-id <n>` | Body field projectId [required] | - | No |
-| `--remote-name <value>` | Body field remoteName [required] | - | No |
-| `--repository-id <n>` | Body field repositoryId [required] | - | No |
+| `--connection-id <n>` | Body field connectionId [required] | - | Yes |
+| `--project-id <n>` | Body field projectId [required] | - | Yes |
+| `--remote-name <value>` | Body field remoteName [required] | - | Yes |
+| `--repository-id <n>` | Body field repositoryId [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24041,7 +24041,7 @@ Mint a short-lived URL for a port running in the application harness sandbox
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--path <value>` | Optional same-origin path to open after the preview grant is exchanged | - | No |
-| `--port <n>` | The development server port detected or selected in the sandbox [required] | - | No |
+| `--port <n>` | The development server port detected or selected in the sandbox [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24055,7 +24055,7 @@ Create and link an application project
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--exposed-port <n>` | Body field exposed_port | - | No |
-| `--name <value>` | Body field name [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
 | `--preset <value>` | Deployment preset for the project | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -24069,7 +24069,7 @@ Link an existing project to an application
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <n>` | Body field project_id [required] | - | No |
+| `--project-id <n>` | Body field project_id [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24120,7 +24120,7 @@ Write a bounded batch of local files into an application project
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--files <json>` | Body field files (JSON) [required] | - | No |
+| `--files <json>` | Body field files (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24137,7 +24137,7 @@ Import a Git repository into an application project
 | `--depth <n>` | Body field depth | - | No |
 | `--git-connection-id <n>` | Opaque user-owned connection reference | - | No |
 | `--revision <value>` | Body field revision | - | No |
-| `--url <value>` | Body field url [required] | - | No |
+| `--url <value>` | Body field url [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24190,7 +24190,7 @@ Control an application workspace
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--action <value>` | restart, pause, resume, rebuild, snapshot, restore, or update_runtime [required] | - | No |
+| `--action <value>` | restart, pause, resume, rebuild, snapshot, restore, or update_runtime [required] | - | Yes |
 | `--confirm` | Must be true for update_runtime because compute is replaced | - | No |
 | `--no-confirm` | Set confirm to false | - | No |
 | `--label <value>` | Body field label | - | No |
@@ -24220,7 +24220,7 @@ Get application workspace diff
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Query parameter path [required] | - | No |
+| `--path <value>` | Query parameter path [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `ai apps get-application-workspace-directory <application-public-id>`
@@ -24244,7 +24244,7 @@ Get application workspace file
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Query parameter path [required] | - | No |
+| `--path <value>` | Query parameter path [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `ai apps download-application-workspace-file <application-public-id>`
@@ -24255,7 +24255,7 @@ Download one application workspace file
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Query parameter path [required] | - | No |
+| `--path <value>` | Query parameter path [required] | - | Yes |
 | `-o, --output <path>` | Where to write the reply (default: stdout) | `-` | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -24267,7 +24267,7 @@ Upload files into an application workspace
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--files <json>` | Body field files (JSON) [required] | - | No |
+| `--files <json>` | Body field files (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24280,7 +24280,7 @@ Attach an interactive terminal to an application workspace
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--thread <value>` | Public id of the terminal thread to attach to [required] | - | No |
+| `--thread <value>` | Public id of the terminal thread to attach to [required] | - | Yes |
 | `--cols <n>` | Initial terminal width in columns (default 80) | - | No |
 | `--rows <n>` | Initial terminal height in rows (default 24) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24354,8 +24354,8 @@ Save a version the user wrote
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--change-summary <value>` | Body field change_summary [required] | - | No |
-| `--document <json>` | The design of an application: what it is for, its parts and its flows (JSON) [required] | - | No |
+| `--change-summary <value>` | Body field change_summary [required] | - | Yes |
+| `--document <json>` | The design of an application: what it is for, its parts and its flows (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24650,8 +24650,8 @@ Create provider key
 | `--base-url <value>` | Required for "openai_compatible", e.g. "http://10.0.0.5:8000/v1" | - | No |
 | `--capabilities <json>` | Capabilities an administrator declared for a self-hosted key (JSON) | - | No |
 | `--default-model <value>` | Model id to pin for this provider (e.g. "gpt-6.2-sol") | - | No |
-| `--display-name <value>` | Body field display_name [required] | - | No |
-| `--provider <value>` | "openai", "anthropic", "xai", "gemini", "openrouter", or "openai_compatible" for a self-hosted... [required] | - | No |
+| `--display-name <value>` | Body field display_name [required] | - | Yes |
+| `--provider <value>` | "openai", "anthropic", "xai", "gemini", "openrouter", or "openai_compatible" for a self-hosted... [required] | - | Yes |
 | `--trust-private-address` | Trust the exact private 'ip:port' of 'base_url' for this key only, without adding it to the instance-wide... | - | No |
 | `--no-trust-private-address` | Set trust_private_address to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -24669,7 +24669,7 @@ Discover provider models
 | `--api-key-stdin` | API key, if the server requires one (read from stdin) | - | No |
 | `--api-key-file <path>` | API key, if the server requires one (read from a file) | - | No |
 | `--base-url <value>` | Base URL of the server (required for "openai_compatible") | - | No |
-| `--provider <value>` | Provider ID, e.g. "openai_compatible" [required] | - | No |
+| `--provider <value>` | Provider ID, e.g. "openai_compatible" [required] | - | Yes |
 | `--trust-private-address` | Discover as if the base URL's exact private address were trusted on the key | - | No |
 | `--no-trust-private-address` | Set trust_private_address to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -24688,7 +24688,7 @@ Test provider key inline
 | `--api-key-file <path>` | The raw API key to test (may be empty for a self-hosted provider) (read from a file) | - | No |
 | `--base-url <value>` | Optional custom base URL (required for "openai_compatible") | - | No |
 | `--default-model <value>` | Model to send the test completion to | - | No |
-| `--provider <value>` | Provider ID: "openai", "anthropic", "xai", "gemini", "openrouter", "openai_compatible" [required] | - | No |
+| `--provider <value>` | Provider ID: "openai", "anthropic", "xai", "gemini", "openrouter", "openai_compatible" [required] | - | Yes |
 | `--trust-private-address` | Test as if the base URL's exact private address were trusted on the key | - | No |
 | `--no-trust-private-address` | Set trust_private_address to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -24747,7 +24747,7 @@ Add provider model
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--display-name <value>` | Body field display_name | - | No |
-| `--model-id <value>` | Body field model_id [required] | - | No |
+| `--model-id <value>` | Body field model_id [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -24781,7 +24781,7 @@ Update provider model
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--is-enabled` | Body field is_enabled [required] | - | No |
+| `--is-enabled` | Body field is_enabled [required] | - | Yes |
 | `--no-is-enabled` | Set is_enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -24953,9 +24953,9 @@ Create batch
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--completion-window <value>` | Currently only '24h' [required] | - | No |
-| `--endpoint <value>` | Endpoint every request in the input file targets: '/v1/responses', '/v1/chat/completions' or '/v1/embeddings' [required] | - | No |
-| `--input-file-id <value>` | A file uploaded through 'POST /ai/v1/files' by the same caller [required] | - | No |
+| `--completion-window <value>` | Currently only '24h' [required] | - | Yes |
+| `--endpoint <value>` | Endpoint every request in the input file targets: '/v1/responses', '/v1/chat/completions' or '/v1/embeddings' [required] | - | Yes |
+| `--input-file-id <value>` | A file uploaded through 'POST /ai/v1/files' by the same caller [required] | - | Yes |
 | `--metadata <json>` | Body field metadata (JSON) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -24992,8 +24992,8 @@ Chat completions
 |------|-------------|---------|----------|
 | `--frequency-penalty <number>` | Body field frequency_penalty | - | No |
 | `--max-tokens <n>` | Body field max_tokens | - | No |
-| `--messages <json>` | Body field messages (JSON) [required] | - | No |
-| `--model <value>` | Body field model [required] | - | No |
+| `--messages <json>` | Body field messages (JSON) [required] | - | Yes |
+| `--model <value>` | Body field model [required] | - | Yes |
 | `--n <n>` | Body field n | - | No |
 | `--presence-penalty <number>` | Body field presence_penalty | - | No |
 | `--response-format <json>` | Body field response_format (JSON) | - | No |
@@ -25020,8 +25020,8 @@ Embeddings
 |------|-------------|---------|----------|
 | `--dimensions <n>` | Body field dimensions | - | No |
 | `--encoding-format <value>` | Body field encoding_format | - | No |
-| `--body-input <json>` | Body field input (JSON) [required] | - | No |
-| `--model <value>` | Body field model [required] | - | No |
+| `--body-input <json>` | Body field input (JSON) [required] | - | Yes |
+| `--model <value>` | Body field model [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -25034,8 +25034,8 @@ Upload file
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--file <path>` | A JSONL batch input file: one request per line, every line targeting the same model and endpoint [required] | - | No |
-| `--purpose <value>` | Must be 'batch' [required] | - | No |
+| `--file <path>` | A JSONL batch input file: one request per line, every line targeting the same model and endpoint [required] | - | Yes |
+| `--purpose <value>` | Must be 'batch' [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -25093,7 +25093,7 @@ Explicit JSON contract for generated clients; the standard OpenAI route remains 
 | `--background` | Run asynchronously and poll for the result | - | No |
 | `--no-background` | Set background to false | - | No |
 | `--conversation <json>` | Attach the response to a stored conversation (JSON) | - | No |
-| `--model <value>` | Model to run, e.g. 'gpt-6-luna' [required] | - | No |
+| `--model <value>` | Model to run, e.g. 'gpt-6-luna' [required] | - | Yes |
 | `--previous-response-id <value>` | Continue from a stored response | - | No |
 | `--stream` | Stream the reply as server-sent events | - | No |
 | `--no-stream` | Set stream to false | - | No |
@@ -25112,7 +25112,7 @@ Explicit SSE contract for generated clients; never buffers a successful event st
 | `--background` | Run asynchronously and poll for the result | - | No |
 | `--no-background` | Set background to false | - | No |
 | `--conversation <json>` | Attach the response to a stored conversation (JSON) | - | No |
-| `--model <value>` | Model to run, e.g. 'gpt-6-luna' [required] | - | No |
+| `--model <value>` | Model to run, e.g. 'gpt-6-luna' [required] | - | Yes |
 | `--previous-response-id <value>` | Continue from a stored response | - | No |
 | `--stream` | Stream the reply as server-sent events | - | No |
 | `--no-stream` | Set stream to false | - | No |
@@ -25132,12 +25132,12 @@ Stream structured output
 | `--cache-key <value>` | Optional screen-owned cache identity | - | No |
 | `--cache-ttl-seconds <n>` | Backend cache lifetime in seconds (default 60, clamped to 1-300) | - | No |
 | `--model <value>` | Optional enabled model id for the selected key | - | No |
-| `--prompt <value>` | The complete, already-authorized context and instructions for the model [required] | - | No |
+| `--prompt <value>` | The complete, already-authorized context and instructions for the model [required] | - | Yes |
 | `--provider-key-id <n>` | Optional configured gateway key | - | No |
-| `--purpose <value>` | Stable product use-case identifier, for example 'api_traffic.summary' [required] | - | No |
+| `--purpose <value>` | Stable product use-case identifier, for example 'api_traffic.summary' [required] | - | Yes |
 | `--refresh` | Bypass any matching backend cache entry and replace it with this result | - | No |
 | `--no-refresh` | Set refresh to false | - | No |
-| `--schema <json>` | JSON Schema describing the required response object (JSON) [required] | - | No |
+| `--schema <json>` | JSON Schema describing the required response object (JSON) [required] | - | Yes |
 | `--thinking-level <value>` | Optional normalized reasoning depth advertised for the selected model | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -25247,7 +25247,7 @@ Get global workspace diff
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Query parameter path [required] | - | No |
+| `--path <value>` | Query parameter path [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `ai workspace get-global-directory`
@@ -25271,7 +25271,7 @@ Get global workspace file
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Query parameter path [required] | - | No |
+| `--path <value>` | Query parameter path [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `ai workspace get-file-limits`
@@ -25292,7 +25292,7 @@ Download one global AI workspace file
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <value>` | Query parameter path [required] | - | No |
+| `--path <value>` | Query parameter path [required] | - | Yes |
 | `-o, --output <path>` | Where to write the reply (default: stdout) | `-` | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -25304,7 +25304,7 @@ Upload files into the global AI workspace
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--files <json>` | Body field files (JSON) [required] | - | No |
+| `--files <json>` | Body field files (JSON) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -25318,7 +25318,7 @@ Mint a short-lived preview URL for a port in the user's shared global AI workspa
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--path <value>` | Optional same-origin path to open after the preview grant is exchanged | - | No |
-| `--port <n>` | The development server port detected or selected in the sandbox [required] | - | No |
+| `--port <n>` | The development server port detected or selected in the sandbox [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -25331,7 +25331,7 @@ Attach an interactive terminal to the user's global workspace
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--thread <value>` | Public id of the terminal thread to attach to [required] | - | No |
+| `--thread <value>` | Public id of the terminal thread to attach to [required] | - | Yes |
 | `--cols <n>` | Initial terminal width in columns (default 80) | - | No |
 | `--rows <n>` | Initial terminal height in rows (default 24) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -26136,7 +26136,7 @@ Change chat plugin watch
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--action <value>` | Body field action (one of: create, pause, resume, remove) [required] | - | No |
+| `--action <value>` | Body field action (one of: create, pause, resume, remove) [required] | - | Yes |
 | `--digest <value>` | Body field digest | - | No |
 | `--mode <value>` | Body field mode (one of: notify, wake) | - | No |
 | `--plugin <value>` | Body field plugin | - | No |
@@ -26166,10 +26166,10 @@ Put plugin ai tools
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--actor-id <value>` | Current actor_id returned by GET; replacing the installation requires fresh consent [required] | - | No |
-| `--enabled` | Body field enabled [required] | - | No |
+| `--actor-id <value>` | Current actor_id returned by GET; replacing the installation requires fresh consent [required] | - | Yes |
+| `--enabled` | Body field enabled [required] | - | Yes |
 | `--no-enabled` | Set enabled to false | - | No |
-| `--installation-revision <value>` | Binary revision returned by GET; a changed binary requires fresh consent [required] | - | No |
+| `--installation-revision <value>` | Binary revision returned by GET; a changed binary requires fresh consent [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -26356,8 +26356,8 @@ Latest run for source
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--trigger-source-type <value>` | Trigger source type, e.g. 'error_group' [required] | - | No |
-| `--trigger-source-id <n>` | Trigger source ID [required] | - | No |
+| `--trigger-source-type <value>` | Trigger source type, e.g. 'error_group' [required] | - | Yes |
+| `--trigger-source-id <n>` | Trigger source ID [required] | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `agents cancel-run <run-id>`
@@ -26511,10 +26511,10 @@ Create mcp
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--config <json>` | Body field config (JSON) [required] | - | No |
+| `--config <json>` | Body field config (JSON) [required] | - | Yes |
 | `--description <value>` | Body field description | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--slug <value>` | Body field slug [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--slug <value>` | Body field slug [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -26551,7 +26551,7 @@ Update mcp
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--config <json>` | Body field config (JSON) [required] | - | No |
+| `--config <json>` | Body field config (JSON) [required] | - | Yes |
 | `--description <value>` | Body field description | - | No |
 | `--name <value>` | Body field name | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -26600,8 +26600,8 @@ Save an encrypted AI provider token for use in sandbox containers
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--token-stdin` | The OAuth token from 'claude setup-token' or an API key [required] (read from stdin) | - | No |
-| `--token-file <path>` | The OAuth token from 'claude setup-token' or an API key [required] (read from a file) | - | No |
+| `--token-stdin` | The OAuth token from 'claude setup-token' or an API key [required] (read from stdin) | - | Yes |
+| `--token-file <path>` | The OAuth token from 'claude setup-token' or an API key [required] (read from a file) | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -26652,9 +26652,9 @@ Save (or replace) a provider's credential
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--auth-type <value>` | Auth flavor id (must match one of the provider's catalog entries) [required] | - | No |
-| `--credential-stdin` | Plaintext credential body (API key, OAuth token, or full config file contents) [required] (read from stdin) | - | No |
-| `--credential-file <path>` | Plaintext credential body (API key, OAuth token, or full config file contents) [required] (read from a file) | - | No |
+| `--auth-type <value>` | Auth flavor id (must match one of the provider's catalog entries) [required] | - | Yes |
+| `--credential-stdin` | Plaintext credential body (API key, OAuth token, or full config file contents) [required] (read from stdin) | - | Yes |
+| `--credential-file <path>` | Plaintext credential body (API key, OAuth token, or full config file contents) [required] (read from a file) | - | Yes |
 | `--verification-model <value>` | OpenCode model to test, in 'provider/model' form | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -26679,7 +26679,7 @@ Verify a previously imported OpenCode credential against a user-selected model w
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--verification-model <value>` | OpenCode model in 'provider/model' form, used to verify the saved secret [required] | - | No |
+| `--verification-model <value>` | OpenCode model in 'provider/model' form, used to verify the saved secret [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -26736,7 +26736,7 @@ Run ai provider smoke
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--consent` | Explicit acknowledgement that this check makes a billable model request [required] | - | No |
+| `--consent` | Explicit acknowledgement that this check makes a billable model request [required] | - | Yes |
 | `--no-consent` | Set consent to false | - | No |
 | `--model <value>` | Optional catalog model identifier | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -26761,10 +26761,10 @@ Create global mcp
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--config <json>` | Body field config (JSON) [required] | - | No |
+| `--config <json>` | Body field config (JSON) [required] | - | Yes |
 | `--description <value>` | Body field description | - | No |
-| `--name <value>` | Body field name [required] | - | No |
-| `--slug <value>` | Body field slug [required] | - | No |
+| `--name <value>` | Body field name [required] | - | Yes |
+| `--slug <value>` | Body field slug [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -26798,7 +26798,7 @@ Update global mcp
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--config <json>` | Body field config (JSON) [required] | - | No |
+| `--config <json>` | Body field config (JSON) [required] | - | Yes |
 | `--description <value>` | Body field description | - | No |
 | `--name <value>` | Body field name | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -26945,7 +26945,7 @@ Create a bypass token
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--name <value>` | What uses it: 'uptime monitor', 'CI' [required] | - | No |
+| `--name <value>` | What uses it: 'uptime monitor', 'CI' [required] | - | Yes |
 | `--project-wide` | Valid for every environment of the project, not only this one | - | No |
 | `--no-project-wide` | Set project_wide to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -26988,7 +26988,7 @@ Add a Shield entry to a project
 | `--ja4 <value>` | A JA4 fingerprint; exactly one of 'network' and 'ja4' | - | No |
 | `--network <value>` | An address or CIDR range; exactly one of 'network' and 'ja4' | - | No |
 | `--note <value>` | Body field note | - | No |
-| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | No |
+| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -27027,7 +27027,7 @@ Change a project's Shield entry
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--expires-at <value>` | Body field expires_at | - | No |
 | `--note <value>` | Body field note | - | No |
-| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | No |
+| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -27078,7 +27078,7 @@ Add a platform Shield entry
 | `--ja4 <value>` | A JA4 fingerprint; exactly one of 'network' and 'ja4' | - | No |
 | `--network <value>` | An address or CIDR range; exactly one of 'network' and 'ja4' | - | No |
 | `--note <value>` | Body field note | - | No |
-| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | No |
+| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -27114,7 +27114,7 @@ Change a platform Shield entry
 |------|-------------|---------|----------|
 | `--expires-at <value>` | Body field expires_at | - | No |
 | `--note <value>` | Body field note | - | No |
-| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | No |
+| `--verdict <value>` | The verdict an operator entry gives what it matches (one of: allow, log, challenge, block) [required] | - | Yes |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

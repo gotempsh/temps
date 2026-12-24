@@ -132,7 +132,7 @@ test('placeholders in mdx text are escaped outside code spans, so they do not op
   const outsideCode = mdx.replace(/`[^`]*`/g, '')
   expect(outsideCode).not.toMatch(/(^|[^\\])<[A-Za-z_]/)
   expect(mdx).toContain('`--projects <projects>`')
-  expect(markdown).toContain('each as <project_id>:<environment_id>')
+  expect(markdown).toContain('each as \\<project_id>:\\<environment_id>')
 })
 
 test('placeholders and braces in descriptions are literal text in MDX', () => {
@@ -149,8 +149,22 @@ test('placeholders and braces in descriptions are literal text in MDX', () => {
   expect(mdx).toContain('Settings, e.g. \\{"path":"/healthz"} (\\<=1 MiB)')
 
   const markdown = generateMarkdown([info])
-  expect(markdown).toContain('Make <member> the hub')
+  expect(markdown).toContain('Make \\<member> the hub')
+  expect(markdown).toContain('see `temps join <node>`')
   expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
+})
+
+test('a flag its command checks itself is listed as required', () => {
+  const parent = new Command('fixture')
+  parent
+    .command('range')
+    .option('--start-date <value>', 'Start date (ISO 8601) [required]')
+    .option('--limit <n>', 'How many rows')
+  const row = generateMarkdown([extractCommandInfo(parent)])
+    .split('\n')
+    .filter((line) => line.startsWith('| `--'))
+  expect(row[0]).toEndWith('| - | Yes |')
+  expect(row[1]).toEndWith('| - | No |')
 })
 
 test('the reference documents the same top-level commands as `temps --help`', () => {

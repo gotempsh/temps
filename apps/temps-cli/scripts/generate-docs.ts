@@ -17,7 +17,7 @@
 
 import type { Command } from 'commander'
 import { createProgram } from '../src/cli.js'
-import { escapeForMdx } from '../src/lib/mdx-escape.js'
+import { escapeForMarkdown, escapeForMdx } from '../src/lib/mdx-escape.js'
 
 interface CommandInfo {
   name: string
@@ -75,7 +75,9 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
       opt.defaultValue !== undefined ? String(opt.defaultValue) : undefined,
     // A required argument applies only when its option is supplied. Commander
     // records whether the flag itself must be present separately.
-    required: opt.mandatory === true,
+    // A command that checks a flag itself, to name every missing one at once,
+    // marks it in the description instead of declaring it mandatory.
+    required: opt.mandatory === true || (opt.description || '').includes('[required]'),
   }))
 
   const subcommands: CommandInfo[] = cmd.commands
@@ -104,7 +106,7 @@ export function generateMarkdown(
   format: 'markdown' | 'mdx' = 'markdown'
 ): string {
   let md = ''
-  const prose = (text: string) => (format === 'mdx' ? escapeForMdx(text) : text)
+  const prose = (text: string) => (format === 'mdx' ? escapeForMdx(text) : escapeForMarkdown(text))
 
   for (const cmd of commands) {
     const heading = '#'.repeat(level)
