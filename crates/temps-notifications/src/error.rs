@@ -215,6 +215,8 @@ pub enum NotificationError {
         to: String,
         status: u16,
         body: String,
+        /// How long it asked to wait (`Retry-After`), when it did.
+        retry_after: Option<std::time::Duration>,
     },
 
     #[error("Failed to build the HTTP client for the {provider} provider: {reason}")]

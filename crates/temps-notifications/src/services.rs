@@ -787,6 +787,19 @@ pub enum WebhookDeliveryError {
     },
 }
 
+/// Longest a connection to a destination may take to be made.
+const DESTINATION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A client for a destination whose requests take `timeout` at most.
+/// Connecting has a shorter limit of its own, so that a destination that was
+/// never connected to is told from one that has the request and did not
+/// answer ([`RequestFailure::NotSent`]).
+fn destination_client_builder(timeout: std::time::Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout((timeout / 2).min(DESTINATION_CONNECT_TIMEOUT))
+}
+
 /// Build the hardened outbound client for `url`: SSRF-validated, DNS-pinned
 /// to the addresses that passed validation, and with redirects disabled.
 ///
@@ -802,8 +815,7 @@ async fn pinned_webhook_http_client(
         url: display.to_string(),
         reason: error.to_string(),
     })?;
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+    let mut builder = destination_client_builder(std::time::Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(domain) = parsed
@@ -948,11 +960,13 @@ impl CloudflareProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = retry_after(response.headers());
             let body = response.text().await.unwrap_or_default();
             return Err(NotificationError::CloudflareRejected {
                 to: to.to_string(),
                 status: status.as_u16(),
                 body,
+                retry_after,
             });
         }
 
@@ -990,8 +1004,7 @@ impl NotificationProvider for CloudflareProvider {
     }
 
     async fn send(&self, notification: &Notification) -> Result<()> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+        let client = destination_client_builder(std::time::Duration::from_secs(30))
             .build()
             .map_err(cloudflare_client_error)?;
 
@@ -8992,7 +9005,7 @@ mod typed_error_tests {
         assert!(
             matches!(
                 &error,
-                NotificationError::CloudflareRejected { to, status: 403, body }
+                NotificationError::CloudflareRejected { to, status: 403, body, .. }
                     if to == "ops@example.com" && body == "forbidden"
             ),
             "{error:?}"

@@ -17,7 +17,8 @@
 //!   of them, so the event is counted as what it finally was;
 //! * it is bounded: [`attempts`] says how many attempts and how far apart,
 //!   each has [`ATTEMPT_TIMEOUT`], and at most [`MAX_WAITING`]
-//!   notifications wait at once, each a few kilobytes;
+//!   notifications wait at once, each a few kilobytes, whether or not the
+//!   dispatcher is already asking about them;
 //! * only a failure that can pass is tried again: Temps Cloud could not be
 //!   reached, said it is busy or failing, or did not answer in time. A
 //!   refusal ends it;
@@ -37,11 +38,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use temps_cloud_protocol::ManagedNotificationRequest;
 use temps_core::retry::RetryConfig;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -77,27 +79,27 @@ pub(super) enum StillReceives {
     Unknown,
 }
 
-/// The security notifications still being sent to Temps Cloud. Dropping it
-/// stops them.
+/// The later attempts of one notification, which answer whether one of them
+/// delivered it. Dropping it stops them.
+struct LaterAttempts(JoinHandle<bool>);
+
+impl Drop for LaterAttempts {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The security notifications still being sent to Temps Cloud. Each is
+/// stopped when this is dropped, or whoever is asking about it stops asking.
 pub(super) struct CloudRetries {
     attempts: RetryConfig,
     attempt_timeout: Duration,
     most_waiting: usize,
-    /// By notification ID: the later attempts, which answer whether one of
-    /// them delivered.
-    waiting: Mutex<HashMap<String, JoinHandle<bool>>>,
-}
-
-impl Drop for CloudRetries {
-    fn drop(&mut self) {
-        let waiting = self
-            .waiting
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        for later in waiting.values() {
-            later.abort();
-        }
-    }
+    /// One permit for each notification being sent again, held until its
+    /// attempts are over.
+    room: Arc<Semaphore>,
+    /// By notification ID, until somebody asks what came of them.
+    waiting: Mutex<HashMap<String, LaterAttempts>>,
 }
 
 impl Default for CloudRetries {
@@ -143,6 +145,7 @@ impl CloudRetries {
             attempts,
             attempt_timeout,
             most_waiting,
+            room: Arc::new(Semaphore::new(most_waiting)),
             waiting: Mutex::new(HashMap::new()),
         }
     }
@@ -183,6 +186,14 @@ impl CloudRetries {
         if later_attempts == 0 {
             return DeliveryOutcome::GaveUp;
         }
+        let Ok(room) = self.room.clone().try_acquire_owned() else {
+            warn!(
+                notification_id = %notification.id,
+                waiting = self.most_waiting,
+                "Temps Cloud could not take a security notification and too many are already waiting for it; this one is not sent again"
+            );
+            return DeliveryOutcome::GaveUp;
+        };
         let later = make_later_attempts(
             self.attempts.clone(),
             self.attempt_timeout,
@@ -194,17 +205,13 @@ impl CloudRetries {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         if waiting.len() >= self.most_waiting {
             // Done, and nobody asked what came of them.
-            waiting.retain(|_, later| !later.is_finished());
+            waiting.retain(|_, later| !later.0.is_finished());
         }
-        if waiting.len() >= self.most_waiting {
-            warn!(
-                notification_id = %notification.id,
-                waiting = waiting.len(),
-                "Temps Cloud could not take a security notification and too many are already waiting for it; this one is not sent again"
-            );
-            return DeliveryOutcome::GaveUp;
-        }
-        waiting.insert(notification.id.clone(), tokio::spawn(later));
+        let later = tokio::spawn(async move {
+            let _room = room;
+            later.await
+        });
+        waiting.insert(notification.id.clone(), LaterAttempts(later));
         warn!(
             notification_id = %notification.id,
             later_attempts,
@@ -219,14 +226,15 @@ impl CloudRetries {
 
     /// Wait for the later attempts of notification `notification_id` and
     /// answer whether one of them delivered it. `None` when it has none:
-    /// they were never started, or this was already asked.
+    /// they were never started, or this was already asked. The attempts stop
+    /// when the answer is no longer waited for.
     pub(super) async fn settled(&self, notification_id: &str) -> Option<bool> {
-        let later = self
+        let mut later = self
             .waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(notification_id)?;
-        Some(later.await.unwrap_or(false))
+        Some((&mut later.0).await.unwrap_or(false))
     }
 }
 

@@ -145,24 +145,73 @@ async fn nothing_is_sent_once_temps_cloud_no_longer_receives() {
     }
 }
 
-/// What waits is bounded: one more is given up at its first failure.
-#[tokio::test]
-async fn one_more_copy_than_may_wait_is_given_up() {
-    let cloud = Arc::new(MockManagedNotificationSender::away_for(usize::MAX));
-    let retries = CloudRetries::new(
+/// Room for one notification, whose next attempt is far away.
+fn one_waiting() -> Arc<CloudRetries> {
+    Arc::new(CloudRetries::new(
         RetryConfig::new(2).with_base_delay(Duration::from_secs(10)),
         WITHIN,
         1,
-    );
+    ))
+}
 
+/// Ask what became of `notification`, as the dispatcher does at once, in a
+/// task that has begun to wait for it.
+async fn asked(
+    retries: &Arc<CloudRetries>,
+    notification: &Notification,
+) -> JoinHandle<Option<bool>> {
+    let (retries, id) = (retries.clone(), notification.id.clone());
+    let asker = tokio::spawn({
+        let retries = retries.clone();
+        async move { retries.settled(&id).await }
+    });
+    while !retries.waiting.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    asker
+}
+
+/// What waits is bounded: one more is given up at its first failure, also
+/// while somebody is asking what becomes of those that wait.
+#[tokio::test]
+async fn one_more_copy_than_may_wait_is_given_up() {
+    let cloud = Arc::new(MockManagedNotificationSender::away_for(usize::MAX));
+    for asking in [false, true] {
+        let retries = one_waiting();
+        let notification = notice();
+        let first = retries
+            .send(&provider(&cloud), &notification, WITHIN, approved)
+            .await;
+        assert_eq!(first, DeliveryOutcome::StillTrying);
+        let _asker = if asking {
+            Some(asked(&retries, &notification).await)
+        } else {
+            None
+        };
+        let second = retries
+            .send(&provider(&cloud), &notice(), WITHIN, approved)
+            .await;
+        assert_eq!(second, DeliveryOutcome::GaveUp, "asking: {asking}");
+    }
+}
+
+/// Whoever asked stops asking, as when the server shuts down: the attempts
+/// stop with it and leave their room to the next notification.
+#[tokio::test]
+async fn the_attempts_stop_when_nobody_waits_for_them_any_more() {
+    let cloud = Arc::new(MockManagedNotificationSender::away_for(usize::MAX));
+    let retries = one_waiting();
+    let notification = notice();
     let first = retries
-        .send(&provider(&cloud), &notice(), WITHIN, approved)
-        .await;
-    let second = retries
-        .send(&provider(&cloud), &notice(), WITHIN, approved)
+        .send(&provider(&cloud), &notification, WITHIN, approved)
         .await;
     assert_eq!(first, DeliveryOutcome::StillTrying);
-    assert_eq!(second, DeliveryOutcome::GaveUp);
+    let asker = asked(&retries, &notification).await;
+    assert_eq!(retries.room.available_permits(), 0);
+
+    asker.abort();
+    let room = tokio::time::timeout(Duration::from_secs(2), retries.room.acquire()).await;
+    assert!(room.is_ok(), "the attempts went on");
 }
 
 /// The instance is linked to another account while a copy waits: what

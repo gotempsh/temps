@@ -498,8 +498,9 @@ fn message_limit(
 /// twice that: one the server never answers for does not keep the others from
 /// theirs. A message refused for a reason that can pass is tried once more, at
 /// once and after the others: a mail server that has one connection too many
-/// takes it then. One that cannot be sent whenever it is tried is not. The
-/// waits between attempts are the dispatcher's. A message whose own request
+/// takes it then. One that cannot be sent whenever it is tried is not, nor one
+/// the server said how long to wait with. The waits between attempts are the
+/// dispatcher's. A message whose own request
 /// timed out counts as one that was not answered, and is not sent again.
 ///
 /// `open` makes a sender, which is used for one message at a time and again
@@ -574,10 +575,13 @@ where
             // The sender's own time limit: the message may have arrived.
             Ok(Err(error)) if outcome_of(&error) == DeliveryOutcome::TimedOut => {}
             Ok(Err(error)) => {
-                let may_pass = matches!(outcome_of(&error), DeliveryOutcome::TryAgain { .. });
+                let may_pass_now = matches!(
+                    outcome_of(&error),
+                    DeliveryOutcome::TryAgain { after: None }
+                );
                 last_error = Some(error);
                 idle.extend(sender);
-                if again || !may_pass {
+                if again || !may_pass_now {
                     refused += 1;
                 } else {
                     // Perhaps one connection too many for the server, which

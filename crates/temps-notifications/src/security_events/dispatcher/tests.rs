@@ -1418,6 +1418,49 @@ async fn a_network_whose_notification_reached_nobody_is_not_remembered() {
     }
 }
 
+/// A new-network notification that only a later attempt delivers: its
+/// network is remembered then, so the next sign-in from it is not reported
+/// again, and one that is never delivered leaves it new.
+#[tokio::test]
+async fn a_network_is_remembered_once_a_later_attempt_delivers_its_notification() {
+    for (delivers, counted) in [(true, (1, 0, 0)), (false, (0, 1, 0))] {
+        let db = setting_absent(network_known(
+            actor_row(postgres(), "Ada", "ada@example.test", true),
+            false,
+        ));
+        // Without them, remembering the network would fail and be counted.
+        let db = if delivers { network_remembered(db) } else { db };
+        let connection = Arc::new(db.into_connection());
+        let stats = Arc::new(SecurityEventStats::default());
+        let dispatcher = SecurityEventDispatcher::new(
+            connection.clone(),
+            Arc::new(SecurityNotificationSettingsService::new(connection.clone())),
+            RecordingNotifier::new(Behaviour::StillTrying(delivers)),
+            stats.clone(),
+        );
+
+        dispatcher.process(sign_in(Some(1))).await;
+        dispatcher.all_settled().await;
+
+        assert_eq!(
+            (
+                stats.delivered.load(Ordering::SeqCst),
+                stats.undelivered(),
+                stats.failed()
+            ),
+            counted
+        );
+        drop(dispatcher);
+        let remembered = Arc::try_unwrap(connection)
+            .unwrap()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.contains("INSERT INTO user_sign_in_networks"));
+        assert_eq!(remembered, delivers);
+    }
+}
+
 /// A sign-in that stopped at a second factor or a required password change
 /// reads and remembers nothing, so it cannot hide the completed one.
 #[tokio::test]

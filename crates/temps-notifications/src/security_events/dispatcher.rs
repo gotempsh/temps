@@ -74,8 +74,9 @@ pub enum DispatchOutcome {
 
 impl DispatchOutcome {
     /// Whether somebody received the notification. A sign-in whose only
-    /// copy is still being sent has reached nobody yet, so its network is
-    /// not remembered and the next sign-in from it is reported again.
+    /// copy is still being sent has reached nobody yet: its network is
+    /// remembered if that copy arrives, and a sign-in from it before then is
+    /// reported again.
     fn reached_someone(self) -> bool {
         match self {
             Self::Delivered | Self::PartlyDelivered => true,
@@ -227,6 +228,7 @@ impl Actor {
 
 /// A completed administrator sign-in from a network not remembered for the
 /// account.
+#[derive(Clone)]
 struct NewNetworkSignIn {
     user_id: i32,
     network: String,
@@ -242,7 +244,7 @@ enum SignIn {
 pub struct SecurityEventDispatcher {
     db: Arc<DatabaseConnection>,
     settings: Arc<SecurityNotificationSettingsService>,
-    networks: SignInNetworkService,
+    networks: Arc<SignInNetworkService>,
     delivery: Arc<dyn SecurityEventDelivery>,
     stats: Arc<SecurityEventStats>,
     send_retry: RetryConfig,
@@ -260,7 +262,7 @@ impl SecurityEventDispatcher {
         stats: Arc<SecurityEventStats>,
     ) -> Self {
         Self {
-            networks: SignInNetworkService::new(db.clone()),
+            networks: Arc::new(SignInNetworkService::new(db.clone())),
             db,
             settings,
             delivery,
@@ -393,7 +395,7 @@ impl SecurityEventDispatcher {
             })?;
         if !enabled {
             if let Some(sign_in) = &new_network {
-                self.remember(sign_in, audit_log_id).await?;
+                Self::remember(&self.networks, sign_in, audit_log_id).await?;
             }
             return Ok(DispatchOutcome::TurnedOff);
         }
@@ -404,11 +406,14 @@ impl SecurityEventDispatcher {
             (None, None) => None,
         };
         let notification = build_notification(&matched, queued, actor.as_ref());
-        let outcome = self.send(&matched, audit_log_id, &notification).await?;
+        let outcome = self
+            .send(&matched, audit_log_id, &notification, new_network.as_ref())
+            .await?;
         // Only now: a network remembered before anybody was told of it would
-        // hide the next sign-in from it as well.
+        // hide the next sign-in from it as well. One that reaches somebody
+        // later is remembered by `conclude_when_settled`.
         if let Some(sign_in) = new_network.filter(|_| outcome.reached_someone()) {
-            self.remember(&sign_in, audit_log_id).await?;
+            Self::remember(&self.networks, &sign_in, audit_log_id).await?;
         }
         Ok(outcome)
     }
@@ -462,11 +467,11 @@ impl SecurityEventDispatcher {
     }
 
     async fn remember(
-        &self,
+        networks: &SignInNetworkService,
         sign_in: &NewNetworkSignIn,
         audit_log_id: i32,
     ) -> Result<(), SecurityEventDispatchError> {
-        self.networks
+        networks
             .remember(sign_in.user_id, &sign_in.network)
             .await
             .map_err(|source| SecurityEventDispatchError::SignInNetwork {
@@ -494,6 +499,7 @@ impl SecurityEventDispatcher {
         matched: &SecurityEventMatch,
         audit_log_id: i32,
         notification: &NotificationData,
+        new_network: Option<&NewNetworkSignIn>,
     ) -> Result<DispatchOutcome, SecurityEventDispatchError> {
         let attempts = self.send_retry.max_attempts.max(1);
         let mut progress = SendProgress::default();
@@ -538,7 +544,15 @@ impl SecurityEventDispatcher {
         let nothing_left = left.map(|next| next.is_none());
         if !progress.still_trying.is_empty() {
             let reached_someone = !progress.accepted.is_empty();
-            self.conclude_when_settled(matched, audit_log_id, notification, progress, nothing_left);
+            self.conclude_when_settled(
+                matched,
+                audit_log_id,
+                notification,
+                // Remembered by the caller when somebody has it already.
+                new_network.filter(|_| !reached_someone).cloned(),
+                progress,
+                nothing_left,
+            );
             return Ok(DispatchOutcome::StillSending { reached_someone });
         }
         progress
@@ -553,16 +567,19 @@ impl SecurityEventDispatcher {
     /// Count and log the event once the senders that went on trying are
     /// done, in a task of its own: the queue goes on with the next event.
     /// One that does not settle within the time an event has is counted as
-    /// not delivered there.
+    /// not delivered there. The network of `new_network` is remembered when
+    /// the notification of it reaches somebody only now.
     fn conclude_when_settled(
         &self,
         matched: &SecurityEventMatch,
         audit_log_id: i32,
         notification: &NotificationData,
+        new_network: Option<NewNetworkSignIn>,
         mut progress: SendProgress,
         nothing_left: Result<bool, CoreNotificationError>,
     ) {
         let (delivery, stats, within) = (self.delivery.clone(), self.stats.clone(), self.timeout);
+        let networks = self.networks.clone();
         let (event_key, operation_type) = (matched.rule.key, matched.operation.audit_operation);
         let notification = notification.clone();
         let settle = async move {
@@ -570,7 +587,7 @@ impl SecurityEventDispatcher {
                 .await
                 .unwrap_or_default();
             progress.settle(settled);
-            let result =
+            let mut result =
                 progress
                     .outcome(nothing_left)
                     .map_err(|source| SecurityEventDispatchError::Send {
@@ -578,6 +595,12 @@ impl SecurityEventDispatcher {
                         audit_log_id,
                         source,
                     });
+            let reached_someone = matches!(&result, Ok(outcome) if outcome.reached_someone());
+            if let Some(sign_in) = new_network.filter(|_| reached_someone) {
+                if let Err(error) = Self::remember(&networks, &sign_in, audit_log_id).await {
+                    result = Err(error);
+                }
+            }
             Self::conclude(&stats, audit_log_id, operation_type, result);
         };
         let mut settling = self.settling.lock().unwrap_or_else(PoisonError::into_inner);

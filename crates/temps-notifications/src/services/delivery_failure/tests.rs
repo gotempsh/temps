@@ -7,7 +7,10 @@
 use super::*;
 use crate::security_events::destinations::{SecurityDeliveryAttempt, SecurityDestinationId};
 use crate::services::security_delivery::outcome_at;
-use crate::services::{CloudNotificationError, SlackProvider, WebhookProvider};
+use crate::services::{
+    CloudNotificationError, CloudflareProvider, NotificationProvider, SlackProvider,
+    WebhookProvider,
+};
 use crate::telegram::TelegramProvider;
 use crate::types::Notification;
 use std::time::Duration;
@@ -86,6 +89,52 @@ async fn a_webhook_that_could_not_be_connected_to_is_tried_again() {
     assert_eq!(
         outcome_of(&error),
         DeliveryOutcome::TryAgain { after: None },
+        "{error}"
+    );
+}
+
+/// The destination takes the connection and never answers the TLS handshake.
+/// The time to connect runs out before the request's own does, so this is
+/// known to be a request that was never sent.
+#[tokio::test]
+async fn a_connection_never_made_in_time_is_a_request_not_sent() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let url = format!("https://{}", listener.local_addr().expect("address"));
+    let client = crate::services::destination_client_builder(Duration::from_secs(1))
+        .build()
+        .expect("client");
+    let error = webhook(url)
+        .send_with_client(&client, &Notification::new("t", "m"))
+        .await
+        .expect_err("no connection is made");
+    assert_eq!(
+        outcome_of(&error),
+        DeliveryOutcome::TryAgain { after: None },
+        "{error}"
+    );
+}
+
+/// Cloudflare says how long to wait, and is not asked sooner.
+#[tokio::test]
+async fn the_wait_cloudflare_asks_for_is_kept() {
+    let server = answering(ResponseTemplate::new(429).insert_header("Retry-After", "7")).await;
+    let cloudflare = CloudflareProvider {
+        account_id: "account".to_string(),
+        api_token: "token".to_string(),
+        from_address: "temps@example.test".to_string(),
+        from_name: None,
+        to_addresses: vec!["ops@example.test".to_string()],
+        api_base: Some(server.uri()),
+    };
+    let error = cloudflare
+        .send(&Notification::new("t", "m"))
+        .await
+        .expect_err("not a success");
+    assert_eq!(
+        outcome_of(&error),
+        DeliveryOutcome::TryAgain {
+            after: Some(Duration::from_secs(7))
+        },
         "{error}"
     );
 }

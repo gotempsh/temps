@@ -52,8 +52,12 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
             status,
             retry_after,
             ..
+        }
+        | NotificationError::CloudflareRejected {
+            status,
+            retry_after,
+            ..
         } => answered(*status, *retry_after),
-        NotificationError::CloudflareRejected { status, .. } => answered(*status, None),
         // The host did not resolve or is not allowed; nothing was sent, and a
         // name that failed to resolve may resolve next time.
         NotificationError::Webhook(WebhookDeliveryError::InvalidUrl { .. }) => TRY_AGAIN,
