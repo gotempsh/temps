@@ -92,7 +92,8 @@ _CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[
 def mask_source(text: str, keep_strings: bool = False) -> str:
     """Blank out comments, strings and char literals, keeping offsets.
 
-    `keep_strings` leaves string literals, for looking at the SQL in them.
+    `keep_strings` leaves string literals, for looking at the SQL in them. Only
+    SQL comments in them are blanked.
 
     Every masked character becomes a space (newlines are kept), so brace
     matching and regexes on the result see only code while line numbers and
@@ -106,6 +107,15 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
         for k in range(start, min(end, n)):
             if out[k] != "\n":
                 out[k] = " "
+
+    def blank_string(start: int, end: int) -> None:
+        if not keep_strings:
+            blank(start, end)
+            return
+        # Without the closing quote, which a `--` comment would take with it.
+        inside = text[start:end].rstrip('#').removesuffix('"')
+        for comment in _SQL_COMMENT.finditer(inside):
+            blank(start + comment.start(), start + comment.end())
 
     while i < n:
         c = text[i]
@@ -138,18 +148,15 @@ def mask_source(text: str, keep_strings: bool = False) -> str:
             close = '"' + hashes
             j = text.find(close, i + len(m.group(0)))
             j = n if j == -1 else j + len(close)
-            if not keep_strings:
-                blank(i + 1, j)
+            blank_string(i + 1, j)
             i = j
         elif c == "b" and nxt == '"' and not _is_ident_char(text, i - 1):
             j = _end_of_string(text, i + 1)
-            if not keep_strings:
-                blank(i + 1, j)
+            blank_string(i + 1, j)
             i = j
         elif c == '"':
             j = _end_of_string(text, i)
-            if not keep_strings:
-                blank(i, j)
+            blank_string(i, j)
             i = j
         elif c == "'":
             m = _CHAR_LITERAL.match(text, i)
@@ -405,6 +412,10 @@ _PROVIDER_MODULES = ("src/providers/",)
 _PROVIDER_PATH = re.compile(r"\b(?:cloudflare|tailscale)::")
 _PROVIDER_KIND_LITERAL = re.compile(r'"(?:cloudflare_tunnel|tailscale)"')
 
+# An SQL comment, inside one string literal. `--` ends with the line, which may
+# be written as an escape.
+_SQL_COMMENT = re.compile(r"/\*.*?\*/|--.*?(?=\\n|\n|\Z)", re.DOTALL)
+
 # The one production file that may write the settings row.
 _SETTINGS_FUNNEL = "crates/temps-config/src/settings_guard.rs"
 # Migrations change the document's shape before any plugin exists, and the test
@@ -415,12 +426,19 @@ _SETTINGS_ROW_WRITE = re.compile(
     r"|(?<![\w])settings::\{[^}]*\bActiveModel\b"
 )
 _SETTINGS_ROW_WRITE_SQL = re.compile(
-    r"(?:\b(?:UPDATE|INSERT\s+INTO)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|DEFAULT\b)"
+    # A line break written as an escape ends in a letter, so `\b` alone misses
+    # the word after it.
+    r"(?:(?:\b|(?<=\\[nrt]))INSERT\s+INTO\s+(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    r"(?:\(|(?:DEFAULT|VALUES|SELECT)\b|AS\s+\w+\s*(?:\(|(?:DEFAULT|VALUES|SELECT)\b))"
+    r"|(?:\b|(?<=\\[nrt]))UPDATE\s+(?:ONLY\s+)?(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    # With an alias the assignment has to follow: "update settings and set up
+    # the server" is a message.
+    r"(?:\(|SET\b|(?:AS\s+)?\w+\s+SET\s+\\?\"?\w+\\?\"?\s*=)"
     # Without a word that only SQL has, `DELETE` counts where a statement starts:
     # "Failed to delete from settings" is a message. The first alternatives are
-    # the start of the string, the end of another statement, of a CTE or of a
-    # comment, and a line break written as an escape.
-    r"|(?:(?:(?<=[\"');])|(?<=\*/)|\\[nrt])\s*|^[ \t]*)DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
+    # the start of the string, the end of another statement or of a CTE, and a
+    # line break written as an escape.
+    r"|(?:(?:(?<=[\"');])|\\[nrt])\s*|^[ \t]*)DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 
