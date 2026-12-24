@@ -2920,6 +2920,7 @@ mod tests {
             trust_idp_email: false,
             managed_by_cloud: true,
             admin_only_role_required: true,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -3064,16 +3065,18 @@ mod tests {
         }
         Arc::new(
             db.append_query_results(vec![vec![managed_provider_row()]])
+                // Nobody signs in through it.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 .append_query_results([vec![revoked_counts_row()]])
                 // upsert: delete old mappings; revoke: login states, session
-                // lock, late ingress grants, approval requests, mappings,
-                // provider.
+                // lock, late ingress grants, approval requests, role requests,
+                // mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    7
+                    8
                 ])
                 .into_connection(),
         )
@@ -3654,17 +3657,19 @@ mod tests {
         let oidc_db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([vec![managed_provider_row()]])
+                // Nobody signs in through it.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 .append_query_results([vec![revoked_counts_row()]])
                 // The provider is gone by the second look.
                 .append_query_results([Vec::<temps_entities::oidc_providers::Model>::new()])
                 // Login states, session lock, late ingress grants, approval
-                // requests, mappings, provider.
+                // requests, role requests, mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    6
+                    7
                 ])
                 .into_connection(),
         );

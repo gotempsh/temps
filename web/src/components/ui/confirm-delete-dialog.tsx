@@ -49,6 +49,8 @@ export interface ConfirmDeleteDialogProps {
    * resources whose loss is expensive to recover (projects, databases).
    */
   requireTypedName?: boolean
+  /** Keep the confirm button disabled, e.g. until a choice in `consequences` is made. */
+  confirmDisabled?: boolean
   /**
    * When provided, the dialog stays open while `true` (the button shows a
    * pending label and Cancel is disabled) and the caller closes it when the
@@ -130,6 +132,7 @@ function ConfirmDeleteBody({
   confirmLabel,
   irreversible = true,
   requireTypedName = false,
+  confirmDisabled = false,
   isPending,
   onConfirm,
 }: ConfirmDeleteDialogProps) {
@@ -184,10 +187,10 @@ function ConfirmDeleteBody({
         <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
         <AlertDialogAction
           className={cn(buttonVariants({ variant: 'destructive' }))}
-          disabled={busy || !typedMatches}
+          disabled={busy || confirmDisabled || !typedMatches}
           onClick={(e) => {
             if (holdOpen) e.preventDefault()
-            if (!typedMatches) return
+            if (confirmDisabled || !typedMatches) return
             onConfirm()
           }}
         >

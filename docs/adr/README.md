@@ -154,6 +154,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [133](./133-chat-channels-for-the-temps-assistant.md) | Chat channels for the Temps assistant, starting with Slack | Proposed |  |
 | [136](./136-second-person-approvals.md) | A second person approves the changes that decide what runs | Accepted |  |
 | [137](./137-workload-credential-delivery.md) | How a workload receives its credentials: delivery modes per environment, brokered credentials, and bounded API keys | Proposed |  |
+| [138](./138-sso-identity-binding-and-session-control.md) | Bind single sign-on to an identity, confirm privileged roles, and let people end their sessions | Accepted |  |
 
 ## Supporting documents
 

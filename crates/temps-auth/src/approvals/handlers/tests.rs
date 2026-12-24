@@ -186,6 +186,7 @@ fn verified_session(user_id: i32) -> sessions::Model {
         step_up_expires_at: Some(Utc::now() + Duration::minutes(5)),
         mfa_pending_origin: None,
         mfa_failed_attempts: 0,
+        created_at: None,
     }
 }
 

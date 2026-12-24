@@ -4,6 +4,27 @@
 
 Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing a command. Runtime `--help` is authoritative.
 
+## Contents
+
+- [`users get`](#users-get)
+- [`users list`](#users-list-alias-ls)
+- [`users create`](#users-create-alias-add)
+- [`users me`](#users-me)
+- [`users remove`](#users-remove-alias-rm)
+- [`users restore`](#users-restore)
+- [`users reset-password`](#users-reset-password)
+- [`users reset-mfa`](#users-reset-mfa)
+- [`users role`](#users-role)
+- [`users update-self`](#users-update-self)
+- [`users disable-mfa`](#users-disable-mfa)
+- [`users setup-mfa`](#users-setup-mfa)
+- [`users verify-and-enable-mfa`](#users-verify-and-enable-mfa)
+- [`users change-password-self`](#users-change-password-self)
+- [`users update`](#users-update)
+- [`users sessions`](#users-sessions)
+- [`users sso-link`](#users-sso-link)
+- [`users role-requests`](#users-role-requests)
+
 ## `users`
 
 Manage platform users
@@ -25,6 +46,9 @@ Manage platform users
 - `verify-and-enable-mfa` - Verify and enable mfa
 - `change-password-self` - Change password self
 - `update` - Update user information (admin only)
+- `sessions` - Sessions commands
+- `sso-link` - Sso link commands
+- `role-requests` - Role requests commands
 
 ### `users get`
 
@@ -232,4 +256,99 @@ Update user information (admin only)
 | `--username <value>` | The new username, as in 'CreateUserRequest' | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users sessions`
+
+Sessions commands
+
+**Subcommands:**
+
+- `revoke` - Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
+
+#### `users sessions revoke`
+
+Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users sessions revoke <user-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users sso-link`
+
+Sso link commands
+
+**Subcommands:**
+
+- `reset` - Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+
+#### `users sso-link reset`
+
+Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users sso-link reset <user-id> <provider-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users role-requests`
+
+Role requests commands
+
+**Subcommands:**
+
+- `list` - List privileged roles single sign-on asked for and is holding for an administrator to confirm
+- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+- `dismiss` - Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+#### `users role-requests list`
+
+List privileged roles single sign-on asked for and is holding for an administrator to confirm
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `users role-requests confirm`
+
+Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users role-requests confirm <user-id> <request-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `users role-requests dismiss`
+
+Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+**Usage:** `users role-requests dismiss <user-id> <request-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |

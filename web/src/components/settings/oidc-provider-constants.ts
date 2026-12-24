@@ -171,6 +171,7 @@ export function createDefaultOidcProviderForm(
     role_claim: defaults.role_claim,
     default_role: defaults.default_role,
     trust_idp_email: false,
+    confirm_privileged_roles: true,
   }
 }
 
@@ -190,10 +191,72 @@ export function providerToFormValues(
     group_claim: provider.group_claim,
     jit_provisioning: provider.jit_provisioning,
     trust_idp_email: provider.trust_idp_email,
+    confirm_privileged_roles: provider.confirm_privileged_roles,
   }
 }
 
-function formToUpdate(form: OidcProviderFormValues) {
+/** What the provider editor saves. */
+export type OidcProviderUpdateBody = {
+  name: string
+  issuer_url: string
+  client_id: string
+  client_secret?: string
+  scopes: string
+  enabled: boolean
+  jit_provisioning: boolean
+  template: string
+  group_claim: string
+  role_claim: string
+  default_role: string
+  trust_idp_email: boolean
+  confirm_privileged_roles?: boolean
+  unlink_users?: boolean
+}
+
+/** Who a save would unlink. */
+export type UsersToUnlink = {
+  users: number
+  /** Administrators among them the provider will not link again by itself. */
+  heldAdmins: number
+}
+
+/**
+ * Who a refused save would unlink, when that is why the server refused it.
+ * The server decides which changes do: it compares the issuers, and nothing
+ * was saved yet.
+ */
+export function usersToUnlink(error: unknown): UsersToUnlink | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const problem = error as {
+    type?: unknown
+    linked_users?: unknown
+    held_admins?: unknown
+  }
+  if (
+    problem.type !==
+      'https://temps.sh/probs/oidc-provider-change-unlinks-users' ||
+    typeof problem.linked_users !== 'number'
+  ) {
+    return undefined
+  }
+  return {
+    users: problem.linked_users,
+    heldAdmins:
+      typeof problem.held_admins === 'number' ? problem.held_admins : 0,
+  }
+}
+
+/**
+ * The update body for the provider editor. `loaded` is the form as it was
+ * filled from the server. `confirm_privileged_roles` is sent only when the
+ * administrator changed it from that, so saving an unrelated change (a name)
+ * never undoes another administrator's change to the confirmation policy
+ * made while this editor was open. The server keeps an omitted field.
+ */
+export function oidcProviderUpdateBody(
+  form: OidcProviderFormValues,
+  loaded: OidcProviderFormValues
+): OidcProviderUpdateBody {
   return {
     name: form.name.trim(),
     issuer_url: form.issuer_url.trim(),
@@ -209,6 +272,9 @@ function formToUpdate(form: OidcProviderFormValues) {
     role_claim: form.role_claim.trim(),
     default_role: form.default_role,
     trust_idp_email: form.trust_idp_email,
+    ...(form.confirm_privileged_roles !== loaded.confirm_privileged_roles
+      ? { confirm_privileged_roles: form.confirm_privileged_roles }
+      : {}),
   }
 }
 
@@ -218,16 +284,13 @@ function formToUpdate(form: OidcProviderFormValues) {
  * sets anything more can wait for a second person.
  */
 export function oidcProviderUpdate(
-  provider: OidcProviderResponse,
-  form: OidcProviderFormValues
+  form: OidcProviderFormValues,
+  loaded: OidcProviderFormValues
 ): UpdateOidcProviderRequest {
-  const update = formToUpdate(form)
-  const disabled = {
-    ...formToUpdate(providerToFormValues(provider)),
-    enabled: false,
-  }
+  const update = oidcProviderUpdateBody(form, loaded)
+  const disabled = oidcProviderUpdateBody({ ...loaded, enabled: false }, loaded)
   const onlyDisables =
-    provider.enabled && JSON.stringify(update) === JSON.stringify(disabled)
+    loaded.enabled && JSON.stringify(update) === JSON.stringify(disabled)
   return onlyDisables ? { enabled: false } : update
 }
 

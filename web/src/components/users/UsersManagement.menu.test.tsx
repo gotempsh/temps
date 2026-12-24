@@ -192,3 +192,19 @@ test('a changed role is shown as the server answers it', async () => {
   expect(sent).toEqual(['POST /users/9/roles'])
   expect(chosen()).toEqual(['admin:true', 'user:false'])
 })
+
+test('an administrator can reset single sign-on and sign another user out everywhere', async () => {
+  const view = render(page('admin'))
+  await openMenu(view)
+  const reset = await view.findByRole('menuitem', { name: 'Reset SSO link' })
+  expect(reset.getAttribute('aria-disabled')).toBeNull()
+  const signOut = view.getByRole('menuitem', { name: 'Sign out everywhere' })
+  expect(signOut.getAttribute('aria-disabled')).toBeNull()
+
+  await act(async () => {
+    fireEvent.click(signOut)
+  })
+  expect(
+    await view.findByText('Sign out every session of Listed Person?')
+  ).toBeTruthy()
+})

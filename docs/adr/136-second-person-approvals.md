@@ -455,9 +455,17 @@ credential asks:
 - `POST /users`, restoring a deleted user, granting a role, resetting another
   user's password or second factor, and changing another user's email address
   (a password reset link goes there). An API key cannot change even its own
-  account's address: that is done from the console, with step-up.
+  account's address, nor allow an identity to be linked to it: both are done
+  from the console, with step-up.
+- Confirming a privileged role that single sign-on asked for (ADR-138), which
+  is granting that role; dismissing one takes nothing and is not held.
+  Resetting another user's single sign-on link: whoever signs in next through
+  that provider with the account's address gets the account. The approval is
+  for that account and that provider as the approver read them.
 - Creating or changing an identity provider, and creating or deleting a role
-  mapping.
+  mapping. An edit that would unlink the provider's users, or that needs a
+  permission the requester lacks, is refused before it is held, and what an
+  approved edit may change is what the person who asked for it may change.
 - Letting the administrators of the linked Temps Cloud organization sign in
   (`PATCH /cloud/features`). The approver is shown which organization that is,
   and the approval is for that one: linking another is not held while sign-in

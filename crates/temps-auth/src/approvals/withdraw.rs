@@ -58,8 +58,9 @@ pub(crate) async fn withdraw_requests_of_key<C: ConnectionTrait>(
     .await
 }
 
-/// The same for every account linked to an identity provider whose sessions
-/// were ended together.
+/// The same for every account an identity provider signs in, whose sessions
+/// were ended together: those linked to it and those that last signed in
+/// there. A request does not record which sign-in it was made after.
 pub(crate) async fn withdraw_requests_of_provider<C: ConnectionTrait>(
     conn: &C,
     provider_id: i32,
@@ -69,7 +70,7 @@ pub(crate) async fn withdraw_requests_of_provider<C: ConnectionTrait>(
     let linked = Query::select()
         .column(users::Column::Id)
         .from(users::Entity)
-        .and_where(users::Column::OidcProviderId.eq(provider_id))
+        .cond_where(crate::oidc_service::provider_users(provider_id))
         .and_where(users::Column::DeletedAt.is_null())
         .to_owned();
     withdraw(

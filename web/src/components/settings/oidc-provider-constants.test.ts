@@ -2,43 +2,71 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import type { OidcProviderResponse } from '@/api/client/types.gen'
+import type { OidcProviderFormValues } from './OidcProviderForm'
 import {
   oidcProviderUpdate,
-  providerToFormValues,
+  oidcProviderUpdateBody,
 } from './oidc-provider-constants'
 
-const provider = {
-  id: 2,
-  name: 'Corporate',
-  issuer_url: 'https://login.example.com',
-  client_id: 'temps',
-  scopes: 'openid profile email',
-  jit_provisioning: false,
-  enabled: true,
+const loaded: OidcProviderFormValues = {
+  name: 'Company directory',
   template: 'generic',
-  group_claim: 'groups',
-  role_claim: 'roles',
+  enabled: true,
+  issuer_url: 'https://idp.example.test',
+  client_id: 'console',
+  client_secret: '',
+  scopes: 'openid email profile',
   default_role: 'user',
+  role_claim: 'roles',
+  group_claim: 'groups',
+  jit_provisioning: true,
   trust_idp_email: false,
-} as OidcProviderResponse
+  confirm_privileged_roles: false,
+}
+
+test('an unrelated change leaves the confirmation policy out of the save', () => {
+  const body = oidcProviderUpdateBody(
+    { ...loaded, name: '  Renamed directory ' },
+    loaded
+  )
+  expect(body.name).toBe('Renamed directory')
+  expect('confirm_privileged_roles' in body).toBe(false)
+  expect('client_secret' in body).toBe(false)
+})
+
+test('changing the confirmation policy sends it, either way', () => {
+  expect(
+    oidcProviderUpdateBody(
+      { ...loaded, confirm_privileged_roles: true },
+      loaded
+    ).confirm_privileged_roles
+  ).toBe(true)
+  const confirming = { ...loaded, confirm_privileged_roles: true }
+  expect(
+    oidcProviderUpdateBody(
+      { ...confirming, confirm_privileged_roles: false },
+      confirming
+    ).confirm_privileged_roles
+  ).toBe(false)
+})
 
 describe('oidcProviderUpdate', () => {
   test('sends only the switch when disabling is the only change', () => {
-    const form = { ...providerToFormValues(provider), enabled: false }
-    expect(oidcProviderUpdate(provider, form)).toEqual({ enabled: false })
+    expect(oidcProviderUpdate({ ...loaded, enabled: false }, loaded)).toEqual({
+      enabled: false,
+    })
   })
 
   test('sends the whole form when anything else changed too', () => {
-    const form = { ...providerToFormValues(provider), enabled: false }
     for (const change of [
       { default_role: 'admin' },
       { client_secret: 'rotated' },
       { trust_idp_email: true },
+      { confirm_privileged_roles: true },
     ]) {
-      const update = oidcProviderUpdate(provider, { ...form, ...change })
-      expect(update).toMatchObject({
-        name: 'Corporate',
+      const form = { ...loaded, enabled: false, ...change }
+      expect(oidcProviderUpdate(form, loaded)).toMatchObject({
+        name: 'Company directory',
         enabled: false,
         ...change,
       })
@@ -46,9 +74,9 @@ describe('oidcProviderUpdate', () => {
   })
 
   test('sends the whole form when the provider stays or becomes enabled', () => {
-    const form = providerToFormValues(provider)
-    expect(oidcProviderUpdate(provider, form).name).toBe('Corporate')
-    const disabled = { ...provider, enabled: false }
-    expect(oidcProviderUpdate(disabled, form).name).toBe('Corporate')
+    const name = 'Company directory'
+    expect(oidcProviderUpdate(loaded, loaded).name).toBe(name)
+    const disabled = { ...loaded, enabled: false }
+    expect(oidcProviderUpdate(loaded, disabled).name).toBe(name)
   })
 })

@@ -44,7 +44,7 @@ use crate::types::{
 };
 use temps_core::problemdetails::{new as problem_new, Problem};
 
-mod account_approval;
+pub(crate) mod account_approval;
 mod role_audit;
 mod sign_in_audit;
 mod user_problem;
@@ -75,7 +75,7 @@ fn parse_user_roles(role_names: &[String]) -> Result<Vec<RoleType>, UserServiceE
 /// missing, expired, or was discarded after too many wrong codes. Unlike
 /// [`invalid_mfa_problem`] it is not retryable with another code, so the
 /// `MFA_CHALLENGE_ENDED` code tells the client to restart sign-in.
-fn mfa_challenge_ended_problem(title: &str, detail: &str) -> Problem {
+pub(crate) fn mfa_challenge_ended_problem(title: &str, detail: &str) -> Problem {
     temps_core::error_builder::ErrorBuilder::new(StatusCode::UNAUTHORIZED)
         .type_("https://temps.sh/probs/mfa-challenge-ended")
         .title(title)
@@ -252,10 +252,10 @@ pub async fn verify_mfa_challenge(
 
     match auth_state
         .auth_service
-        .verify_mfa_challenge_with_origin(&mfa_session, &verification.code)
+        .complete_mfa_sign_in(&mfa_session, &verification.code)
         .await
     {
-        Ok((user, origin)) => {
+        Ok((user, session_token)) => {
             let audit_context = AuditContext {
                 user_id: user.id,
                 ip_address: Some(metadata.ip_address.to_string()),
@@ -271,14 +271,14 @@ pub async fn verify_mfa_challenge(
                 error!("Failed to create audit log: {}", e);
             }
 
-            // Count this user's already-active sessions *before* creating a
-            // new one (the temporary MFA-challenge session was already
-            // deleted by `verify_mfa_challenge` above, so this only reflects
-            // pre-existing real sessions). Purely observational -- see
-            // bherila/temps#24; a lookup failure must never block the login.
+            // Count this user's other active sessions. The challenge was
+            // spent and this sign-in's session issued in one transaction
+            // above, so the count includes the new session; leave it out.
+            // Purely observational -- see bherila/temps#24; a lookup failure
+            // must never block the login.
             let existing_active_sessions =
                 match auth_state.auth_service.count_active_sessions(user.id).await {
-                    Ok(count) => count,
+                    Ok(count) => count.saturating_sub(1),
                     Err(e) => {
                         error!(
                         "Failed to count active sessions for user {} after MFA verification: {}",
@@ -287,34 +287,6 @@ pub async fn verify_mfa_challenge(
                         0
                     }
                 };
-
-            let session_token = match auth_state
-                .auth_service
-                .create_session_after_mfa(&user, origin.as_deref())
-                .await
-            {
-                Ok(session_token) => session_token,
-                Err(crate::auth_service::AuthError::Unauthorized(detail)) => {
-                    return Err(problem_new(StatusCode::UNAUTHORIZED)
-                        .with_title("OIDC Provider Revoked")
-                        .with_detail(detail));
-                }
-                Err(error) => {
-                    error!("Failed to create session after MFA verification: {}", error);
-                    record_login_failure(
-                        auth_state.as_ref(),
-                        &metadata,
-                        Some(user.id),
-                        &user.email,
-                        "password-mfa",
-                        "session_creation_failed",
-                    )
-                    .await;
-                    return Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .with_title("Session Creation Failed")
-                        .with_detail("Could not create session. Please try logging in again."));
-                }
-            };
 
             if existing_active_sessions > 0 {
                 if let Err(e) = auth_state
@@ -428,6 +400,34 @@ pub async fn verify_mfa_challenge(
         }) => {
             record_mfa_rejection(auth_state.as_ref(), &metadata, Some(user_id), "locked_out").await;
             Err(mfa_locked_problem(retry_after_seconds))
+        }
+        Err(crate::auth_service::MfaChallengeError::SessionCreation {
+            user_id,
+            email,
+            source,
+        }) => {
+            if let crate::auth_service::AuthError::Unauthorized(detail) = *source {
+                return Err(problem_new(StatusCode::UNAUTHORIZED)
+                    .with_title("OIDC Provider Revoked")
+                    .with_detail(detail));
+            }
+            error!(
+                user_id,
+                error = %source,
+                "Failed to create session after MFA verification"
+            );
+            record_login_failure(
+                auth_state.as_ref(),
+                &metadata,
+                Some(user_id),
+                &email,
+                "password-mfa",
+                "session_creation_failed",
+            )
+            .await;
+            Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Session Creation Failed")
+                .with_detail("Could not create session. Please try logging in again."))
         }
         Err(error) => {
             error!("MFA verification infrastructure failed: {}", error);
@@ -582,6 +582,7 @@ pub async fn verify_step_up(
         get_current_user,
         logout,
         verify_mfa_challenge,
+        crate::sso_mfa_enrollment::start_sso_mfa_enrollment,
         verify_step_up,
         register,
         login,
@@ -683,6 +684,10 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
     let rate_limited_auth_routes = Router::new()
         .route("/auth/login", post(login))
         .route("/auth/verify-mfa", post(verify_mfa_challenge))
+        .route(
+            "/auth/mfa-enrollment",
+            post(crate::sso_mfa_enrollment::start_sso_mfa_enrollment),
+        )
         .route("/auth/step-up", post(verify_step_up))
         .route(
             "/auth/cli/device/start",
@@ -775,6 +780,46 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
         .route("/users/{user_id}/restore", post(restore_user))
         .route("/users/{user_id}/password", post(reset_user_password))
         .route("/users/{user_id}/mfa", delete(reset_user_mfa))
+        .route(
+            "/users/me/sso-link",
+            get(crate::sso_link_handler::get_own_sso_link),
+        )
+        .route(
+            "/users/me/sso-link/allow",
+            post(crate::sso_link_handler::allow_own_sso_link),
+        )
+        .route(
+            "/users/{user_id}/sso-link/{provider_id}",
+            delete(crate::sso_link_handler::reset_user_sso_link),
+        )
+        .route(
+            "/users/me/sessions",
+            get(crate::session_handler::list_own_sessions),
+        )
+        .route(
+            "/users/me/sessions/revoke-others",
+            post(crate::session_handler::revoke_other_own_sessions),
+        )
+        .route(
+            "/users/me/sessions/{session_id}",
+            delete(crate::session_handler::revoke_own_session),
+        )
+        .route(
+            "/users/{user_id}/sessions",
+            delete(crate::session_handler::revoke_user_sessions),
+        )
+        .route(
+            "/users/sso-role-elevations",
+            get(crate::sso_role_elevation_handler::list_sso_role_elevations),
+        )
+        .route(
+            "/users/{user_id}/sso-role-elevation/{request_id}/confirm",
+            post(crate::sso_role_elevation_handler::confirm_sso_role_elevation),
+        )
+        .route(
+            "/users/{user_id}/sso-role-elevation/{request_id}",
+            delete(crate::sso_role_elevation_handler::dismiss_sso_role_elevation),
+        )
         .route("/users/{user_id}/roles", post(assign_role))
         .route("/users/{user_id}/roles/{role_type}", delete(remove_role));
 
@@ -1289,6 +1334,26 @@ pub async fn login(
                                 "Two-factor authentication was just enabled for this account. Sign in again to complete the verification step.",
                             ))
                     }
+                    Err(crate::auth_service::AuthError::MfaEnrolmentRequired { .. }) => {
+                        // The user was granted the admin role after this
+                        // request checked the password, and
+                        // `require_mfa_for_admins` keeps an administrator
+                        // without a second factor from a session. Answered
+                        // like `MfaRequiredForRole` below, which the next
+                        // attempt gets.
+                        record_login_failure(
+                            state.as_ref(),
+                            &metadata,
+                            Some(user.id),
+                            &login_email,
+                            "password",
+                            "mfa_required_for_role",
+                        )
+                        .await;
+                        Err(problem_new(StatusCode::UNAUTHORIZED)
+                            .with_title("Invalid Credentials")
+                            .with_detail("Invalid email or password."))
+                    }
                     Err(crate::auth_service::AuthError::PasswordChangeRequired { .. }) => {
                         // An admin reset flagged the account after this
                         // request verified the (now replaced) password.
@@ -1734,13 +1799,23 @@ pub async fn verify_email(
         restore_user,
         reset_user_password,
         reset_user_mfa,
+        crate::sso_link_handler::get_own_sso_link,
+        crate::sso_link_handler::allow_own_sso_link,
+        crate::sso_link_handler::reset_user_sso_link,
+        crate::session_handler::list_own_sessions,
+        crate::session_handler::revoke_own_session,
+        crate::session_handler::revoke_other_own_sessions,
+        crate::session_handler::revoke_user_sessions,
+        crate::sso_role_elevation_handler::list_sso_role_elevations,
+        crate::sso_role_elevation_handler::confirm_sso_role_elevation,
+        crate::sso_role_elevation_handler::dismiss_sso_role_elevation,
         update_self,
         setup_mfa,
         verify_and_enable_mfa,
         disable_mfa
     ),
     components(
-        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest)
+        schemas(RouteUser, RouteRole, RouteUserWithRoles, AssignRoleRequest, CreateUserRequest, UpdateUserRequest, UpdateSelfRequest, ResetUserPasswordResponse, ResetUserMfaResponse, SetupMfaRequest, VerifyMfaRequest, MfaSetupResponse, DisableMfaRequest, crate::sso_link_handler::SsoLinkStatusResponse, crate::sso_link_handler::SsoLinkedIdentity, crate::sso_link_handler::SsoWithheldLink, crate::sso_link_handler::AllowSsoLinkRequest, crate::sso_link_handler::AllowSsoLinkResponse, crate::sso_link_handler::ResetUserSsoLinkResponse, crate::sso_role_elevation_handler::SsoRoleElevationResponse, crate::sso_role_elevation_handler::SsoRoleElevationListResponse, crate::sso_role_elevation_handler::SsoRoleElevationResolvedResponse, crate::session_handler::UserSessionResponse, crate::session_handler::UserSessionListResponse, crate::session_handler::SessionsRevokedResponse)
     ),
     tags(
         (name = "Users", description = "User management API")
@@ -1805,7 +1880,7 @@ enum RoleChangeDenied {
 
 /// Reason a `users:manage`-gated mutation of another user was denied.
 #[derive(Debug, PartialEq, Eq)]
-enum AdminTargetDenied {
+pub(crate) enum AdminTargetDenied {
     /// The presented credential lacks the `users:manage` permission.
     MissingPermission,
     /// The credential owner attempted to mutate their own account or roles.
@@ -1820,7 +1895,7 @@ enum AdminTargetDenied {
 /// permissions, so an admin-owned key restricted below `users:manage` (e.g. a
 /// `PlatformAdmin`-scoped or custom `UsersWrite` key) is correctly rejected
 /// without consulting the owner's database roles.
-fn authorize_admin_target(
+pub(crate) fn authorize_admin_target(
     auth: &AuthContext,
     target_user_id: i32,
 ) -> Result<(), AdminTargetDenied> {
@@ -5136,6 +5211,14 @@ mod tests {
                 return;
             };
             let db = test_db.db.clone();
+            let state = auth_state(db.clone());
+            let app = router(state.clone(), db.clone());
+
+            let (admin, _) = mfa_user(&db, false, &[]).await;
+            make_admin(&state, &db, admin.id).await;
+            let admin_cookie = session_cookie(&state, admin.id).await;
+            // Turned on while the administrator without a second factor is
+            // signed in: it would refuse them a new session.
             temps_entities::settings::ActiveModel {
                 id: Set(1),
                 data: Set(serde_json::json!({ "require_mfa_for_admins": true })),
@@ -5144,12 +5227,6 @@ mod tests {
             .insert(db.as_ref())
             .await
             .unwrap();
-            let state = auth_state(db.clone());
-            let app = router(state.clone(), db.clone());
-
-            let (admin, _) = mfa_user(&db, false, &[]).await;
-            make_admin(&state, &db, admin.id).await;
-            let admin_cookie = session_cookie(&state, admin.id).await;
             let (other_admin, _) = mfa_user(&db, true, &[]).await;
             make_admin(&state, &db, other_admin.id).await;
 

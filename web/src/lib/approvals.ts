@@ -159,6 +159,7 @@ const ACTION_LABELS: Record<string, string> = {
   change_user_email: 'Change a user’s email address',
   reset_user_password: 'Reset a user’s password',
   reset_user_mfa: 'Reset a user’s second factor',
+  reset_user_sso_link: 'Reset a user’s single sign-on link',
   create_oidc_provider: 'Add a single sign-on provider',
   update_oidc_provider: 'Change a single sign-on provider',
   create_oidc_role_mapping: 'Add a single sign-on role rule',

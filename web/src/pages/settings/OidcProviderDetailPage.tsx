@@ -23,9 +23,21 @@ import {
   oidcProviderUpdate,
   problemMessage,
   providerToFormValues,
+  type UsersToUnlink,
+  usersToUnlink,
 } from '@/components/settings/oidc-provider-constants'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { PageHeader } from '@/components/layout/PageContainer'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -46,6 +58,7 @@ import {
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { saveWithVerificationRetry } from '@/lib/sensitiveActionProblem'
 import {
   keepPreviousData,
   useMutation,
@@ -61,7 +74,7 @@ import {
   Trash2,
   Users as UsersIcon,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { ScrollRegion } from '@/components/ui/scroll-region'
@@ -95,6 +108,14 @@ export function OidcProviderDetailPage() {
   const [testResult, setTestResult] =
     useState<OidcTestConnectionResponse | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  // A save the server refused because it would unlink users, until the
+  // administrator accepts that or not.
+  const [unlinkingSave, setUnlinkingSave] = useState<{
+    providerId: number
+    body: UpdateOidcProviderRequest
+    onSaved: () => void
+    unlinks: UsersToUnlink
+  } | null>(null)
 
   const providersQuery = useQuery(listOidcProvidersOptions())
   const provider: OidcProviderResponse | undefined =
@@ -112,25 +133,65 @@ export function OidcProviderDetailPage() {
 
   const redirectUri = useMemo(() => getOidcRedirectUri(), [])
 
+  const onPage = useRef(false)
+  useEffect(() => {
+    onPage.current = true
+    return () => {
+      onPage.current = false
+    }
+  }, [])
   const updateProvider = useMutation({
     ...updateOidcProviderMutation(),
+    // Replaces the app-wide error toast. On this page each save answers its
+    // own refusal: identity verification, the unlink question or a toast.
+    // Those handlers do not run once the page is left, and nobody is there to
+    // be asked, so then any refusal is announced here.
+    onError: (error) => {
+      if (onPage.current) return
+      toast.error('The SSO provider was not saved', {
+        description: problemMessage(error, 'Open the provider and try again.'),
+      })
+    },
     onSuccess: async () => {
       toast.success('SSO provider saved')
       await queryClient.invalidateQueries({
-        queryKey: listOidcProvidersQueryKey(),
+        predicate: (query) => {
+          const key = query.queryKey[0] as { _id?: string } | undefined
+          return (
+            key?._id === 'listOidcProviders' ||
+            // An accepted unlink empties the users panel.
+            key?._id === 'listOidcProviderUsers'
+          )
+        },
       })
     },
-    onError: (error, variables) => {
-      if (
-        handleSensitiveActionError(error, () =>
-          updateProvider.mutate(variables)
-        )
-      ) {
+  })
+  // The retry after identity verification keeps the editor's `onSaved`, so a
+  // save that needed verification still moves the editor's baseline.
+  const saveProvider = saveWithVerificationRetry<{
+    path: { provider_id: number }
+    body: UpdateOidcProviderRequest
+  }>(
+    updateProvider.mutate,
+    handleSensitiveActionError,
+    (error, { path, body }, onSaved) => {
+      const unlinks = usersToUnlink(error)
+      if (!unlinks) {
+        toast.error(problemMessage(error, 'Failed to update SSO provider'))
         return
       }
-      toast.error(problemMessage(error, 'Failed to update SSO provider'))
-    },
-  })
+      setUnlinkingSave({ providerId: path.provider_id, body, onSaved, unlinks })
+    }
+  )
+  const acceptUnlink = () => {
+    if (!unlinkingSave) return
+    const { providerId: savedId, body, onSaved } = unlinkingSave
+    setUnlinkingSave(null)
+    saveProvider(
+      { path: { provider_id: savedId }, body: { ...body, unlink_users: true } },
+      onSaved
+    )
+  }
 
   const deleteProvider = useMutation({
     ...deleteOidcProviderMutation(),
@@ -227,6 +288,15 @@ export function OidcProviderDetailPage() {
   return (
     <div className="space-y-6">
       {verificationDialog}
+      <UnlinkUsersDialog
+        unlinks={
+          unlinkingSave?.providerId === provider.id
+            ? unlinkingSave.unlinks
+            : undefined
+        }
+        onCancel={() => setUnlinkingSave(null)}
+        onAccept={acceptUnlink}
+      />
       <div>
         <div className="flex items-start gap-3">
           <Button
@@ -272,11 +342,14 @@ export function OidcProviderDetailPage() {
         />
       )}
 
+      {/* Keyed by provider: a save still in flight for the provider shown
+          before must not move the next one's baseline when it finishes. */}
       <ProviderEditor
+        key={provider.id}
         provider={provider}
         redirectUri={redirectUri}
-        onSave={(body) =>
-          updateProvider.mutate({ path: { provider_id: provider.id }, body })
+        onSave={(body, onSaved) =>
+          saveProvider({ path: { provider_id: provider.id }, body }, onSaved)
         }
         saving={updateProvider.isPending}
         onTest={() => {
@@ -337,7 +410,8 @@ function ProviderEditor({
 }: {
   provider: OidcProviderResponse
   redirectUri: string
-  onSave: (body: UpdateOidcProviderRequest) => void
+  /** `onSaved` runs once the server has stored `body`. */
+  onSave: (body: UpdateOidcProviderRequest, onSaved: () => void) => void
   saving: boolean
   onTest: () => void
   testing: boolean
@@ -346,11 +420,13 @@ function ProviderEditor({
   testResult: OidcTestConnectionResponse | null
 }) {
   const [form, setForm] = useState(() => providerToFormValues(provider))
-  const [loadedProviderId, setLoadedProviderId] = useState(provider.id)
-
-  if (provider.id !== loadedProviderId) {
-    setLoadedProviderId(provider.id)
-    setForm(providerToFormValues(provider))
+  // The form as it was filled from the server, to tell what the
+  // administrator changed from what another administrator may have saved.
+  const [loaded, setLoaded] = useState(() => providerToFormValues(provider))
+  const reload = () => {
+    const values = providerToFormValues(provider)
+    setForm(values)
+    setLoaded(values)
   }
 
   const handleSubmit = () => {
@@ -358,7 +434,10 @@ function ProviderEditor({
       toast.error('Fill in name, issuer URL, and client ID')
       return
     }
-    onSave(oidcProviderUpdate(provider, form))
+    const saved = form
+    // Once stored, what was saved is the new baseline: changing the policy
+    // back afterwards is a change again.
+    onSave(oidcProviderUpdate(form, loaded), () => setLoaded(saved))
   }
 
   return (
@@ -379,7 +458,7 @@ function ProviderEditor({
           value={form}
           onChange={setForm}
           redirectUri={redirectUri}
-          onCancel={() => setForm(providerToFormValues(provider))}
+          onCancel={reload}
           onSubmit={handleSubmit}
           submitting={saving}
           submitLabel="Save"
@@ -432,6 +511,69 @@ function ProviderEditor({
         />
       </CardContent>
     </Card>
+  )
+}
+
+/**
+ * Asked before saving a provider that would sign in other people from now
+ * on. `users` is undefined while there is nothing to ask.
+ */
+function UnlinkUsersDialog({
+  unlinks,
+  onCancel,
+  onAccept,
+}: {
+  unlinks: UsersToUnlink | undefined
+  onCancel: () => void
+  onAccept: () => void
+}) {
+  // Kept while the dialog closes, so its text does not change on the way out.
+  const [shown, setShown] = useState(unlinks)
+  if (unlinks && unlinks !== shown) setShown(unlinks)
+  const users = shown?.users ?? 0
+  const heldAdmins = shown?.heldAdmins ?? 0
+  return (
+    <AlertDialog
+      open={unlinks !== undefined}
+      onOpenChange={(open) => {
+        if (!open) onCancel()
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {users === 1 ? 'Unlink 1 user?' : `Unlink ${users} users?`}
+          </AlertDialogTitle>
+          <AlertDialogDescription asChild>
+            <div className="space-y-2">
+              <p>
+                The provider would sign in other people after this change.
+                Everyone linked to it is signed out, which can include you, and
+                links again at their next sign-in. Pending role requests are
+                withdrawn.
+              </p>
+              {heldAdmins > 0 && (
+                <p className="font-medium text-foreground">
+                  {heldAdmins === 1
+                    ? '1 of them is an administrator'
+                    : `${heldAdmins} of them are administrators`}
+                  , and this provider confirms admin access. SSO is refused for
+                  them until they sign in another way and allow the next link on
+                  their Account page, or another administrator resets their SSO
+                  link.
+                </p>
+              )}
+            </div>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction onClick={onAccept}>
+            Save and unlink
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }
 

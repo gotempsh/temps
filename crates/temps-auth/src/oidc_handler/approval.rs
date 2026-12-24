@@ -19,6 +19,7 @@ use crate::permissions::Permission;
 use crate::ApprovalSubmission;
 
 fn submission(
+    required_permission: Permission,
     summary: String,
     details: Vec<ApprovalDetail>,
     request: ReplayableRequest,
@@ -27,7 +28,7 @@ fn submission(
     ApprovalSubmission {
         project_id: None,
         environment_id: None,
-        required_permission: Permission::SettingsWrite,
+        required_permission,
         summary,
         details,
         request,
@@ -55,11 +56,14 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
+const CONFIRMS_ADMIN_ACCESS: &str = "Waits for an administrator before giving admin access";
+
 pub(super) fn create_provider(
     request: &CreateOidcProviderRequest,
     held: ReplayableRequest,
 ) -> ApprovalSubmission {
     submission(
+        Permission::UsersManage,
         format!("Add the identity provider {}", request.name),
         vec![
             ApprovalDetail::new("Name", request.name.clone()),
@@ -76,6 +80,10 @@ pub(super) fn create_provider(
             ApprovalDetail::new(
                 "Trusts unverified email addresses",
                 yes_no(request.trust_idp_email),
+            ),
+            ApprovalDetail::new(
+                CONFIRMS_ADMIN_ACCESS,
+                yes_no(request.confirm_privileged_roles),
             ),
             ApprovalDetail::new("Default role", request.default_role.clone()),
             ApprovalDetail::new("Group claim", request.group_claim.clone()),
@@ -105,6 +113,8 @@ pub(super) fn update_provider(
         role_claim,
         default_role,
         trust_idp_email,
+        confirm_privileged_roles,
+        unlink_users,
     } = request;
     let mut details = vec![provider_detail(provider)];
     let mut change = |label: &str, now: &str, next: Option<String>| {
@@ -140,10 +150,25 @@ pub(super) fn update_provider(
         yes_no(provider.trust_idp_email),
         flag(trust_idp_email),
     );
+    change(
+        CONFIRMS_ADMIN_ACCESS,
+        yes_no(provider.confirm_privileged_roles),
+        flag(confirm_privileged_roles),
+    );
     change("Default role", &provider.default_role, default_role.clone());
     change("Group claim", &provider.group_claim, group_claim.clone());
     change("Role claim", &provider.role_claim, role_claim.clone());
+    if *unlink_users == Some(true) {
+        details.push(ApprovalDetail::new(
+            "Its users",
+            "Unlinked and signed out if it would sign in other people; they link again at their \
+             next sign-in",
+        ));
+    }
+    // Renaming a provider takes no more; the service asks `users:manage` of
+    // whoever wants anything that decides who signs in.
     submission(
+        Permission::SettingsWrite,
         format!("Change the identity provider {}", provider.name),
         details,
         held,
@@ -157,6 +182,7 @@ pub(super) fn create_mapping(
     held: ReplayableRequest,
 ) -> ApprovalSubmission {
     submission(
+        Permission::UsersManage,
         format!(
             "Give the {} role to group {} of {}",
             request.role, request.idp_group, provider.name
@@ -180,6 +206,7 @@ pub(super) fn delete_mapping(
     held: ReplayableRequest,
 ) -> ApprovalSubmission {
     submission(
+        Permission::UsersManage,
         format!(
             "Remove the role mapping of group {} of {}",
             mapping.idp_group, provider.name

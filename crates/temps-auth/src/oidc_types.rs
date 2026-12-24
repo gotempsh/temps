@@ -82,6 +82,12 @@ pub struct OidcProviderResponse {
     /// such a row — the API itself refuses those requests regardless
     /// (`OidcError::ManagedByCloudEdit`/`ManagedByCloudDelete`).
     pub managed_by_cloud: bool,
+    /// When true, a sign-in never gains privileged access by itself: a
+    /// privileged role resolved from its claims waits for an administrator's
+    /// confirmation, and it does not link into an account that holds a
+    /// privileged role until that account allows it. Always false on the
+    /// Cloud-managed provider, which only admits admins.
+    pub confirm_privileged_roles: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -111,6 +117,15 @@ pub struct CreateOidcProviderRequest {
     /// security tradeoff this enables.
     #[serde(default)]
     pub trust_idp_email: bool,
+    /// Defaults true. When on, a sign-in never gains privileged access by
+    /// itself: a user whose claims resolve to a privileged role they do not
+    /// already hold gets `default_role` (or `user`, if `default_role` is
+    /// itself privileged) and the request waits for an administrator to
+    /// confirm it; and a sign-in that matches, by email, an account holding
+    /// a privileged role links to it only after the account's holder allows
+    /// it or an administrator resets the account's link.
+    #[serde(default = "default_true")]
+    pub confirm_privileged_roles: bool,
 }
 
 fn default_scopes() -> String {
@@ -151,6 +166,16 @@ pub struct UpdateOidcProviderRequest {
     pub role_claim: Option<String>,
     pub default_role: Option<String>,
     pub trust_idp_email: Option<bool>,
+    /// See `CreateOidcProviderRequest::confirm_privileged_roles`.
+    pub confirm_privileged_roles: Option<bool>,
+    /// Accept that this change unlinks every user of the provider: they are
+    /// signed out and link again at their next sign-in. Without it, a change
+    /// that would do that while users are linked is refused (409) with their
+    /// number in `linked_users`, and nothing is saved. `held_admins` of them
+    /// are administrators of a provider that confirms admin access, who link
+    /// again only once they or another administrator allow it. A change after
+    /// which no administrator could sign in is refused in any case.
+    pub unlink_users: Option<bool>,
 }
 
 impl UpdateOidcProviderRequest {
@@ -172,11 +197,15 @@ impl UpdateOidcProviderRequest {
             role_claim,
             default_role,
             trust_idp_email,
+            confirm_privileged_roles,
+            unlink_users,
         } = self;
         *enabled == Some(false)
             && client_secret.is_none()
             && jit_provisioning.is_none()
             && trust_idp_email.is_none()
+            && confirm_privileged_roles.is_none()
+            && unlink_users.is_none()
             && [
                 name,
                 issuer_url,
@@ -198,7 +227,7 @@ pub struct OidcTestConnectionResponse {
     pub message: String,
 }
 
-/// A user that has logged in via a given OIDC provider. Used by the
+/// A user linked to an identity at a given OIDC provider. Used by the
 /// admin "Users for provider" panel — the `oidc_subject` is the
 /// IdP-side identifier we matched on, useful when diagnosing why a
 /// user can or can't log in.
@@ -216,14 +245,19 @@ pub struct OidcProviderUserResponse {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-pub fn provider_user_to_response(user: &temps_entities::users::Model) -> OidcProviderUserResponse {
+/// `subject` is the user's identity at the provider being listed, which is
+/// not always the one they signed in with last (`users.oidc_subject`).
+pub fn provider_user_to_response(
+    user: temps_entities::users::Model,
+    subject: String,
+) -> OidcProviderUserResponse {
     OidcProviderUserResponse {
         id: user.id,
-        name: user.name.clone(),
-        email: user.email.clone(),
+        name: user.name,
+        email: user.email,
         email_verified: user.email_verified,
         mfa_enabled: user.mfa_enabled,
-        oidc_subject: user.oidc_subject.clone(),
+        oidc_subject: Some(subject),
         created_at: user.created_at,
         updated_at: user.updated_at,
     }
@@ -269,6 +303,7 @@ pub fn provider_to_response(
         default_role: provider.default_role.clone(),
         trust_idp_email: provider.trust_idp_email,
         managed_by_cloud: provider.managed_by_cloud,
+        confirm_privileged_roles: provider.confirm_privileged_roles,
     }
 }
 
@@ -344,6 +379,29 @@ mod tests {
         );
     }
 
+    /// A provider created through the API withholds privileged roles from
+    /// its claims until an administrator confirms them, unless the request
+    /// says otherwise. (Rows that predate the column keep `false`.)
+    #[test]
+    fn create_request_confirm_privileged_roles_defaults_true() {
+        let json = r#"{
+            "name": "Corp",
+            "issuer_url": "https://idp.example.com",
+            "client_id": "abc",
+            "client_secret": "shh"
+        }"#;
+        let req: CreateOidcProviderRequest = serde_json::from_str(json).unwrap();
+        assert!(req.confirm_privileged_roles);
+
+        let opted_out: CreateOidcProviderRequest = serde_json::from_str(
+            r#"{"name": "Corp", "issuer_url": "https://idp.example.com",
+                "client_id": "abc", "client_secret": "shh",
+                "confirm_privileged_roles": false}"#,
+        )
+        .unwrap();
+        assert!(!opted_out.confirm_privileged_roles);
+    }
+
     #[test]
     fn create_request_trust_idp_email_round_trip_true() {
         // Confirms the field is wired through serde (typo in
@@ -377,6 +435,7 @@ mod tests {
             trust_idp_email: true,
             managed_by_cloud: false,
             admin_only_role_required: false,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

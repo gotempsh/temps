@@ -75,6 +75,7 @@ test('every gated action has a readable label, and an unknown one is worded', ()
     'change_user_email',
     'reset_user_password',
     'reset_user_mfa',
+    'reset_user_sso_link',
     'create_oidc_provider',
     'update_oidc_provider',
     'create_oidc_role_mapping',

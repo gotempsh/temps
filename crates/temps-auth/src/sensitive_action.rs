@@ -86,12 +86,14 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 ///
 /// # Operators who want the stricter posture
 ///
-/// `AppSettings::require_mfa_for_admins` is **not** sufficient on its own: it
-/// gates the password-login path only, and OIDC logins are intentionally
-/// unaffected. On an SSO instance, admins keep `users.mfa_enabled == false`
-/// and so pass this gate without a challenge. Closing that requires either
-/// enforcing enrolment in the identity provider, or registering a custom
-/// [`SensitiveActionAuthorizer`] that denies unenrolled principals.
+/// `AppSettings::require_mfa_for_admins` covers both sign-in paths: a
+/// password sign-in by an unenrolled admin is refused, and an OIDC sign-in
+/// has them enrol before it issues a session. Sessions issued before the
+/// setting was turned on are not touched, so an admin holding one keeps
+/// `users.mfa_enabled == false` and passes this gate without a challenge
+/// until it expires. Closing that window requires revoking those sessions,
+/// or registering a custom [`SensitiveActionAuthorizer`] that denies
+/// unenrolled principals.
 pub struct DefaultSensitiveActionAuthorizer {
     db: Arc<sea_orm::DatabaseConnection>,
 }
@@ -353,8 +355,12 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::DeleteOidcRoleMapping { .. }
         | SensitiveAction::AssignRole { .. }
         | SensitiveAction::ResetUserPassword { .. }
-        | SensitiveAction::ResetUserMfa { .. } => ActionAssurance::SecondPersonElseStepUp,
-        SensitiveAction::UpdateAccountEmail => ActionAssurance::StepUpInPerson,
+        | SensitiveAction::ResetUserMfa { .. }
+        | SensitiveAction::ResetUserSsoLink { .. } => ActionAssurance::SecondPersonElseStepUp,
+        // Both decide who can sign in as the caller from now on.
+        SensitiveAction::UpdateAccountEmail | SensitiveAction::AllowOwnSsoLink => {
+            ActionAssurance::StepUpInPerson
+        }
         SensitiveAction::UpdateComposeSecurityPolicy { .. }
         | SensitiveAction::CreateProject
         | SensitiveAction::ChangeProjectSource { .. }
@@ -600,6 +606,7 @@ mod tests {
             step_up_expires_at,
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
+            created_at: None,
         }
     }
 
@@ -840,6 +847,7 @@ mod tests {
             SensitiveAction::AssignRole { user_id: 8 },
             SensitiveAction::ResetUserPassword { user_id: 8 },
             SensitiveAction::ResetUserMfa { user_id: 8 },
+            SensitiveAction::ResetUserSsoLink { user_id: 8 },
             SensitiveAction::CreateOidcProvider,
             SensitiveAction::UpdateOidcProvider { provider_id: 2 },
             SensitiveAction::CreateOidcRoleMapping { provider_id: 2 },
@@ -1038,45 +1046,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_account_email_is_not_changed_with_a_key_while_approvals_are_on() {
+    async fn how_an_account_is_signed_in_to_is_not_changed_with_a_key_while_approvals_are_on() {
         // A key names its owner, but whoever issued it holds it too.
         let machines = || attended_principals().into_iter().skip(2);
-        let authorizer = authorizer_with_approval_settings(Some(true), 3);
-        for principal in machines() {
-            assert_eq!(
-                authorizer
-                    .authorize(&SensitiveAction::UpdateAccountEmail, &principal)
-                    .await
-                    .unwrap(),
-                SensitiveActionDecision::RequireApproval,
-                "{principal:?}"
-            );
-        }
-        let authorizer = authorizer_with_approval_settings(Some(false), 3);
-        for principal in machines() {
-            assert_eq!(
-                authorizer
-                    .authorize(&SensitiveAction::UpdateAccountEmail, &principal)
-                    .await
-                    .unwrap(),
-                SensitiveActionDecision::Allow,
-                "{principal:?}"
-            );
-        }
-        // The owner's own session verifies their factor and reads no setting.
-        let authorizer = authorizer_with_sessions(vec![session(None)]);
-        assert_eq!(
-            authorizer
-                .authorize(
-                    &SensitiveAction::UpdateAccountEmail,
-                    &browser_principal(true)
-                )
-                .await
-                .unwrap(),
-            SensitiveActionDecision::RequireVerification {
-                mfa_setup_required: false
+        for action in [
+            SensitiveAction::UpdateAccountEmail,
+            SensitiveAction::AllowOwnSsoLink,
+        ] {
+            for (enabled, expected) in [
+                (true, SensitiveActionDecision::RequireApproval),
+                (false, SensitiveActionDecision::Allow),
+            ] {
+                let authorizer = authorizer_with_approval_settings(Some(enabled), 3);
+                for principal in machines() {
+                    assert_eq!(
+                        authorizer.authorize(&action, &principal).await.unwrap(),
+                        expected,
+                        "{} {principal:?}",
+                        action.as_str()
+                    );
+                }
             }
-        );
+            // The owner's own session verifies their factor and reads no setting.
+            let authorizer = authorizer_with_sessions(vec![session(None)]);
+            assert_eq!(
+                authorizer
+                    .authorize(&action, &browser_principal(true))
+                    .await
+                    .unwrap(),
+                SensitiveActionDecision::RequireVerification {
+                    mfa_setup_required: false
+                },
+                "{}",
+                action.as_str()
+            );
+        }
     }
 
     #[tokio::test]

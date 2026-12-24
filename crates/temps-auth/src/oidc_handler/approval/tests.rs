@@ -35,6 +35,7 @@ fn provider() -> oidc_providers::Model {
         trust_idp_email: false,
         managed_by_cloud: false,
         admin_only_role_required: false,
+        confirm_privileged_roles: false,
         cloud_sessions_confirmed_at: None,
         created_at: at,
         updated_at: at,
@@ -88,6 +89,7 @@ async fn every_change_to_who_may_sign_in_waits_for_a_second_person() {
                 "default_role": "admin",
             })),
             "create_oidc_provider",
+            "users:manage",
             mock(),
         ),
         (
@@ -95,6 +97,7 @@ async fn every_change_to_who_may_sign_in_waits_for_a_second_person() {
             "/admin/oidc/providers/2",
             Some(json!({ "default_role": "admin", "client_secret": "s3cret-value" })),
             "update_oidc_provider",
+            "settings:write",
             mock().append_query_results([vec![provider()]]),
         ),
         (
@@ -102,6 +105,7 @@ async fn every_change_to_who_may_sign_in_waits_for_a_second_person() {
             "/admin/oidc/providers/2/role-mappings",
             Some(json!({ "idp_group": "everyone", "role": "admin", "priority": 1 })),
             "create_oidc_role_mapping",
+            "users:manage",
             mock().append_query_results([vec![provider()]]),
         ),
         (
@@ -109,12 +113,13 @@ async fn every_change_to_who_may_sign_in_waits_for_a_second_person() {
             "/admin/oidc/role-mappings/5",
             None,
             "delete_oidc_role_mapping",
+            "users:manage",
             mock()
                 .append_query_results([vec![mapping()]])
                 .append_query_results([vec![provider()]]),
         ),
     ];
-    for (method, uri, body, action, db) in cases {
+    for (method, uri, body, action, permission, db) in cases {
         let app = gated(db);
 
         let (status, problem) = read_json(
@@ -128,7 +133,7 @@ async fn every_change_to_who_may_sign_in_waits_for_a_second_person() {
         let held = app.held.recorded();
         assert_eq!(held.len(), 1, "{action}");
         assert_eq!(held[0].action, action);
-        assert_eq!(held[0].required_permission, "settings:write");
+        assert_eq!(held[0].required_permission, permission, "{action}");
         // The approver is told a secret is set, never which one.
         let shown = held[0]
             .details
@@ -167,6 +172,14 @@ async fn only_a_request_that_disables_and_changes_nothing_else_is_not_an_update(
         ),
         (
             json!({ "enabled": false, "jit_provisioning": true }),
+            "update_oidc_provider",
+        ),
+        (
+            json!({ "enabled": false, "confirm_privileged_roles": false }),
+            "update_oidc_provider",
+        ),
+        (
+            json!({ "enabled": false, "unlink_users": true }),
             "update_oidc_provider",
         ),
     ] {
@@ -257,8 +270,9 @@ async fn an_approved_change_is_refused_when_the_provider_changes_before_it_is_wr
         ),
     ] {
         let mut db = mock();
-        // The gate's read and the service's own, before it locks the row.
-        for _ in 0..2 {
+        // The gate's read, and for a mapping the service's own, before it
+        // locks the row.
+        for _ in 0..if method == "PATCH" { 1 } else { 2 } {
             if method == "DELETE" {
                 db = db.append_query_results([vec![mapping()]]);
             }
@@ -268,6 +282,11 @@ async fn an_approved_change_is_refused_when_the_provider_changes_before_it_is_wr
         disabled.enabled = false;
         let app = gated(db.append_query_results([vec![disabled]]));
         let approved = ApprovedChange::new(41, action)
+            .with_requested_by(Some(12))
+            .with_requester_rights(temps_core::RequesterRights {
+                administers: true,
+                permissions: vec!["settings:write".to_string(), "users:manage".to_string()],
+            })
             .with_precondition(Some(super::provider_fingerprint(&provider())));
 
         let (status, problem) = read_json(
@@ -292,6 +311,113 @@ async fn an_approved_change_is_refused_when_the_provider_changes_before_it_is_wr
                 .iter()
                 .all(|write| !statements.contains(write)),
             "{action} wrote: {statements}"
+        );
+    }
+}
+
+fn count(of: i64) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    vec![std::collections::BTreeMap::from([(
+        "num_items",
+        sea_orm::Value::BigInt(Some(of)),
+    )])]
+}
+
+/// Pointing a provider at another directory unlinks its people, which whoever
+/// asks has to accept. Held first, they would never be told, and the approved
+/// request would fail.
+#[tokio::test]
+async fn an_edit_that_would_unlink_people_says_so_before_it_waits() {
+    for accepted in [false, true] {
+        let app = gated(
+            mock()
+                .append_query_results([vec![provider()]])
+                .append_query_results([Vec::<oidc_providers::Model>::new()])
+                .append_query_results([count(3)]),
+        );
+        let (status, problem) = read_json(
+            app.send(
+                "PATCH",
+                "/admin/oidc/providers/2",
+                administrators_key(),
+                None,
+                Some(json!({
+                    "issuer_url": "https://somewhere-else.example.net",
+                    "unlink_users": accepted,
+                })),
+            )
+            .await,
+        )
+        .await;
+
+        let held = app.held.recorded();
+        if accepted {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+            assert_eq!(problem["error_code"], "APPROVAL_REQUIRED");
+            let shown = format!("{:?}", held.first().expect("one request").details);
+            assert!(shown.contains("Unlinked and signed out"), "{shown}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+            assert_eq!(problem["linked_users"], 3, "{problem}");
+            assert!(held.is_empty());
+        }
+        assert!(!app.statements().contains(r#"UPDATE ""#));
+    }
+}
+
+/// An approved edit runs as the approver, who may manage users. What it may
+/// change is what the person who asked for it may change.
+#[tokio::test]
+async fn an_approved_edit_changes_no_more_than_its_requester_may() {
+    for (permissions, body, allowed) in [
+        (
+            vec!["settings:write"],
+            json!({ "default_role": "admin" }),
+            false,
+        ),
+        (vec!["settings:write"], json!({ "name": "Renamed" }), true),
+        (
+            vec!["settings:write", "users:manage"],
+            json!({ "default_role": "admin" }),
+            true,
+        ),
+    ] {
+        let app = gated(
+            mock()
+                // The handler's read, the locked row, and the row as written.
+                .append_query_results([vec![provider()]])
+                .append_query_results([vec![provider()]])
+                .append_query_results([vec![provider()]]),
+        );
+        let approved = ApprovedChange::new(41, "update_oidc_provider")
+            .with_requested_by(Some(12))
+            .with_requester_rights(temps_core::RequesterRights {
+                administers: false,
+                permissions: permissions.iter().map(ToString::to_string).collect(),
+            })
+            .with_precondition(Some(super::provider_fingerprint(&provider())));
+
+        let (status, problem) = read_json(
+            app.send(
+                "PATCH",
+                "/admin/oidc/providers/2",
+                session_of(ADMIN, Role::Admin),
+                Some(approved),
+                Some(body.clone()),
+            )
+            .await,
+        )
+        .await;
+
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{permissions:?} {body}: {problem}");
+        assert_eq!(
+            app.statements().contains(r#"UPDATE "oidc_providers""#),
+            allowed,
+            "{permissions:?} {body}"
         );
     }
 }

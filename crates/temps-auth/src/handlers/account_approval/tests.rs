@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
 use serde_json::json;
 use temps_core::{ApprovedChange, IssuedCredential, SensitiveActionDecision};
+use temps_entities::{oidc_providers, sso_role_elevations, users};
 
 use crate::approvals::test_support::{read_json, session_of, user, GatedRoutes};
 use crate::context::AuthContext;
@@ -409,4 +410,187 @@ async fn an_approved_change_is_refused_when_the_account_changes_before_it_is_wri
             "{action} wrote: {statements}"
         );
     }
+}
+
+const SSO_REQUEST: uuid::Uuid = uuid::Uuid::from_u128(41);
+
+fn sso_provider() -> oidc_providers::Model {
+    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("a valid time");
+    oidc_providers::Model {
+        id: 2,
+        name: "Company directory".to_string(),
+        issuer_url: "https://idp.example.test".to_string(),
+        client_id: "console".to_string(),
+        client_secret_encrypted: "sealed".to_string(),
+        scopes: "openid email profile".to_string(),
+        jit_provisioning: true,
+        enabled: true,
+        template: "generic".to_string(),
+        group_claim: "groups".to_string(),
+        role_claim: "roles".to_string(),
+        default_role: "user".to_string(),
+        trust_idp_email: false,
+        managed_by_cloud: false,
+        admin_only_role_required: false,
+        confirm_privileged_roles: true,
+        cloud_sessions_confirmed_at: None,
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+fn role_request() -> sso_role_elevations::Model {
+    sso_role_elevations::Model {
+        user_id: TARGET,
+        request_id: SSO_REQUEST,
+        provider_id: 2,
+        requested_role: "admin".to_string(),
+        granted_role: "user".to_string(),
+        requested_at: chrono::Utc::now(),
+    }
+}
+
+/// The two ways single sign-on hands an account over, with what the gate
+/// reads about each: the role a sign-in asked for, and a link that is reset
+/// so the next sign-in takes the account.
+fn sso_changes() -> [(&'static str, String, &'static str, MockDatabase); 2] {
+    [
+        (
+            "POST",
+            format!("/users/8/sso-role-elevation/{SSO_REQUEST}/confirm"),
+            "assign_role",
+            knows_target()
+                .append_query_results([vec![role_request()]])
+                .append_query_results([vec![sso_provider()]]),
+        ),
+        (
+            "DELETE",
+            "/users/8/sso-link/2".to_string(),
+            "reset_user_sso_link",
+            mock()
+                .append_query_results([vec![sso_provider()]])
+                .append_query_results([vec![user(TARGET, true)]]),
+        ),
+    ]
+}
+
+/// What the write reads under its locks, ending with the account.
+fn sso_write(action: &str, db: MockDatabase, locked: users::Model) -> MockDatabase {
+    if action == "assign_role" {
+        db.append_query_results([vec![role_request()]])
+            .append_query_results([vec![sso_provider()]])
+            .append_query_results([vec![locked]])
+            .append_query_results([vec![role_request()]])
+    } else {
+        db.append_query_results([vec![sso_provider()]])
+            .append_query_results([vec![locked]])
+    }
+}
+
+#[tokio::test]
+async fn single_sign_on_hands_no_account_over_on_one_persons_word() {
+    for auth in [administrator(), administrators_key()] {
+        for (method, uri, action, db) in sso_changes() {
+            let app = gated(db, SensitiveActionDecision::RequireApproval);
+
+            let (status, problem) =
+                read_json(app.send(method, &uri, auth.clone(), None, None).await).await;
+
+            assert_eq!(status, StatusCode::FORBIDDEN, "{action}: {problem}");
+            assert_eq!(problem["error_code"], "APPROVAL_REQUIRED", "{action}");
+            let held = app.held.recorded();
+            assert_eq!(held.len(), 1, "{action}");
+            assert_eq!(held[0].action, action);
+            assert_eq!(held[0].target_user_id, Some(TARGET), "{action}");
+            assert_eq!(held[0].required_permission, "users:manage", "{action}");
+            assert_eq!(held[0].request.uri, uri);
+            // The approver reads which account and which directory.
+            let shown = format!("{:?}", held[0].details);
+            assert!(shown.contains("Person 8"), "{action}: {shown}");
+            assert!(shown.contains("Company directory"), "{action}: {shown}");
+            let statements = app.statements();
+            assert!(
+                ["INSERT", "UPDATE", "DELETE"]
+                    .iter()
+                    .all(|write| !statements.contains(write)),
+                "{action} wrote: {statements}"
+            );
+        }
+    }
+}
+
+/// The account passes to somebody else between the approval's check and the
+/// write: they get neither the role nor the open link.
+#[tokio::test]
+async fn an_approved_single_sign_on_change_is_for_the_account_the_approver_read_about() {
+    for (method, uri, action, db) in sso_changes() {
+        let approved_for = user(TARGET, true);
+        // The replay reads the account itself: the mock's rows carry times.
+        let mut locked = approved_for.clone();
+        locked.email = "someone-else@example.com".to_string();
+        let app = gated(
+            sso_write(action, db, locked),
+            SensitiveActionDecision::RequireApproval,
+        );
+        let precondition = if action == "assign_role" {
+            super::owner_fingerprint(&approved_for)
+        } else {
+            super::link_reset_fingerprint(&approved_for, &sso_provider())
+        };
+        let approved = ApprovedChange::new(41, action).with_precondition(Some(precondition));
+
+        let (status, problem) = read_json(
+            app.send(method, &uri, administrator(), Some(approved.clone()), None)
+                .await,
+        )
+        .await;
+
+        assert!(approved.was_claimed(), "{action}: the gate let it through");
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {problem}");
+        assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE", "{action}");
+        assert_wrote_nothing(action, app);
+    }
+}
+
+/// Approvals are turned on after the gate asked nobody: the write sees it.
+#[tokio::test]
+async fn a_single_sign_on_change_nobody_was_asked_about_is_not_written_once_approvals_are_on() {
+    for (method, uri, action, db) in sso_changes() {
+        // Confirming reads nothing for a gate that lets it through.
+        let db = if action == "assign_role" { mock() } else { db };
+        let app = gated(
+            sso_write(action, db, user(TARGET, true)).append_query_results([vec![approvals_on()]]),
+            SensitiveActionDecision::Allow,
+        );
+
+        let (status, problem) =
+            read_json(app.send(method, &uri, administrator(), None, None).await).await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {problem}");
+        assert_eq!(problem["error_code"], "APPROVAL_NOW_REQUIRED", "{action}");
+        assert_wrote_nothing(action, app);
+    }
+}
+
+fn approvals_on() -> temps_entities::approval_settings::Model {
+    temps_entities::approval_settings::Model {
+        id: temps_entities::approval_settings::SETTINGS_ROW_ID,
+        enabled: true,
+        approver_mfa_min_age_hours: 24,
+        request_ttl_hours: 24,
+        updated_by: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+fn assert_wrote_nothing(action: &str, app: GatedRoutes) {
+    let statements = app.statements();
+    assert!(statements.contains("FOR UPDATE"), "{action}: {statements}");
+    assert!(
+        ["INSERT", r#"UPDATE ""#, "DELETE", "COMMIT"]
+            .iter()
+            .all(|write| !statements.contains(write)),
+        "{action} wrote: {statements}"
+    );
 }
