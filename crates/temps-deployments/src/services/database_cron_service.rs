@@ -121,8 +121,9 @@ pub enum CronServiceError {
     WorkloadPlane {
         cron_id: i32,
         operation: &'static str,
+        // Boxed: the plane's error is larger than every other variant.
         #[source]
-        source: temps_workload_plane::PlaneError,
+        source: Box<temps_workload_plane::PlaneError>,
     },
 
     #[error(

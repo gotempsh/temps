@@ -356,7 +356,7 @@ impl ClaimedRun<'_> {
         move |source| CronServiceError::WorkloadPlane {
             cron_id,
             operation,
-            source,
+            source: Box::new(source),
         }
     }
 
@@ -482,11 +482,11 @@ enum Turn {
 fn is_transient_failure(error: &CronServiceError) -> bool {
     match error {
         CronServiceError::DatabaseError(source)
-        | CronServiceError::JobRunDatabase { source, .. }
-        | CronServiceError::WorkloadPlane {
-            source: PlaneError::Database { source, .. },
-            ..
-        } => is_transient_db_error(source),
+        | CronServiceError::JobRunDatabase { source, .. } => is_transient_db_error(source),
+        CronServiceError::WorkloadPlane { source, .. } => match source.as_ref() {
+            PlaneError::Database { source, .. } => is_transient_db_error(source),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -783,9 +783,8 @@ impl DatabaseCronConfigService {
             return match decided {
                 // Audit-logged here, whatever becomes of the run's record.
                 Err(CronServiceError::WorkloadPlane {
-                    source: refusal @ PlaneError::Admission(_),
-                    ..
-                }) => {
+                    source: refusal, ..
+                }) if matches!(*refusal, PlaneError::Admission(_)) => {
                     plane.audit_refusal(&refusal).await;
                     let not_admitted = NotRun::failed("NotAdmitted", refusal.to_string());
                     Ok(Turn::NotRun(not_admitted))
