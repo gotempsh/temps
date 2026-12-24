@@ -33,7 +33,10 @@ interface OptionInfo {
   flags: string
   description: string
   defaultValue?: string
+  /** The flag itself must be passed. */
   required: boolean
+  /** The command needs this value, and takes it from this flag or another input. */
+  valueNeeded: boolean
 }
 
 interface DocsFormat {
@@ -75,9 +78,11 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
       opt.defaultValue !== undefined ? String(opt.defaultValue) : undefined,
     // A required argument applies only when its option is supplied. Commander
     // records whether the flag itself must be present separately.
-    // A command that checks a flag itself, to name every missing one at once,
-    // marks it in the description instead of declaring it mandatory.
-    required: opt.mandatory === true || (opt.description || '').includes('[required]'),
+    required: opt.mandatory === true,
+    // src/lib/endpoint.ts marks a value its command cannot do without. No one
+    // flag is mandatory for it: a secret comes from stdin or a file, and a body
+    // field also from --from-file or --set.
+    valueNeeded: opt.mandatory !== true && (opt.description || '').includes('[required]'),
   }))
 
   const subcommands: CommandInfo[] = cmd.commands
@@ -127,7 +132,7 @@ export function generateMarkdown(
       for (const opt of cmd.options) {
         const defaultVal =
           opt.defaultValue !== undefined ? `\`${opt.defaultValue}\`` : '-'
-        const required = opt.required ? 'Yes' : 'No'
+        const required = opt.required ? 'Yes' : opt.valueNeeded ? 'Value needed' : 'No'
         const escapedDesc = prose(opt.description.replace(/\|/g, '\\|'))
         md += `| \`${opt.flags.replace(/\|/g, '\\|')}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
       }
@@ -195,6 +200,12 @@ bunx @temps-sdk/cli configure
 | \`-h, --help\` | Display help for command |
 
 ## Commands
+
+In the option tables, the **Required** column says:
+
+- **Yes**: the flag must be passed.
+- **Value needed**: the command needs this value, from this flag or from another input the command accepts for it. A secret has one flag that reads stdin and one that reads a file: pass only one. Where the command has \`--from-file\` or \`--set\`, they can give a request field too.
+- **No**: the flag is optional.
 
 `
 }

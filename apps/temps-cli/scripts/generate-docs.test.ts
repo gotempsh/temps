@@ -154,17 +154,21 @@ test('placeholders and braces in descriptions are literal text in MDX', () => {
   expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
 })
 
-test('a flag its command checks itself is listed as required', () => {
+test('a value that several flags can give is listed as needed, not each flag as required', () => {
   const parent = new Command('fixture')
   parent
     .command('range')
-    .option('--start-date <value>', 'Start date (ISO 8601) [required]')
+    .requiredOption('--project <id>', 'Project')
+    .option('--token-stdin', 'The token [required] (read from stdin)')
+    .option('--token-file <path>', 'The token [required] (read from a file)')
     .option('--limit <n>', 'How many rows')
   const row = generateMarkdown([extractCommandInfo(parent)])
     .split('\n')
     .filter((line) => line.startsWith('| `--'))
   expect(row[0]).toEndWith('| - | Yes |')
-  expect(row[1]).toEndWith('| - | No |')
+  expect(row[1]).toEndWith('| - | Value needed |')
+  expect(row[2]).toEndWith('| - | Value needed |')
+  expect(row[3]).toEndWith('| - | No |')
 })
 
 test('the reference documents the same top-level commands as `temps --help`', () => {
