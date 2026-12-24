@@ -7,7 +7,7 @@ import type { AppSettings } from '../../api/types.gen.js'
 import { loginWithDevice } from '../auth/login.js'
 import { getActiveContext, getContext, listContexts } from '../../config/contexts.js'
 import { credentials, getApiUrl, requireAuth } from '../../config/store.js'
-import { client, getErrorMessage, getWebUrl, setupClient } from '../../lib/api-client.js'
+import { client, getErrorMessage, getWebUrl, latestExpiryAllowed, setupClient } from '../../lib/api-client.js'
 import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import { header, icons, info, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSearch, promptSelect, promptText } from '../../ui/prompts.js'
@@ -568,18 +568,22 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
 
     if (wantsNewKey) {
       const created = await withSpinner('Creating a scoped API key...', async () => {
-        const { data, error } = await createApiKey({
-          client,
-          body:
-            plugin === undefined
-              ? {
-                  name: mintedKeyName(adapter.id),
-                  role_type: write ? 'user' : 'reader',
-                  expires_at: null,
-                  permissions: null,
-                }
-              : pluginKeyBody(plugin, adapter.id, write),
-        })
+        const body =
+          plugin === undefined
+            ? {
+                name: mintedKeyName(adapter.id),
+                role_type: write ? 'user' : 'reader',
+                expires_at: null,
+                permissions: null,
+              }
+            : pluginKeyBody(plugin, adapter.id, write)
+        let { data, error } = await createApiKey({ client, body })
+        // A key never outlives the login that creates it: when the login ends
+        // sooner than the date asked for, the key ends with it.
+        const latest = latestExpiryAllowed(error)
+        if (latest !== null) {
+          ;({ data, error } = await createApiKey({ client, body: { ...body, expires_at: latest } }))
+        }
         if (error) throw new Error(getErrorMessage(error))
         if (!data) throw new Error('No response data from create API key')
         return data

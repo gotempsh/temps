@@ -15,7 +15,7 @@ import {
 import type { ApiKeyResponse, ListApiKeysData } from '../../api/types.gen.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import { requireAuth } from '../../config/store.js'
-import { client, getErrorMessage, setupClient } from '../../lib/api-client.js'
+import { client, getErrorMessage, latestExpiryAllowed, setupClient } from '../../lib/api-client.js'
 import { colors, header, icons, info, json, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -55,12 +55,6 @@ export function longestExpiryHint(latest: string, now: Date = new Date()): strin
   return days >= 1
     ? `The longest --expires-in this login allows is ${days}`
     : 'Leave out --expires-in for a key that ends with this login'
-}
-
-/** The latest expiry allowed, when the server refused a key for outliving the one that asked for it. */
-function latestExpiryAllowed(error: unknown): string | null {
-  if (typeof error !== 'object' || error === null || !('latest_expires_at' in error)) return null
-  return typeof error.latest_expires_at === 'string' ? error.latest_expires_at : null
 }
 
 /**
