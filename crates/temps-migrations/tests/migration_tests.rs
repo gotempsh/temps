@@ -15638,7 +15638,7 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
 /// them and keeps the scan and its counts.
 #[tokio::test]
 async fn test_vulnerability_scan_database_state_is_nullable_and_reverses() -> anyhow::Result<()> {
-    const MIGRATION: &str = "m20261224_000014_vulnerability_scan_database_state";
+    const MIGRATION: &str = "m20261224_000021_vulnerability_scan_database_state";
     const COLUMNS: [&str; 4] = [
         "database_updated_at",
         "database_refresh_error",
