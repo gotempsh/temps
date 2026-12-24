@@ -118,18 +118,152 @@ pub enum OidcError {
         issuer_url: String,
     },
 
-    /// SECURITY: the provider was revoked or disabled while this login was in
-    /// flight, so the session it had just created was deleted again before
-    /// the cookie was issued -- see
-    /// `OidcService::assert_provider_live_for_session`.
+    /// SECURITY: the provider was revoked, disabled, or given another issuer or
+    /// other sign-in rules while this login was in flight, so nothing was linked
+    /// (`provider_change::lock_verified_provider`), or the credential it had
+    /// just issued (session, MFA challenge or required password change) was
+    /// discarded again before the cookie was written -- see
+    /// `OidcService::assert_provider_live_for_credential`.
     #[error(
-        "OIDC provider {provider_id} was revoked or disabled while this login was in progress; the session it created was discarded"
+        "OIDC provider {provider_id} was revoked, disabled or changed while this login was in progress; it issued no credential"
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
+
+    /// The user's single sign-on link was reset while this sign-in was in
+    /// flight, so the credential it had just issued (session, MFA challenge
+    /// or required password change) was discarded again before the cookie
+    /// was written -- see `OidcService::assert_identity_bound_for_credential`.
+    #[error(
+        "The single sign-on link of user {user_id} at OIDC provider {provider_id} was reset while this sign-in was in progress; the credential it issued was discarded"
+    )]
+    LinkResetDuringLogin { user_id: i32, provider_id: i32 },
+
+    /// `require_mfa_for_admins` came to apply to the user while this sign-in
+    /// was in flight (a role confirmation granted admin after the callback
+    /// decided no second factor was needed), so no session was issued; the
+    /// next sign-in asks for the enrolment.
+    #[error(
+        "User {user_id} was granted the admin role while this single sign-on was in progress, and require_mfa_for_admins needs a second factor first; no session was issued"
+    )]
+    RoleChangedDuringLogin { user_id: i32 },
+
+    /// The account matched by email is already bound to another subject at
+    /// this provider, so the presented identity is not the one that owns it.
+    /// Both subjects are carried for the audit record and the server log
+    /// only: they are in neither the message nor the HTTP response.
+    #[error(
+        "User {user_id} is already linked to a different identity at OIDC provider {provider_id}; an administrator must reset the user's single sign-on link before another identity can sign in"
+    )]
+    IdentityMismatch {
+        user_id: i32,
+        provider_id: i32,
+        linked_subject: String,
+        presented_subject: String,
+    },
+
+    /// The account matched by email holds a privileged role and has no
+    /// identity at this provider. A sign-in does not link one by itself: the
+    /// account holder allows it from a signed-in session, or an administrator
+    /// resets the user's link.
+    #[error(
+        "User {user_id} holds a privileged role, so signing in through OIDC provider {provider_id} cannot link an identity to it; the link must be allowed first"
+    )]
+    PrivilegedLinkNotAllowed { user_id: i32, provider_id: i32 },
+
+    /// The presented identity is bound to an account that has been deleted.
+    /// It neither signs in nor provisions a second account.
+    #[error(
+        "User {user_id}, the account linked to this identity at OIDC provider {provider_id}, is deleted"
+    )]
+    LinkedAccountDeleted { user_id: i32, provider_id: i32 },
+
+    /// An administrative action on a user's single sign-on link named a
+    /// user that does not exist.
+    #[error("User {user_id} not found")]
+    UserNotFound { user_id: i32 },
+
+    /// An administrative action on a user's single sign-on link named a
+    /// deleted user. Restore the user first.
+    #[error(
+        "User {user_id} is deleted; restore the user before changing their single sign-on link"
+    )]
+    UserDeleted { user_id: i32 },
+
+    /// No privileged role a sign-in asked for is waiting for this user.
+    #[error("No single sign-on role elevation is waiting for user {user_id}")]
+    RoleElevationNotFound { user_id: i32 },
+
+    /// The administrator decided a request that a later sign-in has since
+    /// replaced with another one. Nothing was decided; the list shows the
+    /// request that is open now.
+    #[error(
+        "Role request {request_id} of user {user_id} was replaced by a later sign-in; review the request that is open now"
+    )]
+    RoleElevationReplaced {
+        user_id: i32,
+        request_id: uuid::Uuid,
+    },
+
+    /// The provider that asked for the role is disabled, so its word is not
+    /// acted on.
+    #[error(
+        "OIDC provider {provider_id} is disabled, so the role it asked for on behalf of user {user_id} cannot be confirmed"
+    )]
+    RoleElevationProviderDisabled { user_id: i32, provider_id: i32 },
+
+    /// SECURITY: an edit that decides who can sign in or with what role
+    /// needs `users:manage`, as creating that user directly would.
+    #[error(
+        "Changing {fields} of OIDC provider {provider_id} decides who can sign in or with what role, which requires the users:manage permission"
+    )]
+    ProviderEditNeedsUsersManage { provider_id: i32, fields: String },
+
+    #[error(
+        "OIDC provider {provider_id} would sign in other people after this change, so its \
+         {linked_users} linked user(s) would be unlinked and signed out, and link again at their \
+         next sign-in.{admins} Nothing was saved. To accept that, set unlink_users \
+         (--unlink-users in the CLI).",
+        admins = held_admins_note(*.held_admins)
+    )]
+    ProviderEditUnlinksUsers {
+        provider_id: i32,
+        linked_users: u64,
+        /// Those of them who hold a privileged role on a provider that
+        /// confirms privileged access: they do not link again by themselves.
+        held_admins: u64,
+    },
+
+    #[error(
+        "OIDC provider {provider_id} would sign in other people after this change, and no \
+         administrator could sign in to Temps any more: the ones there are sign in only through \
+         it, and it confirms admin access, so it would not link to their accounts by itself. \
+         Nothing was saved. First give an administrator another way in (a password, with a \
+         second factor if administrators must have one, or single sign-on through another \
+         provider), or turn off confirm_privileged_roles in the same change."
+    )]
+    ProviderEditLocksOutAdmins { provider_id: i32 },
 
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
+
+/// What an accepted unlink means for the `held_admins` administrators among
+/// the linked users.
+fn held_admins_note(held_admins: u64) -> String {
+    if held_admins == 0 {
+        return String::new();
+    }
+    format!(
+        " {held_admins} of them hold an administrator role, and this provider confirms admin \
+         access: they are refused there until they sign in another way and allow the next link, or \
+         another administrator resets their single sign-on link after the change."
+    )
+}
+
+/// Problem type of [`OidcError::ProviderEditUnlinksUsers`], which clients
+/// recognise to ask before sending the change again.
+pub(crate) const PROVIDER_EDIT_UNLINKS_USERS: &str =
+    "https://temps.sh/probs/oidc-provider-change-unlinks-users";
 
 /// Detail returned to API clients when discovery fails. The specifics
 /// (upstream HTTP status, transport error, response-parse error) are logged
@@ -246,6 +380,12 @@ impl From<OidcError> for Problem {
             OidcError::ProviderRevokedDuringLogin { .. } => problem_new(StatusCode::UNAUTHORIZED)
                 .with_title("Provider Revoked")
                 .with_detail(err.to_string()),
+            OidcError::LinkResetDuringLogin { .. } => problem_new(StatusCode::UNAUTHORIZED)
+                .with_title("Single Sign-On Link Reset")
+                .with_detail(err.to_string()),
+            OidcError::RoleChangedDuringLogin { .. } => problem_new(StatusCode::UNAUTHORIZED)
+                .with_title("Sign In Again")
+                .with_detail(err.to_string()),
             OidcError::InsufficientRole { .. } => problem_new(StatusCode::FORBIDDEN)
                 .with_title("Insufficient Role")
                 .with_detail(err.to_string()),
@@ -254,6 +394,62 @@ impl From<OidcError> for Problem {
                     .with_title("Issuer Matches Managed Provider")
                     .with_detail(err.to_string())
             }
+            OidcError::IdentityMismatch {
+                user_id,
+                provider_id,
+                ..
+            } => problem_new(StatusCode::CONFLICT)
+                .with_title("Sign-in Identity Mismatch")
+                .with_detail(format!(
+                    "User {user_id} is already linked to a different identity at OIDC provider {provider_id}. An administrator must reset the user's single sign-on link before another identity can sign in."
+                )),
+            OidcError::PrivilegedLinkNotAllowed { .. } => problem_new(StatusCode::FORBIDDEN)
+                .with_title("Single Sign-On Link Not Allowed")
+                .with_detail(err.to_string()),
+            OidcError::LinkedAccountDeleted { .. } => problem_new(StatusCode::FORBIDDEN)
+                .with_title("Account Deleted")
+                .with_detail(err.to_string()),
+            OidcError::UserNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("User Not Found")
+                .with_detail(err.to_string()),
+            OidcError::RoleElevationNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("Role Elevation Not Found")
+                .with_detail(err.to_string()),
+            OidcError::RoleElevationReplaced { .. } => problem_new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/role-request-replaced")
+                .with_title("Role Request Replaced")
+                .with_detail(err.to_string()),
+            OidcError::RoleElevationProviderDisabled { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("Provider Disabled")
+                .with_detail(err.to_string()),
+            OidcError::ProviderEditNeedsUsersManage { .. } => {
+                let required = temps_authz::permissions::Permission::UsersManage.to_string();
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_type("https://temps.sh/probs/insufficient-permissions")
+                    .with_title("Insufficient Permissions")
+                    .with_detail(err.to_string())
+                    .with_value("required_permission", required.clone())
+                    .with_permission_denial(
+                        temps_core::problemdetails::PermissionDenialKind::InsufficientPermission,
+                        Some(required),
+                    )
+            }
+            OidcError::ProviderEditUnlinksUsers {
+                linked_users,
+                held_admins,
+                ..
+            } => problem_new(StatusCode::CONFLICT)
+                .with_type(PROVIDER_EDIT_UNLINKS_USERS)
+                .with_title("Users Would Be Unlinked")
+                .with_detail(err.to_string())
+                .with_value("linked_users", linked_users)
+                .with_value("held_admins", held_admins),
+            OidcError::ProviderEditLocksOutAdmins { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("No Administrator Could Sign In")
+                .with_detail(err.to_string()),
+            OidcError::UserDeleted { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("User Deleted")
+                .with_detail(err.to_string()),
             OidcError::Database(err) => {
                 // Don't return the raw Sea-ORM error text to the
                 // caller: it can include table names, column names,
@@ -320,6 +516,79 @@ mod tests {
         let body = serde_json::to_string(&problem.body).unwrap_or_default();
         assert!(!body.contains("404"), "{body}");
         assert!(!body.contains("Not Found"), "{body}");
+    }
+
+    #[test]
+    fn an_unlink_is_announced_with_the_administrators_it_holds_back() {
+        let refusal = |held_admins| OidcError::ProviderEditUnlinksUsers {
+            provider_id: 3,
+            linked_users: 5,
+            held_admins,
+        };
+        let without = refusal(0).to_string();
+        assert!(without.contains("5 linked user(s)"), "{without}");
+        assert!(!without.contains("administrator"), "{without}");
+        let with = refusal(2).to_string();
+        assert!(
+            with.contains("2 of them hold an administrator role"),
+            "{with}"
+        );
+        assert!(with.contains("--unlink-users"), "{with}");
+
+        let problem: Problem = refusal(2).into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body.get("linked_users"), Some(&5.into()));
+        assert_eq!(problem.body.get("held_admins"), Some(&2.into()));
+
+        let lockout: Problem = OidcError::ProviderEditLocksOutAdmins { provider_id: 3 }.into();
+        assert_eq!(lockout.status_code, StatusCode::CONFLICT);
+        assert_ne!(
+            lockout.body.get("type"),
+            Some(&PROVIDER_EDIT_UNLINKS_USERS.into()),
+            "accepting the unlink does not get past this one"
+        );
+    }
+
+    /// The subjects identify people at the provider: they belong in the audit
+    /// record, never in the message or the response.
+    #[test]
+    fn identity_mismatch_maps_to_409_without_either_subject() {
+        let err = OidcError::IdentityMismatch {
+            user_id: 7,
+            provider_id: 3,
+            linked_subject: "subject-linked".into(),
+            presented_subject: "subject-presented".into(),
+        };
+        let message = err.to_string();
+        assert!(message.contains("User 7"), "{message}");
+        assert!(message.contains("provider 3"), "{message}");
+        assert!(!message.contains("subject-"), "{message}");
+        assert_eq!(err.client_message(), message);
+
+        let problem: Problem = err.into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_string(&problem.body).unwrap_or_default();
+        assert!(body.contains("Sign-in Identity Mismatch"), "{body}");
+        assert!(!body.contains("subject-"), "{body}");
+    }
+
+    #[test]
+    fn privileged_link_and_deleted_account_map_to_403() {
+        let not_allowed: Problem = OidcError::PrivilegedLinkNotAllowed {
+            user_id: 7,
+            provider_id: 3,
+        }
+        .into();
+        assert_eq!(not_allowed.status_code, StatusCode::FORBIDDEN);
+        let body = serde_json::to_string(&not_allowed.body).unwrap_or_default();
+        assert!(body.contains("User 7"), "{body}");
+
+        let deleted: Problem = OidcError::LinkedAccountDeleted {
+            user_id: 9,
+            provider_id: 3,
+        }
+        .into();
+        assert_eq!(deleted.status_code, StatusCode::FORBIDDEN);
     }
 
     #[test]
