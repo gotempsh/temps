@@ -79,13 +79,15 @@ describe('mintedKeyExpiryNotice', () => {
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW)).not.toContain('temps login')
   })
 
-  test("a key cut short by the server's longest lifetime is renewed without a new login", () => {
+  test("a key cut short by the server's longest lifetime says so, and is renewed after a new login", () => {
     const thirtyDays = '2027-01-19T12:00:00Z'
     const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, thirtyDays, INSTANCE, NOW, 30)
     expect(notice).toContain('the longest this server allows (30 days)')
-    expect(notice).toContain('run temps mcp remove cursor, then temps mcp add cursor')
-    expect(notice).not.toContain('login')
-    // The login ends before the server's limit: only a new login helps.
+    // The same limit holds the login, which may end with the key: renewed
+    // with that login, the new key would end on the same day.
+    expect(notice).toContain('run temps login https://temps.example.test, then temps mcp remove cursor, then temps mcp add cursor')
+    expect(notice).not.toContain('with this login')
+    // The login ends before the server's limit.
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, thirtyDays, INSTANCE, NOW, 45)).toContain('with this login')
     // A limit past the default life cuts nothing short.
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW, 365)).not.toContain('longest')
@@ -679,6 +681,28 @@ describe('the key an install replaces or leaves behind', () => {
     const kept = await add({ before: 'tk_old_secret', result: ALREADY })
     expect(kept.deleted).toEqual([50])
     expect(kept.printed).not.toContain('expires on')
+  })
+
+  test("the server's limit is read with a time limit, after the minted key is recorded", async () => {
+    const sdk = await import('../../api/sdk.gen.js')
+    let recordedBefore = 0
+    let signal: AbortSignal | undefined
+    const limits = spyOn(sdk, 'getCredentialLimits').mockImplementation((async (options: { signal?: AbortSignal }) => {
+      recordedBefore = ledgerSpies.recordMintedKey.mock.calls.length
+      signal = options.signal
+      throw new DOMException('timed out', 'TimeoutError')
+    }) as never)
+    try {
+      const { printed, exitCode } = await add({})
+      expect(limits).toHaveBeenCalledTimes(1)
+      expect(recordedBefore).toBeGreaterThan(0)
+      expect(signal).toBeInstanceOf(AbortSignal)
+      // A server that never answers costs the notice its reason, not the install.
+      expect(printed).toContain('Its API key expires on')
+      expect(exitCode).toBe(0)
+    } finally {
+      limits.mockRestore()
+    }
   })
 
   test('with no --url, renewing is told against the default instance', async () => {
