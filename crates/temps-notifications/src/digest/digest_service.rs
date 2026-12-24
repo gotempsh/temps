@@ -37,7 +37,8 @@ fn live_project_ids() -> sea_orm::sea_query::SelectStatement {
 pub enum DigestOutcome {
     /// `destinations` accepted it.
     Sent { destinations: usize },
-    /// The week had no activity, so nothing was sent.
+    /// The sections selected for the digest had nothing to include (none is
+    /// selected, or the week had no activity in them), so nothing was sent.
     NoData,
     /// It was sent, but no destination accepted it: none is routed (the
     /// digest belongs to no project and has no source, so a route filtered on

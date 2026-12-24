@@ -108,7 +108,7 @@ impl DigestScheduler {
                     info!(destinations, "Successfully sent weekly digest");
                 }
                 Ok(super::digest_service::DigestOutcome::NoData) => {
-                    info!("Weekly digest skipped: no activity this week");
+                    info!("Weekly digest skipped: the selected sections had nothing to include");
                 }
                 Ok(super::digest_service::DigestOutcome::Undelivered) => {
                     warn!(

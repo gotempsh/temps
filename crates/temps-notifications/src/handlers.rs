@@ -2495,7 +2495,7 @@ impl From<crate::digest::DigestOutcome> for TriggerDigestResponse {
             },
             DigestOutcome::NoData => Self {
                 success: false,
-                message: "No activity in the last week, so no weekly digest was sent".to_string(),
+                message: "The selected digest sections had nothing to include, so no weekly digest was sent".to_string(),
             },
             DigestOutcome::Undelivered => Self {
                 success: false,
