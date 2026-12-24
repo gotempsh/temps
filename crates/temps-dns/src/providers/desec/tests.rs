@@ -1401,6 +1401,74 @@ async fn a_throttled_update_rereads_the_rrset_and_keeps_a_value_added_meanwhile(
         .expect("the value is added to the RRset as it is after the wait");
 }
 
+/// A TXT RRset that is there on every read, and whose every update deSEC
+/// throttles as `throttled` says.
+async fn mount_throttled_update(server: &MockServer, throttled: ResponseTemplate, times: u64) {
+    mount_zone_lookup(server).await;
+    let rrset_path = "/domains/example.com/rrsets/_acme-challenge/TXT/";
+    Mock::given(method("GET"))
+        .and(path(rrset_path))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(rrset_json("_acme-challenge", &["\"a\""])),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(rrset_path))
+        .respond_with(throttled)
+        .up_to_n_times(times)
+        .expect(times)
+        .mount(server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(rrset_path))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+}
+
+/// Without a `Retry-After` the wait grows with each throttled attempt of
+/// the write: 250 ms after the first, 500 ms after the second.
+#[tokio::test]
+async fn the_backoff_of_a_throttled_write_grows_with_each_attempt() {
+    let server = MockServer::start().await;
+    mount_throttled_update(&server, ResponseTemplate::new(429), 2).await;
+    let started = std::time::Instant::now();
+
+    provider(&server)
+        .create_record("example.com", txt_request("_acme-challenge", "new"))
+        .await
+        .expect("the third attempt is not throttled");
+
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(750), "waited {waited:?}");
+}
+
+/// After the last attempt nothing is sent again, so there is nothing to
+/// wait for: the error is returned at once and says how long deSEC asks.
+#[tokio::test]
+async fn a_write_throttled_on_its_last_attempt_fails_without_waiting_again() {
+    let server = MockServer::start().await;
+    let throttled = ResponseTemplate::new(429).insert_header("retry-after", "1");
+    mount_throttled_update(&server, throttled, u64::from(REQUEST_RETRY_ATTEMPTS)).await;
+    let started = std::time::Instant::now();
+
+    let error = provider(&server)
+        .create_record("example.com", txt_request("_acme-challenge", "new"))
+        .await
+        .expect_err("every attempt is throttled");
+
+    // One second after each of the first two attempts, none after the third.
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(2) && waited < Duration::from_millis(2800),
+        "waited {waited:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("each of 3 attempts"), "{message}");
+    assert!(message.contains("retry after 1 seconds"), "{message}");
+}
+
 /// The same for the delete of an RRset's last value: after the wait the
 /// RRset holds someone else's value too, so only this one is taken out.
 #[tokio::test]

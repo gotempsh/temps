@@ -257,16 +257,11 @@ impl DeSecProvider {
             .await
     }
 
-    /// Waits out one throttled response, if the wait deSEC asks for fits what
-    /// is left of the operation's allowance. A longer one is refused at once:
-    /// the caller has a deadline of its own and learns the delay instead.
-    async fn wait_out_throttle(
-        &self,
-        response: &reqwest::Response,
-        context: &str,
-        attempt: u32,
-    ) -> Result<(), DnsError> {
-        let delay = response
+    /// How long to wait before a throttled request is sent again: what deSEC
+    /// asks for in `Retry-After`, or without one this client's backoff for
+    /// the attempt that was throttled (counted from 0).
+    fn throttle_delay(response: &reqwest::Response, attempt: u32) -> Duration {
+        response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
@@ -276,7 +271,27 @@ impl DeSecProvider {
                     .with_base_delay(Duration::from_millis(250))
                     .with_max_delay(Duration::from_secs(2))
                     .compute_delay(attempt)
-            });
+            })
+    }
+
+    /// Waits out the throttled response of `attempt` (counted from 0), if
+    /// another attempt follows and the wait deSEC asks for fits what is left
+    /// of the operation's allowance. After the last attempt there is nothing
+    /// to wait for, and a longer wait is refused at once: the caller has a
+    /// deadline of its own and learns the delay instead.
+    async fn wait_out_throttle(
+        &self,
+        response: &reqwest::Response,
+        context: &str,
+        attempt: u32,
+    ) -> Result<(), DnsError> {
+        let delay = Self::throttle_delay(response, attempt);
+        if attempt + 1 >= REQUEST_RETRY_ATTEMPTS {
+            return Err(DnsError::RateLimited(format!(
+                "deSEC rate limited the {context} on each of {REQUEST_RETRY_ATTEMPTS} attempts and asks to retry after {} seconds; nothing was sent again",
+                delay.as_secs_f64().ceil()
+            )));
+        }
         let waited = THROTTLE_WAITED
             .try_with(std::cell::Cell::get)
             .unwrap_or_default();
@@ -338,22 +353,24 @@ impl DeSecProvider {
         )))
     }
 
-    /// Sends a write once. deSEC applies nothing of a write it throttles, but
-    /// by the time the wait is over the RRset may have changed, so the write
-    /// is never sent again as it was: `None` tells the caller to read the
-    /// RRset again and build the write anew.
+    /// Sends a write once; `attempt` counts the caller's tries from 0. deSEC
+    /// applies nothing of a write it throttles, but by the time the wait is
+    /// over the RRset may have changed, so the write is never sent again as
+    /// it was: `None` tells the caller to read the RRset again and build the
+    /// write anew.
     async fn send_write(
         &self,
         method: reqwest::Method,
         url: Url,
         body: Option<&[u8]>,
         context: &str,
+        attempt: u32,
     ) -> Result<Option<reqwest::Response>, DnsError> {
         let response = self.send_once(method, url, body).await?;
         if response.status() != StatusCode::TOO_MANY_REQUESTS {
             return Ok(Some(response));
         }
-        self.wait_out_throttle(&response, context, 0).await?;
+        self.wait_out_throttle(&response, context, attempt).await?;
         Ok(None)
     }
 
@@ -571,6 +588,7 @@ impl DeSecProvider {
         records: &[String],
         ttl: u32,
         exists: bool,
+        attempt: u32,
     ) -> Result<RrsetWriteOutcome, DnsError> {
         let request = DeSecRrsetWrite {
             subname,
@@ -591,7 +609,10 @@ impl DeSecProvider {
         let operation = if exists { "update" } else { "create" };
         let context = format!("{operation} {record_type} RRset '{subname}' in zone {domain}");
         let body = serde_json::to_vec(&request).map_err(DnsError::Serialization)?;
-        let Some(response) = self.send_write(method, url, Some(&body), &context).await? else {
+        let Some(response) = self
+            .send_write(method, url, Some(&body), &context, attempt)
+            .await?
+        else {
             return Ok(RrsetWriteOutcome::Throttled);
         };
         if response.status().is_success() {
@@ -619,11 +640,12 @@ impl DeSecProvider {
         domain: &str,
         subname: &str,
         record_type: &str,
+        attempt: u32,
     ) -> Result<RrsetWriteOutcome, DnsError> {
         let context = format!("delete {record_type} RRset '{subname}' in zone {domain}");
         let url = self.rrset_endpoint(domain, subname, record_type)?;
         let Some(response) = self
-            .send_write(reqwest::Method::DELETE, url, None, &context)
+            .send_write(reqwest::Method::DELETE, url, None, &context, attempt)
             .await?
         else {
             return Ok(RrsetWriteOutcome::Throttled);
@@ -658,7 +680,7 @@ impl DeSecProvider {
     ) -> Result<T, DnsError> {
         let _lock = self.lock_rrset(zone, subname, record_type).await;
         let mut refused_create = None;
-        for _ in 0..REQUEST_RETRY_ATTEMPTS {
+        for attempt in 0..REQUEST_RETRY_ATTEMPTS {
             let existing = self.get_rrset(zone, subname, record_type).await?;
             if let (None, Some(reason)) = (&existing, refused_create.take()) {
                 // Refused, and still no RRset: deSEC refused the request
@@ -671,7 +693,8 @@ impl DeSecProvider {
                 RrsetChange::Write { records, ttl, done } => (records, ttl, done),
             };
             let outcome = if records.is_empty() {
-                self.delete_rrset(zone, subname, record_type).await?
+                self.delete_rrset(zone, subname, record_type, attempt)
+                    .await?
             } else {
                 self.write_rrset(
                     zone,
@@ -680,6 +703,7 @@ impl DeSecProvider {
                     &records,
                     ttl,
                     existing.is_some(),
+                    attempt,
                 )
                 .await?
             };
