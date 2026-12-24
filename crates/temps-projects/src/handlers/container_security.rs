@@ -14,6 +14,9 @@
 //! containers run with a read-only root filesystem. A writable one is the
 //! default every project may have, so `projects:write` is enough. The
 //! assistant needs the owner's confirmation to loosen it.
+//!
+//! `PUT /projects/{id}/container-security/refuse-root-images`: whether a
+//! deployment of an image that runs as root is refused, under the same rules.
 
 use axum::{
     extract::{Extension, Path, State},
@@ -57,12 +60,18 @@ pub fn configure_container_security_routes() -> Router<Arc<ContainerSecurityAppS
             "/projects/{id}/container-security/read-only-root",
             put(update_read_only_root),
         )
+        .route(
+            "/projects/{id}/container-security/refuse-root-images",
+            put(update_refuse_root_images),
+        )
 }
 
 /// The operation id of the update, as the assistant's allowlists name it.
 pub const UPDATE_CONTAINER_SECURITY_OPERATION: &str = "update_container_security";
 /// The same for the read-only root filesystem.
 pub const UPDATE_READ_ONLY_ROOT_OPERATION: &str = "update_read_only_root";
+/// The same for refusing images that run as root.
+pub const UPDATE_REFUSE_ROOT_IMAGES_OPERATION: &str = "update_refuse_root_images";
 
 /// One capability a project may allow, explained for the console.
 #[derive(Debug, Serialize, ToSchema)]
@@ -114,8 +123,14 @@ pub struct ContainerSecurityResponse {
     pub read_only_root_paths: Option<Vec<String>>,
     /// Folders a read-only root filesystem always leaves writable.
     pub always_writable: Vec<&'static str>,
-    /// Whether the caller may change the read-only root filesystem.
+    /// Whether the caller may change the read-only root filesystem and
+    /// `refuse_root_images`.
     pub can_edit_read_only_root: bool,
+    /// `false` (the default): an image that runs as root is deployed with a
+    /// warning. `true`: its deployment fails before a container starts from
+    /// it, and so does that of an image whose user cannot be told. Applies
+    /// from the next deployment, and not to Compose services.
+    pub refuse_root_images: bool,
 }
 
 const ALWAYS_ENFORCED: &[&str] = &[
@@ -158,6 +173,13 @@ pub struct UpdateReadOnlyRootRequest {
     pub expected_writable_paths: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRefuseRootImagesRequest {
+    /// Whether a deployment of an image that runs as root fails.
+    pub refuse_root_images: bool,
+}
+
 fn response(
     saved: ContainerSecurity,
     auth: &temps_auth::AuthContext,
@@ -172,10 +194,11 @@ fn response(
         read_only_root_paths: saved.read_only_root.map(Vec::from),
         always_writable: vec![ReadOnlyRoot::ALWAYS_WRITABLE],
         can_edit_read_only_root: can_write,
+        refuse_root_images: saved.refuse_root_images,
     }
 }
 
-/// What both updates ask first, so that the flag a reader gets and the answer
+/// What every update asks first, so that the flag a reader gets and the answer
 /// to a save cannot differ.
 async fn require_project_write(
     state: &ContainerSecurityAppState,
@@ -376,6 +399,91 @@ pub async fn update_read_only_root(
     Ok(Json(response(saved, &auth, true)))
 }
 
+#[utoipa::path(put, path = "/projects/{id}/container-security/refuse-root-images", tag = "Projects",
+    params(("id" = i32, Path, description = "Project ID")),
+    request_body = UpdateRefuseRootImagesRequest,
+    responses(
+        (status = 200, body = ContainerSecurityResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden, or the assistant tried to accept such images again without the owner's confirmation"),
+        (status = 404, description = "Project not found"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(("bearer_auth" = [])))]
+pub async fn update_refuse_root_images(
+    State(state): State<Arc<ContainerSecurityAppState>>,
+    Path(id): Path<i32>,
+    RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
+    confirmation: Option<Extension<temps_core::ai_tool_call::ConfirmedAiWrite>>,
+    Json(request): Json<UpdateRefuseRootImagesRequest>,
+) -> Result<Json<ContainerSecurityResponse>, Problem> {
+    require_project_write(&state, &auth, id).await?;
+    if !request.refuse_root_images {
+        temps_core::ai_tool_call::require_human_confirmation(
+            ai_call.as_ref().map(|m| &m.0),
+            confirmation.as_ref().map(|m| &m.0),
+            UPDATE_REFUSE_ROOT_IMAGES_OPERATION,
+        )?;
+    }
+    let changed = state
+        .container_security_service
+        .update_refuse_root_images(id, request.refuse_root_images)
+        .await?;
+    if changed {
+        let event = RefuseRootImagesAudit {
+            project_id: id,
+            actor: auth.user_id(),
+            ip_address: metadata.ip_address.to_string(),
+            user_agent: metadata.user_agent,
+            previous: !request.refuse_root_images,
+            refuse_root_images: request.refuse_root_images,
+        };
+        if let Err(error) = state.audit_service.create_audit_log(&event).await {
+            tracing::error!(project_id = id, actor = auth.user_id(), %error, "Failed to record the audit event of refusing images that run as root");
+        }
+        tracing::info!(
+            project_id = id,
+            actor = auth.user_id(),
+            refuse_root_images = request.refuse_root_images,
+            "Whether the project refuses images that run as root changed; applies from the next deployment"
+        );
+    }
+    // After the audit, so that a failed read cannot lose it. Also the 404 of a
+    // project that does not exist, which nothing changed.
+    let saved = state.container_security_service.get(id).await?;
+    Ok(Json(response(saved, &auth, true)))
+}
+
+#[derive(Serialize)]
+pub(crate) struct RefuseRootImagesAudit {
+    pub(crate) project_id: i32,
+    pub(crate) actor: i32,
+    pub(crate) ip_address: String,
+    pub(crate) user_agent: String,
+    pub(crate) previous: bool,
+    pub(crate) refuse_root_images: bool,
+}
+
+impl AuditOperation for RefuseRootImagesAudit {
+    fn operation_type(&self) -> String {
+        "project.refuse_root_images.updated".to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.actor)
+    }
+    fn ip_address(&self) -> Option<String> {
+        Some(self.ip_address.clone())
+    }
+    fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 /// `None` is a writable root filesystem.
 #[derive(Serialize)]
 pub(crate) struct ReadOnlyRootAudit {
@@ -504,6 +612,7 @@ mod tests {
                 Value::from(values.iter().map(|v| v.to_string()).collect::<Vec<_>>()),
             ),
             ("read_only_root_paths", Value::from(None::<Vec<String>>)),
+            ("refuse_root_images", Value::from(false)),
         ])
     }
 
@@ -1132,5 +1241,115 @@ mod tests {
         let (status, _) = send(h.router, put_root(turn_on(), Some(admin()))).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(h.audit.recorded().is_empty());
+    }
+
+    fn refuse_root(refuse: bool, auth: Option<AuthContext>, ai: bool) -> Call {
+        Call {
+            uri: "/projects/7/container-security/refuse-root-images",
+            method: "PUT",
+            body: Some(serde_json::json!({ "refuse_root_images": refuse })),
+            auth,
+            ai,
+        }
+    }
+
+    /// A save that changes `rows` rows, read back as `refuse`.
+    fn refusing_db(rows: u64, refuse: bool) -> MockDatabase {
+        let mut row = stored(&[]);
+        row.insert("refuse_root_images", Value::from(refuse));
+        empty_db()
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: rows,
+            }])
+            .append_query_results([vec![row]])
+    }
+
+    /// Like the read-only root: no administrator and no recent MFA.
+    #[tokio::test]
+    async fn a_project_writer_refuses_root_images_and_it_is_audited_once() {
+        let writer = || AuthContext::new_persisted_session(user(), Role::User, 42);
+        let h = harness(refusing_db(1, true), step_up());
+        let (status, body) = send(h.router, refuse_root(true, Some(writer()), false)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["refuse_root_images"], true);
+        let audit = h.audit.recorded();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].0, "project.refuse_root_images.updated");
+        assert_eq!(audit[0].1["project_id"], 7);
+        assert_eq!(audit[0].1["previous"], false);
+        assert_eq!(audit[0].1["refuse_root_images"], true);
+
+        // Already on: the answer is the same, and there is nothing to audit.
+        let h = harness(refusing_db(0, true), step_up());
+        let (status, _) = send(h.router, refuse_root(true, Some(writer()), false)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(h.audit.recorded().is_empty());
+    }
+
+    /// The change is saved, so it is audited even when reading it back fails.
+    #[tokio::test]
+    async fn a_saved_change_is_audited_when_reading_it_back_fails() {
+        let db = empty_db()
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())]);
+        let h = harness(db, allow());
+        let (status, body) = send(h.router, refuse_root(true, Some(admin()), false)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let audit = h.audit.recorded();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].1["refuse_root_images"], true);
+    }
+
+    #[tokio::test]
+    async fn refusing_root_images_needs_the_right_to_change_the_project() {
+        let reader = AuthContext::new_api_key(
+            user(),
+            None,
+            Some(vec![Permission::ProjectsRead]),
+            "reader".into(),
+            5,
+        );
+        for (auth, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(reader), StatusCode::FORBIDDEN),
+        ] {
+            let h = harness(empty_db(), allow());
+            let (status, _) = send(h.router, refuse_root(true, auth, false)).await;
+            assert_eq!(status, expected);
+            assert!(h.audit.recorded().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn refusing_root_images_for_a_missing_project_is_not_found() {
+        let db = empty_db()
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
+            .append_query_results([Vec::<BTreeMap<&'static str, Value>>::new()]);
+        let h = harness(db, allow());
+        let (status, body) = send(h.router, refuse_root(true, Some(admin()), false)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(h.audit.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_assistant_accepts_root_images_again_only_when_its_owner_confirms() {
+        assert!(temps_core::ai_tool_call::requires_human_consent(
+            UPDATE_REFUSE_ROOT_IMAGES_OPERATION
+        ));
+        let h = harness(empty_db(), allow());
+        let (status, body) = send(h.router, refuse_root(false, Some(admin()), true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(h.audit.recorded().is_empty());
+
+        let h = harness(refusing_db(1, true), allow());
+        let (status, body) = send(h.router, refuse_root(true, Some(admin()), true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }

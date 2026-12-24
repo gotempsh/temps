@@ -526,7 +526,15 @@ Temps applies security best practices to every container automatically:
 
 A container runs as the `USER` its image sets. An image that sets none runs as root (uid 0). Dropped capabilities and `no-new-privileges` limit what root can do, but a non-root user is the stronger default: a compromised process cannot write the image's system files or keep root if a capability is ever granted back.
 
-Temps checks each deployment's image once, before its containers start, by resolving its `USER` against the image's own `/etc/passwd`. When the answer is uid 0, the deployment log shows a warning and the deployment page shows a **Runs as root** badge. The deployment still goes ahead.
+Temps checks each deployment's image once, before its containers start, by resolving its `USER` against the image's own `/etc/passwd`. When the answer is uid 0, the deployment log shows a warning and the deployment page shows a **Runs as root** badge. The deployment still goes ahead, unless the service refuses such images.
+
+To refuse them, turn on **Refuse images that run as root** under **Settings → Protection → Container security** of the service, or use the CLI:
+
+```bash
+bunx @temps-sdk/cli projects container-security --project my-app --refuse-root-images
+```
+
+A deployment of an image that runs as root then fails before a container starts from it, and the running deployment stays up. Each server checks its own copy of the image right before it starts a container. So does one whose user Temps cannot tell, for example a named `USER` the image does not list, or an image it cannot inspect. An image that starts as root and changes to another user in its entrypoint, as some official images do, counts as root. The setting is off until you turn it on. It applies from the next deployment, rollback or promotion, and not to what already runs, its restarts, its cron jobs or Compose services.
 
 To fix it, create a user with a fixed uid in your Dockerfile, give it only what the app writes, and switch to it last:
 

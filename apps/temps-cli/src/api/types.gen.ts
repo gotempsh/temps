@@ -9122,7 +9122,8 @@ export type ContainerSecurityResponse = {
      */
     can_edit: boolean;
     /**
-     * Whether the caller may change the read-only root filesystem.
+     * Whether the caller may change the read-only root filesystem and
+     * `refuse_root_images`.
      */
     can_edit_read_only_root: boolean;
     /**
@@ -9141,6 +9142,13 @@ export type ContainerSecurityResponse = {
      * next deployment, and to `job` crons from their next run.
      */
     read_only_root_paths?: Array<string> | null;
+    /**
+     * `false` (the default): an image that runs as root is deployed with a
+     * warning. `true`: its deployment fails before a container starts from
+     * it, and so does that of an image whose user cannot be told. Applies
+     * from the next deployment, and not to Compose services.
+     */
+    refuse_root_images: boolean;
 };
 
 /**
@@ -48670,6 +48678,13 @@ export type UpdateReadOnlyRootRequest = {
     writable_paths: Array<string> | null;
 };
 
+export type UpdateRefuseRootImagesRequest = {
+    /**
+     * Whether a deployment of an image that runs as root fails.
+     */
+    refuse_root_images: boolean;
+};
+
 /**
  * A field left out keeps its value
  */
@@ -88093,6 +88108,43 @@ export type UpdateReadOnlyRootResponses = {
 };
 
 export type UpdateReadOnlyRootResponse = UpdateReadOnlyRootResponses[keyof UpdateReadOnlyRootResponses];
+
+export type UpdateRefuseRootImagesData = {
+    body: UpdateRefuseRootImagesRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/refuse-root-images';
+};
+
+export type UpdateRefuseRootImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to accept such images again without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRefuseRootImagesResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateRefuseRootImagesResponse = UpdateRefuseRootImagesResponses[keyof UpdateRefuseRootImagesResponses];
 
 export type GetProjectDeploymentsData = {
     body?: never;

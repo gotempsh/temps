@@ -10753,7 +10753,7 @@ async fn security_notification_downgrade_keeps_what_administrators_chose() -> an
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let name = "m20261224_000014_security_event_notifications";
+    let name = "m20261224_000021_security_event_notifications";
     Migrator::up(&db, None).await?;
     db.execute_unprepared(
         "INSERT INTO users(id,name,email) VALUES(9921,'Owner','owner@example.test');
