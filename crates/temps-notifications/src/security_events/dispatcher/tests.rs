@@ -10,9 +10,10 @@ use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, Value};
 use temps_core::notifications::{NotificationData, NotificationError as CoreNotificationError};
 use temps_core::retry::RetryConfig;
 use temps_core::security_events::{
-    security_event_rule, security_operation, NOTIFICATION_CHANNELS_RULE_KEY,
-    NOTIFICATION_SETTINGS_OPERATION, NOTIFICATION_SETTINGS_RULE_KEY,
-    SECOND_FACTOR_SIGN_IN_OPERATION, SECURITY_EVENT_RULES, SIGN_IN_OPERATION,
+    security_event_rule, security_operation, DEVICE_APPROVAL_METHOD,
+    NOTIFICATION_CHANNELS_RULE_KEY, NOTIFICATION_SETTINGS_OPERATION,
+    NOTIFICATION_SETTINGS_RULE_KEY, SECOND_FACTOR_SIGN_IN_OPERATION, SECURITY_EVENT_RULES,
+    SIGN_IN_OPERATION,
 };
 use temps_core::{AuditEventTap, AuditLogger, AuditOperation, AuditedEvent, AuditedNetwork};
 use temps_entities::security_notification_settings;
@@ -1301,6 +1302,29 @@ async fn a_pending_sign_in_is_not_judged() {
         .unwrap();
 
     assert_eq!(outcome, DispatchOutcome::NotASecurityEvent);
+    assert!(notifier.sent().is_empty());
+}
+
+/// Approving a device login happens in a session that is already signed in.
+/// It neither reports a sign-in nor remembers the network, so a real sign-in
+/// from there later is still reported.
+#[tokio::test]
+async fn approving_a_device_login_does_not_hide_a_later_sign_in_from_that_network() {
+    let notifier = RecordingNotifier::new(Behaviour::Accept);
+    // No statement is expected: any would fail this check.
+    let (dispatcher, _stats) = dispatcher_over(postgres(), notifier.clone());
+    let approval = event(
+        SIGN_IN_OPERATION,
+        Some(1),
+        payload(serde_json::json!({
+            "success": true, "login_method": DEVICE_APPROVAL_METHOD, "administrator": true
+        })),
+    );
+
+    assert_eq!(
+        dispatcher.dispatch(&approval).await.unwrap(),
+        DispatchOutcome::NotASecurityEvent
+    );
     assert!(notifier.sent().is_empty());
 }
 

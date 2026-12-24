@@ -94,10 +94,11 @@ pub enum SecurityEventCondition {
     /// approved to receive security notifications.
     SecurityDestination { field: &'static str },
     /// Completed sign-ins by an administrator from a network not remembered
-    /// for that account. A row that names a [`SIGN_IN_PENDING_FIELD`], or
-    /// says the account was not an administrator
-    /// ([`SIGN_IN_ADMINISTRATOR_FIELD`]), does not count; whether the network
-    /// is new is not in the payload, so the notifier decides that.
+    /// for that account. A row that names a [`SIGN_IN_PENDING_FIELD`],
+    /// records a [`DEVICE_APPROVAL_METHOD`], or says the account was not an
+    /// administrator ([`SIGN_IN_ADMINISTRATOR_FIELD`]), does not count;
+    /// whether the network is new is not in the payload, so the notifier
+    /// decides that.
     NewSignInNetwork,
 }
 
@@ -166,6 +167,14 @@ pub const SIGN_IN_OPERATION: &str = "LOGIN_SUCCESS";
 /// account is signed in (a second factor, a required password change).
 /// Absent once it is.
 pub const SIGN_IN_PENDING_FIELD: &str = "pending_step";
+
+/// Payload field of a sign-in row: how the account signed in.
+pub const SIGN_IN_METHOD_FIELD: &str = "login_method";
+
+/// [`SIGN_IN_METHOD_FIELD`] of the row recorded when a signed-in user lets a
+/// command line tool in. Nobody signs in from the network it names: the
+/// session was there already, and the key it mints is recorded on its own.
+pub const DEVICE_APPROVAL_METHOD: &str = "cli_device";
 
 /// Payload field of a sign-in row: whether the account held a role in
 /// [`ADMINISTRATOR_ROLES`] when it signed in. Absent when that could not be
@@ -433,7 +442,7 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
             ),
         ],
         condition: SecurityEventCondition::NewSignInNetwork,
-        details: &[detail("Sign-in method", "login_method")],
+        details: &[detail("Sign-in method", SIGN_IN_METHOD_FIELD)],
         can_be_turned_off: true,
     },
     SecurityEventRule {
@@ -572,6 +581,8 @@ pub fn classify_security_event(
         SecurityEventCondition::Always => true,
         SecurityEventCondition::NewSignInNetwork => {
             lookup(&payload, SIGN_IN_PENDING_FIELD).is_none_or(Value::is_null)
+                && lookup(&payload, SIGN_IN_METHOD_FIELD).and_then(Value::as_str)
+                    != Some(DEVICE_APPROVAL_METHOD)
                 && signed_in_as_administrator(&payload) != Some(false)
         }
         SecurityEventCondition::SecurityDestination { field } => {
@@ -1088,6 +1099,19 @@ mod tests {
         )
         .unwrap()
         .is_some());
+    }
+
+    /// Whoever approves a device login is signed in already. Taken for a
+    /// sign-in, the approval would report one that never happened and have
+    /// its network remembered, hiding a real sign-in from there.
+    #[test]
+    fn approving_a_device_login_is_not_a_sign_in() {
+        let classify = |method: &str| {
+            let payload = format!(r#"{{"login_method":"{method}","administrator":true}}"#);
+            classify_security_event(SIGN_IN_OPERATION, Some(1), &payload).unwrap()
+        };
+        assert_eq!(classify(DEVICE_APPROVAL_METHOD), None);
+        assert!(classify("password").is_some());
     }
 
     #[test]

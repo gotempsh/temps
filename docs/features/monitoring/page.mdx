@@ -419,7 +419,7 @@ Choose destinations that encrypt: a webhook with an `http://` address, or an ema
 Two limits to know:
 
 - **A notification can be lost.** Look in the audit log too, where Temps records these changes. If that record cannot be written, some changes are still made and only the server log says so. Notifications wait in memory, in a queue with a limit, and each is tried up to three times. One that is waiting when Temps restarts, that arrives when the queue is full or the notifier has stopped, or that no destination accepts during an outage, is not sent later. The page counts the ones lost since Temps started.
-- **A new network is not a new device.** Another connection of the same internet provider in the same country counts as the same network, so a sign-in from there sends nothing.
+- **A new network is not a new device.** Another connection of the same internet provider in the same country counts as the same network, so a sign-in from there sends nothing. Approving a command line login is not a sign-in either: the API key it creates is reported when it has administrator access.
 
 ---
 
