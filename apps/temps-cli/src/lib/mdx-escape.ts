@@ -16,3 +16,14 @@ export function escapeForMdx(text: string): string {
     .map((part, index) => (index % 2 === 1 ? part : part.replace(/[<{]/g, '\\$&')))
     .join('')
 }
+
+/**
+ * Makes help text safe to place in a Markdown page, where a placeholder such
+ * as `<source>` is read as an HTML tag and shows as nothing.
+ */
+export function escapeForMarkdown(text: string): string {
+  return text
+    .split(/(`[^`]*`)/)
+    .map((part, index) => (index % 2 === 1 ? part : part.replace(/<(?=[A-Za-z/!?])/g, '\\<')))
+    .join('')
+}
