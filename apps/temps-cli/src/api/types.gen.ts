@@ -3455,6 +3455,19 @@ export type AppSettings = {
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
+    /**
+     * When `true`, every person needs a second factor to sign in, whatever
+     * their role. One who has none sets it up while signing in, with a
+     * password or through single sign-on, before a session is issued. A
+     * session that began without a second factor stops working, and its
+     * owner signs in again. API keys, CLI logins and deployment tokens are
+     * not sign-ins and keep working. Defaults to off.
+     *
+     * `require_mfa_for_admins` stays the stricter rule for administrators:
+     * with both on, an administrator without a second factor cannot set one
+     * up with a password alone.
+     */
+    require_mfa_for_all_users?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
@@ -3701,6 +3714,12 @@ export type AppSettingsResponse = {
      * SSO/OIDC sign-in issues them a session.
      */
     require_mfa_for_admins: boolean;
+    /**
+     * When enabled, everybody needs a second factor to sign in. Whoever has
+     * none sets it up while signing in, and sessions that began without one
+     * stop working. API keys and CLI logins are not affected.
+     */
+    require_mfa_for_all_users: boolean;
     /**
      * Revision of these settings. Send it back as `expected_revision` when
      * saving, so a save made by someone else since this read is not
@@ -51919,6 +51938,19 @@ export type AppSettingsWritable = {
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
+    /**
+     * When `true`, every person needs a second factor to sign in, whatever
+     * their role. One who has none sets it up while signing in, with a
+     * password or through single sign-on, before a session is issued. A
+     * session that began without a second factor stops working, and its
+     * owner signs in again. API keys, CLI logins and deployment tokens are
+     * not sign-ins and keep working. Defaults to off.
+     *
+     * `require_mfa_for_admins` stays the stricter rule for administrators:
+     * with both on, an administrator without a second factor cannot set one
+     * up with a password alone.
+     */
+    require_mfa_for_all_users?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
@@ -62214,11 +62246,11 @@ export type StartSsoMfaEnrollmentData = {
 
 export type StartSsoMfaEnrollmentErrors = {
     /**
-     * No live pending single sign-on challenge
+     * No live pending sign-in challenge
      */
     401: unknown;
     /**
-     * The challenge was not opened by single sign-on, or the request came from another origin
+     * A password may not enrol this user, or the request came from another origin
      */
     403: unknown;
     /**
