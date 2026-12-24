@@ -18,8 +18,6 @@ use temps_core::{
     problemdetails::{self, Problem},
     AuditContext, RequestMetadata,
 };
-use temps_dns::errors::DnsError;
-use temps_dns::providers::{DnsProvider, DnsRecordContent, DnsRecordRequest, RecordAddition};
 use tracing::{error, info, warn};
 
 use super::audit::{
@@ -29,11 +27,11 @@ use super::audit::{
 };
 use super::types::{
     AppState, AuthorizedEmailDomainProjectResponse, CreateEmailDomainRequest, DeleteDomainQuery,
-    DnsRecordResponse, DnsRecordSetupResult, EmailDomainResponse, EmailDomainWithDnsResponse,
-    ImportEmailDomainRequest, ListDomainsQuery, SetupDnsRequest, SetupDnsResponse,
+    DnsRecordResponse, EmailDomainResponse, EmailDomainWithDnsResponse, ImportEmailDomainRequest,
+    ListDomainsQuery, SetupDnsRequest, SetupDnsResponse,
 };
 use crate::errors::EmailError;
-use crate::services::{CreateDomainRequest, ImportDomainRequest};
+use crate::services::{set_up_dns_records, CreateDomainRequest, ImportDomainRequest};
 
 /// Turn a domain-service failure into its Problem Details, logging a caller
 /// mistake (a missing provider or domain, rejected credentials) as a warning
@@ -1129,225 +1127,21 @@ pub async fn setup_dns(
     // provider-authorization check above (derived from the caller-verified
     // DNS zone, not re-derived here) — do not shadow them.
 
-    // Create each DNS record — except DMARC. Unlike SPF/DKIM/MX, DMARC isn't
-    // additive: publishing `_dmarc.<root-domain>` sets a `p=quarantine`
-    // policy for the *entire* domain, which can affect mail from senders
-    // other than Temps (e.g. the company's regular Google Workspace/M365
-    // mail) if their SPF/DKIM alignment isn't already clean. Bundling that
-    // into the same "create all records" click as the purely-additive
-    // records would be exactly the kind of silent-on-the-user's-behalf
-    // change CLAUDE.md's operator-control rule warns against, so DMARC stays
-    // informational-only here — surfaced for the operator to add manually
-    // once they've confirmed it's safe for their domain.
-    let auto_creatable_records: Vec<_> = domain_with_dns
-        .dns_records
-        .iter()
-        .filter(|r| !r.name.starts_with("_dmarc."))
-        .collect();
-
     info!(
-        "Setting up {} DNS records for {} using provider {}",
-        auto_creatable_records.len(),
-        email_domain,
-        dns_provider.name
+        "Setting up DNS records for {} using provider {}",
+        email_domain, dns_provider.name
     );
 
-    let response = create_dns_records(
+    let setup = set_up_dns_records(
         provider_instance.as_ref(),
         &base_domain,
         email_domain,
-        &auto_creatable_records,
+        &domain_with_dns.dns_records,
     )
     .await;
 
-    info!("{}", response.message);
-
-    Ok(Json(response))
+    Ok(Json(SetupDnsResponse::from(setup)))
 }
-
-/// Create each record in turn; one that cannot be created does not stop the
-/// others.
-async fn create_dns_records(
-    provider: &dyn DnsProvider,
-    base_domain: &str,
-    email_domain: &str,
-    records: &[&crate::providers::DnsRecord],
-) -> SetupDnsResponse {
-    let mut results = Vec::with_capacity(records.len());
-    let mut outcomes = Vec::with_capacity(records.len());
-    for record in records {
-        let (result, outcome) = create_dns_record(provider, base_domain, record).await;
-        results.push(result);
-        outcomes.push(outcome);
-    }
-
-    let count = |wanted: SetupOutcome| outcomes.iter().filter(|o| **o == wanted).count() as u32;
-    let total_records = outcomes.len() as u32;
-    let records_created = count(SetupOutcome::Created);
-    let already_present = count(SetupOutcome::AlreadyPresent);
-    let unconfirmed = count(SetupOutcome::Unconfirmed);
-    let missing = count(SetupOutcome::NotCreated);
-
-    let message = if records_created == total_records {
-        format!("Successfully created all {total_records} DNS records for {email_domain}")
-    } else if already_present == total_records {
-        format!("All {total_records} DNS records for {email_domain} were already in place; nothing was changed")
-    } else {
-        let mut message =
-            format!("Created {records_created} of {total_records} DNS records for {email_domain}");
-        if already_present > 0 {
-            message.push_str(&format!("; {already_present} already in place"));
-        }
-        if unconfirmed > 0 {
-            message.push_str(&format!("; {unconfirmed} could not be confirmed"));
-        }
-        if missing > 0 {
-            message.push_str(&format!(
-                "; {missing} not created. Some records may need manual configuration"
-            ));
-        }
-        message.push('.');
-        message
-    };
-
-    SetupDnsResponse {
-        success: results.iter().all(|result| result.success),
-        records_created,
-        total_records,
-        results,
-        message,
-    }
-}
-
-/// What setup did with one record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SetupOutcome {
-    Created,
-    AlreadyPresent,
-    /// It was sent, and the provider's answer was lost.
-    Unconfirmed,
-    NotCreated,
-}
-
-/// Create a single DNS record using the provider, and what came of it: a
-/// record that was already there succeeds without being written.
-///
-/// Nothing proves that temps owns what the name already holds, so existing
-/// values are never replaced or changed. A record that would conflict with
-/// one is reported instead, with what is there and what to do.
-async fn create_dns_record(
-    provider: &dyn DnsProvider,
-    base_domain: &str,
-    record: &crate::providers::DnsRecord,
-) -> (DnsRecordSetupResult, SetupOutcome) {
-    let finish = |outcome: SetupOutcome, message: String| {
-        let success = matches!(
-            outcome,
-            SetupOutcome::Created | SetupOutcome::AlreadyPresent
-        );
-        let result = DnsRecordSetupResult {
-            record_type: record.record_type.clone(),
-            name: record.name.clone(),
-            success,
-            automatic: success,
-            message,
-        };
-        (result, outcome)
-    };
-
-    // Convert the record type and value to DNS provider format
-    let content = match record.record_type.to_uppercase().as_str() {
-        "TXT" => DnsRecordContent::TXT {
-            content: record.value.clone(),
-        },
-        "CNAME" => DnsRecordContent::CNAME {
-            target: record.value.clone(),
-        },
-        "MX" => DnsRecordContent::MX {
-            priority: record.priority.unwrap_or(10),
-            target: record.value.clone(),
-        },
-        _ => {
-            warn!(
-                "Unsupported record type for automatic setup: {}",
-                record.record_type
-            );
-            let message = format!(
-                "Unsupported record type: {}. Please configure manually.",
-                record.record_type
-            );
-            return finish(SetupOutcome::NotCreated, message);
-        }
-    };
-
-    // Convert the record name to relative format (remove base domain suffix if present)
-    let relative_name = if record.name.ends_with(base_domain) {
-        let without_suffix = record
-            .name
-            .trim_end_matches(base_domain)
-            .trim_end_matches('.');
-        if without_suffix.is_empty() {
-            "@".to_string()
-        } else {
-            without_suffix.to_string()
-        }
-    } else {
-        record.name.clone()
-    };
-
-    let request = DnsRecordRequest {
-        name: relative_name.clone(),
-        content,
-        ttl: Some(300), // 5 minutes TTL
-        proxied: false,
-    };
-
-    match provider
-        .add_record_keeping_existing(base_domain, request)
-        .await
-    {
-        Ok(RecordAddition::Added(_)) => {
-            info!(
-                "Successfully created {} record for {} in {}",
-                record.record_type, record.name, base_domain
-            );
-            let message = format!("Successfully created {} record", record.record_type);
-            finish(SetupOutcome::Created, message)
-        }
-        Ok(RecordAddition::AlreadyPresent(_)) => {
-            info!(
-                "{} record for {} is already in {}",
-                record.record_type, record.name, base_domain
-            );
-            let message = format!(
-                "{} record already in place; nothing was changed",
-                record.record_type
-            );
-            finish(SetupOutcome::AlreadyPresent, message)
-        }
-        Err(DnsError::WriteUnconfirmed { reason }) => {
-            warn!(
-                "Creation of {} record for {} was not confirmed: {}",
-                record.record_type, record.name, reason
-            );
-            let message = format!(
-                "Could not confirm whether the {} record was created: {reason}. Run the setup again to check: a record that is already in place is not added twice",
-                record.record_type
-            );
-            finish(SetupOutcome::Unconfirmed, message)
-        }
-        Err(e) => {
-            warn!(
-                "Failed to create {} record for {}: {}",
-                record.record_type, record.name, e
-            );
-            finish(SetupOutcome::NotCreated, format!("Not created: {e}"))
-        }
-    }
-}
-
-#[cfg(test)]
-mod dns_setup_tests;
 
 #[cfg(test)]
 mod tests {

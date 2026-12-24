@@ -3,7 +3,7 @@
 
 //! Automatic email DNS setup against a zone that already holds records.
 
-use super::create_dns_records;
+use super::set_up_dns_records;
 use crate::handlers::types::SetupDnsResponse;
 use crate::providers::{DnsRecord as EmailDnsRecord, DnsRecordStatus};
 use std::sync::Mutex;
@@ -216,7 +216,7 @@ fn dkim_record() -> EmailDnsRecord {
 }
 
 async fn setup(zone: &InMemoryZone, records: &[EmailDnsRecord]) -> SetupDnsResponse {
-    create_dns_records(zone, ZONE, ZONE, &records.iter().collect::<Vec<_>>()).await
+    set_up_dns_records(zone, ZONE, ZONE, records).await.into()
 }
 
 #[tokio::test]
@@ -465,4 +465,15 @@ async fn an_empty_zone_gets_every_record() {
     assert!(response.success, "{}", response.message);
     assert_eq!((response.records_created, response.total_records), (3, 3));
     assert_eq!(zone.writes().len(), 3);
+}
+
+/// A DMARC policy applies to the whole domain, so it is left to the operator.
+#[tokio::test]
+async fn a_dmarc_record_is_not_created() {
+    let zone = InMemoryZone::default();
+    let dmarc = email_record("TXT", "_dmarc.example.com", "v=DMARC1; p=quarantine", None);
+    let response = setup(&zone, &[spf_record(), dmarc]).await;
+    assert_eq!((response.total_records, response.records_created), (1, 1));
+    assert!(response.success);
+    assert!(zone.values("_dmarc").is_empty());
 }
