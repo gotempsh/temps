@@ -87735,7 +87735,7 @@ export type CreateProjectErrors = {
      */
     403: unknown;
     /**
-     * Expected project slug, or a managed service name, is already in use
+     * Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created
      */
     409: unknown;
     /**
@@ -87858,6 +87858,10 @@ export type CreateProjectFromTemplateErrors = {
      * Template not found
      */
     404: unknown;
+    /**
+     * Approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`): send it again to have it approved; no project was created. Or the repository name is taken at the Git provider
+     */
+    409: unknown;
     /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
