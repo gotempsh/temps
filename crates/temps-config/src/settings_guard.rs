@@ -8,7 +8,8 @@
 //! settings within limits) registers a [`SettingsWriteGuard`], and from then on
 //! every change to the settings document in that process asks it first, whichever
 //! endpoint or background task makes it. [`SettingsWriteGuard`] says how
-//! to cover host commands and what the server stores before its plugins load.
+//! to cover host commands and what the server stores before its plugins have
+//! registered.
 //!
 //! Everything that changes `settings` row 1 calls [`store_settings_document`].
 //! `scripts/rule_drift.py` fails when production code writes the row itself.
@@ -62,10 +63,16 @@ pub enum SettingsWriteDecision {
 /// settings row. Use `transaction` for reads, not another connection, and do
 /// nothing slow: it has [`SETTINGS_WRITE_GUARD_TIMEOUT`] to answer.
 ///
+/// A registered guard is asked once every plugin has registered its services.
+/// What is stored before that is not checked: some plugins move the value of a
+/// deprecated environment variable into the settings, once, while they register.
+/// A guard that has to hold for those too looks at the stored settings when it
+/// starts.
+///
 /// Plugins are loaded by the server only. A program that embeds Temps and also
 /// wants the guard in host commands, and in what the server stores before its
-/// plugins are loaded, calls [`install_settings_write_guard`] before it runs
-/// either.
+/// plugins have registered, calls [`install_settings_write_guard`] before it
+/// runs either.
 #[async_trait]
 pub trait SettingsWriteGuard: Send + Sync {
     /// An error refuses the write: a broken guard never lets one through.

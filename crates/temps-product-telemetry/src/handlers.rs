@@ -350,6 +350,17 @@ mod tests {
     use std::sync::Mutex;
     use temps_authz::{AuthContext, Role};
 
+    #[test]
+    fn a_refused_settings_change_is_a_conflict_with_its_reason() {
+        let refusal = temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        };
+        let error = crate::settings::write_error(false, refusal.into());
+        let problem = Problem::from(error);
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+    }
+
     #[derive(Default)]
     struct RecordingAuditLogger {
         records: Mutex<Vec<(String, serde_json::Value)>>,

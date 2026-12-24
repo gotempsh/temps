@@ -1207,6 +1207,16 @@ mod tests {
     use std::sync::Mutex;
     use temps_core::StartedTelemetryActivation;
 
+    #[test]
+    fn a_refused_settings_change_is_a_conflict_with_its_reason() {
+        let refusal = temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        };
+        let problem = problem(CloudServiceError::Configuration(refusal.into()));
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+    }
+
     // ── ADR-042 P3: the enroll path's fire-and-forget activation ─────────
 
     /// Records every audit operation type it is handed, and can be told to fail.

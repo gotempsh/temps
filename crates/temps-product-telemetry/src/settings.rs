@@ -89,13 +89,20 @@ impl TelemetryPreferenceStore for ConfigTelemetryPreferenceStore {
         self.config_service
             .set_anonymous_telemetry_enabled(enabled)
             .await
-            .map_err(|error| match error {
-                temps_config::ConfigServiceError::ChangeRefused(refusal) => refusal.into(),
-                error => TelemetrySettingsError::PreferenceWrite {
-                    enabled,
-                    reason: error.to_string(),
-                },
-            })
+            .map_err(|error| write_error(enabled, error))
+    }
+}
+
+pub(crate) fn write_error(
+    enabled: bool,
+    error: temps_config::ConfigServiceError,
+) -> TelemetrySettingsError {
+    match error {
+        temps_config::ConfigServiceError::ChangeRefused(refusal) => refusal.into(),
+        error => TelemetrySettingsError::PreferenceWrite {
+            enabled,
+            reason: error.to_string(),
+        },
     }
 }
 

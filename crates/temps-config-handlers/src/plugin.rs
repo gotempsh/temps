@@ -95,8 +95,10 @@ impl TempsPlugin for ConfigPlugin {
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
             // Every plugin has registered its services by now, and none has
-            // been initialized before this one has, so nothing they store
-            // while they start gets past the guard.
+            // been initialized before this one has, so the guard is asked
+            // about everything they store from here on. It is not asked about
+            // what some store while they register their services: a value from
+            // a deprecated environment variable, once.
             if let Some(guard) =
                 context.get_service::<dyn temps_config::settings_guard::SettingsWriteGuard>()
             {

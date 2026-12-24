@@ -3652,6 +3652,19 @@ mod tests {
     use temps_auth::permissions::Role;
     use temps_entities::users;
 
+    #[test]
+    fn a_refused_placement_change_is_a_conflict_with_its_reason() {
+        let refusal = temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        };
+        let problem = Problem::from(SandboxError::PlacementSettings {
+            operation: "save",
+            source: refusal.into(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+    }
+
     /// A workspace's token never holds more than its creator could grant
     /// one directly: an admin's is a deployed container's full access, a
     /// user's is the part a user could grant (the AI gateway included), and

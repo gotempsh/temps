@@ -1189,6 +1189,16 @@ mod tests {
     use temps_authz::{AuthContext, Role};
     use tower::ServiceExt;
 
+    #[test]
+    fn a_refused_settings_change_is_a_conflict_with_its_reason() {
+        let refusal = temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        };
+        let problem = settings_problem("save", refusal.into());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+    }
+
     #[derive(Default)]
     struct RecordingAudit {
         entries: std::sync::Mutex<Vec<(String, String)>>,
