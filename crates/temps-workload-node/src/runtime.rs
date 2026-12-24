@@ -768,8 +768,11 @@ impl NodeRuntime {
             name: name.to_string(),
         };
         match self.driver.inspect(&handle).await {
-            Ok(status) if status.state == InstanceState::Missing => {}
-            Ok(_) => match self.driver.remove(&handle, true).await {
+            // Removed when it is missing too: the driver keeps secret files
+            // for the container on this host, and they outlive one that was
+            // lost (a pruned daemon, an operator's `docker rm`).
+            Ok(status) => match self.driver.remove(&handle, true).await {
+                Ok(()) if status.state == InstanceState::Missing => {}
                 Ok(()) => {
                     outcome.removed += 1;
                     tracing::info!(node_id = self.node_id, instance = %name, "removed an instance");
@@ -920,6 +923,9 @@ mod tests {
         dns: Mutex<HashMap<String, Option<Vec<String>>>>,
         /// The networks each container was created on.
         networks: Mutex<HashMap<String, temps_workload::NetworkAttachment>>,
+        /// The instances whose secret files are on the host: written by a
+        /// create, deleted only by a remove, like the Docker driver's.
+        secret_files: Mutex<std::collections::BTreeSet<String>>,
     }
 
     fn caps() -> &'static DriverCapabilities {
@@ -961,6 +967,10 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .insert(spec.name.clone(), attach.network.clone());
+            self.secret_files
+                .lock()
+                .expect("lock")
+                .insert(spec.name.clone());
             self.containers.lock().expect("lock").insert(
                 spec.name.clone(),
                 (InstanceState::Created, spec.env.clone()),
@@ -995,6 +1005,7 @@ mod tests {
         }
         async fn remove(&self, h: &InstanceHandle, _: bool) -> Result<(), DriverError> {
             self.containers.lock().expect("lock").remove(&h.name);
+            self.secret_files.lock().expect("lock").remove(&h.name);
             Ok(())
         }
         async fn inspect(&self, h: &InstanceHandle) -> Result<InstanceStatus, DriverError> {
@@ -1391,6 +1402,31 @@ mod tests {
             .lock()
             .expect("lock")
             .contains_key("temps-job-3-a1"));
+    }
+
+    /// A container that vanished leaves its secret files on the host; they go
+    /// when the control plane drops the instance, like a present one's.
+    #[tokio::test]
+    async fn removing_an_instance_whose_container_vanished_deletes_its_secret_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, docker, _) = runtime(dir.path(), true);
+        runtime
+            .apply(full("100", vec![instance(11, 1, "pending")]))
+            .await
+            .expect("applied");
+        runtime.reconcile().await;
+        assert_eq!(docker.secret_files.lock().expect("lock").len(), 1);
+
+        docker.containers.lock().expect("lock").clear();
+        runtime.apply(full("200", vec![])).await.expect("applied");
+        let outcome = runtime.reconcile().await;
+
+        assert_eq!(outcome.errors, 0, "{outcome:?}");
+        assert_eq!(outcome.removed, 0, "there was no container to remove");
+        assert!(
+            docker.secret_files.lock().expect("lock").is_empty(),
+            "the vanished container's secret files are still on the host"
+        );
     }
 
     #[tokio::test]

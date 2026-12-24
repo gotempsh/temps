@@ -7,11 +7,12 @@ import type { AppSettings } from '../../api/types.gen.js'
 import { loginWithDevice } from '../auth/login.js'
 import { getActiveContext, getContext, listContexts } from '../../config/contexts.js'
 import { credentials, getApiUrl, requireAuth } from '../../config/store.js'
-import { client, getErrorMessage, getWebUrl, setupClient } from '../../lib/api-client.js'
+import { client, getErrorMessage, getWebUrl, latestExpiryAllowed, setupClient } from '../../lib/api-client.js'
 import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import { header, icons, info, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSearch, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { shellQuote } from '../../ui/terminal.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { CLIENT_ADAPTERS, getClientAdapter, getPluginClientAdapter, listClientIds } from './clients/index.js'
 import { TOKEN_ENV_VAR as CODEX_TOKEN_ENV_VAR } from './clients/codex.js'
@@ -549,6 +550,8 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   // with it, so a failed or retried install leaves no unused credential.
   let mintedKeyId: number | undefined
   let mintedKeyNameUsed = ''
+  // When the minted key stops working: the server's default lifetime.
+  let mintedKeyExpiresAt: string | null = null
   if (!apiKey) {
     // -y always mints a key for the app, as the prompt's default does: a
     // reader key without --write, which must not install this login's
@@ -565,18 +568,22 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
 
     if (wantsNewKey) {
       const created = await withSpinner('Creating a scoped API key...', async () => {
-        const { data, error } = await createApiKey({
-          client,
-          body:
-            plugin === undefined
-              ? {
-                  name: mintedKeyName(adapter.id),
-                  role_type: write ? 'user' : 'reader',
-                  expires_at: null,
-                  permissions: null,
-                }
-              : pluginKeyBody(plugin, adapter.id, write),
-        })
+        const body =
+          plugin === undefined
+            ? {
+                name: mintedKeyName(adapter.id),
+                role_type: write ? 'user' : 'reader',
+                expires_at: null,
+                permissions: null,
+              }
+            : pluginKeyBody(plugin, adapter.id, write)
+        let { data, error } = await createApiKey({ client, body })
+        // A key never outlives the login that creates it: when the login ends
+        // sooner than the date asked for, the key ends with it.
+        const latest = latestExpiryAllowed(error)
+        if (latest !== null) {
+          ;({ data, error } = await createApiKey({ client, body: { ...body, expires_at: latest } }))
+        }
         if (error) throw new Error(getErrorMessage(error))
         if (!data) throw new Error('No response data from create API key')
         return data
@@ -587,6 +594,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       mintedKeyNameUsed = created.name
       newline()
       success(`Created API key "${created.name}" (${created.key_prefix}...)`)
+      mintedKeyExpiresAt = created.expires_at ?? null
     } else {
       // authenticatedApiKey (from ensureMcpAuth, above) is already bound to
       // target.url -- never requireAuth()'s ambient resolution, which
@@ -660,7 +668,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   let result = installed.result
   if (result.success && result.alreadyInstalled) {
     // The app kept its entry, and with it the key that entry sends.
-    result = await replaceRejectedKey(adapter, { url, apiKey: key, bridge }, before, mintedKey).catch(
+    result = await replaceRejectedKey(adapter, plugin, { url, apiKey: key, bridge }, before, mintedKey).catch(
       async (error: unknown) => {
         if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
         throw error
@@ -684,6 +692,15 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     mintedKey = false
   } else {
     success(`${adapter.label} configured.`)
+    // Only now is the minted key the one the app sends.
+    const expiry = mintedKey
+      ? mintedKeyExpiryNotice(
+          { clientId: adapter.id, plugin, url: target.url, deployFolders, groups, write },
+          mintedKeyExpiresAt,
+          target.url ?? getApiUrl(),
+        )
+      : null
+    if (expiry) info(expiry)
     const origin = originOf(mcpBaseUrl)
     // The login this command works with, for keys on this same instance.
     const current: Login = { url: target.url, apiKey: target.apiKey ?? authenticatedApiKey, origin }
@@ -783,14 +800,81 @@ function sentKey(adapter: McpClientAdapter, installed: string | undefined, entry
  * replaced with one that sends the key asked for now. A key that works, or
  * that cannot be checked, is left alone; the latter is said.
  */
+/** The install a hint names: the app, the plugin whose own entry it is, and the instance. */
+export interface McpInstall {
+  clientId: string
+  plugin?: string
+  /** The instance chosen with --url or the picker; none means the default one. */
+  url?: string
+  /** The folders a local bridge deploys from (--deploy-folder), already resolved. */
+  deployFolders?: string[]
+  /** The legacy --groups filter. */
+  groups?: string[]
+  /** Whether the install has the write tools. A bridge always does. */
+  write?: boolean
+}
+
+/**
+ * The `mcp remove` line for this install's own entry. A plugin's entry is
+ * removed only with --plugin: without it the app's Temps entry goes instead.
+ */
+export function mcpRemoveLine({ clientId, plugin }: McpInstall): string {
+  return `temps mcp remove ${clientId}${plugin === undefined ? '' : ` --plugin ${plugin}`}`
+}
+
+/**
+ * The `mcp add` line that makes this install again: the same plugin, the
+ * same instance (without --url it would configure the default one), the same
+ * bridge folders (without them it would connect over HTTP), and the same
+ * write access and groups.
+ */
+export function mcpAddLine({ clientId, plugin, url, deployFolders = [], groups = [], write }: McpInstall): string {
+  const args = [`temps mcp add ${clientId}`]
+  if (plugin !== undefined) args.push(`--plugin ${shellQuote(plugin)}`)
+  if (url) args.push(`--url ${shellQuote(url)}`)
+  for (const folder of deployFolders) args.push(`--deploy-folder ${shellQuote(folder)}`)
+  // --deploy-folder implies --write, so it is named only without a bridge.
+  if (write && deployFolders.length === 0) args.push('--write')
+  if (groups.length > 0) args.push(`--groups ${shellQuote(groups.join(','))}`)
+  return args.join(' ')
+}
+
+/** The server's lifetime for a key created without an expiry. */
+const DEFAULT_KEY_DAYS = 90
+
+/**
+ * What to say about a minted key's expiry once the app is configured with
+ * it: when it stops working, and how to renew it before then. Running
+ * `mcp add` again keeps a key the server still accepts, so renewing is a
+ * remove and an add of this same install. A key never outlives the login that
+ * created it, so one that got less than the default life renews only after a
+ * new login. That line names the instance: `temps login` alone does nothing
+ * while a login is saved.
+ */
+export function mintedKeyExpiryNotice(
+  install: McpInstall,
+  expiresAt: string | null,
+  instanceUrl: string,
+  now: Date = new Date(),
+): string | null {
+  if (!expiresAt) return null
+  const day = new Date(expiresAt)
+  if (Number.isNaN(day.getTime())) return null
+  const cutShort = day.getTime() - now.getTime() < (DEFAULT_KEY_DAYS - 1) * 24 * 60 * 60 * 1000
+  const login = cutShort ? `temps login ${shellQuote(instanceUrl)}, then ` : ''
+  const why = cutShort ? ', with this login' : ''
+  return `Its API key expires on ${day.toLocaleDateString()}${why}. To renew it, run ${login}${mcpRemoveLine(install)}, then ${mcpAddLine(install)}`
+}
+
 async function replaceRejectedKey(
   adapter: McpClientAdapter,
+  plugin: string | undefined,
   entry: McpServerEntry,
   installed: string | undefined,
   minted: boolean,
 ): Promise<InstallResult> {
   const kept: InstallResult = { success: true, alreadyInstalled: true }
-  const again = `run temps mcp remove ${adapter.id}, then this again`
+  const again = `run ${mcpRemoveLine({ clientId: adapter.id, plugin })}, then this again`
   const sends = sentKey(adapter, installed, entry)
   if (sends === undefined) {
     warning(

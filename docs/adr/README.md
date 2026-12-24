@@ -153,6 +153,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [132](./132-agent-access-keys-for-vaults.md) | Vault access for outside agents through bundle-scoped API keys, with an access log and alerts | Draft |  |
 | [133](./133-chat-channels-for-the-temps-assistant.md) | Chat channels for the Temps assistant, starting with Slack | Proposed |  |
 | [135](./135-host-policy-file.md) | A host policy file that denies capabilities the API cannot restore | Proposed |  |
+| [137](./137-workload-credential-delivery.md) | How a workload receives its credentials: delivery modes per environment, brokered credentials, and bounded API keys | Proposed |  |
 
 ## Supporting documents
 

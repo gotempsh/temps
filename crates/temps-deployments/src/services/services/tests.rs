@@ -6273,11 +6273,14 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
     );
     service.set_workflow_planner(Arc::new(planner));
 
-    let vars: HashMap<String, String> = service
+    let imported = service
         .job_import_env_variables(project.id, environment.id, container.container_id.clone())
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
+    assert!(
+        imported.secret_files.is_empty(),
+        "an environment on env delivery imports variables only"
+    );
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
     assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
     assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
     assert!(vars.contains_key("TEMPS_ASSET_PREFIX"), "{:?}", vars.keys());
@@ -6312,12 +6315,45 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
         service
             .job_import_env_variables(project.id, environment.id, container.container_id.clone())
             .await
-            .map(|vars| vars.into_iter().collect::<HashMap<String, String>>())
+            .map(|imported| {
+                imported
+                    .vars
+                    .into_iter()
+                    .collect::<HashMap<String, String>>()
+            })
     };
     assert_eq!(import().await?.get("TEMPS_API_TOKEN"), Some(&issued.token));
     tokens.delete_token(project.id, issued.token_id).await?;
     assert!(!import().await?.contains_key("TEMPS_API_TOKEN"));
     assert_eq!(token_rows().await?, 0, "the import minted no token");
+
+    // ADR-137: this worker cannot say how it created the container, so the
+    // environment's setting decides. Under `file` the run gets the
+    // credentials as files and its variables carry none of them.
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(!vars.contains_key("APP_SECRET"));
+    assert!(
+        vars.values().all(|value| !value.contains(SEEDED)),
+        "a variable still carries the credential"
+    );
+    assert_eq!(
+        vars.get("APP_SECRET_FILE").map(String::as_str),
+        Some("/run/secrets/APP_SECRET")
+    );
+    assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
+    let file = imported
+        .secret_files
+        .iter()
+        .find(|file| file.name == "APP_SECRET")
+        .ok_or("a file for APP_SECRET")?;
+    assert_eq!(file.value, SEEDED);
 
     // An unknown container is not found, by name.
     let other = service
@@ -6325,6 +6361,814 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
         .await;
     assert!(matches!(other, Err(DeploymentError::NotFound(_))));
     Ok(())
+}
+
+/// A deployer whose containers say they were created under `file` delivery
+/// while `under_file` holds, and hold `variables` in their environment.
+fn deployer_reporting_delivery(
+    under_file: Arc<std::sync::atomic::AtomicBool>,
+    variables: &[(&str, &str)],
+) -> MockContainerDeployer {
+    let variables: HashMap<String, String> = variables
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let mut deployer = MockContainerDeployer::new();
+    deployer.expect_get_container_info().returning(move |id| {
+        let mut labels = HashMap::new();
+        if under_file.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::services::credential_delivery::label_delivery(
+                &mut labels,
+                temps_workload_env::CredentialDelivery::File,
+            );
+        }
+        Ok(temps_deployer::ContainerInfo {
+            container_id: id.to_string(),
+            container_name: id.to_string(),
+            image_name: "nginx:latest".to_string(),
+            created_at: Utc::now(),
+            environment_vars: variables.clone(),
+            status: temps_deployer::ContainerStatus::Running,
+            labels,
+            ..Default::default()
+        })
+    });
+    deployer
+}
+
+/// A changed setting applies to the next deployment. Until then a job run
+/// starts the running deployment's image, so it gets the credentials the way
+/// that deployment did, in both directions.
+#[tokio::test]
+async fn a_job_beside_a_container_gets_credentials_as_that_container_did_until_the_next_deployment(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::workflow_planner::WorkflowPlanner;
+    use temps_entities::{env_var_environments, env_vars};
+
+    const SEEDED: &str = "seeded-switch-back-value-8d2e";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the switch-back job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    let var = env_vars::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(Some(environment.id)),
+        key: Set("APP_SECRET".to_string()),
+        value: Set(SEEDED.to_string()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    env_var_environments::ActiveModel {
+        env_var_id: Set(var.id),
+        environment_id: Set(environment.id),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    // The running container was created under `file`; the environment is
+    // on `env` (its default) now.
+    let created_under_file = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let deployer = deployer_reporting_delivery(
+        Arc::clone(&created_under_file),
+        &[
+            ("APP_SECRET", "in-the-running-container"),
+            ("HOST", "0.0.0.0"),
+        ],
+    );
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+    let server_config = Arc::new(temps_config::ServerConfig::new(
+        "127.0.0.1:3000".to_string(),
+        "postgresql://test".to_string(),
+        None,
+        Some("127.0.0.1:8000".to_string()),
+    )?);
+    service.set_workflow_planner(Arc::new(WorkflowPlanner::new(
+        db.clone(),
+        Arc::new(temps_deployment_logs::LogService::new(std::env::temp_dir())),
+        create_test_external_service_manager(db.clone()),
+        Arc::new(temps_config::ConfigService::new(server_config, db.clone())),
+        Arc::new(temps_error_tracking::DSNService::new(db.clone())),
+        create_test_encryption_service(),
+    )));
+
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "APP_SECRET" && file.value == SEEDED));
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(!vars.contains_key("APP_SECRET"), "{:?}", vars.keys());
+    assert_eq!(
+        vars.get("APP_SECRET_FILE").map(String::as_str),
+        Some("/run/secrets/APP_SECRET")
+    );
+
+    // The other way round: created under `env`, and the environment switched
+    // to `file` with no deployment since. Its code reads the environment, so
+    // the run copies what the container has.
+    created_under_file.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported.secret_files.is_empty());
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.len(), 2, "{:?}", vars.keys());
+    assert_eq!(
+        vars.get("APP_SECRET").map(String::as_str),
+        Some("in-the-running-container")
+    );
+    Ok(())
+}
+
+/// A container on this host that cannot be inspected refuses the import, and
+/// the error keeps what the deployer said for a caller that matches on it.
+#[tokio::test]
+async fn a_job_import_keeps_why_its_container_could_not_be_read(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the unreadable container job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    let mut deployer = MockContainerDeployer::new();
+    deployer.expect_get_container_info().returning(|id| {
+        Err(temps_deployer::DeployerError::ContainerNotFound(
+            id.to_string(),
+        ))
+    });
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+
+    let error = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await
+        .expect_err("a container that cannot be read gives no variables");
+    assert!(
+        matches!(
+            &error,
+            DeploymentError::JobContainerUnreadable {
+                project_id,
+                environment_id,
+                container_id,
+                source: temps_deployer::DeployerError::ContainerNotFound(_),
+            } if *project_id == project.id
+                && *environment_id == environment.id
+                && *container_id == container.container_id
+        ),
+        "{error:?}"
+    );
+    let problem = temps_core::problemdetails::Problem::from(error);
+    assert_eq!(
+        problem.status_code,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let body = serde_json::to_string(&problem.body)?;
+    assert!(body.contains(&container.container_id), "{body}");
+    Ok(())
+}
+
+/// A worker agent on a free port: it answers a container's info the way the
+/// real one does, with its labels and without its variables.
+async fn agent_reporting_delivery(
+    under_file: Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+    let agent = axum::Router::new().route(
+        "/agent/containers/{id}/info",
+        axum::routing::get(
+            move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                let mut labels = HashMap::from([("sh.temps.managed".into(), "true".into())]);
+                if under_file.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::services::credential_delivery::label_delivery(
+                        &mut labels,
+                        temps_workload_env::CredentialDelivery::File,
+                    );
+                }
+                let info = temps_deployer::ContainerInfo {
+                    container_id: id.clone(),
+                    container_name: id,
+                    labels,
+                    ..Default::default()
+                };
+                axum::Json(serde_json::json!({ "success": true, "data": info, "error": null }))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, agent).await;
+    });
+    Ok((address, server))
+}
+
+/// On a worker too the run follows the label of the container it runs beside,
+/// read over the agent's API, and not a setting changed since; its values are
+/// still recomputed, because the agent never returns them.
+#[tokio::test]
+async fn a_job_beside_a_worker_container_follows_the_label_its_agent_reports(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+    use temps_entities::{env_var_environments, env_vars};
+
+    const SEEDED: &str = "seeded-worker-label-value-3b7a";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the worker label job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    let var = env_vars::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(Some(environment.id)),
+        key: Set("APP_SECRET".to_string()),
+        value: Set(SEEDED.to_string()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    env_var_environments::ActiveModel {
+        env_var_id: Set(var.id),
+        environment_id: Set(environment.id),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let created_under_file = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (address, agent) = agent_reporting_delivery(Arc::clone(&created_under_file)).await?;
+    let node = nodes::ActiveModel {
+        name: Set("worker-label".to_string()),
+        token_hash: Set("unused".to_string()),
+        token_encrypted: Set(Some(
+            create_test_encryption_service().encrypt(b"agent-token")?,
+        )),
+        address: Set(address),
+        private_address: Set("127.0.0.1".to_string()),
+        role: Set("worker".to_string()),
+        status: Set("active".to_string()),
+        labels: Set(serde_json::json!({})),
+        capacity: Set(serde_json::json!({})),
+        dns_resolver_consecutive_failures: Set(0),
+        build_limits: Set(None),
+        public_ingress_enabled: Set(false),
+        public_ingress_unsupported_reasons: Set(serde_json::json!([])),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    let mut active: deployment_containers::ActiveModel = container.clone().into();
+    active.node_id = Set(Some(node.id));
+    active.update(db.as_ref()).await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+
+    // Created under `file`; the environment is on `env` (its default) now.
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "APP_SECRET" && file.value == SEEDED));
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(!vars.contains_key("APP_SECRET"), "{:?}", vars.keys());
+    assert!(vars.values().all(|value| !value.contains(SEEDED)));
+
+    // Created under `env`; the environment was switched to `file` since.
+    created_under_file.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery = Set(EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported.secret_files.is_empty());
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
+
+    // A worker that stops answering: the setting decides.
+    agent.abort();
+    let _ = agent.await;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "APP_SECRET"));
+    Ok(())
+}
+
+/// Insert a declared secret of `project` for every environment.
+async fn insert_declared_secret(
+    db: &Arc<temps_database::DbConnection>,
+    project_id: i32,
+    key: &str,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    temps_entities::secrets::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(None),
+        key: Set(key.to_string()),
+        value: Set(create_test_encryption_service().encrypt_string(value)?),
+        include_in_preview: Set(false),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    Ok(())
+}
+
+fn planner_for_test(
+    db: &Arc<temps_database::DbConnection>,
+) -> Result<crate::services::workflow_planner::WorkflowPlanner, Box<dyn std::error::Error>> {
+    let server_config = Arc::new(temps_config::ServerConfig::new(
+        "127.0.0.1:3000".to_string(),
+        "postgresql://test".to_string(),
+        None,
+        Some("127.0.0.1:8000".to_string()),
+    )?);
+    Ok(crate::services::workflow_planner::WorkflowPlanner::new(
+        db.clone(),
+        Arc::new(temps_deployment_logs::LogService::new(std::env::temp_dir())),
+        create_test_external_service_manager(db.clone()),
+        Arc::new(temps_config::ConfigService::new(server_config, db.clone())),
+        Arc::new(temps_error_tracking::DSNService::new(db.clone())),
+        create_test_encryption_service(),
+    ))
+}
+
+/// A declared secret that cannot be read under file delivery refuses the
+/// container with a typed error that keeps its cause: which secret, of
+/// which project, and the decryption failure itself, never its value. A
+/// missing planner is its own variant, so a caller can tell a wiring fault
+/// from an unreadable secret.
+#[tokio::test]
+async fn an_unreadable_declared_secret_under_file_delivery_keeps_its_cause(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::credential_delivery::GatherSecretsError;
+    use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the unreadable declared secret test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, _container) = setup_test_deployment(&db).await?;
+    // Stored without the encryption service: it cannot be decrypted.
+    let stored = temps_entities::secrets::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(None),
+        key: Set("SIGNING_SECRET".to_string()),
+        value: Set("not-a-ciphertext".to_string()),
+        include_in_preview: Set(false),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery = Set(EnvironmentCredentialDelivery::File);
+    let environment = active.update(db.as_ref()).await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    let missing = service
+        .file_delivery_secrets(&project, &environment, "the test container")
+        .await
+        .expect_err("file delivery cannot read secrets without the planner");
+    match missing {
+        DeploymentError::DeclaredSecretsPlannerMissing {
+            project_id,
+            environment_id,
+            ref what,
+        } => {
+            assert_eq!(project_id, project.id);
+            assert_eq!(environment_id, environment.id);
+            assert_eq!(what, "the test container");
+        }
+        other => panic!("expected DeclaredSecretsPlannerMissing, got {other:?}"),
+    }
+
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let unreadable = service
+        .file_delivery_secrets(&project, &environment, "the test container")
+        .await
+        .expect_err("an undecryptable secret cannot be delivered");
+    let message = unreadable.to_string();
+    match unreadable {
+        DeploymentError::DeclaredSecretsUnreadable {
+            project_id,
+            environment_id,
+            source:
+                GatherSecretsError::Decrypt {
+                    project_id: secret_project,
+                    secret_id,
+                    ref key,
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(project_id, project.id);
+            assert_eq!(environment_id, environment.id);
+            assert_eq!(secret_project, project.id);
+            assert_eq!(secret_id, stored.id);
+            assert_eq!(key, "SIGNING_SECRET");
+        }
+        ref other => panic!("expected DeclaredSecretsUnreadable from Decrypt, got {other:?}"),
+    }
+    assert!(message.contains("SIGNING_SECRET"), "{message}");
+    assert!(!message.contains("not-a-ciphertext"), "{message}");
+
+    // Under `env` nothing is read, so the same secret refuses nothing.
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery = Set(EnvironmentCredentialDelivery::Env);
+    let environment = active.update(db.as_ref()).await?;
+    assert!(service
+        .file_delivery_secrets(&project, &environment, "the test container")
+        .await?
+        .is_empty());
+    Ok(())
+}
+
+/// Under file delivery a variable with an ordinary name whose value
+/// contains a declared secret is a file for the deployment's replicas, so
+/// a job run beside them must not get it back in its configured
+/// environment: the cron import gives the delivery rule the declared
+/// secrets, as a replica's delivery does. Under `env` the run gets what it
+/// always got, and no secret files.
+#[tokio::test]
+async fn a_job_run_under_file_delivery_keeps_a_variable_containing_a_declared_secret_out_of_its_environment(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::{env_var_environments, env_vars};
+
+    const DECLARED: &str = "declared-secret-value-41a7c9";
+    let containing = format!("https://hooks.example.test/notify?sig={DECLARED}");
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the declared secret job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    insert_declared_secret(&db, project.id, "SIGNING_SECRET", DECLARED).await?;
+    // No credential marker in the name, no password in the URL: only its
+    // value containing the declared secret makes it a credential.
+    let var = env_vars::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(Some(environment.id)),
+        key: Set("WEBHOOK_TARGET".to_string()),
+        value: Set(containing.clone()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    env_var_environments::ActiveModel {
+        env_var_id: Set(var.id),
+        environment_id: Set(environment.id),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let mut service = create_deployment_service_for_test(db.clone());
+    service.deployer = Arc::new(deployer_reporting_delivery(
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        &[],
+    ));
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+
+    // Without the planner the declared secrets cannot be read: refused,
+    // never imported without them.
+    let refused = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await
+        .expect_err("file delivery needs the planner");
+    assert!(
+        refused.to_string().contains("workflow planner"),
+        "{refused}"
+    );
+
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(
+        vars.values().all(|value| !value.contains(DECLARED)),
+        "a variable of the run still carries the declared secret: {:?}",
+        vars.keys()
+    );
+    assert_eq!(
+        vars.get("WEBHOOK_TARGET_FILE").map(String::as_str),
+        Some("/run/secrets/WEBHOOK_TARGET")
+    );
+    let files: HashMap<&str, &str> = imported
+        .secret_files
+        .iter()
+        .map(|file| (file.name.as_str(), file.value.as_str()))
+        .collect();
+    assert_eq!(
+        files.get("WEBHOOK_TARGET").copied(),
+        Some(containing.as_str())
+    );
+    assert_eq!(files.get("SIGNING_SECRET").copied(), Some(DECLARED));
+
+    // Switched back to `env`: the run gets the variable in its environment,
+    // as it did before file delivery existed, and no files.
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::Env);
+    active.update(db.as_ref()).await?;
+    let mut on_worker: deployment_containers::ActiveModel = container.clone().into();
+    on_worker.node_id = Set(Some(insert_worker_node(&db).await?));
+    on_worker.update(db.as_ref()).await?;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported.secret_files.is_empty());
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.get("WEBHOOK_TARGET"), Some(&containing));
+    Ok(())
+}
+
+/// A variable its owner marked secret is a file under file delivery although
+/// neither its name nor its value says so: a planned deployment names it to
+/// its deploy job, a job run beside a container gets it as a file, and a
+/// promotion's or rollback's resolver marks it. One not marked stays a
+/// variable on each.
+#[tokio::test]
+async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::{env_var_environments, env_vars};
+
+    const MARKED: &str = "correct horse battery";
+    const MARKED_HEADERS: &str = "Authorization=Bearer%20manual-token";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the marked secret delivery test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, deployment, container) = setup_test_deployment(&db).await?;
+    for (key, value, is_secret) in [
+        ("SMTP_PASS", MARKED, true),
+        ("SMTP_HOST", "mail.example.test", false),
+        // The platform adds the project's header to it.
+        ("OTEL_EXPORTER_OTLP_HEADERS", MARKED_HEADERS, true),
+    ] {
+        let variable = env_vars::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(Some(environment.id)),
+            key: Set(key.to_string()),
+            value: Set(value.to_string()),
+            is_secret: Set(is_secret),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        env_var_environments::ActiveModel {
+            env_var_id: Set(variable.id),
+            environment_id: Set(environment.id),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+    }
+    // Deactivated, so the exporter keeps the headers the project set.
+    temps_entities::deployment_tokens::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("injected".to_string()),
+        token_hash: Set("withheld-token-hash".to_string()),
+        token_prefix: Set("dt_with".to_string()),
+        is_active: Set(false),
+        auto_injected: Set(true),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    let marked_names = std::collections::BTreeSet::from([
+        "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+        "SMTP_PASS".to_string(),
+    ]);
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    let environment = active.update(db.as_ref()).await?;
+
+    // A planned deployment.
+    let jobs = planner_for_test(&db)?
+        .create_deployment_jobs(
+            deployment.id,
+            temps_core::docker_socket_grant::DeployCaller::Platform,
+        )
+        .await?;
+    let config = jobs
+        .iter()
+        .find(|job| job.job_type == "DeployImageJob")
+        .and_then(|job| job.job_config.as_ref())
+        .ok_or("the deployment has a deploy job")?;
+    assert_eq!(
+        crate::services::credential_delivery::read_secret_variables(config),
+        marked_names
+    );
+    assert!(!config.to_string().contains(MARKED), "names only");
+    assert!(!config.to_string().contains("manual-token"), "names only");
+
+    // A job run beside the container.
+    let mut service = create_deployment_service_for_test(db.clone());
+    service.deployer = Arc::new(deployer_reporting_delivery(
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        &[],
+    ));
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(!vars.contains_key("SMTP_PASS"));
+    assert!(!vars.values().any(|value| value.contains("manual-token")));
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "OTEL_EXPORTER_OTLP_HEADERS"
+            && file.value.starts_with(MARKED_HEADERS)));
+    assert_eq!(
+        vars.get("SMTP_HOST").map(String::as_str),
+        Some("mail.example.test")
+    );
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "SMTP_PASS" && file.value == MARKED));
+
+    // What a promotion or rollback resolves.
+    let encryption_service = service.encryption_service.clone();
+    let resolved = crate::services::env_resolver::DeploymentEnvResolver {
+        db: db.clone(),
+        encryption_service: encryption_service.clone(),
+        config_service: service.config_service.clone(),
+        external_service_manager: create_test_external_service_manager(db.clone()),
+        dsn_service: Arc::new(temps_error_tracking::DSNService::new(db.clone())),
+        deployment_token_service: Arc::new(
+            crate::services::deployment_token_service::DeploymentTokenService::new(
+                db.clone(),
+                encryption_service,
+            ),
+        ),
+        secrets_resolver: Arc::new(tokio::sync::RwLock::new(None)),
+    }
+    .resolve(&project, &environment, &deployment)
+    .await?;
+    assert_eq!(resolved.secrets.names_in(&resolved.values), marked_names);
+    Ok(())
+}
+
+/// A promotion or rollback builds its deploy job without a fresh plan.
+/// Under file delivery it is given the environment's declared secrets, as a
+/// fresh deployment's job is, so its replicas' delivery moves a variable
+/// that contains one into a file. Under `env` it gets none, as before.
+#[tokio::test]
+async fn a_reused_image_deploy_under_file_delivery_gets_the_declared_secrets(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+
+    const DECLARED: &str = "declared-secret-value-9e30b2";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the reused image declared secret test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _) = setup_test_data(&db).await?;
+    insert_declared_secret(&db, project.id, "SIGNING_SECRET", DECLARED).await?;
+    let service = create_deployment_service_for_test(db.clone());
+
+    let configure = |environment: environments::Model| {
+        let service = &service;
+        let project = &project;
+        async move {
+            let builder = crate::jobs::DeployImageJobBuilder::new(
+                project.slug.clone(),
+                temps_core::docker_socket_grant::DeployCaller::Platform,
+            )
+            .job_id("deploy".to_string())
+            .build_job_id("build".to_string())
+            .target(crate::jobs::DeploymentTarget::Docker {
+                registry_url: "local".to_string(),
+                network: None,
+            })
+            .service_name(project.slug.clone());
+            service
+                .configure_reuse_deploy_builder(
+                    builder,
+                    project,
+                    &environment,
+                    "nginx:latest",
+                    &crate::services::credential_delivery::RuntimeVariables {
+                        values: HashMap::from([("SMTP_PASS".to_string(), "marked".to_string())]),
+                        secret_names: ["SMTP_PASS".to_string()].into(),
+                    },
+                )
+                .await
+        }
+    };
+    let as_files = environments::Model {
+        credential_delivery: EnvironmentCredentialDelivery::File,
+        ..environment.clone()
+    };
+
+    // Without the planner the deploy is refused, not built without them.
+    let Err(refused) = configure(as_files.clone()).await else {
+        panic!("file delivery needs the planner");
+    };
+    assert!(
+        refused.to_string().contains("reused image nginx:latest"),
+        "{refused}"
+    );
+
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+    let job = configure(as_files)
+        .await?
+        .build(Arc::new(MockContainerDeployer::new()))?;
+    assert_eq!(
+        job.config()
+            .secrets
+            .get("SIGNING_SECRET")
+            .map(String::as_str),
+        Some(DECLARED)
+    );
+    assert!(
+        job.config().secret_variables.contains("SMTP_PASS"),
+        "a variable marked secret is named to the replicas' delivery"
+    );
+
+    let job = configure(environment)
+        .await?
+        .build(Arc::new(MockContainerDeployer::new()))?;
+    assert!(job.config().secrets.is_empty(), "env delivery is unchanged");
+    Ok(())
+}
+
+async fn insert_worker_node(
+    db: &Arc<temps_database::DbConnection>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let node = nodes::ActiveModel {
+        name: Set("worker-declared".to_string()),
+        token_hash: Set("unused".to_string()),
+        token_encrypted: Set(None),
+        address: Set("https://127.0.0.1:1".to_string()),
+        private_address: Set("127.0.0.1".to_string()),
+        role: Set("worker".to_string()),
+        status: Set("active".to_string()),
+        labels: Set(serde_json::json!({})),
+        capacity: Set(serde_json::json!({})),
+        dns_resolver_consecutive_failures: Set(0),
+        build_limits: Set(None),
+        public_ingress_enabled: Set(false),
+        public_ingress_unsupported_reasons: Set(serde_json::json!([])),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    Ok(node.id)
 }
 
 // Helper function to setup a test deployment with a container
@@ -7575,9 +8419,10 @@ async fn a_reused_image_deploy_keeps_its_environments_recording() {
                     project,
                     &environment,
                     "nginx:latest",
-                    &std::collections::HashMap::new(),
+                    &Default::default(),
                 )
                 .await
+                .expect("an env environment needs no declared secrets")
                 .build(Arc::new(MockContainerDeployer::new()))
                 .expect("valid deploy job");
             job.config().recorded_egress
@@ -7664,9 +8509,10 @@ async fn a_reused_registry_image_is_pulled_with_the_projects_login() {
                 &project,
                 &environment,
                 image,
-                &std::collections::HashMap::new(),
+                &Default::default(),
             )
             .await
+            .expect("the reused image's job is configured")
             .build(Arc::new(MockContainerDeployer::new()))
             .expect("valid deploy job");
         assert_eq!(
