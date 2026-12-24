@@ -158,6 +158,7 @@ impl From<AdminGateServiceError> for Problem {
                     .with_title("Lockout Prevented")
                     .with_detail(err.to_string())
             }
+            ChangeRefused(refusal) => refusal.to_problem(),
             Database(_) | Serde(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(err.to_string()),
