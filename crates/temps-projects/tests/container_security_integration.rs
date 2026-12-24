@@ -19,7 +19,7 @@ use temps_workload::{ContainerCapability, ReadOnlyRoot};
 
 const MIGRATION: &str = "m20261122_000001_add_allowed_capabilities_to_projects";
 const ROOT_MIGRATION: &str = "m20261224_000003_project_read_only_root";
-const REFUSE_MIGRATION: &str = "m20261224_000006_project_refuse_root_images";
+const REFUSE_MIGRATION: &str = "m20261224_000020_project_refuse_root_images";
 
 async fn column_exists(db: &DatabaseConnection, column: &str) -> Result<bool, sea_orm::DbErr> {
     Ok(db

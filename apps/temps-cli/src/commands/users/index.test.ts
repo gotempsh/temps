@@ -4,6 +4,7 @@
 import { test, expect, describe } from 'bun:test'
 import { parseRolesInput, parseUserId } from './index.js'
 import { registerUsersCommands } from './index.js'
+import { registerUsersEndpoints } from './endpoints.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
 describe('parseRolesInput', () => {
@@ -87,5 +88,42 @@ describe('users create credential sources', () => {
       { stdin: CREDENTIAL_SENTINEL })
     expect(run.error).toBeUndefined()
     expect(credentialBody(run, 'POST /users').password).toBe(CREDENTIAL_SENTINEL)
+  })
+})
+
+describe('users role-requests', () => {
+  const REQUEST = '0b7f3f2e-8f0c-4a55-9b6e-2a1c4d5e6f70'
+  const replaced = () =>
+    new Response(
+      JSON.stringify({ title: 'Role Request Replaced', status: 409, detail: 'The request was replaced by a newer one.' }),
+      { status: 409, headers: { 'Content-Type': 'application/problem+json' } },
+    )
+
+  test('confirm and dismiss name the request that was listed', async () => {
+    const run = await runWithApi(registerUsersEndpoints,
+      ['users', 'role-requests', 'confirm', '4', REQUEST, '--yes'],
+      { [`POST /users/4/sso-role-elevation/${REQUEST}/confirm`]: { granted: true, requested_role: 'admin' } })
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual([`POST /users/4/sso-role-elevation/${REQUEST}/confirm`])
+
+    const dismissed = await runWithApi(registerUsersEndpoints,
+      ['users', 'role-requests', 'dismiss', '4', REQUEST],
+      { [`DELETE /users/4/sso-role-elevation/${REQUEST}`]: {} })
+    expect(dismissed.requests).toEqual([`DELETE /users/4/sso-role-elevation/${REQUEST}`])
+  })
+
+  test('a request that was replaced since fails with the reason', async () => {
+    const run = await runWithApi(registerUsersEndpoints,
+      ['users', 'role-requests', 'confirm', '4', REQUEST, '--yes'],
+      { [`POST /users/4/sso-role-elevation/${REQUEST}/confirm`]: replaced })
+    expect(run.exitCode !== 0 || run.error !== undefined).toBe(true)
+    expect(`${run.stdout}${run.stderr}${run.error?.message ?? ''}`).toContain('replaced by a newer one')
+  })
+
+  test('the user id alone is not enough to decide', async () => {
+    const run = await runWithApi(registerUsersEndpoints,
+      ['users', 'role-requests', 'confirm', '4', '--yes'], {})
+    expect(run.requests).toEqual([])
+    expect(run.exitCode !== 0 || run.error !== undefined).toBe(true)
   })
 })
