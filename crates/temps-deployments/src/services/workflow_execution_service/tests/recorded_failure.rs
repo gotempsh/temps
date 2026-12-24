@@ -357,6 +357,62 @@ async fn a_missing_deployment_is_reported_and_not_announced(
     Ok(())
 }
 
+/// The event is the only trigger of alarms and webhooks, and it used to be
+/// sent after the project was read for the telemetry labels: with that read
+/// waiting (here on a lock held on `projects` until the event arrived), a
+/// failure already committed stayed unannounced for as long. The event goes
+/// out first now.
+#[tokio::test]
+async fn the_failure_event_is_sent_before_the_project_is_read_for_telemetry(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment) = create_test_data(&db).await?;
+    let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+    let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+    let mut events = queue.subscribe();
+    let service = Arc::new(service_publishing_to(db.clone(), queue).await?);
+
+    let projects_locked = db.begin().await?;
+    projects_locked
+        .execute_unprepared("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let recording = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .mark_deployment_failed(deployment.id, REASON.to_string())
+                .await
+        }
+    });
+
+    let announced = async {
+        loop {
+            if let temps_core::Job::DeploymentFailed(event) = events.recv().await? {
+                return Ok::<_, temps_core::QueueError>(event);
+            }
+        }
+    };
+    let event = tokio::time::timeout(std::time::Duration::from_secs(10), announced)
+        .await
+        .map_err(|_| "DeploymentFailed was not published while the project read was waiting")??;
+    assert_eq!(event.deployment_id, deployment.id);
+    assert_eq!(event.environment_name, environment.name);
+    assert_eq!(event.error_message.as_deref(), Some(REASON));
+
+    projects_locked.commit().await?;
+    recording.await??;
+    let announced = failures_published(&mut events).await;
+    assert!(announced.is_empty(), "announced once: {announced:?}");
+    Ok(())
+}
+
 /// A workflow one of whose jobs recorded the failure itself runs no
 /// statement before announcing it. The state used to be read first, and
 /// with the database gone right after the job's commit that read counted as

@@ -234,6 +234,18 @@ impl RemoteDeploymentService {
         Ok(environment)
     }
 
+    /// Record on `project` that a deployment of it was just created, for
+    /// the project list's "last deployed" order.
+    pub async fn stamp_last_deployment(
+        &self,
+        project: projects::Model,
+    ) -> Result<(), RemoteDeploymentError> {
+        let mut active_project: projects::ActiveModel = project.into();
+        active_project.last_deployment = Set(Some(chrono::Utc::now()));
+        active_project.update(self.db.as_ref()).await?;
+        Ok(())
+    }
+
     // =========================================================================
     // External Image Operations
     // =========================================================================
@@ -782,6 +794,40 @@ mod tests {
         ] {
             assert!(matches!(error, RemoteDeploymentError::Database(_)));
         }
+    }
+
+    /// The deploy that stamps its project as deployed stamps that project
+    /// alone, and reports a write that failed.
+    #[tokio::test]
+    async fn stamping_the_last_deployment_touches_that_project_alone() {
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("Failed to create test database");
+        let db = test_db.connection_arc();
+        let service = RemoteDeploymentService::new(db.clone());
+        let deployed = create_test_project_named(db.as_ref(), "deployed").await;
+        let neighbour = create_test_project_named(db.as_ref(), "neighbour").await;
+        let project = service.deployment_project(deployed).await.unwrap();
+        assert_eq!(project.last_deployment, None);
+
+        service
+            .stamp_last_deployment(project.clone())
+            .await
+            .unwrap();
+
+        let stamped = service.deployment_project(deployed).await.unwrap();
+        assert!(stamped.last_deployment.is_some());
+        assert_eq!(stamped.name, project.name);
+        let untouched = service.deployment_project(neighbour).await.unwrap();
+        assert_eq!(untouched.last_deployment, None);
+
+        let refusing = service_over(
+            mock_db()
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        );
+        let error = refusing.stamp_last_deployment(project).await.unwrap_err();
+        assert!(matches!(error, RemoteDeploymentError::Database(_)));
     }
 
     #[tokio::test]

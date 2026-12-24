@@ -1965,6 +1965,26 @@ impl WorkflowExecutionService {
         cancelled_reason: Option<String>,
         event_message: Option<String>,
     ) {
+        // The event goes out before anything is read for telemetry: it is
+        // the only trigger of alarms and webhooks, the failure is already
+        // committed, and nothing sends it again if this future is dropped or
+        // that read waits on the pool.
+        let event = Job::DeploymentFailed(temps_core::DeploymentFailedJob {
+            deployment_id: updated_deployment.id,
+            project_id: updated_deployment.project_id,
+            environment_id: updated_deployment.environment_id,
+            environment_name,
+            error_message: event_message,
+        });
+        if let Err(e) = self.queue.send(event).await {
+            error!("Failed to send DeploymentFailed event: {}", e);
+        } else {
+            debug!(
+                "Sent DeploymentFailed event for deployment {}",
+                updated_deployment.id
+            );
+        }
+
         // Best-effort labels used only for failure telemetry. Only a failure
         // looks the project up, so other status transitions do not pay for
         // an unrelated query.
@@ -1983,22 +2003,6 @@ impl WorkflowExecutionService {
                 ),
                 _ => (None, None, None),
             };
-
-        let event = Job::DeploymentFailed(temps_core::DeploymentFailedJob {
-            deployment_id: updated_deployment.id,
-            project_id: updated_deployment.project_id,
-            environment_id: updated_deployment.environment_id,
-            environment_name,
-            error_message: event_message,
-        });
-        if let Err(e) = self.queue.send(event).await {
-            error!("Failed to send DeploymentFailed event: {}", e);
-        } else {
-            debug!(
-                "Sent DeploymentFailed event for deployment {}",
-                updated_deployment.id
-            );
-        }
 
         // Anonymous telemetry: terminal failure point. The raw
         // `cancelled_reason` may contain build logs / paths / repo
