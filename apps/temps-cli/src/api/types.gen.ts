@@ -8397,6 +8397,20 @@ export type ConnectedService = {
 };
 
 /**
+ * What the caller may do through a connection.
+ */
+export type ConnectionAccessResponse = {
+    /**
+     * May read repositories through it (copy, deploy, attach to a project).
+     */
+    read: boolean;
+    /**
+     * May change repositories through it (create, commit, open pull requests).
+     */
+    write: boolean;
+};
+
+/**
  * Per-upstream concurrent-connection limiting. Protects the proxy's own
  * connection/file-descriptor budget from a single slow or malicious
  * customer upstream — independent of the request/idle timeouts in
@@ -8430,6 +8444,12 @@ export type ConnectionListResponse = {
 };
 
 export type ConnectionResponse = {
+    /**
+     * What the caller of this request may do through the connection, worked
+     * out by the same check every use goes through. Show it; don't re-derive
+     * it.
+     */
+    access: ConnectionAccessResponse;
     account_name: string;
     account_type: string;
     consecutive_health_failures: number;
@@ -8459,7 +8479,23 @@ export type ConnectionResponse = {
     last_sync_error?: string | null;
     last_sync_error_at?: string | null;
     last_synced_at?: string | null;
+    /**
+     * The person who connected it, by name; null when nobody did (an
+     * installation created without a signed-in user) or the user is gone.
+     */
+    owner_name?: string | null;
     provider_id: number;
+    /**
+     * Who may use the connection: `personal` (only the person who
+     * connected it) or `team` (everyone on this Temps, within their
+     * permissions).
+     */
+    scope: GitConnectionScope;
+    /**
+     * The person who connected it, when it is shared with the team; null
+     * for a personal connection or one nobody connected.
+     */
+    shared_by?: string | null;
     /**
      * Running count of repositories persisted by the current (or most
      * recent) sync. Resets to 0 when a new sync begins; useful for showing
@@ -21022,6 +21058,11 @@ export type GitChangedFile = {
      */
     staged: boolean;
 };
+
+/**
+ * Who may use a git connection.
+ */
+export type GitConnectionScope = 'personal' | 'team';
 
 /**
  * Git push event information that triggered the deployment
@@ -47269,6 +47310,14 @@ export type UpdateComposeSecurityRequest = {
 
 export type UpdateConfigBody = {
     config?: ProviderConfig | null;
+};
+
+/**
+ * Fields of a git connection that can be changed. Absent fields are left as
+ * they are.
+ */
+export type UpdateConnectionRequest = {
+    scope?: GitConnectionScope | null;
 };
 
 export type UpdateConnectorRequest = {
@@ -74021,6 +74070,50 @@ export type GetConnectionResponses = {
 
 export type GetConnectionResponse = GetConnectionResponses[keyof GetConnectionResponses];
 
+export type UpdateConnectionData = {
+    body: UpdateConnectionRequest;
+    path: {
+        /**
+         * Connection ID
+         */
+        connection_id: number;
+    };
+    query?: never;
+    url: '/git-connections/{connection_id}';
+};
+
+export type UpdateConnectionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not the connection's owner, or an administrator sharing someone else's connection
+     */
+    403: unknown;
+    /**
+     * Connection not found
+     */
+    404: unknown;
+    /**
+     * The connection has no owner and cannot be made personal
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateConnectionResponses = {
+    /**
+     * The connection after the change
+     */
+    200: ConnectionResponse;
+};
+
+export type UpdateConnectionResponse = UpdateConnectionResponses[keyof UpdateConnectionResponses];
+
 export type ActivateConnectionData = {
     body?: never;
     path: {
@@ -74272,7 +74365,7 @@ export type CreateRepositoryData = {
 
 export type CreateRepositoryErrors = {
     /**
-     * Invalid name, owner or description, or the connection is inactive
+     * Invalid name, owner or description, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74280,15 +74373,15 @@ export type CreateRepositoryErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
     /**
-     * A repository with that name already exists
+     * A repository with that name already exists, or the connection is deactivated
      */
     409: unknown;
     /**
@@ -74328,7 +74421,7 @@ export type CommitRepositoryFilesData = {
 
 export type CommitRepositoryFilesErrors = {
     /**
-     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive
+     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74336,15 +74429,15 @@ export type CommitRepositoryFilesErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
     /**
-     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)
+     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated
      */
     409: unknown;
     /**
@@ -74388,7 +74481,7 @@ export type OpenRepositoryPullRequestData = {
 
 export type OpenRepositoryPullRequestErrors = {
     /**
-     * Invalid title, branch or body, or the connection is inactive
+     * Invalid title, branch or body, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -74396,13 +74489,17 @@ export type OpenRepositoryPullRequestErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
+    /**
+     * The connection is deactivated
+     */
+    409: unknown;
     /**
      * The git provider rejected or failed the request
      */
@@ -75802,7 +75899,7 @@ export type CreatePlanErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the repository's git connection is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
 };
@@ -87276,7 +87373,7 @@ export type SetGroupRepositoryErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or no access to every project in the group
+     * Insufficient permissions, no access to every project in the group, or a git connection that is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
     /**
@@ -87479,7 +87576,7 @@ export type CreateProjectErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
+     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
      */
     403: unknown;
     /**
@@ -87746,13 +87843,17 @@ export type UpdateProjectErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -106760,13 +106861,17 @@ export type UpdateGitSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again. Or another change to its git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -106812,6 +106917,10 @@ export type ReinstallGithubWebhookErrors = {
      */
     404: unknown;
     /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -106855,6 +106964,10 @@ export type ReinstallGitlabWebhookErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -112188,13 +112301,17 @@ export type UpdateProjectSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
+     * Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */

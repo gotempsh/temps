@@ -582,12 +582,17 @@ pub async fn instantiate_template(
             ));
         }
         permission_guard!(auth, GitConnectionsRead);
-        // The fork runs later; a connection that is missing or not the
-        // caller's must fail now, before the project is created.
+        // The fork runs later; a connection the caller may not write through
+        // (missing, someone else's and not shared) must fail now, before the
+        // project is created.
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
             .await
             .map_err(Problem::from)?;
     }
@@ -1065,7 +1070,27 @@ pub async fn retry_instantiation(
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
+            .await
+            .map_err(Problem::from)?;
+    } else if let Some(connection_id) = connection_left_to_attach(&plan) {
+        // Its owner may have taken the connection back since the repository
+        // was created through it.
+        state
+            .engine
+            .git
+            .authorize(
+                &temps_git::ConnectionCaller::with_checked_permission(
+                    auth.user_id(),
+                    temps_git::ConnectionAccess::Read,
+                ),
+                connection_id,
+                temps_git::ConnectionAccess::Read,
+            )
             .await
             .map_err(Problem::from)?;
     }
@@ -1098,6 +1123,17 @@ pub async fn retry_instantiation(
     response.status = InstantiationStatus::Running;
     response.error = None;
     Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+/// The connection of the repository `plan` created earlier, if a service that
+/// has yet to be created may be attached to it.
+pub(crate) fn connection_left_to_attach(plan: &InstantiationPlan) -> Option<i32> {
+    plan.fork.as_ref()?;
+    plan.services
+        .iter()
+        .any(|service| service.project_id.is_none())
+        .then(|| plan.repository.as_ref()?.git_provider_connection_id)
+        .flatten()
 }
 
 #[cfg(test)]
