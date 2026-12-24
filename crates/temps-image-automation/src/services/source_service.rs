@@ -9,6 +9,16 @@
 //! generation the scan read, so a scan that was in flight when the source was
 //! repointed stores nothing.
 //!
+//! Two scans of one source are kept apart by `claim_seq`. Every claim
+//! increases it, and every scan-state write is also conditional on the number
+//! the scan claimed with: when a claim expires before its scan ends and
+//! another scan starts, the older one stores nothing, whatever it found. The
+//! number a scan held when it recorded an attempt is that attempt's identity
+//! (`last_attempt_seq`), carried by the deployment request.
+//!
+//! A person's write names the configuration it was made for
+//! ([`config_version`]) and is refused when the row is another one by then.
+//!
 //! `next_scan_at` is always written and compared with the database's clock
 //! (`now()`), never this process's: the claim compares it to `now()`, and a
 //! control plane whose clock runs ahead of its database would otherwise write
@@ -44,6 +54,18 @@ const MAX_STORED_ERROR_CHARS: usize = 500;
 pub(crate) const STATUS_OK: &str = "ok";
 pub(crate) const STATUS_NO_MATCH: &str = "no_match";
 pub(crate) const STATUS_FAILED: &str = "failed";
+
+/// Outstanding rollouts: deployments that are on their way to becoming an
+/// environment's current one.
+const IN_FLIGHT_DEPLOYMENT_STATES: [&str; 5] =
+    ["pending", "running", "deploying", "built", "ready"];
+
+/// An opaque name for one configuration of one source: it changes with every
+/// configuration write, and a source removed and created again never reuses
+/// one. A write that carries it applies only to that configuration.
+pub fn config_version(source: &sources::Model) -> String {
+    format!("{}.{}", source.id, source.generation)
+}
 
 /// What a person configures on an image source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +106,16 @@ pub struct DeploymentTarget {
     pub current_image: Option<String>,
     pub health_check_path: Option<String>,
     pub command: Option<Vec<String>>,
+}
+
+/// What an environment runs and whether something else is on its way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RolloutState {
+    /// `image_name` of the environment's current deployment.
+    pub current_image: Option<String>,
+    /// A deployment other than the current one is pending, building or
+    /// deploying: when it finishes, the environment runs that one.
+    pub outstanding: bool,
 }
 
 pub struct ImageSourceService {
@@ -140,11 +172,17 @@ impl ImageSourceService {
     /// Changing what is followed (the repository or the policy) forgets the
     /// scan state, so the first scan of the new target deploys what it
     /// resolves. Changing only the interval or pausing keeps it.
+    ///
+    /// With `expected_version`, the write applies only while the source is
+    /// still the configuration that version names ([`config_version`]);
+    /// otherwise nothing is written and the error says it changed. Without
+    /// one, the write replaces whatever is there.
     pub async fn put(
         &self,
         project_id: i32,
         environment_id: i32,
         config: ImageSourceConfig,
+        expected_version: Option<&str>,
         configured_by: Option<i32>,
     ) -> Result<SavedImageSource, ImageAutomationError> {
         // Validate everything before touching the database.
@@ -173,8 +211,6 @@ impl ImageSourceService {
         }
 
         let project = self.project(project_id).await?;
-        let environment = self.environment(project_id, environment_id).await?;
-        refuse_ineligible(&project, &environment)?;
 
         let txn = self
             .db
@@ -183,13 +219,34 @@ impl ImageSourceService {
             .map_err(ImageAutomationError::database(
                 "begin saving the image source",
             ))?;
-        let existing = sources::Entity::find()
-            .filter(sources::Column::EnvironmentId.eq(environment_id))
-            .filter(sources::Column::ProjectId.eq(project_id))
-            .lock_exclusive()
+        // Deleting an environment locks its row, removes its image source and
+        // marks it deleted in one transaction. Holding the row here until the
+        // source is written means a source is never saved for an environment
+        // that is deleted, or being deleted: a deleted environment's row is
+        // reused when one with its name or branch is created again, and a
+        // source left on it would start deploying there.
+        let environment = environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::DeletedAt.is_null())
+            .lock_shared()
             .one(&txn)
             .await
-            .map_err(ImageAutomationError::database("lock the image source"))?;
+            .map_err(ImageAutomationError::database("lock the environment"))?
+            .ok_or(ImageAutomationError::EnvironmentNotFound {
+                project_id,
+                environment_id,
+            })?;
+        refuse_ineligible(&project, &environment)?;
+        let existing = Self::lock_source(&txn, project_id, environment_id).await?;
+        if let Some(expected) = expected_version {
+            let current = existing.as_ref().map(config_version);
+            if current.as_deref() != Some(expected) {
+                return Err(ImageAutomationError::SourceChanged {
+                    project_id,
+                    environment_id,
+                });
+            }
+        }
 
         let after = match existing.clone() {
             Some(current) => {
@@ -229,11 +286,21 @@ impl ImageSourceService {
                     model.last_attempted_tag = Set(None);
                     model.last_attempted_digest = Set(None);
                     model.last_attempted_at = Set(None);
+                    // A deployment request still on its way for what was
+                    // followed before finds no attempt of that number.
+                    model.last_attempt_seq = Set(None);
+                    model.last_attempt_settled_at = Set(None);
+                    model.last_attempt_resent_at = Set(None);
                 }
                 let updated = model
                     .update(&txn)
                     .await
                     .map_err(ImageAutomationError::database("update the image source"))?;
+                let updated = if moved_registry {
+                    Self::inherit_registry_wait(&txn, updated).await?
+                } else {
+                    updated
+                };
                 if retargeted || resumed {
                     Self::make_due(&txn, updated.id).await?
                 } else if shortened {
@@ -242,39 +309,42 @@ impl ImageSourceService {
                     updated
                 }
             }
-            None => sources::ActiveModel {
-                project_id: Set(project_id),
-                environment_id: Set(environment_id),
-                registry_host: Set(repository.registry_host.clone()),
-                repository: Set(repository.repository.clone()),
-                policy: Set(config.policy.as_str().to_string()),
-                tag: Set(tag),
-                semver_range: Set(semver_range),
-                tag_pattern: Set(tag_pattern),
-                interval_seconds: Set(interval_seconds),
-                paused: Set(config.paused),
-                generation: Set(0),
-                // `next_scan_at` is left to its column default, `now()`.
-                consecutive_failures: Set(0),
-                configured_by: Set(configured_by),
-                ..Default::default()
-            }
-            .insert(&txn)
-            .await
-            .map_err(|error| {
-                // Two creates for one environment: the unique index decides.
-                if is_unique_violation(&error) {
-                    ImageAutomationError::ConcurrentWrite {
-                        project_id,
-                        environment_id,
-                    }
-                } else {
-                    ImageAutomationError::Database {
-                        operation: "create the image source",
-                        source: error,
-                    }
+            None => {
+                let created = sources::ActiveModel {
+                    project_id: Set(project_id),
+                    environment_id: Set(environment_id),
+                    registry_host: Set(repository.registry_host.clone()),
+                    repository: Set(repository.repository.clone()),
+                    policy: Set(config.policy.as_str().to_string()),
+                    tag: Set(tag),
+                    semver_range: Set(semver_range),
+                    tag_pattern: Set(tag_pattern),
+                    interval_seconds: Set(interval_seconds),
+                    paused: Set(config.paused),
+                    generation: Set(0),
+                    // `next_scan_at` is left to its column default, `now()`.
+                    consecutive_failures: Set(0),
+                    configured_by: Set(configured_by),
+                    ..Default::default()
                 }
-            })?,
+                .insert(&txn)
+                .await
+                .map_err(|error| {
+                    // Two creates for one environment: the unique index decides.
+                    if is_unique_violation(&error) {
+                        ImageAutomationError::ConcurrentWrite {
+                            project_id,
+                            environment_id,
+                        }
+                    } else {
+                        ImageAutomationError::Database {
+                            operation: "create the image source",
+                            source: error,
+                        }
+                    }
+                })?;
+                Self::inherit_registry_wait(&txn, created).await?
+            }
         };
         txn.commit()
             .await
@@ -287,33 +357,65 @@ impl ImageSourceService {
     }
 
     /// Stop the environment following an image. Returns the removed row.
+    ///
+    /// `expected_version` is the configuration the caller was shown
+    /// ([`config_version`]): the row is removed only if it is still that
+    /// one, checked on the locked row in the transaction that removes it.
     pub async fn delete(
         &self,
         project_id: i32,
         environment_id: i32,
+        expected_version: &str,
     ) -> Result<sources::Model, ImageAutomationError> {
-        let source = self.require(project_id, environment_id).await?;
+        self.environment(project_id, environment_id).await?;
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(ImageAutomationError::database(
+                "begin removing the image source",
+            ))?;
+        let source =
+            Self::lock_expected(&txn, project_id, environment_id, expected_version).await?;
         // By primary key, and still scoped to the project the caller was
         // authorized for.
         sources::Entity::delete_many()
             .filter(sources::Column::Id.eq(source.id))
             .filter(sources::Column::ProjectId.eq(project_id))
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await
             .map_err(ImageAutomationError::database("delete the image source"))?;
+        txn.commit().await.map_err(ImageAutomationError::database(
+            "commit removing the image source",
+        ))?;
         Ok(source)
     }
 
     /// Make the source due now. With `redeploy`, also forget the digest that
     /// was last attempted, so the scan deploys what it resolves even when the
     /// registry has not changed (after a failed deployment or a rollback).
+    ///
+    /// `expected_version` is the configuration the caller was shown: a
+    /// source that follows something else by now is not scanned, and above
+    /// all not redeployed, on the strength of what somebody saw before.
+    /// Returns the row as this request left it.
     pub async fn request_sync(
         &self,
         project_id: i32,
         environment_id: i32,
+        expected_version: &str,
         redeploy: bool,
     ) -> Result<sources::Model, ImageAutomationError> {
-        let source = self.require(project_id, environment_id).await?;
+        self.environment(project_id, environment_id).await?;
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(ImageAutomationError::database(
+                "begin scheduling the image source scan",
+            ))?;
+        let source =
+            Self::lock_expected(&txn, project_id, environment_id, expected_version).await?;
         if source.paused {
             return Err(ImageAutomationError::SourcePaused {
                 project_id,
@@ -323,15 +425,19 @@ impl ImageSourceService {
         let mut update = sources::Entity::update_many()
             .col_expr(sources::Column::NextScanAt, due_now())
             .col_expr(sources::Column::UpdatedAt, Expr::value(chrono::Utc::now()))
-            // A scan already in flight read the old generation and stores
+            // A scan already in flight claimed with the old number and stores
             // nothing; the scan this request asks for is the one that counts.
+            // The configuration, and so its version, is unchanged.
             .col_expr(
-                sources::Column::Generation,
-                Expr::col(sources::Column::Generation).add(1),
+                sources::Column::ClaimSeq,
+                Expr::col(sources::Column::ClaimSeq).add(1),
             )
             .filter(sources::Column::Id.eq(source.id))
             .filter(sources::Column::ProjectId.eq(project_id));
         if redeploy {
+            // With the attempt goes its number: a deployment request still on
+            // its way for it creates nothing, and the scan asked for here
+            // records and deploys afresh.
             update = update
                 .col_expr(
                     sources::Column::LastAttemptedDigest,
@@ -340,15 +446,71 @@ impl ImageSourceService {
                 .col_expr(
                     sources::Column::LastAttemptedTag,
                     Expr::value(None::<String>),
+                )
+                .col_expr(sources::Column::LastAttemptSeq, Expr::value(None::<i64>))
+                .col_expr(
+                    sources::Column::LastAttemptSettledAt,
+                    Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+                )
+                .col_expr(
+                    sources::Column::LastAttemptResentAt,
+                    Expr::value(None::<chrono::DateTime<chrono::Utc>>),
                 );
         }
-        update
-            .exec(self.db.as_ref())
+        let updated = update
+            .exec_with_returning(&txn)
             .await
             .map_err(ImageAutomationError::database(
                 "schedule the image source scan",
-            ))?;
-        self.require(project_id, environment_id).await
+            ))?
+            .into_iter()
+            .next()
+            .ok_or(ImageAutomationError::SourceChanged {
+                project_id,
+                environment_id,
+            })?;
+        txn.commit().await.map_err(ImageAutomationError::database(
+            "commit scheduling the image source scan",
+        ))?;
+        Ok(updated)
+    }
+
+    /// The environment's source, locked until the transaction ends.
+    async fn lock_source(
+        txn: &sea_orm::DatabaseTransaction,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Option<sources::Model>, ImageAutomationError> {
+        sources::Entity::find()
+            .filter(sources::Column::EnvironmentId.eq(environment_id))
+            .filter(sources::Column::ProjectId.eq(project_id))
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(ImageAutomationError::database("lock the image source"))
+    }
+
+    /// The environment's source, locked, only if it is still the
+    /// configuration `expected_version` names.
+    async fn lock_expected(
+        txn: &sea_orm::DatabaseTransaction,
+        project_id: i32,
+        environment_id: i32,
+        expected_version: &str,
+    ) -> Result<sources::Model, ImageAutomationError> {
+        let source = Self::lock_source(txn, project_id, environment_id)
+            .await?
+            .ok_or(ImageAutomationError::SourceNotFound {
+                project_id,
+                environment_id,
+            })?;
+        if config_version(&source) != expected_version {
+            return Err(ImageAutomationError::SourceChanged {
+                project_id,
+                environment_id,
+            });
+        }
+        Ok(source)
     }
 
     // ------------------------------------------------------------------
@@ -359,6 +521,11 @@ impl ImageSourceService {
     /// also moves its `next_scan_at` one interval (±10%) ahead, so a second
     /// process running the same statement does not see it, and a process that
     /// dies mid-scan leaves a row that becomes due again by itself.
+    ///
+    /// It also increases the row's `claim_seq` and returns it: the number
+    /// this scan must still hold when it stores anything. A scan that
+    /// outlasts its claim is claimed again by somebody else, and from then on
+    /// only that newer scan writes.
     ///
     /// Sources whose environment or project was removed are never claimed,
     /// and neither is one whose registry asked callers to wait until a time
@@ -384,7 +551,8 @@ WITH due AS (
 )
 UPDATE environment_image_sources s
 SET next_scan_at = now()
-    + (s.interval_seconds * (0.9 + random() * 0.2)) * interval '1 second'
+        + (s.interval_seconds * (0.9 + random() * 0.2)) * interval '1 second',
+    claim_seq = s.claim_seq + 1
 FROM due
 WHERE s.id = due.id
 RETURNING s.*
@@ -398,121 +566,161 @@ RETURNING s.*
 
     /// Store a scan that read the registry and found nothing new to deploy:
     /// `resolved` is what the policy selected, or `None` when no tag
-    /// qualifies.
+    /// qualifies. Returns whether it was stored: `false` when the scan no
+    /// longer holds its claim ([`still_claimed`]).
     pub(crate) async fn record_seen(
         &self,
         source: &sources::Model,
         resolved: Option<&ResolvedImage>,
-    ) -> Result<(), ImageAutomationError> {
+    ) -> Result<bool, ImageAutomationError> {
         let now = chrono::Utc::now();
         let status = if resolved.is_some() {
             STATUS_OK
         } else {
             STATUS_NO_MATCH
         };
-        sources::Entity::update_many()
-            .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
-            .col_expr(
-                sources::Column::LastScanStatus,
-                Expr::value(Some(status.to_string())),
-            )
-            .col_expr(sources::Column::LastScanError, Expr::value(None::<String>))
-            .col_expr(sources::Column::ConsecutiveFailures, Expr::value(0))
-            .col_expr(
-                sources::Column::LastSeenTag,
-                Expr::value(resolved.map(|image| image.tag.clone())),
-            )
-            .col_expr(
-                sources::Column::LastSeenDigest,
-                Expr::value(resolved.map(|image| image.digest.clone())),
-            )
-            .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::Generation.eq(source.generation))
-            .exec(self.db.as_ref())
-            .await
-            .map_err(ImageAutomationError::database("store the scan result"))?;
-        Ok(())
+        let result = still_claimed(
+            sources::Entity::update_many()
+                .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
+                .col_expr(
+                    sources::Column::LastScanStatus,
+                    Expr::value(Some(status.to_string())),
+                )
+                .col_expr(sources::Column::LastScanError, Expr::value(None::<String>))
+                .col_expr(sources::Column::ConsecutiveFailures, Expr::value(0))
+                .col_expr(
+                    sources::Column::LastSeenTag,
+                    Expr::value(resolved.map(|image| image.tag.clone())),
+                )
+                .col_expr(
+                    sources::Column::LastSeenDigest,
+                    Expr::value(resolved.map(|image| image.digest.clone())),
+                ),
+            source,
+        )
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database("store the scan result"))?;
+        Ok(result.rows_affected == 1)
     }
 
-    /// Record `resolved` as attempted, if it is not already. Returns when
-    /// this call recorded it, or `None` when it changed nothing: another scan
-    /// got there first, or the source was reconfigured, and the caller must
-    /// not deploy. The time names the attempt for [`Self::release_attempt`].
+    /// Record `resolved` as attempted, if it is not already. Returns the
+    /// number of the attempt, or `None` when this call changed nothing: the
+    /// scan no longer holds its claim (another scan was claimed since, the
+    /// source was reconfigured, or a scan was asked for), or the digest is
+    /// the one already attempted. The caller must not deploy then.
     ///
-    /// "Got there first" includes a scan that attempted another digest since
-    /// this one claimed the source: two control planes can scan one source at
-    /// once when a registry answers slower than the interval, and the one
-    /// that finishes last may hold the older answer. Its digest must not be
-    /// deployed over the newer one.
+    /// The number is the scan's `claim_seq`. No other attempt of the source
+    /// ever has it: one claim records at most one attempt, and every claim
+    /// has a number of its own. It names the attempt in the deployment
+    /// request and to [`Self::release_attempt`].
+    ///
+    /// The failure count is left alone: the attempt is not a success until
+    /// its deployment is asked for ([`Self::record_requested`]).
     pub(crate) async fn mark_attempted(
         &self,
         source: &sources::Model,
         resolved: &ResolvedImage,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ImageAutomationError> {
-        // To the precision the column keeps, so that the value returned is
-        // the value stored and can be compared with it.
-        let now = chrono::Utc::now();
-        let now = chrono::DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now);
-        let result = sources::Entity::update_many()
-            .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
+    ) -> Result<Option<i64>, ImageAutomationError> {
+        let result = still_claimed(
+            sources::Entity::update_many()
+                .col_expr(
+                    sources::Column::LastSeenTag,
+                    Expr::value(Some(resolved.tag.clone())),
+                )
+                .col_expr(
+                    sources::Column::LastSeenDigest,
+                    Expr::value(Some(resolved.digest.clone())),
+                )
+                .col_expr(
+                    sources::Column::LastAttemptedTag,
+                    Expr::value(Some(resolved.tag.clone())),
+                )
+                .col_expr(
+                    sources::Column::LastAttemptedDigest,
+                    Expr::value(Some(resolved.digest.clone())),
+                )
+                // The database's clock, which is the one the resend bound is
+                // measured with.
+                .col_expr(sources::Column::LastAttemptedAt, Expr::cust("now()"))
+                .col_expr(
+                    sources::Column::LastAttemptSeq,
+                    Expr::value(Some(source.claim_seq)),
+                )
+                .col_expr(
+                    sources::Column::LastAttemptSettledAt,
+                    Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+                )
+                .col_expr(
+                    sources::Column::LastAttemptResentAt,
+                    Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+                ),
+            source,
+        )
+        .filter(Expr::cust_with_values(
+            "last_attempted_digest IS DISTINCT FROM $1",
+            [resolved.digest.clone()],
+        ))
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database(
+            "mark the digest as attempted",
+        ))?;
+        Ok((result.rows_affected == 1).then_some(source.claim_seq))
+    }
+
+    /// The attempt's deployment was asked for, or the environment already
+    /// runs it: the scan succeeded. With `settled`, the attempt needs
+    /// nothing more (nothing was queued for it), so it is never sent again.
+    ///
+    /// Matched on the attempt, not on the claim: the request is already
+    /// queued, and a claim taken meanwhile does not undo that.
+    pub(crate) async fn record_requested(
+        &self,
+        source: &sources::Model,
+        attempt: i64,
+        settled: bool,
+    ) -> Result<(), ImageAutomationError> {
+        let mut update = sources::Entity::update_many()
+            .col_expr(
+                sources::Column::LastScanAt,
+                Expr::value(Some(chrono::Utc::now())),
+            )
             .col_expr(
                 sources::Column::LastScanStatus,
                 Expr::value(Some(STATUS_OK.to_string())),
             )
             .col_expr(sources::Column::LastScanError, Expr::value(None::<String>))
             .col_expr(sources::Column::ConsecutiveFailures, Expr::value(0))
-            .col_expr(
-                sources::Column::LastSeenTag,
-                Expr::value(Some(resolved.tag.clone())),
-            )
-            .col_expr(
-                sources::Column::LastSeenDigest,
-                Expr::value(Some(resolved.digest.clone())),
-            )
-            .col_expr(
-                sources::Column::LastAttemptedTag,
-                Expr::value(Some(resolved.tag.clone())),
-            )
-            .col_expr(
-                sources::Column::LastAttemptedDigest,
-                Expr::value(Some(resolved.digest.clone())),
-            )
-            .col_expr(sources::Column::LastAttemptedAt, Expr::value(Some(now)))
             .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::Generation.eq(source.generation))
-            .filter(Expr::cust_with_values(
-                "last_attempted_digest IS DISTINCT FROM $1",
-                [resolved.digest.clone()],
-            ))
-            .filter(Expr::cust_with_values(
-                "last_attempted_digest IS NOT DISTINCT FROM $1",
-                [source.last_attempted_digest.clone()],
-            ))
+            .filter(sources::Column::LastAttemptSeq.eq(attempt));
+        if settled {
+            update = update.col_expr(sources::Column::LastAttemptSettledAt, Expr::cust("now()"));
+        }
+        update
             .exec(self.db.as_ref())
             .await
             .map_err(ImageAutomationError::database(
-                "mark the digest as attempted",
+                "store that the deployment was asked for",
             ))?;
-        Ok((result.rows_affected == 1).then_some(now))
+        Ok(())
     }
 
     /// Undo [`Self::mark_attempted`] after the deployment could not be
     /// queued, so the next scan tries the digest again. Restores what the
     /// source held before, and only while the attempt is still this one.
     ///
-    /// The attempt is recognised by its digest and by `attempted_at`, the
-    /// time [`Self::mark_attempted`] returned, not by the configuration
-    /// generation: saving another interval meanwhile changes the generation
-    /// and keeps the attempt, which would otherwise stay recorded for a
-    /// deployment nobody queued. Following another image, or asking for a
-    /// redeploy, clears the attempt, and then there is nothing to release;
-    /// and when a later scan attempted the same digest again, that attempt
-    /// carries its own time and is not this one's to release.
+    /// The attempt is recognised by its number, not by the configuration
+    /// generation or the claim: saving another interval meanwhile changes
+    /// the generation and keeps the attempt, which would otherwise stay
+    /// recorded for a deployment nobody queued. Following another image, or
+    /// asking for a redeploy, clears the attempt, and then there is nothing
+    /// to release; and a later attempt, of the same digest or another, has a
+    /// number of its own and is not this one's to release.
     pub(crate) async fn release_attempt(
         &self,
         source: &sources::Model,
-        resolved: &ResolvedImage,
-        attempted_at: chrono::DateTime<chrono::Utc>,
+        attempt: i64,
     ) -> Result<(), ImageAutomationError> {
         sources::Entity::update_many()
             .col_expr(
@@ -527,9 +735,20 @@ RETURNING s.*
                 sources::Column::LastAttemptedAt,
                 Expr::value(source.last_attempted_at),
             )
+            .col_expr(
+                sources::Column::LastAttemptSeq,
+                Expr::value(source.last_attempt_seq),
+            )
+            .col_expr(
+                sources::Column::LastAttemptSettledAt,
+                Expr::value(source.last_attempt_settled_at),
+            )
+            .col_expr(
+                sources::Column::LastAttemptResentAt,
+                Expr::value(source.last_attempt_resent_at),
+            )
             .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::LastAttemptedDigest.eq(resolved.digest.clone()))
-            .filter(sources::Column::LastAttemptedAt.eq(attempted_at))
+            .filter(sources::Column::LastAttemptSeq.eq(attempt))
             .exec(self.db.as_ref())
             .await
             .map_err(ImageAutomationError::database(
@@ -538,69 +757,233 @@ RETURNING s.*
         Ok(())
     }
 
-    /// Store a failed scan and when to try again.
+    /// Take the one chance to send again the deployment request of the
+    /// source's attempt: it was recorded at least `after` ago, no deployment
+    /// was created for it, and it was not sent a second time before. Returns
+    /// whether this scan took it.
+    ///
+    /// A request is lost when the process stops between recording the
+    /// attempt and queueing it, or when the queue is the in-memory one and
+    /// the process restarts before the consumer got to it. One that is only
+    /// late is not harmed by the second: the consumer creates one deployment
+    /// per attempt.
+    pub(crate) async fn claim_resend(
+        &self,
+        source: &sources::Model,
+        after: Duration,
+    ) -> Result<bool, ImageAutomationError> {
+        let Some(attempt) = source.last_attempt_seq else {
+            return Ok(false);
+        };
+        let seconds = i64::try_from(after.as_secs()).unwrap_or(i64::MAX / 2);
+        let result = still_claimed(
+            sources::Entity::update_many()
+                .col_expr(sources::Column::LastAttemptResentAt, Expr::cust("now()")),
+            source,
+        )
+        .filter(sources::Column::LastAttemptSeq.eq(attempt))
+        .filter(sources::Column::LastAttemptSettledAt.is_null())
+        .filter(sources::Column::LastAttemptResentAt.is_null())
+        .filter(Expr::cust_with_values(
+            "last_attempted_at <= now() - $1 * interval '1 second'",
+            [seconds],
+        ))
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database(
+            "take the second send of a deployment request",
+        ))?;
+        Ok(result.rows_affected == 1)
+    }
+
+    /// Give back the chance [`Self::claim_resend`] took, after the second
+    /// send could not be queued either.
+    pub(crate) async fn release_resend(
+        &self,
+        source: &sources::Model,
+        attempt: i64,
+    ) -> Result<(), ImageAutomationError> {
+        sources::Entity::update_many()
+            .col_expr(
+                sources::Column::LastAttemptResentAt,
+                Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+            )
+            .filter(sources::Column::Id.eq(source.id))
+            .filter(sources::Column::LastAttemptSeq.eq(attempt))
+            .filter(sources::Column::LastAttemptSettledAt.is_null())
+            .exec(self.db.as_ref())
+            .await
+            .map_err(ImageAutomationError::database(
+                "give back the second send of a deployment request",
+            ))?;
+        Ok(())
+    }
+
+    /// Store a failed scan and when to try again. Returns whether it was
+    /// stored: `false` when the scan no longer holds its claim, so a slow
+    /// scan's failure never replaces what a newer scan found.
     pub(crate) async fn record_failure(
         &self,
         source: &sources::Model,
         message: &str,
         retry_in: Duration,
-    ) -> Result<(), ImageAutomationError> {
+    ) -> Result<bool, ImageAutomationError> {
         let now = chrono::Utc::now();
         let message: String = message
             .chars()
             .filter(|character| !character.is_control())
             .take(MAX_STORED_ERROR_CHARS)
             .collect();
-        sources::Entity::update_many()
-            .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
-            .col_expr(
-                sources::Column::LastScanStatus,
-                Expr::value(Some(STATUS_FAILED.to_string())),
-            )
-            .col_expr(sources::Column::LastScanError, Expr::value(Some(message)))
-            .col_expr(
-                sources::Column::ConsecutiveFailures,
-                Expr::col(sources::Column::ConsecutiveFailures).add(1),
-            )
-            .col_expr(sources::Column::NextScanAt, after_wait(retry_in))
-            .filter(sources::Column::Id.eq(source.id))
-            .filter(sources::Column::Generation.eq(source.generation))
-            .exec(self.db.as_ref())
-            .await
-            .map_err(ImageAutomationError::database("store the scan failure"))?;
-        Ok(())
+        let result = still_claimed(
+            sources::Entity::update_many()
+                .col_expr(sources::Column::LastScanAt, Expr::value(Some(now)))
+                .col_expr(
+                    sources::Column::LastScanStatus,
+                    Expr::value(Some(STATUS_FAILED.to_string())),
+                )
+                .col_expr(sources::Column::LastScanError, Expr::value(Some(message)))
+                .col_expr(
+                    sources::Column::ConsecutiveFailures,
+                    Expr::col(sources::Column::ConsecutiveFailures).add(1),
+                )
+                .col_expr(sources::Column::NextScanAt, after_wait(retry_in)),
+            source,
+        )
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database("store the scan failure"))?;
+        Ok(result.rows_affected == 1)
     }
 
-    /// A registry asked callers to wait: no source on that host is scanned
-    /// before `wait` has passed, and each of them remembers until when, so
-    /// that nothing written meanwhile cuts the wait short: a shorter interval
-    /// ([`Self::bring_forward`]), a failure's own backoff, a scan somebody
-    /// asked for, or resuming a source that was paused when the registry
-    /// said so. Never brings a scan forward.
+    /// A registry asked the scan of `source` to wait: no source on that host
+    /// is scanned before `wait` has passed, and each of them remembers until
+    /// when, so that nothing written meanwhile cuts the wait short: a shorter
+    /// interval ([`Self::bring_forward`]), a failure's own backoff, a scan
+    /// somebody asked for, or resuming a source that was paused when the
+    /// registry said so. Never brings a scan forward.
+    ///
+    /// Applies only while the scan still holds its claim, like every other
+    /// result, and returns whether it did. An answer that arrives after a
+    /// newer scan of the same source talked to the registry is older than
+    /// what that scan learned.
     pub(crate) async fn defer_registry(
         &self,
-        registry_host: &str,
+        source: &sources::Model,
         wait: Duration,
-    ) -> Result<(), ImageAutomationError> {
+    ) -> Result<bool, ImageAutomationError> {
         let seconds = i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2);
         // `GREATEST` ignores a NULL, so a source never told to wait takes
         // this one, and a longer wait already recorded stays.
-        self.db
+        let result = self
+            .db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 r#"
-UPDATE environment_image_sources
-SET registry_wait_until = GREATEST(registry_wait_until, now() + $2 * interval '1 second'),
-    next_scan_at = GREATEST(next_scan_at, now() + $2 * interval '1 second')
-WHERE registry_host = $1
+UPDATE environment_image_sources t
+SET registry_wait_until = GREATEST(t.registry_wait_until, now() + $2 * interval '1 second'),
+    next_scan_at = GREATEST(t.next_scan_at, now() + $2 * interval '1 second')
+WHERE t.registry_host = $1
+  AND EXISTS (
+      SELECT 1 FROM environment_image_sources claimed
+      WHERE claimed.id = $3 AND claimed.generation = $4 AND claimed.claim_seq = $5
+  )
 "#,
-                [registry_host.into(), seconds.into()],
+                [
+                    source.registry_host.clone().into(),
+                    seconds.into(),
+                    source.id.into(),
+                    source.generation.into(),
+                    source.claim_seq.into(),
+                ],
             ))
             .await
             .map_err(ImageAutomationError::database(
                 "defer the sources of a rate-limited registry",
             ))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// A claimed source was not scanned because its registry asked this
+    /// process to wait: scan it when the wait ends, not one whole interval
+    /// after the claim.
+    pub(crate) async fn wait_out_registry(
+        &self,
+        source: &sources::Model,
+        wait: Duration,
+    ) -> Result<(), ImageAutomationError> {
+        let seconds = i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2);
+        still_claimed(
+            sources::Entity::update_many()
+                .col_expr(
+                    sources::Column::RegistryWaitUntil,
+                    Expr::cust_with_values(
+                        "GREATEST(registry_wait_until, now() + $1 * interval '1 second')",
+                        [seconds],
+                    ),
+                )
+                .col_expr(
+                    sources::Column::NextScanAt,
+                    Expr::cust_with_values(
+                        "GREATEST(registry_wait_until, now() + $1 * interval '1 second')",
+                        [seconds],
+                    ),
+                ),
+            source,
+        )
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database(
+            "schedule the scan for the end of the registry's wait",
+        ))?;
         Ok(())
+    }
+
+    /// What the environment runs, and whether another deployment is on its
+    /// way to replace it. Read after the attempt is recorded: from then on a
+    /// deployment request of an older attempt creates nothing, and one that
+    /// was being created while the attempt was recorded is committed by the
+    /// time that statement returns (the consumer holds the source's row), so
+    /// what is outstanding here is all there will be.
+    pub(crate) async fn rollout_state(
+        &self,
+        source: &sources::Model,
+    ) -> Result<RolloutState, ImageAutomationError> {
+        let environment = self
+            .environment(source.project_id, source.environment_id)
+            .await?;
+        let current_image = match environment.current_deployment_id {
+            Some(deployment_id) => deployments::Entity::find_by_id(deployment_id)
+                .filter(deployments::Column::ProjectId.eq(source.project_id))
+                .filter(deployments::Column::EnvironmentId.eq(source.environment_id))
+                .one(self.db.as_ref())
+                .await
+                .map_err(ImageAutomationError::database(
+                    "load the environment's current deployment",
+                ))?
+                .and_then(|deployment| deployment.image_name),
+            None => None,
+        };
+        let mut outstanding = deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(source.project_id))
+            .filter(deployments::Column::EnvironmentId.eq(source.environment_id))
+            .filter(deployments::Column::State.is_in(IN_FLIGHT_DEPLOYMENT_STATES));
+        if let Some(current) = environment.current_deployment_id {
+            outstanding = outstanding.filter(deployments::Column::Id.ne(current));
+        }
+        let outstanding = outstanding
+            .select_only()
+            .column(deployments::Column::Id)
+            .into_tuple::<i32>()
+            .one(self.db.as_ref())
+            .await
+            .map_err(ImageAutomationError::database(
+                "look for a deployment on its way to the environment",
+            ))?
+            .is_some();
+        Ok(RolloutState {
+            current_image,
+            outstanding,
+        })
     }
 
     /// What the environment runs now and what a new deployment of it should
@@ -693,6 +1076,38 @@ RETURNING *
         })
     }
 
+    /// A source that starts following a registry takes the wait that
+    /// registry already asked its other sources for, so its first scan
+    /// happens when the wait ends: not during it, and not one whole interval
+    /// after a claim that could not scan.
+    async fn inherit_registry_wait<C: ConnectionTrait>(
+        connection: &C,
+        source: sources::Model,
+    ) -> Result<sources::Model, ImageAutomationError> {
+        let waited = sources::Model::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+UPDATE environment_image_sources s
+SET registry_wait_until = host.wait_until,
+    next_scan_at = GREATEST(s.next_scan_at, host.wait_until)
+FROM (
+    SELECT max(registry_wait_until) AS wait_until
+    FROM environment_image_sources
+    WHERE registry_host = $2 AND id <> $1 AND registry_wait_until > now()
+) host
+WHERE s.id = $1 AND host.wait_until IS NOT NULL
+RETURNING s.*
+"#,
+            [source.id.into(), source.registry_host.clone().into()],
+        ))
+        .one(connection)
+        .await
+        .map_err(ImageAutomationError::database(
+            "apply the registry's wait to the image source",
+        ))?;
+        Ok(waited.unwrap_or(source))
+    }
+
     /// Make the source due by the database's clock, or when the wait its
     /// registry asked for ends, and return the row.
     async fn make_due<C: ConnectionTrait>(
@@ -710,19 +1125,6 @@ RETURNING *
             .ok_or(ImageAutomationError::Database {
                 operation: "make the image source due",
                 source: sea_orm::DbErr::RecordNotUpdated,
-            })
-    }
-
-    async fn require(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-    ) -> Result<sources::Model, ImageAutomationError> {
-        self.get(project_id, environment_id)
-            .await?
-            .ok_or(ImageAutomationError::SourceNotFound {
-                project_id,
-                environment_id,
             })
     }
 
@@ -754,7 +1156,19 @@ RETURNING *
     }
 }
 
-/// `now() + <wait>` on the database's clock, at whole-second precision.
+/// Narrow a scan's write to the claim the scan holds: the configuration it
+/// read (`generation`) and the claim it was given (`claim_seq`). When either
+/// has moved on, the write matches nothing.
+fn still_claimed(
+    update: sea_orm::UpdateMany<sources::Entity>,
+    source: &sources::Model,
+) -> sea_orm::UpdateMany<sources::Entity> {
+    update
+        .filter(sources::Column::Id.eq(source.id))
+        .filter(sources::Column::Generation.eq(source.generation))
+        .filter(sources::Column::ClaimSeq.eq(source.claim_seq))
+}
+
 /// `wait` from now by the database's clock, and not before the time the
 /// source's registry asked callers to wait until. `GREATEST` ignores a NULL.
 fn after_wait(wait: Duration) -> sea_orm::sea_query::SimpleExpr {

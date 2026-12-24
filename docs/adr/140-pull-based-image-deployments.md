@@ -86,7 +86,11 @@ resolved digest differs from it. Two consequences, both intended:
   deploys nothing when the environment already runs exactly that reference.
 
 The first scan of a new source deploys the resolved digest unless the
-environment's current deployment already runs exactly that reference.
+environment's current deployment already runs exactly that reference and no
+other deployment is on its way there. A tag that moves from A to B and back to
+A while B is still being pulled, or waiting for approval, is a change: A is
+queued and supersedes B through the ordinary path, instead of being recorded as
+already running while B goes live.
 
 ### D5. The claim is the lock
 
@@ -104,6 +108,14 @@ the second guard.
 A configuration change bumps `generation`; a scan writes its result only if the
 generation it read is still current, so an old scan cannot overwrite the state
 of a source that was repointed while it ran.
+
+A claim can end before its scan does: the row becomes due again, and a second
+process claims it while the first is still waiting for the registry. Every
+claim, scheduled or requested, therefore takes the next value of `claim_seq` on
+the row, and every write a scan makes (what it saw, the attempt, a failure, a
+wait the registry asked for) applies only while the row still carries the
+number that scan claimed. A scan that outlived its claim stores nothing and
+queues nothing, whatever it found.
 
 ### D6. The registry client is bounded and pinned
 
@@ -125,13 +137,27 @@ of a source that was repointed while it ran.
   token, 4 MiB for a manifest. The page limit is sized for registries that
   serve 100 tags a page whatever is asked for. Requests time out, and a whole
   scan has a deadline.
+- A tag list is used only when it is complete. A next-page link is resolved
+  against the page it came with, so a relative one works, and one that points
+  at that same page fails the scan like reaching the page limit does: treating
+  it as the end would choose the highest version of a partial list, which can
+  be an older one.
+- A digest is taken from a manifest and from nothing else. When a registry
+  sends no digest header, the body is hashed only if it is a non-empty manifest
+  of a known media type, so an empty answer or an error page is a failed scan
+  and never an image. When the header and the body are both there, they must
+  agree.
 - `429` and `Retry-After` push back every source on that registry host, paused
   ones included, and each remembers until when (`registry_wait_until`). No
   source is claimed before its wait ends, whatever scheduled it meanwhile: a
   shorter interval, a failure's own backoff, a requested scan or a resume. A
-  source already claimed when the registry said so is not sent there either.
+  source already claimed when the registry said so is not sent there either,
+  and is scanned when the wait ends instead of one interval later. A source
+  created on that host, or moved to it, during the wait takes the wait over.
   Other failures back off exponentially up to six hours and are shown on the
-  source (`last_scan_status`, `last_scan_error`).
+  source (`last_scan_status`, `last_scan_error`). A deployment request the
+  queue refuses is such a failure: the count is reset by a request that was
+  accepted, not by recording the attempt.
 - Proxy settings of the process environment are not used: a proxy would
   resolve the registry's name itself, past the address check.
 
@@ -167,6 +193,71 @@ Reading a source needs `deployments:read`. Creating, changing, pausing,
 deleting and syncing one need `deployments:create`: whoever can point the
 source at an image can deploy that image.
 
+An API key confined to a project reaches `image-source` and
+`image-source/sync` of that project's environments, and of the one environment
+it is confined to when it has one. The key's role still decides between reading
+and writing.
+
+### D10. One deployment per attempt, and only for the latest one
+
+Recording a digest as attempted also records which claim did it:
+`last_attempt_seq` is that scan's `claim_seq`. The job carries the number
+(`ImageAutomationTrigger.attempt`). The consumer, in the transaction that
+creates the deployment and under the environment lock, locks the source row and
+creates nothing when:
+
+- the source is gone, or belongs to another environment;
+- the source is paused;
+- the number is not the source's latest attempt: a newer scan recorded another
+  one, or the source was pointed at another image or asked to deploy again,
+  both of which forget the attempt;
+- that attempt already has a deployment.
+
+The job is then settled as superseded, with a log line that says which of these
+it was. Otherwise the deployment is created and the attempt is marked settled
+(`last_attempt_settled_at`) in the same transaction. A request for an older
+digest that is delivered late, or twice, can therefore no longer create its
+deployment after the newer one and replace it. Jobs without an image trigger
+are not checked against any source.
+
+The consumer does not compare `generation`. A save that changes only the
+interval bumps it and keeps the attempt, and the deployment that attempt asked
+for is still wanted; refusing it would leave the digest attempted with nothing
+deployed. A save that changes what is followed forgets the attempt, which the
+latest-attempt check already refuses.
+
+An attempt that still has no deployment ten minutes later lost its request on
+the way: the queue is in memory by default, and a restart between recording
+the attempt and creating the deployment drops it. The next scan that resolves
+the same digest sends the request again under the same number, once per attempt
+(`last_attempt_resent_at`). If the first request was only late, the two meet
+the "already has a deployment" check and one deployment is created.
+
+### D11. A write names the configuration it was made for
+
+A source's `version` is its id and generation, so it changes on every
+configuration change and on delete-and-recreate. A requested scan does not
+change it. `DELETE` and `POST …/sync` require it, and `PUT` checks it when it
+is sent. It is compared on the locked row in the transaction of the write; a
+mismatch is `409` "Image Source Changed" and nothing is written. The console
+and the CLI always send the version they showed, so removing, pausing or
+scanning acts on what the operator saw and not on what somebody saved in
+between. After a `409` they read the source again and say what it is now. The
+console also keeps **Scan now** and **Deploy again** disabled while the form
+has unsaved changes, and names the saved image they act on.
+
+Each write and its audit entry run to completion when the client disconnects,
+so a saved source always has its entry.
+
+### D12. A deleted environment follows nothing
+
+Deleting an environment only marks its row, and creating one with the same name
+or branch brings the row back. The source is removed in the transaction that
+marks the row, and again in every path that brings a row back, so a recreated
+environment starts without one. `PUT` locks the environment row and refuses a
+deleted environment, so a save that races the deletion cannot leave a source
+behind.
+
 ## Consequences
 
 - A CI pipeline needs only push access to its registry. The instance needs
@@ -178,16 +269,16 @@ source at an image can deploy that image.
 - The push path is unchanged and still works beside a source.
 - Additive only: one new table, one optional field on a queue job
   (`#[serde(default)]`, so jobs queued by an older binary still deserialize).
+- A request that is superseded has already been given a deployment number by
+  the time it is refused, so deployment numbers of an environment that follows
+  a fast-moving tag can skip.
 
 ## Not in this change
 
 - Registries that need their own token exchange (ECR).
-- Asking again for a deployment that was lost before it was created. The
-  digest is recorded as attempted before the job is queued, and the default
-  queue is in memory: a restart in between, or a consumer that fails before it
-  creates the deployment, leaves the digest attempted with no deployment. The
-  source shows what was asked for, and a sync with `redeploy` asks again.
-  Making the attempt and the deployment one durable step is the next change.
+- Asking a third time for a deployment whose request was lost twice (D10
+  sends it again once). The source shows what was asked for, and a sync with
+  `redeploy` asks again.
 - Signature and provenance verification.
 - A notification when a source keeps failing; the state is on the source.
 - Disabling the push path instance-wide.

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -23,12 +23,12 @@ use temps_authz::{
 };
 use temps_core::problemdetails::{self, Problem};
 use temps_core::RequestMetadata;
-use tracing::error;
+use tracing::{error, warn};
 use utoipa::OpenApi;
 
 use super::types::{
-    ImageAutomationAppState, ImageSourceResponse, ImageSourceStatusResponse, PutImageSourceRequest,
-    SyncImageSourceRequest,
+    DeleteImageSourceQuery, ImageAutomationAppState, ImageSourceResponse,
+    ImageSourceStatusResponse, PutImageSourceRequest, SyncImageSourceRequest,
 };
 use crate::audit::{
     AuditContext, ImageSourceDeletedAudit, ImageSourceSavedAudit, ImageSourceSnapshot,
@@ -136,6 +136,13 @@ impl From<ImageAutomationError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            // The source is not the one the request was made for. Same title
+            // as a concurrent create: either way the answer is to read it
+            // again.
+            ImageAutomationError::SourceChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Image Source Changed")
+                .with_detail(error.to_string()),
+
             ImageAutomationError::Database { .. } => {
                 error!("Image source database error: {}", error);
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -151,6 +158,54 @@ impl From<ImageAutomationError> for Problem {
                     .with_title("Deployment Could Not Be Queued")
                     .with_detail("The deployment could not be queued")
             }
+        }
+    }
+}
+
+/// Run a write and its audit entry on a task of their own, and wait for it.
+///
+/// Axum drops a handler's future when the client disconnects. Between the
+/// write and its audit entry that would leave a saved, removed or rescanned
+/// image source that the audit log never heard of. On its own task the pair
+/// always finishes: a client that stays gets the result, and one that leaves
+/// only stops waiting (dropping the `JoinHandle` detaches the task).
+async fn run_to_completion<T, F>(operation: &'static str, work: F) -> Result<T, Problem>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        let result = work.await;
+        // Logged here: once the client is gone, nobody else sees a failure.
+        // A refusal (4xx) is the caller's to read and is not worth a line.
+        if let Some(problem) = result
+            .as_ref()
+            .err()
+            .filter(|problem| problem.status_code.is_server_error())
+        {
+            warn!(
+                operation,
+                status = problem.status_code.as_u16(),
+                detail = problem
+                    .body
+                    .get("detail")
+                    .and_then(|detail| detail.as_str())
+                    .unwrap_or_default(),
+                "Image source write failed"
+            );
+        }
+        result
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(join_error) => {
+            error!(operation, %join_error, "Image source write did not complete");
+            Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Operation Did Not Complete")
+                .with_detail(format!(
+                    "The {operation} did not complete: {join_error}. Read the image source \
+                     to see what was written."
+                )))
         }
     }
 }
@@ -206,6 +261,10 @@ pub async fn get_image_source(
 /// Changing the repository or the policy forgets the scan state: the next
 /// scan deploys what it resolves. Changing only the interval or `paused`
 /// keeps it.
+///
+/// Send the `version` of the source the change was made from to have it
+/// refused with `409`, and nothing written, when somebody else changed the
+/// source meanwhile.
 #[utoipa::path(
     tag = "Image Automation",
     put,
@@ -221,7 +280,7 @@ pub async fn get_image_source(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project or environment not found"),
-        (status = 409, description = "The project cannot follow an image, or the source changed concurrently"),
+        (status = 409, description = "The project cannot follow an image, or the source is not the `version` the request names any more"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -244,45 +303,60 @@ pub async fn put_image_source(
         &state.project_access_checker
     );
 
-    let saved = state
-        .source_service
-        .put(
+    let context = audit_context(&auth, &metadata);
+    let configured_by = auth.user_id_opt();
+    let saved = run_to_completion("save of an image source", async move {
+        let expected_version = request.version.clone();
+        let saved = state
+            .source_service
+            .put(
+                project_id,
+                environment_id,
+                request.into(),
+                expected_version.as_deref(),
+                configured_by,
+            )
+            .await?;
+
+        let audit = ImageSourceSavedAudit {
+            context,
             project_id,
             environment_id,
-            request.into(),
-            auth.user_id_opt(),
-        )
-        .await?;
+            source_id: saved.after.id,
+            before: saved.before.as_ref().map(ImageSourceSnapshot::from),
+            after: ImageSourceSnapshot::from(&saved.after),
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log for image source save: {}", e);
+        }
+        Ok(saved.after)
+    })
+    .await?;
 
-    let audit = ImageSourceSavedAudit {
-        context: audit_context(&auth, &metadata),
-        project_id,
-        environment_id,
-        source_id: saved.after.id,
-        before: saved.before.as_ref().map(ImageSourceSnapshot::from),
-        after: ImageSourceSnapshot::from(&saved.after),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log for image source save: {}", e);
-    }
-
-    Ok(Json(ImageSourceResponse::from(saved.after)))
+    Ok(Json(ImageSourceResponse::from(saved)))
 }
 
 /// Stop an environment following an image. Its deployments are untouched.
+///
+/// `version` names the source that was read: only that one is removed. If
+/// the environment follows something else by now the answer is `409` and the
+/// source stays.
 #[utoipa::path(
     tag = "Image Automation",
     delete,
     path = "/projects/{project_id}/environments/{environment_id}/image-source",
     params(
         ("project_id" = i32, Path, description = "Project ID"),
-        ("environment_id" = i32, Path, description = "Environment ID")
+        ("environment_id" = i32, Path, description = "Environment ID"),
+        DeleteImageSourceQuery
     ),
     responses(
         (status = 204, description = "Image source removed"),
+        (status = 400, description = "No `version` was sent"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Environment not found, or it follows no image"),
+        (status = 409, description = "The source is not the `version` the request names any more; nothing was removed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -292,6 +366,7 @@ pub async fn delete_image_source(
     State(state): State<Arc<ImageAutomationAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
+    Query(query): Query<DeleteImageSourceQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     project_scope_guard!(auth, project_id);
     // A deployment token is the credential a running workload holds. It must
@@ -304,21 +379,27 @@ pub async fn delete_image_source(
         &state.project_access_checker
     );
 
-    let removed = state
-        .source_service
-        .delete(project_id, environment_id)
-        .await?;
+    let context = audit_context(&auth, &metadata);
+    run_to_completion("removal of an image source", async move {
+        let removed = state
+            .source_service
+            .delete(project_id, environment_id, &query.version)
+            .await?;
 
-    let audit = ImageSourceDeletedAudit {
-        context: audit_context(&auth, &metadata),
-        project_id,
-        environment_id,
-        source_id: removed.id,
-        removed: ImageSourceSnapshot::from(&removed),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log for image source delete: {}", e);
-    }
+        // The row that was removed, not one read before it.
+        let audit = ImageSourceDeletedAudit {
+            context,
+            project_id,
+            environment_id,
+            source_id: removed.id,
+            removed: ImageSourceSnapshot::from(&removed),
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log for image source delete: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -329,6 +410,9 @@ pub async fn delete_image_source(
 /// With `redeploy`, the digest that was last attempted is forgotten first, so
 /// the scan deploys what the registry serves even if it was deployed before,
 /// unless the environment already runs exactly that image.
+///
+/// `version` names the source that was read: if the environment follows
+/// something else by now the answer is `409` and no scan is asked for.
 #[utoipa::path(
     tag = "Image Automation",
     post,
@@ -337,13 +421,14 @@ pub async fn delete_image_source(
         ("project_id" = i32, Path, description = "Project ID"),
         ("environment_id" = i32, Path, description = "Environment ID")
     ),
-    request_body(content = Option<SyncImageSourceRequest>, description = "Optional; an empty request scans without forgetting the attempted digest"),
+    request_body = SyncImageSourceRequest,
     responses(
         (status = 202, description = "Scan scheduled", body = ImageSourceResponse),
+        (status = 400, description = "No `version` was sent"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Environment not found, or it follows no image"),
-        (status = 409, description = "The image source is paused"),
+        (status = 409, description = "The image source is paused, or it is not the `version` the request names any more"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -353,13 +438,8 @@ pub async fn sync_image_source(
     State(state): State<Arc<ImageAutomationAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
-    request: Option<Json<Option<SyncImageSourceRequest>>>,
+    Json(request): Json<SyncImageSourceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    // The body is optional: a bare POST is "scan now", and so is a JSON
-    // `null`, which the documented schema of an optional body allows.
-    let request = request
-        .and_then(|Json(request)| request)
-        .unwrap_or_default();
     project_scope_guard!(auth, project_id);
     // A deployment token is the credential a running workload holds. It must
     // not be able to choose the image its own environment deploys next.
@@ -371,21 +451,31 @@ pub async fn sync_image_source(
         &state.project_access_checker
     );
 
-    let source = state
-        .source_service
-        .request_sync(project_id, environment_id, request.redeploy)
-        .await?;
+    let context = audit_context(&auth, &metadata);
+    let source = run_to_completion("scan request for an image source", async move {
+        let source = state
+            .source_service
+            .request_sync(
+                project_id,
+                environment_id,
+                &request.version,
+                request.redeploy,
+            )
+            .await?;
 
-    let audit = ImageSourceSyncRequestedAudit {
-        context: audit_context(&auth, &metadata),
-        project_id,
-        environment_id,
-        source_id: source.id,
-        redeploy: request.redeploy,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log for image source sync: {}", e);
-    }
+        let audit = ImageSourceSyncRequestedAudit {
+            context,
+            project_id,
+            environment_id,
+            source_id: source.id,
+            redeploy: request.redeploy,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log for image source sync: {}", e);
+        }
+        Ok(source)
+    })
+    .await?;
 
     Ok((
         StatusCode::ACCEPTED,

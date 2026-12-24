@@ -27,7 +27,7 @@ use crate::error::ImageAutomationError;
 use crate::image_ref::ImageRepository;
 use crate::policy::{Policy, PolicyError, PolicyKind};
 use crate::registry::{ImageRegistry, RegistryError, ResolvedImage};
-use crate::services::ImageSourceService;
+use crate::services::{DeploymentTarget, ImageSourceService, RolloutState};
 
 /// How often the loop looks for due sources. A source's own interval decides
 /// how often it is scanned; this only bounds how late a scan can start.
@@ -47,15 +47,22 @@ const MAX_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_REGISTRY_DEFERRAL: Duration = Duration::from_secs(60 * 60);
 /// Deferral applied to a rate-limited registry that named no wait.
 const DEFAULT_REGISTRY_DEFERRAL: Duration = Duration::from_secs(5 * 60);
+/// How long an attempt may stay without a deployment before its request is
+/// sent a second time. Longer than a queued request normally waits, so the
+/// second send is for a request that was lost, not one that is late.
+const RESEND_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// What one scan did, for logs and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanOutcome {
     /// The registry resolved to the digest that was already attempted.
     Unchanged,
-    /// The environment already runs the resolved reference; recorded as
-    /// attempted without deploying.
+    /// The environment already runs the resolved reference and nothing else
+    /// is on its way there; recorded as attempted without deploying.
     AlreadyRunning,
+    /// The deployment request of an attempt that never got its deployment
+    /// was sent a second time.
+    Resent { image_ref: String },
     /// A deployment of this pinned reference was queued.
     Deployed { image_ref: String },
     /// The registry was read and no tag qualifies under the policy.
@@ -100,15 +107,15 @@ impl ImageReconciler {
         }
     }
 
-    /// Whether `registry_host` asked this process to wait and the wait has
-    /// not ended.
-    fn is_waiting(&self, registry_host: &str) -> bool {
-        let Ok(mut waiting) = self.waiting_hosts.lock() else {
-            return false;
-        };
+    /// How much longer `registry_host` asked this process to wait, if it did
+    /// and the wait has not ended.
+    fn waiting(&self, registry_host: &str) -> Option<Duration> {
+        let mut waiting = self.waiting_hosts.lock().ok()?;
         let now = tokio::time::Instant::now();
         waiting.retain(|_, until| *until > now);
-        waiting.contains_key(registry_host)
+        waiting
+            .get(registry_host)
+            .map(|until| until.saturating_duration_since(now))
     }
 
     fn wait_for(&self, registry_host: &str, wait: Duration) {
@@ -164,9 +171,17 @@ impl ImageReconciler {
 
     /// Scan one claimed source and store the result.
     pub async fn scan(&self, source: &sources::Model) -> ScanOutcome {
-        // Claimed before another source of the batch was told to wait: the
-        // deferral already moved this one's next scan, so nothing is stored.
-        if self.is_waiting(&source.registry_host) {
+        // Claimed before another source of the batch was told to wait, or
+        // added to the registry during its wait: scanned when the wait ends
+        // rather than one interval after this claim.
+        if let Some(remaining) = self.waiting(&source.registry_host) {
+            if let Err(error) = self.sources.wait_out_registry(source, remaining).await {
+                warn!(
+                    source_id = source.id,
+                    %error,
+                    "Could not schedule an image source for the end of its registry's wait"
+                );
+            }
             return ScanOutcome::RegistryWaiting;
         }
         let repository = ImageRepository::from_parts(&source.registry_host, &source.repository);
@@ -227,26 +242,89 @@ impl ImageReconciler {
         resolved: Option<&ResolvedImage>,
     ) -> Result<ScanOutcome, ImageAutomationError> {
         let Some(resolved) = resolved else {
-            self.sources.record_seen(source, None).await?;
-            return Ok(ScanOutcome::NoMatchingTag);
+            return Ok(if self.sources.record_seen(source, None).await? {
+                ScanOutcome::NoMatchingTag
+            } else {
+                ScanOutcome::Superseded
+            });
         };
         if source.last_attempted_digest.as_deref() == Some(resolved.digest.as_str()) {
-            self.sources.record_seen(source, Some(resolved)).await?;
+            if !self.sources.record_seen(source, Some(resolved)).await? {
+                return Ok(ScanOutcome::Superseded);
+            }
+            // The attempt exists and its deployment never did: its request
+            // was lost on the way. Sent once more, under the same number.
+            if let Some(attempt) = source.last_attempt_seq {
+                if source.last_attempt_settled_at.is_none()
+                    && source.last_attempt_resent_at.is_none()
+                    && self.sources.claim_resend(source, RESEND_AFTER).await?
+                {
+                    return self
+                        .request_deployment(source, repository, resolved, attempt, true)
+                        .await;
+                }
+            }
             return Ok(ScanOutcome::Unchanged);
         }
 
         // Checked on every scan, not only when the source was saved: the
         // project may have been moved outside Temps or granted host Docker
-        // access since.
-        let target = self.sources.deployment_target(source).await?;
-        let image_ref = repository.pinned(&resolved.digest);
+        // access since. Before the attempt is recorded, so that a project
+        // that cannot be deployed records none.
+        self.sources.deployment_target(source).await?;
 
-        // The compare-and-set is the decision: of two scans that resolved the
-        // same digest, exactly one gets `true`.
-        let Some(attempted_at) = self.sources.mark_attempted(source, resolved).await? else {
+        // The compare-and-set is the decision: only the scan that still
+        // holds the source's claim records an attempt, and it gets its number.
+        let Some(attempt) = self.sources.mark_attempted(source, resolved).await? else {
             return Ok(ScanOutcome::Superseded);
         };
-        if target.current_image.as_deref() == Some(image_ref.as_str()) {
+        self.request_deployment(source, repository, resolved, attempt, false)
+            .await
+    }
+
+    /// Ask for the deployment of an attempt that is recorded, unless the
+    /// environment already runs it with nothing else on the way.
+    async fn request_deployment(
+        &self,
+        source: &sources::Model,
+        repository: &ImageRepository,
+        resolved: &ResolvedImage,
+        attempt: i64,
+        resend: bool,
+    ) -> Result<ScanOutcome, ImageAutomationError> {
+        let image_ref = repository.pinned(&resolved.digest);
+        let undo = |reason: &'static str| async move {
+            let undone = if resend {
+                self.sources.release_resend(source, attempt).await
+            } else {
+                self.sources.release_attempt(source, attempt).await
+            };
+            if let Err(release_error) = undone {
+                error!(
+                    source_id = source.id,
+                    attempt,
+                    reason,
+                    %release_error,
+                    "Could not release an attempted digest whose deployment was not asked for; \
+                     request a sync with redeploy to deploy it"
+                );
+            }
+        };
+
+        let (target, rollout) = match self.target_and_rollout(source).await {
+            Ok(read) => read,
+            Err(error) => {
+                undo("the environment could not be read").await;
+                return Err(error);
+            }
+        };
+        // "Already running" is the end state only when nothing else is on
+        // its way. If the tag moved to another image and back while that
+        // image's deployment was still pulling or waiting for approval, the
+        // environment would end up on it: this one has to be deployed over
+        // it, which cancels it the way any newer deployment does.
+        if rollout.current_image.as_deref() == Some(image_ref.as_str()) && !rollout.outstanding {
+            self.sources.record_requested(source, attempt, true).await?;
             return Ok(ScanOutcome::AlreadyRunning);
         }
 
@@ -264,28 +342,26 @@ impl ImageReconciler {
                 source_id: source.id,
                 tag: resolved.tag.clone(),
                 digest: resolved.digest.clone(),
+                attempt,
             }),
         });
         if let Err(queue_error) = self.queue.send(job).await {
             // Not attempted after all: the next scan must try this digest.
-            if let Err(release_error) = self
-                .sources
-                .release_attempt(source, resolved, attempted_at)
-                .await
-            {
-                error!(
-                    source_id = source.id,
-                    %release_error,
-                    "Could not release an attempted digest after its deployment failed to queue; \
-                     request a sync with redeploy to deploy it"
-                );
-            }
+            undo("the queue refused the request").await;
             return Err(ImageAutomationError::Queue {
                 project_id: source.project_id,
                 environment_id: source.environment_id,
                 image: image_ref,
                 reason: queue_error.to_string(),
             });
+        }
+        if let Err(error) = self.sources.record_requested(source, attempt, false).await {
+            // The request is queued; only the scan's status is stale.
+            warn!(
+                source_id = source.id,
+                %error,
+                "Could not store that an image deployment was asked for"
+            );
         }
 
         info!(
@@ -295,8 +371,10 @@ impl ImageReconciler {
             image = %repository.name(),
             tag = %resolved.tag,
             digest = %resolved.digest,
+            attempt,
+            resend,
             previous_digest = ?source.last_attempted_digest,
-            "Queued a deployment for a new image digest"
+            "Queued a deployment for an image digest"
         );
         let audit = ImageAutomationDeploymentRequestedAudit {
             project_id: source.project_id,
@@ -315,7 +393,21 @@ impl ImageReconciler {
                 "Failed to create the audit log for an automated image deployment"
             );
         }
-        Ok(ScanOutcome::Deployed { image_ref })
+        Ok(if resend {
+            ScanOutcome::Resent { image_ref }
+        } else {
+            ScanOutcome::Deployed { image_ref }
+        })
+    }
+
+    async fn target_and_rollout(
+        &self,
+        source: &sources::Model,
+    ) -> Result<(DeploymentTarget, RolloutState), ImageAutomationError> {
+        Ok((
+            self.sources.deployment_target(source).await?,
+            self.sources.rollout_state(source).await?,
+        ))
     }
 
     async fn registry_failed(&self, source: &sources::Model, error: &RegistryError) -> ScanOutcome {
@@ -326,18 +418,21 @@ impl ImageReconciler {
                 .unwrap_or(DEFAULT_REGISTRY_DEFERRAL)
                 .min(MAX_REGISTRY_DEFERRAL);
             // The limit is per registry, not per repository: every source on
-            // the host would hit it too.
-            self.wait_for(&source.registry_host, deferral);
-            if let Err(defer_error) = self
-                .sources
-                .defer_registry(&source.registry_host, deferral)
-                .await
-            {
-                warn!(
-                    registry_host = %source.registry_host,
-                    %defer_error,
-                    "Could not defer the other sources of a rate-limited registry"
-                );
+            // the host would hit it too. Only while this scan still holds its
+            // claim: an answer that arrives after a newer scan of the source
+            // is older than what that scan was told.
+            match self.sources.defer_registry(source, deferral).await {
+                Ok(true) => self.wait_for(&source.registry_host, deferral),
+                Ok(false) => {}
+                Err(defer_error) => {
+                    // The registry did say so; this process at least waits.
+                    self.wait_for(&source.registry_host, deferral);
+                    warn!(
+                        registry_host = %source.registry_host,
+                        %defer_error,
+                        "Could not defer the other sources of a rate-limited registry"
+                    );
+                }
             }
             wait = Some(deferral);
         }
@@ -363,18 +458,23 @@ impl ImageReconciler {
             reason = %message,
             "Image source scan failed"
         );
-        if let Err(error) = self
+        match self
             .sources
             .record_failure(source, &message, retry_in)
             .await
         {
-            error!(
-                source_id = source.id,
-                %error,
-                "Could not store an image source scan failure"
-            );
+            Ok(true) => ScanOutcome::Failed { message },
+            // A newer scan holds the source: what it finds is what counts.
+            Ok(false) => ScanOutcome::Superseded,
+            Err(error) => {
+                error!(
+                    source_id = source.id,
+                    %error,
+                    "Could not store an image source scan failure"
+                );
+                ScanOutcome::Failed { message }
+            }
         }
-        ScanOutcome::Failed { message }
     }
 }
 

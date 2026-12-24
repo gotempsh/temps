@@ -5,8 +5,8 @@ use super::*;
 use crate::image_ref::ImageRefError;
 use crate::policy::PolicyError;
 use crate::test_support::{
-    database, digest, follow_tag, reload, resolved, saved_source, ENVIRONMENT, OTHER_ENVIRONMENT,
-    PROJECT, USER,
+    claim, database, digest, follow_tag, reload, resolved, saved_source, shown_version,
+    ENVIRONMENT, OTHER_ENVIRONMENT, PROJECT, USER,
 };
 
 fn within(actual: chrono::DateTime<chrono::Utc>, expected_seconds_from_now: i64, slack: i64) {
@@ -29,6 +29,7 @@ async fn an_environment_follows_nothing_until_a_source_is_saved() {
             PROJECT,
             ENVIRONMENT,
             follow_tag(" nginx ", " stable "),
+            None,
             Some(USER),
         )
         .await
@@ -63,6 +64,7 @@ async fn invalid_configuration_is_refused_before_anything_is_stored() {
             ENVIRONMENT,
             follow_tag("nginx:1.27", "stable"),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -77,7 +79,7 @@ async fn invalid_configuration_is_refused_before_anything_is_stored() {
     let mut no_tag = follow_tag("nginx", "stable");
     no_tag.tag = None;
     let no_tag = service
-        .put(PROJECT, ENVIRONMENT, no_tag, None)
+        .put(PROJECT, ENVIRONMENT, no_tag, None, None)
         .await
         .unwrap_err();
     assert!(
@@ -92,7 +94,7 @@ async fn invalid_configuration_is_refused_before_anything_is_stored() {
         let mut config = follow_tag("nginx", "stable");
         config.interval_seconds = Some(interval);
         let error = service
-            .put(PROJECT, ENVIRONMENT, config, None)
+            .put(PROJECT, ENVIRONMENT, config, None, None)
             .await
             .unwrap_err();
         assert!(
@@ -119,18 +121,21 @@ async fn the_environment_must_belong_to_the_project() {
     .await
     .unwrap();
     let service = ImageSourceService::new(db);
-    saved_source(&service).await;
+    let version = config_version(&saved_source(&service).await);
 
     // Project 7102 exists, but ENVIRONMENT is project 7101's.
     for error in [
         service.get(7102, ENVIRONMENT).await.unwrap_err(),
         service
-            .put(7102, ENVIRONMENT, follow_tag("nginx", "stable"), None)
+            .put(7102, ENVIRONMENT, follow_tag("nginx", "stable"), None, None)
             .await
             .unwrap_err(),
-        service.delete(7102, ENVIRONMENT).await.unwrap_err(),
         service
-            .request_sync(7102, ENVIRONMENT, true)
+            .delete(7102, ENVIRONMENT, &version)
+            .await
+            .unwrap_err(),
+        service
+            .request_sync(7102, ENVIRONMENT, &version, true)
             .await
             .unwrap_err(),
     ] {
@@ -146,7 +151,13 @@ async fn the_environment_must_belong_to_the_project() {
         );
     }
     let missing_project = service
-        .put(999_999, ENVIRONMENT, follow_tag("nginx", "stable"), None)
+        .put(
+            999_999,
+            ENVIRONMENT,
+            follow_tag("nginx", "stable"),
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -179,6 +190,7 @@ async fn previews_and_projects_hosted_elsewhere_cannot_follow_an_image() {
             OTHER_ENVIRONMENT,
             follow_tag("nginx", "stable"),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -193,7 +205,13 @@ async fn previews_and_projects_hosted_elsewhere_cannot_follow_an_image() {
     .await
     .unwrap();
     let external = service
-        .put(PROJECT, ENVIRONMENT, follow_tag("nginx", "stable"), None)
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("nginx", "stable"),
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -254,7 +272,13 @@ async fn the_status_says_where_a_source_can_be_saved_and_why_not() {
     assert_eq!(stranded.source.map(|found| found.id), Some(source.id));
     let reason = stranded.unavailable_reason.expect("a reason");
     let refusal = service
-        .put(PROJECT, ENVIRONMENT, follow_tag("nginx", "stable"), None)
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("nginx", "stable"),
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -276,17 +300,17 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
     let db = test.connection_arc();
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
-    assert!(service
+    let attempt = service
         .mark_attempted(&source, &resolved("latest", &digest('a')))
         .await
-        .unwrap()
-        .is_some());
+        .unwrap();
+    assert!(attempt.is_some());
 
     let mut slower = follow_tag("ghcr.io/org/app", "latest");
     slower.interval_seconds = Some(900);
     slower.paused = true;
     let saved = service
-        .put(PROJECT, ENVIRONMENT, slower, Some(USER))
+        .put(PROJECT, ENVIRONMENT, slower, None, Some(USER))
         .await
         .unwrap();
     assert_eq!(
@@ -301,12 +325,17 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
         Some(digest('a')),
         "pausing must not forget what was deployed"
     );
+    assert_eq!(
+        saved.after.last_attempt_seq, attempt,
+        "nor which attempt its deployment request belongs to"
+    );
 
     let retargeted = service
         .put(
             PROJECT,
             ENVIRONMENT,
             follow_tag("ghcr.io/org/app", "stable"),
+            None,
             Some(USER),
         )
         .await
@@ -314,6 +343,10 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
         .after;
     assert_eq!(retargeted.generation, source.generation + 2);
     assert_eq!(retargeted.last_attempted_digest, None);
+    assert_eq!(
+        retargeted.last_attempt_seq, None,
+        "a request still on its way for the old target finds no attempt"
+    );
     assert_eq!(retargeted.last_seen_digest, None);
     assert_eq!(retargeted.last_scan_status, None);
     assert!(!retargeted.paused);
@@ -328,7 +361,7 @@ async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
     let mut daily = follow_tag("ghcr.io/org/app", "latest");
     daily.interval_seconds = Some(86_400);
     service
-        .put(PROJECT, ENVIRONMENT, daily, Some(USER))
+        .put(PROJECT, ENVIRONMENT, daily, None, Some(USER))
         .await
         .unwrap();
     // The claim schedules the next scan about a day ahead.
@@ -339,7 +372,7 @@ async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
     let mut every_minute = follow_tag("ghcr.io/org/app", "latest");
     every_minute.interval_seconds = Some(60);
     let faster = service
-        .put(PROJECT, ENVIRONMENT, every_minute, Some(USER))
+        .put(PROJECT, ENVIRONMENT, every_minute, None, Some(USER))
         .await
         .unwrap()
         .after;
@@ -350,7 +383,7 @@ async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
     let mut hourly = follow_tag("ghcr.io/org/app", "latest");
     hourly.interval_seconds = Some(3600);
     let slower = service
-        .put(PROJECT, ENVIRONMENT, hourly, Some(USER))
+        .put(PROJECT, ENVIRONMENT, hourly, None, Some(USER))
         .await
         .unwrap()
         .after;
@@ -368,7 +401,7 @@ async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
     let mut two_hourly = follow_tag("ghcr.io/org/app", "latest");
     two_hourly.interval_seconds = Some(7200);
     let slowest = service
-        .put(PROJECT, ENVIRONMENT, two_hourly, Some(USER))
+        .put(PROJECT, ENVIRONMENT, two_hourly, None, Some(USER))
         .await
         .unwrap()
         .after;
@@ -389,20 +422,27 @@ async fn a_changed_interval_does_not_cut_short_a_registrys_wait() {
         let service = &service;
         async move {
             service
-                .put(PROJECT, ENVIRONMENT, with_interval(seconds), Some(USER))
+                .put(
+                    PROJECT,
+                    ENVIRONMENT,
+                    with_interval(seconds),
+                    None,
+                    Some(USER),
+                )
                 .await
                 .unwrap()
                 .after
         }
     };
     save(86_400).await;
-    assert_eq!(service.claim_due(8).await.unwrap().len(), 1);
+    let claimed = service.claim_due(8).await.unwrap();
+    assert_eq!(claimed.len(), 1);
 
     // The registry answers 429 and asks for an hour.
-    service
-        .defer_registry("ghcr.io", Duration::from_secs(3600))
+    assert!(service
+        .defer_registry(&claimed[0], Duration::from_secs(3600))
         .await
-        .unwrap();
+        .unwrap());
 
     // A shorter interval comes forward only as far as the wait allows.
     let shorter = save(60).await;
@@ -426,7 +466,7 @@ async fn a_changed_interval_does_not_cut_short_a_registrys_wait() {
     let mut elsewhere = follow_tag("registry.example.com/org/app", "latest");
     elsewhere.interval_seconds = Some(300);
     let moved = service
-        .put(PROJECT, ENVIRONMENT, elsewhere, Some(USER))
+        .put(PROJECT, ENVIRONMENT, elsewhere, None, Some(USER))
         .await
         .unwrap()
         .after;
@@ -443,13 +483,17 @@ async fn deleting_one_environments_source_leaves_its_neighbour() {
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("ghcr.io/org/app", "latest"),
+            None,
             Some(USER),
         )
         .await
         .unwrap()
         .after;
 
-    let removed = service.delete(PROJECT, ENVIRONMENT).await.unwrap();
+    let removed = service
+        .delete(PROJECT, ENVIRONMENT, &config_version(&source))
+        .await
+        .unwrap();
 
     assert_eq!(removed.id, source.id);
     assert_eq!(service.get(PROJECT, ENVIRONMENT).await.unwrap(), None);
@@ -457,7 +501,10 @@ async fn deleting_one_environments_source_leaves_its_neighbour() {
         service.get(PROJECT, OTHER_ENVIRONMENT).await.unwrap(),
         Some(neighbour)
     );
-    let again = service.delete(PROJECT, ENVIRONMENT).await.unwrap_err();
+    let again = service
+        .delete(PROJECT, ENVIRONMENT, &config_version(&source))
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             again,
@@ -476,28 +523,40 @@ async fn a_sync_makes_the_source_due_and_redeploy_forgets_the_attempt() {
     let db = test.connection_arc();
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
-    assert_eq!(service.claim_due(8).await.unwrap().len(), 1);
+    let version = config_version(&source);
+    let claimed = service.claim_due(8).await.unwrap();
+    assert_eq!(claimed.len(), 1);
     assert!(service
-        .mark_attempted(&source, &resolved("latest", &digest('a')))
+        .mark_attempted(&claimed[0], &resolved("latest", &digest('a')))
         .await
         .unwrap()
         .is_some());
     assert!(service.claim_due(8).await.unwrap().is_empty());
 
     let synced = service
-        .request_sync(PROJECT, ENVIRONMENT, false)
+        .request_sync(PROJECT, ENVIRONMENT, &version, false)
         .await
         .unwrap();
     assert_eq!(synced.last_attempted_digest, Some(digest('a')));
-    assert_eq!(synced.generation, source.generation + 1);
+    assert_eq!(
+        config_version(&synced),
+        version,
+        "asking for a scan changes nothing a client was shown"
+    );
+    assert!(
+        synced.claim_seq > claimed[0].claim_seq,
+        "a scan that was already running stores nothing from here on"
+    );
+    assert!(!service.record_seen(&claimed[0], None).await.unwrap());
     assert_eq!(service.claim_due(8).await.unwrap().len(), 1);
 
     let redeploy = service
-        .request_sync(PROJECT, ENVIRONMENT, true)
+        .request_sync(PROJECT, ENVIRONMENT, &version, true)
         .await
         .unwrap();
     assert_eq!(redeploy.last_attempted_digest, None);
     assert_eq!(redeploy.last_attempted_tag, None);
+    assert_eq!(redeploy.last_attempt_seq, None);
     assert_eq!(
         redeploy.last_seen_digest,
         Some(digest('a')),
@@ -507,11 +566,11 @@ async fn a_sync_makes_the_source_due_and_redeploy_forgets_the_attempt() {
     let mut paused = follow_tag("ghcr.io/org/app", "latest");
     paused.paused = true;
     service
-        .put(PROJECT, ENVIRONMENT, paused, Some(USER))
+        .put(PROJECT, ENVIRONMENT, paused, None, Some(USER))
         .await
         .unwrap();
     let refused = service
-        .request_sync(PROJECT, ENVIRONMENT, false)
+        .request_sync(PROJECT, ENVIRONMENT, &shown_version(&service).await, false)
         .await
         .unwrap_err();
     assert!(
@@ -550,6 +609,7 @@ async fn paused_removed_and_not_yet_due_sources_are_never_claimed() {
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("ghcr.io/org/app", "latest"),
+            None,
             Some(USER),
         )
         .await
@@ -606,6 +666,7 @@ async fn the_claim_limit_is_respected() {
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("ghcr.io/org/app", "latest"),
+            None,
             Some(USER),
         )
         .await
@@ -624,17 +685,22 @@ async fn a_digest_is_marked_attempted_exactly_once() {
     let source = saved_source(&service).await;
     let image = resolved("latest", &digest('a'));
 
-    assert!(service
+    let source = claim(&service, &db, source.id).await;
+    let attempt = service
         .mark_attempted(&source, &image)
         .await
         .unwrap()
-        .is_some());
+        .expect("a digest not attempted yet");
+    assert_eq!(
+        attempt, source.claim_seq,
+        "the attempt is named by its claim"
+    );
     assert!(
-        !service
+        service
             .mark_attempted(&source, &image)
             .await
             .unwrap()
-            .is_some(),
+            .is_none(),
         "the second scan that resolved the same digest must not deploy"
     );
 
@@ -642,14 +708,33 @@ async fn a_digest_is_marked_attempted_exactly_once() {
     assert_eq!(stored.last_attempted_digest, Some(digest('a')));
     assert_eq!(stored.last_attempted_tag.as_deref(), Some("latest"));
     assert_eq!(stored.last_seen_digest, Some(digest('a')));
-    assert_eq!(stored.last_scan_status.as_deref(), Some("ok"));
+    assert_eq!(stored.last_attempt_seq, Some(attempt));
+    assert_eq!(stored.last_attempt_settled_at, None);
     assert!(stored.last_attempted_at.is_some());
+    assert_eq!(
+        stored.last_scan_status, None,
+        "the scan has not succeeded until the deployment is asked for"
+    );
+    service
+        .record_requested(&source, attempt, false)
+        .await
+        .unwrap();
+    let requested = reload(&db, source.id).await;
+    assert_eq!(requested.last_scan_status.as_deref(), Some("ok"));
+    assert_eq!(requested.last_attempt_settled_at, None);
 
-    // A different digest is a new attempt.
-    assert!(service
-        .mark_attempted(&stored, &resolved("latest", &digest('b')))
+    // A different digest is a new attempt, with a number of its own.
+    let next = claim(&service, &db, source.id).await;
+    let second = service
+        .mark_attempted(&next, &resolved("latest", &digest('b')))
         .await
         .unwrap()
+        .expect("another digest");
+    assert_ne!(second, attempt);
+    service.record_requested(&next, second, true).await.unwrap();
+    assert!(reload(&db, source.id)
+        .await
+        .last_attempt_settled_at
         .is_some());
 }
 
@@ -665,6 +750,7 @@ async fn a_scan_that_read_an_older_configuration_stores_nothing() {
             PROJECT,
             ENVIRONMENT,
             follow_tag("ghcr.io/org/other", "latest"),
+            None,
             Some(USER),
         )
         .await
@@ -672,16 +758,20 @@ async fn a_scan_that_read_an_older_configuration_stores_nothing() {
         .after;
     let image = resolved("latest", &digest('a'));
 
-    assert!(!service
+    assert!(service
         .mark_attempted(&stale, &image)
         .await
         .unwrap()
-        .is_some());
-    service.record_seen(&stale, Some(&image)).await.unwrap();
-    service
+        .is_none());
+    assert!(!service.record_seen(&stale, Some(&image)).await.unwrap());
+    assert!(!service
         .record_failure(&stale, "boom", Duration::from_secs(600))
         .await
-        .unwrap();
+        .unwrap());
+    assert!(!service
+        .defer_registry(&stale, Duration::from_secs(600))
+        .await
+        .unwrap());
 
     assert_eq!(reload(&db, stale.id).await, current);
 }
@@ -692,29 +782,36 @@ async fn a_released_attempt_restores_what_was_attempted_before() {
     let db = test.connection_arc();
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
-    assert!(service
-        .mark_attempted(&source, &resolved("latest", &digest('a')))
+    let first_claim = claim(&service, &db, source.id).await;
+    let first = service
+        .mark_attempted(&first_claim, &resolved("latest", &digest('a')))
         .await
         .unwrap()
-        .is_some());
-    let before = reload(&db, source.id).await;
+        .expect("a digest not attempted yet");
+    service
+        .record_requested(&first_claim, first, true)
+        .await
+        .unwrap();
+    let before = claim(&service, &db, source.id).await;
     let next = resolved("latest", &digest('b'));
-    let attempted_at = service
+    let attempt = service
         .mark_attempted(&before, &next)
         .await
         .unwrap()
         .expect("a digest not attempted yet");
 
-    service
-        .release_attempt(&before, &next, attempted_at)
-        .await
-        .unwrap();
+    service.release_attempt(&before, attempt).await.unwrap();
 
     let after = reload(&db, source.id).await;
     assert_eq!(after.last_attempted_digest, Some(digest('a')));
+    assert_eq!(after.last_attempt_seq, Some(first));
+    assert_eq!(
+        after.last_attempt_settled_at, before.last_attempt_settled_at,
+        "the earlier attempt is as settled as it was"
+    );
     assert!(
         service
-            .mark_attempted(&after, &next)
+            .mark_attempted(&claim(&service, &db, source.id).await, &next)
             .await
             .unwrap()
             .is_some(),
@@ -734,10 +831,10 @@ async fn a_failure_is_counted_bounded_and_scheduled() {
         .record_failure(&source, &long_and_dirty, Duration::from_secs(1200))
         .await
         .unwrap();
-    service
+    assert!(service
         .record_failure(&source, "again", Duration::from_secs(1200))
         .await
-        .unwrap();
+        .unwrap());
 
     let stored = reload(&db, source.id).await;
     assert_eq!(stored.consecutive_failures, 2);
@@ -776,16 +873,17 @@ async fn a_rate_limited_registry_defers_only_its_own_sources_and_never_brings_on
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("nginx", "stable"),
+            None,
             Some(USER),
         )
         .await
         .unwrap()
         .after;
 
-    service
-        .defer_registry("ghcr.io", Duration::from_secs(600))
+    assert!(service
+        .defer_registry(&ghcr, Duration::from_secs(600))
         .await
-        .unwrap();
+        .unwrap());
 
     let deferred = reload(&db, ghcr.id).await;
     within(deferred.next_scan_at, 600, 10);
@@ -803,7 +901,7 @@ async fn a_rate_limited_registry_defers_only_its_own_sources_and_never_brings_on
     .await
     .unwrap();
     service
-        .defer_registry("ghcr.io", Duration::from_secs(600))
+        .defer_registry(&ghcr, Duration::from_secs(600))
         .await
         .unwrap();
     let later = reload(&db, ghcr.id).await;
@@ -823,13 +921,13 @@ async fn a_registrys_wait_holds_on_every_path_that_schedules_a_scan() {
     let mut paused_config = follow_tag("ghcr.io/org/api", "latest");
     paused_config.paused = true;
     let paused = service
-        .put(PROJECT, OTHER_ENVIRONMENT, paused_config, Some(USER))
+        .put(PROJECT, OTHER_ENVIRONMENT, paused_config, None, Some(USER))
         .await
         .unwrap()
         .after;
 
     service
-        .defer_registry("ghcr.io", Duration::from_secs(900))
+        .defer_registry(&failing, Duration::from_secs(900))
         .await
         .unwrap();
     within(
@@ -850,7 +948,7 @@ async fn a_registrys_wait_holds_on_every_path_that_schedules_a_scan() {
 
     // Somebody asks for a scan now.
     let synced = service
-        .request_sync(PROJECT, ENVIRONMENT, false)
+        .request_sync(PROJECT, ENVIRONMENT, &config_version(&failing), false)
         .await
         .unwrap();
     within(synced.next_scan_at, 900, 10);
@@ -861,6 +959,7 @@ async fn a_registrys_wait_holds_on_every_path_that_schedules_a_scan() {
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("ghcr.io/org/api", "latest"),
+            None,
             Some(USER),
         )
         .await
@@ -905,7 +1004,7 @@ async fn a_source_that_moved_registry_is_not_held_by_the_old_wait() {
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
     service
-        .defer_registry("ghcr.io", Duration::from_secs(900))
+        .defer_registry(&source, Duration::from_secs(900))
         .await
         .unwrap();
 
@@ -914,6 +1013,7 @@ async fn a_source_that_moved_registry_is_not_held_by_the_old_wait() {
             PROJECT,
             ENVIRONMENT,
             follow_tag("nginx", "stable"),
+            None,
             Some(USER),
         )
         .await
@@ -927,40 +1027,59 @@ async fn a_source_that_moved_registry_is_not_held_by_the_old_wait() {
     assert_eq!(claimed[0].id, source.id);
 }
 
-/// Two scans of one source can overlap when a registry answers slower than
-/// the interval. The one that finishes last may hold the older answer: it
-/// must not put its digest over the one attempted meanwhile.
+/// A scan that outlasts its claim is claimed again, by this process or by
+/// another control plane. From then on the older scan holds an answer the
+/// newer one may already have replaced: it stores nothing at all, whatever
+/// it found and in whatever order the two finish.
 #[tokio::test]
-async fn a_scan_that_finishes_after_a_newer_attempt_marks_nothing() {
+async fn only_the_latest_claim_of_a_source_stores_anything() {
     let Some(test) = database().await else { return };
     let db = test.connection_arc();
     let service = ImageSourceService::new(db.clone());
     let source = saved_source(&service).await;
-    assert!(service
-        .mark_attempted(&source, &resolved("latest", &digest('a')))
-        .await
-        .unwrap()
-        .is_some());
-    // Both scans claimed the source while it held digest `a`.
-    let claimed = reload(&db, source.id).await;
+    let older = claim(&service, &db, source.id).await;
+    let newer = claim(&service, &db, source.id).await;
+    assert!(newer.claim_seq > older.claim_seq);
+    assert_eq!(newer.generation, older.generation);
 
-    assert!(service
-        .mark_attempted(&claimed, &resolved("latest", &digest('c')))
-        .await
-        .unwrap()
-        .is_some());
-    assert!(
-        !service
-            .mark_attempted(&claimed, &resolved("latest", &digest('b')))
-            .await
-            .unwrap()
-            .is_some(),
-        "the slower scan read the registry before `c` was pushed"
+    // The newer scan finds that no tag qualifies any more.
+    assert!(service.record_seen(&newer, None).await.unwrap());
+    let settled = reload(&db, source.id).await;
+
+    // The older one still holds the digest that was withdrawn.
+    let withdrawn = resolved("latest", &digest('b'));
+    assert_eq!(
+        service.mark_attempted(&older, &withdrawn).await.unwrap(),
+        None,
+        "the withdrawn digest is not attempted"
     );
+    assert!(!service.record_seen(&older, Some(&withdrawn)).await.unwrap());
+    assert!(!service
+        .record_failure(&older, "timed out", Duration::from_secs(3600))
+        .await
+        .unwrap());
+    assert!(!service
+        .defer_registry(&older, Duration::from_secs(3600))
+        .await
+        .unwrap());
+    service
+        .wait_out_registry(&older, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert!(!service.claim_resend(&older, Duration::ZERO).await.unwrap());
+    assert_eq!(
+        reload(&db, source.id).await,
+        settled,
+        "nothing the older scan did reached the row"
+    );
+    assert_eq!(settled.last_scan_status.as_deref(), Some("no_match"));
 
-    let stored = reload(&db, source.id).await;
-    assert_eq!(stored.last_attempted_digest, Some(digest('c')));
-    assert_eq!(stored.generation, claimed.generation);
+    // The newer one still does.
+    assert!(service
+        .mark_attempted(&newer, &resolved("latest", &digest('c')))
+        .await
+        .unwrap()
+        .is_some());
 }
 
 /// Saving another interval while a deployment is being queued changes the
@@ -982,17 +1101,14 @@ async fn an_attempt_is_released_across_a_schedule_only_save_and_no_other_attempt
     let mut slower = follow_tag("ghcr.io/org/app", "latest");
     slower.interval_seconds = Some(1800);
     let saved = service
-        .put(PROJECT, ENVIRONMENT, slower, Some(USER))
+        .put(PROJECT, ENVIRONMENT, slower, None, Some(USER))
         .await
         .unwrap()
         .after;
     assert_ne!(saved.generation, source.generation);
     assert_eq!(saved.last_attempted_digest, Some(digest('a')));
 
-    service
-        .release_attempt(&source, &first, first_at)
-        .await
-        .unwrap();
+    service.release_attempt(&source, first_at).await.unwrap();
     let released = reload(&db, source.id).await;
     assert_eq!(
         released.last_attempted_digest, None,
@@ -1003,14 +1119,11 @@ async fn an_attempt_is_released_across_a_schedule_only_save_and_no_other_attempt
     // A later attempt of another digest is not this one's to release.
     let second = resolved("latest", &digest('b'));
     assert!(service
-        .mark_attempted(&released, &second)
+        .mark_attempted(&claim(&service, &db, source.id).await, &second)
         .await
         .unwrap()
         .is_some());
-    service
-        .release_attempt(&source, &first, first_at)
-        .await
-        .unwrap();
+    service.release_attempt(&source, first_at).await.unwrap();
     assert_eq!(
         reload(&db, source.id).await.last_attempted_digest,
         Some(digest('b'))
@@ -1036,7 +1149,7 @@ async fn a_later_attempt_of_the_same_digest_is_not_released_by_an_earlier_one() 
         .expect("a digest not attempted yet");
 
     let again = service
-        .request_sync(PROJECT, ENVIRONMENT, true)
+        .request_sync(PROJECT, ENVIRONMENT, &config_version(&source), true)
         .await
         .unwrap();
     assert_eq!(again.last_attempted_digest, None);
@@ -1047,23 +1160,17 @@ async fn a_later_attempt_of_the_same_digest_is_not_released_by_an_earlier_one() 
         .expect("a redeploy attempts the digest again");
     assert_ne!(first_at, second_at);
 
-    service
-        .release_attempt(&source, &image, first_at)
-        .await
-        .unwrap();
+    service.release_attempt(&source, first_at).await.unwrap();
     let stored = reload(&db, source.id).await;
     assert_eq!(
         stored.last_attempted_digest,
         Some(digest('a')),
         "the second attempt was queued and stays recorded"
     );
-    assert_eq!(stored.last_attempted_at, Some(second_at));
+    assert_eq!(stored.last_attempt_seq, Some(second_at));
 
     // The attempt's own scan can still release it.
-    service
-        .release_attempt(&again, &image, second_at)
-        .await
-        .unwrap();
+    service.release_attempt(&again, second_at).await.unwrap();
     assert_eq!(reload(&db, source.id).await.last_attempted_digest, None);
 }
 
@@ -1137,7 +1244,7 @@ async fn due_now_means_due_by_the_databases_clock() {
     service.claim_due(8).await.unwrap();
     assert!(!due(source.id).await);
     service
-        .request_sync(PROJECT, ENVIRONMENT, false)
+        .request_sync(PROJECT, ENVIRONMENT, &config_version(&source), false)
         .await
         .unwrap();
     assert!(due(source.id).await, "a sync makes it due immediately");
@@ -1148,9 +1255,390 @@ async fn due_now_means_due_by_the_databases_clock() {
             PROJECT,
             ENVIRONMENT,
             follow_tag("ghcr.io/org/app", "stable"),
+            None,
             Some(USER),
         )
         .await
         .unwrap();
     assert!(due(source.id).await, "retargeting makes it due immediately");
+}
+
+/// A source added to a registry that asked its other sources to wait takes
+/// that wait: its first scan is not sent into the cooldown, and it is due
+/// when the cooldown ends.
+#[tokio::test]
+async fn a_source_added_while_its_registry_asked_to_wait_waits_with_the_rest() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let limited = saved_source(&service).await;
+    service
+        .defer_registry(&limited, Duration::from_secs(900))
+        .await
+        .unwrap();
+
+    let added = service
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "latest"),
+            None,
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+
+    within(
+        added.registry_wait_until.expect("the registry's wait"),
+        900,
+        10,
+    );
+    within(added.next_scan_at, 900, 10);
+    assert!(service.claim_due(10).await.unwrap().is_empty());
+
+    // So does one that moves there from another registry.
+    service
+        .delete(PROJECT, OTHER_ENVIRONMENT, &config_version(&added))
+        .await
+        .unwrap();
+    let elsewhere = service
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("nginx", "stable"),
+            None,
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(elsewhere.registry_wait_until, None);
+    let moved = service
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "latest"),
+            None,
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+    within(
+        moved.registry_wait_until.expect("the registry's wait"),
+        900,
+        10,
+    );
+    within(moved.next_scan_at, 900, 10);
+}
+
+fn changed(error: &ImageAutomationError) -> bool {
+    matches!(
+        error,
+        ImageAutomationError::SourceChanged {
+            project_id: PROJECT,
+            environment_id: ENVIRONMENT
+        }
+    )
+}
+
+/// A change, a removal and a scan request apply to the configuration the
+/// caller was shown. If the source is another one by then, nothing is
+/// written, not even partly.
+#[tokio::test]
+async fn a_write_made_for_a_configuration_that_changed_writes_nothing() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let shown = saved_source(&service).await;
+    let shown_version = config_version(&shown);
+
+    // Somebody else points the environment at another image meanwhile.
+    let current = service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/other", "stable"),
+            Some(&shown_version),
+            Some(USER),
+        )
+        .await
+        .expect("the version that was shown is the current one")
+        .after;
+    assert_ne!(config_version(&current), shown_version);
+
+    let mut pause = follow_tag("ghcr.io/org/app", "latest");
+    pause.paused = true;
+    let stale_put = service
+        .put(PROJECT, ENVIRONMENT, pause, Some(&shown_version), None)
+        .await
+        .unwrap_err();
+    assert!(changed(&stale_put), "{stale_put:?}");
+    let stale_sync = service
+        .request_sync(PROJECT, ENVIRONMENT, &shown_version, true)
+        .await
+        .unwrap_err();
+    assert!(changed(&stale_sync), "{stale_sync:?}");
+    let stale_delete = service
+        .delete(PROJECT, ENVIRONMENT, &shown_version)
+        .await
+        .unwrap_err();
+    assert!(changed(&stale_delete), "{stale_delete:?}");
+    for nonsense in ["", "latest", "0", "1.x", &format!("{}.", current.id)] {
+        let error = service
+            .delete(PROJECT, ENVIRONMENT, nonsense)
+            .await
+            .unwrap_err();
+        assert!(changed(&error), "{nonsense:?}: {error:?}");
+    }
+    assert_eq!(
+        reload(&db, current.id).await,
+        current,
+        "the pause, the redeploy and the removal were for another image"
+    );
+
+    // Removing the source and saving one again is another source, even with
+    // the same image and the same number of changes.
+    service
+        .delete(PROJECT, ENVIRONMENT, &config_version(&current))
+        .await
+        .expect("the current version removes it");
+    let gone = service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/app", "latest"),
+            Some(&shown_version),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(changed(&gone), "a version cannot create a source: {gone:?}");
+    assert_eq!(service.get(PROJECT, ENVIRONMENT).await.unwrap(), None);
+    let recreated = saved_source(&service).await;
+    assert_eq!(recreated.generation, shown.generation);
+    assert_ne!(config_version(&recreated), shown_version);
+    let stale_delete = service
+        .delete(PROJECT, ENVIRONMENT, &shown_version)
+        .await
+        .unwrap_err();
+    assert!(changed(&stale_delete), "{stale_delete:?}");
+    assert_eq!(reload(&db, recreated.id).await, recreated);
+}
+
+/// Two people act on the same page at once. Each write locks the row and
+/// compares the version under the lock, so exactly one of them applies.
+#[tokio::test]
+async fn of_two_writes_made_for_the_same_version_one_applies() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+
+    for round in 0..8 {
+        let shown = match service.get(PROJECT, ENVIRONMENT).await.unwrap() {
+            Some(source) => source,
+            None => saved_source(&service).await,
+        };
+        let version = config_version(&shown);
+        let mut slower = follow_tag("ghcr.io/org/app", "latest");
+        slower.interval_seconds = Some(600 + round);
+        let mut paused = follow_tag("ghcr.io/org/app", "latest");
+        paused.paused = true;
+
+        let (first, second, removal) = tokio::join!(
+            service.put(PROJECT, ENVIRONMENT, slower, Some(&version), Some(USER)),
+            service.put(PROJECT, ENVIRONMENT, paused, Some(&version), Some(USER)),
+            service.delete(PROJECT, ENVIRONMENT, &version),
+        );
+
+        let applied = [first.is_ok(), second.is_ok(), removal.is_ok()];
+        assert_eq!(
+            applied.iter().filter(|applied| **applied).count(),
+            1,
+            "round {round}: {applied:?}"
+        );
+        for error in [
+            first.as_ref().err(),
+            second.as_ref().err(),
+            removal.as_ref().err(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(
+                changed(error) || matches!(error, ImageAutomationError::SourceNotFound { .. }),
+                "round {round}: {error:?}"
+            );
+        }
+        let stored = service.get(PROJECT, ENVIRONMENT).await.unwrap();
+        match (first, second) {
+            (Ok(saved), _) | (_, Ok(saved)) => {
+                assert_eq!(saved.before.as_ref(), Some(&shown), "round {round}");
+                assert_eq!(stored, Some(saved.after), "round {round}");
+            }
+            _ => assert_eq!(stored, None, "round {round}"),
+        }
+    }
+}
+
+/// Deleting an environment removes its image source in the transaction that
+/// marks it deleted, holding the environment's row. A save that arrives at
+/// the same moment waits for that transaction and is then refused: the
+/// deleted environment's row is reused when one with its name is created
+/// again, and a source left on it would start deploying there.
+#[tokio::test]
+async fn a_save_that_races_the_environments_deletion_leaves_no_source_behind() {
+    use sea_orm::TransactionTrait;
+
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = Arc::new(ImageSourceService::new(db.clone()));
+
+    // The deletion, up to the point where it holds the environment's row.
+    let deletion = db.begin().await.unwrap();
+    deletion
+        .execute_unprepared(&format!(
+            "SELECT id FROM environments WHERE id = {ENVIRONMENT} FOR UPDATE"
+        ))
+        .await
+        .unwrap();
+    deletion
+        .execute_unprepared(&format!(
+            "DELETE FROM environment_image_sources WHERE environment_id = {ENVIRONMENT}"
+        ))
+        .await
+        .unwrap();
+
+    let save = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .put(
+                    PROJECT,
+                    ENVIRONMENT,
+                    follow_tag("ghcr.io/org/app", "latest"),
+                    None,
+                    Some(USER),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !save.is_finished(),
+        "the save did not wait for the deletion that holds the environment"
+    );
+
+    deletion
+        .execute_unprepared(&format!(
+            "UPDATE environments SET deleted_at = now() WHERE id = {ENVIRONMENT}"
+        ))
+        .await
+        .unwrap();
+    deletion.commit().await.unwrap();
+
+    let refused = save.await.expect("save task").unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ImageAutomationError::EnvironmentNotFound {
+                project_id: PROJECT,
+                environment_id: ENVIRONMENT
+            }
+        ),
+        "{refused:?}"
+    );
+    let left = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "SELECT count(*) AS sources FROM environment_image_sources \
+                 WHERE environment_id = {ENVIRONMENT}"
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "sources")
+        .unwrap();
+    assert_eq!(left, 0, "a source was saved on a deleted environment");
+}
+
+/// A save that fails half-way leaves what was there. Here the unique index
+/// refuses the second step of a retarget (the row is rewritten, then made
+/// due): none of the first step survives.
+#[tokio::test]
+async fn a_save_that_fails_part_way_changes_nothing() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    assert!(service
+        .mark_attempted(&source, &resolved("latest", &digest('a')))
+        .await
+        .unwrap()
+        .is_some());
+    let before = reload(&db, source.id).await;
+    // The statement that makes a retargeted source due fails.
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_due() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.last_attempted_digest IS NULL AND OLD.last_attempted_digest IS NULL \
+                AND NEW.repository = 'org/other' THEN \
+                 RAISE EXCEPTION 'storage is failing'; \
+             END IF; \
+             RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER refuse_due BEFORE UPDATE ON environment_image_sources \
+             FOR EACH ROW EXECUTE FUNCTION refuse_due();",
+    )
+    .await
+    .unwrap();
+
+    let error = service
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/other", "latest"),
+            Some(&config_version(&before)),
+            Some(USER),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ImageAutomationError::Database {
+                operation: "make the image source due",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        reload(&db, source.id).await,
+        before,
+        "the half of the save that had been written was kept"
+    );
+    // The scan-state writes report the same failure as a typed error.
+    db.execute_unprepared(
+        "DROP TRIGGER refuse_due ON environment_image_sources; \
+         ALTER TABLE environment_image_sources RENAME COLUMN last_scan_error TO moved",
+    )
+    .await
+    .unwrap();
+    for error in [
+        service.record_seen(&before, None).await.unwrap_err(),
+        service
+            .record_failure(&before, "boom", Duration::from_secs(60))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, ImageAutomationError::Database { .. }),
+            "{error:?}"
+        );
+    }
 }

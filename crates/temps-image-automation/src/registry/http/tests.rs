@@ -11,6 +11,9 @@ use crate::registry::RegistryCredentials;
 const DIGEST_A: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DIGEST_B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const MANIFEST: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":2},"layers":[]}"#;
+
 fn repository() -> ImageRepository {
     ImageRepository::parse("registry.example.com/org/app").expect("valid image")
 }
@@ -107,7 +110,7 @@ async fn the_manifest_request_prefers_an_index() {
 #[tokio::test]
 async fn a_missing_digest_header_falls_back_to_hashing_the_manifest() {
     let server = MockServer::start().await;
-    let manifest = br#"{"schemaVersion":2}"#;
+    let manifest = MANIFEST.as_bytes();
     Mock::given(method("HEAD"))
         .and(path("/v2/org/app/manifests/latest"))
         .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", "garbage"))
@@ -115,7 +118,7 @@ async fn a_missing_digest_header_falls_back_to_hashing_the_manifest() {
         .await;
     Mock::given(method("GET"))
         .and(path("/v2/org/app/manifests/latest"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest.to_vec()))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(manifest.to_vec(), OCI_MANIFEST))
         .expect(1)
         .mount(&server)
         .await;
@@ -881,4 +884,173 @@ fn a_proxy_of_the_environment_is_not_used() {
     let report = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{report}");
     assert!(report.contains("1 passed"), "{report}");
+}
+
+/// The manifest `GET` that follows a `HEAD` without a digest, answered with
+/// `answer`.
+async fn hashing(answer: ResponseTemplate) -> Result<Option<ResolvedImage>, RegistryError> {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/manifests/latest"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    resolve(&server, &RegistryAccess::default(), &follow("latest")).await
+}
+
+/// A `200` is not yet an image. A proxy's login page, an empty body or JSON
+/// that is no manifest all have a hash, and that hash would be recorded and
+/// deployed as an image nobody published.
+#[tokio::test]
+async fn only_a_manifest_is_hashed_into_a_digest() {
+    let not_a_manifest = [
+        (
+            "an empty body",
+            ResponseTemplate::new(200).set_body_raw(Vec::new(), OCI_MANIFEST),
+        ),
+        (
+            "an HTML page",
+            ResponseTemplate::new(200)
+                .set_body_raw(b"<html>Sign in</html>".to_vec(), "text/html; charset=utf-8"),
+        ),
+        (
+            "an HTML page that claims to be a manifest",
+            ResponseTemplate::new(200).set_body_raw(b"<html>Sign in</html>".to_vec(), OCI_MANIFEST),
+        ),
+        (
+            "a manifest served as something else",
+            ResponseTemplate::new(200)
+                .set_body_raw(MANIFEST.as_bytes().to_vec(), "application/json"),
+        ),
+        (
+            "JSON that is not a manifest",
+            ResponseTemplate::new(200)
+                .set_body_raw(br#"{"errors":[{"code":"UNKNOWN"}]}"#.to_vec(), OCI_MANIFEST),
+        ),
+        (
+            "a manifest with no media type",
+            ResponseTemplate::new(200).set_body_bytes(MANIFEST.as_bytes().to_vec()),
+        ),
+    ];
+    for (what, answer) in not_a_manifest {
+        match hashing(answer).await {
+            Err(RegistryError::InvalidResponse { reason, .. }) => {
+                assert!(reason.contains("not an image manifest"), "{what}: {reason}")
+            }
+            other => panic!("{what} must not resolve to a digest, got {other:?}"),
+        }
+    }
+
+    let expected = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(MANIFEST.as_bytes()))
+    );
+    let resolved = hashing(
+        ResponseTemplate::new(200)
+            .insert_header("docker-content-digest", expected.as_str())
+            .set_body_raw(
+                MANIFEST.as_bytes().to_vec(),
+                "Application/Vnd.OCI.Image.Manifest.v1+json; charset=utf-8",
+            ),
+    )
+    .await
+    .expect("a manifest resolves")
+    .expect("a tag");
+    assert_eq!(resolved.digest, expected);
+}
+
+/// The registry states one digest for the manifest and sends another body:
+/// neither is recorded.
+#[tokio::test]
+async fn a_manifest_that_is_not_the_one_its_digest_header_names_is_refused() {
+    let error = hashing(
+        ResponseTemplate::new(200)
+            .insert_header("docker-content-digest", DIGEST_A)
+            .set_body_raw(MANIFEST.as_bytes().to_vec(), OCI_MANIFEST),
+    )
+    .await
+    .expect_err("the body is not the manifest the header names");
+    match error {
+        RegistryError::InvalidResponse { reason, .. } => {
+            assert!(reason.contains("does not have the digest"), "{reason}")
+        }
+        other => panic!("expected an invalid response, got {other:?}"),
+    }
+}
+
+/// A registry that says "there is more" and names the page it just served
+/// has not given the whole list. Selecting from what was read could pick an
+/// older version than the newest, and deploy a downgrade.
+#[tokio::test]
+async fn a_next_link_to_the_page_it_came_with_fails_the_scan() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", r#"</v2/org/app/tags/list?n=1000>; rel="next""#)
+                .set_body_json(serde_json::json!({"tags": ["1.0.0", "1.1.0"]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Would be asked for if the partial list were used.
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/1.1.0"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &semver("^1"))
+        .await
+        .expect_err("a list that cannot be read to its end selects nothing");
+    match error {
+        RegistryError::InvalidResponse { reason, .. } => {
+            assert!(reason.contains("names the page it came with"), "{reason}")
+        }
+        other => panic!("expected an invalid response, got {other:?}"),
+    }
+}
+
+/// A next link may be relative to the page that carries it.
+#[tokio::test]
+async fn a_relative_next_link_is_resolved_against_its_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .and(query_param("last", "1.2.0"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"tags": ["1.10.0"]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .and(query_param("n", "1000"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", r#"<list?last=1.2.0&n=2>; rel="next""#)
+                .set_body_json(serde_json::json!({"tags": ["1.2.0"]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/1.10.0"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &semver("^1"))
+        .await
+        .expect("the second page is found")
+        .expect("a tag");
+    assert_eq!(resolved.tag, "1.10.0");
 }

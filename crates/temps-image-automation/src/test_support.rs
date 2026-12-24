@@ -80,11 +80,46 @@ pub(crate) async fn saved_source(service: &ImageSourceService) -> sources::Model
             PROJECT,
             ENVIRONMENT,
             follow_tag("ghcr.io/org/app", "latest"),
+            None,
             Some(USER),
         )
         .await
         .expect("save image source")
         .after
+}
+
+/// The version of the source saved on [`ENVIRONMENT`], as a client that just
+/// read it would send it back.
+pub(crate) async fn shown_version(service: &ImageSourceService) -> String {
+    let source = service
+        .get(PROJECT, ENVIRONMENT)
+        .await
+        .expect("read image source")
+        .expect("an image source is saved");
+    crate::services::config_version(&source)
+}
+
+/// Make the source due and claim it, as a reconciler tick does. Every claim
+/// has a number of its own, so a test that needs two scans of one source
+/// claims twice. Other sources that happen to be due are claimed with it.
+pub(crate) async fn claim(
+    service: &ImageSourceService,
+    db: &DatabaseConnection,
+    source_id: i32,
+) -> sources::Model {
+    db.execute_unprepared(&format!(
+        "UPDATE environment_image_sources SET next_scan_at = now() - interval '1 second' \
+         WHERE id = {source_id}"
+    ))
+    .await
+    .expect("make the image source due");
+    service
+        .claim_due(100)
+        .await
+        .expect("claim due image sources")
+        .into_iter()
+        .find(|claimed| claimed.id == source_id)
+        .expect("the image source is claimed")
 }
 
 pub(crate) async fn reload(db: &DatabaseConnection, id: i32) -> sources::Model {
@@ -173,10 +208,20 @@ impl RecordingQueue {
     }
 
     pub(crate) fn failing_once() -> Arc<Self> {
+        Self::failing(1)
+    }
+
+    /// Refuses the next `failures` sends.
+    pub(crate) fn failing(failures: u32) -> Arc<Self> {
         Arc::new(Self {
             jobs: Mutex::new(Vec::new()),
-            failures: Mutex::new(1),
+            failures: Mutex::new(failures),
         })
+    }
+
+    /// Refuse the next `failures` sends from now on.
+    pub(crate) fn fail_next(&self, failures: u32) {
+        *self.failures.lock().expect("failures lock") = failures;
     }
 
     pub(crate) fn image_jobs(&self) -> Vec<temps_core::DeployImageRequestedJob> {

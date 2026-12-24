@@ -5,8 +5,9 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 
 use super::*;
 use crate::test_support::{
-    database, digest, follow_tag, reload, resolved, saved_source, AnonymousAccess, RecordingAudit,
-    RecordingQueue, ScriptedRegistry, ENVIRONMENT, OTHER_ENVIRONMENT, PROJECT, USER,
+    claim, database, digest, follow_tag, reload, resolved, saved_source, shown_version,
+    AnonymousAccess, RecordingAudit, RecordingQueue, ScriptedRegistry, ENVIRONMENT,
+    OTHER_ENVIRONMENT, PROJECT, USER,
 };
 
 struct Harness {
@@ -88,11 +89,18 @@ async fn a_new_digest_queues_one_pinned_deployment_and_says_who_did_not_do_it() 
             source_id: source.id,
             tag: "latest".to_string(),
             digest: digest('a'),
-        })
+            attempt: 1,
+        }),
+        "the request names its attempt: the number of the claim that found the digest"
     );
 
     let stored = reload(&h.db, source.id).await;
     assert_eq!(stored.last_attempted_digest, Some(digest('a')));
+    assert_eq!(stored.last_attempt_seq, Some(1));
+    assert_eq!(
+        stored.last_attempt_settled_at, None,
+        "settled by whoever creates the deployment"
+    );
     assert_eq!(stored.last_scan_status.as_deref(), Some("ok"));
 
     let entries = h.audit.entries();
@@ -257,6 +265,7 @@ async fn a_source_repointed_during_its_scan_deploys_nothing_from_that_scan() {
             PROJECT,
             ENVIRONMENT,
             follow_tag("ghcr.io/org/other", "latest"),
+            None,
             Some(USER),
         )
         .await
@@ -416,6 +425,7 @@ async fn a_rate_limit_holds_back_every_source_on_that_registry_only() {
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("ghcr.io/org/api", "latest"),
+            None,
             Some(USER),
         )
         .await
@@ -450,6 +460,7 @@ async fn a_rate_limit_holds_back_every_source_on_that_registry_only() {
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("nginx", "stable"),
+            None,
             Some(USER),
         )
         .await
@@ -488,6 +499,7 @@ async fn a_source_claimed_before_its_registry_asked_to_wait_is_not_sent_there() 
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("ghcr.io/org/api", "latest"),
+            None,
             Some(USER),
         )
         .await
@@ -516,6 +528,7 @@ async fn a_source_claimed_before_its_registry_asked_to_wait_is_not_sent_there() 
             PROJECT,
             OTHER_ENVIRONMENT,
             follow_tag("nginx", "stable"),
+            None,
             Some(USER),
         )
         .await
@@ -527,14 +540,16 @@ async fn a_source_claimed_before_its_registry_asked_to_wait_is_not_sent_there() 
     ));
 }
 
-/// Two control planes scan one source at once, and the one that asked the
-/// registry first answers last, with the digest the tag had before.
+/// Two control planes scan one source at once: the claim of the first ran
+/// out while it waited for the registry, and the second claimed the source
+/// again. The one that asked first answers last, with what the tag was
+/// before. Whatever it holds, it deploys nothing and stores nothing.
 #[tokio::test]
-async fn a_slower_scan_with_an_older_answer_deploys_nothing_over_a_newer_one() {
+async fn a_scan_that_outlived_its_claim_deploys_nothing_and_stores_nothing() {
     let Some(test) = database().await else { return };
     let faster = harness(
         test.connection_arc(),
-        ScriptedRegistry::serving("latest", &digest('b')),
+        ScriptedRegistry::new([Ok(None)]),
         RecordingQueue::new(),
     );
     let slower = harness(
@@ -542,23 +557,392 @@ async fn a_slower_scan_with_an_older_answer_deploys_nothing_over_a_newer_one() {
         ScriptedRegistry::serving("latest", &digest('a')),
         RecordingQueue::new(),
     );
-    let claimed = saved_source(&faster.sources).await;
+    let source = saved_source(&faster.sources).await;
+    let older = claim(&faster.sources, &faster.db, source.id).await;
+    let newer = claim(&faster.sources, &faster.db, source.id).await;
 
-    assert!(matches!(
-        faster.reconciler.scan(&claimed).await,
-        ScanOutcome::Deployed { .. }
-    ));
+    // The newer scan finds that the tag was withdrawn.
     assert_eq!(
-        slower.reconciler.scan(&claimed).await,
+        faster.reconciler.scan(&newer).await,
+        ScanOutcome::NoMatchingTag
+    );
+    let settled = reload(&faster.db, source.id).await;
+
+    // The older one still holds the digest the tag had.
+    assert_eq!(
+        slower.reconciler.scan(&older).await,
         ScanOutcome::Superseded
     );
+    assert!(
+        slower.queue.image_jobs().is_empty(),
+        "the withdrawn digest was queued for deployment"
+    );
+    // Or it fails late, or is told to wait: neither replaces what the newer
+    // scan stored.
+    slower.registry.serve(Err(RegistryError::Transport {
+        host: "ghcr.io".to_string(),
+        operation: "resolve the tag's digest",
+        reason: "timed out".to_string(),
+    }));
+    assert_eq!(
+        slower.reconciler.scan(&older).await,
+        ScanOutcome::Superseded
+    );
+    slower.registry.serve(Err(rate_limited(Some(900))));
+    assert_eq!(
+        slower.reconciler.scan(&older).await,
+        ScanOutcome::Superseded
+    );
+    let after = reload(&faster.db, source.id).await;
+    assert_eq!(after, settled);
+    assert_eq!(after.last_scan_status.as_deref(), Some("no_match"));
+    assert_eq!(after.consecutive_failures, 0);
+    assert_eq!(after.registry_wait_until, None);
 
+    // And when the newer scan deploys, the older answer does not follow it.
+    faster
+        .registry
+        .serve(Ok(Some(resolved("latest", &digest('b')))));
+    let older = claim(&faster.sources, &faster.db, source.id).await;
+    let newer = claim(&faster.sources, &faster.db, source.id).await;
+    assert!(matches!(
+        faster.reconciler.scan(&newer).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    slower
+        .registry
+        .serve(Ok(Some(resolved("latest", &digest('a')))));
+    assert_eq!(
+        slower.reconciler.scan(&older).await,
+        ScanOutcome::Superseded
+    );
     assert!(slower.queue.image_jobs().is_empty());
     assert_eq!(faster.queue.image_jobs().len(), 1);
     assert_eq!(
-        reload(&faster.db, claimed.id).await.last_attempted_digest,
+        reload(&faster.db, source.id).await.last_attempted_digest,
         Some(digest('b'))
     );
+}
+
+/// The environment runs `image`, as deployment `id`.
+async fn environment_runs(db: &DatabaseConnection, id: i32, image: &str) {
+    db.execute_unprepared(&format!(
+        "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+             image_name, created_at, updated_at) \
+         VALUES ({id}, {PROJECT}, {ENVIRONMENT}, 'shop-{id}', 'completed', '{{}}'::jsonb, \
+             '{image}', now(), now()); \
+         UPDATE environments SET current_deployment_id = {id} WHERE id = {ENVIRONMENT}"
+    ))
+    .await
+    .expect("current deployment");
+}
+
+/// The tag moves from A to B and back to A while B's deployment is still
+/// pulling, or waiting for an approval. The environment still runs A, so A
+/// looks deployed already; but B is on its way and would go live. A has to
+/// be deployed over it, the way any newer deployment replaces an older one.
+#[tokio::test]
+async fn a_tag_that_moved_away_and_back_is_deployed_over_the_rollout_it_left_behind() {
+    let Some(test) = database().await else { return };
+    let image = |character: char| format!("ghcr.io/org/app@{}", digest(character));
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    environment_runs(&h.db, 7301, &image('a')).await;
+    let scan = || async {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        h.reconciler.scan(&claimed).await
+    };
+    assert_eq!(scan().await, ScanOutcome::AlreadyRunning);
+
+    // The tag moves to B, and B's deployment starts.
+    h.registry.serve(Ok(Some(resolved("latest", &digest('b')))));
+    assert_eq!(
+        scan().await,
+        ScanOutcome::Deployed {
+            image_ref: image('b')
+        }
+    );
+    for state in ["pending", "running", "deploying", "built", "ready"] {
+        h.db.execute_unprepared(&format!(
+            "DELETE FROM deployments WHERE id = 7302; \
+             INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 image_name, created_at, updated_at) \
+             VALUES (7302, {PROJECT}, {ENVIRONMENT}, 'shop-7302', '{state}', '{{}}'::jsonb, \
+                 '{}', now(), now())",
+            image('b')
+        ))
+        .await
+        .unwrap();
+        let before = h.queue.image_jobs().len();
+
+        // The tag moves back to A while B is still on its way.
+        h.registry.serve(Ok(Some(resolved("latest", &digest('a')))));
+        assert_eq!(
+            scan().await,
+            ScanOutcome::Deployed {
+                image_ref: image('a')
+            },
+            "B is {state}: recording A as already running lets B go live"
+        );
+        let jobs = h.queue.image_jobs();
+        assert_eq!(jobs.len(), before + 1);
+        assert_eq!(jobs[before].image_ref, image('a'));
+
+        // And to B again, for the next state.
+        h.registry.serve(Ok(Some(resolved("latest", &digest('b')))));
+        assert!(matches!(scan().await, ScanOutcome::Deployed { .. }));
+    }
+
+    // B's deployment ended without going live: A is simply what runs.
+    h.db.execute_unprepared("UPDATE deployments SET state = 'cancelled' WHERE id = 7302")
+        .await
+        .unwrap();
+    h.registry.serve(Ok(Some(resolved("latest", &digest('a')))));
+    assert_eq!(scan().await, ScanOutcome::AlreadyRunning);
+}
+
+/// The same move, but B's request is still in the queue: there is no
+/// deployment to replace yet. A is recorded as running, and from then on
+/// B's request names an attempt that is no longer the source's latest, which
+/// is what the consumer refuses it for.
+#[tokio::test]
+async fn a_tag_that_moved_back_before_the_other_deployment_existed_leaves_its_request_stale() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('b')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    environment_runs(&h.db, 7301, &format!("ghcr.io/org/app@{}", digest('a'))).await;
+
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    let queued_for_b = h.queue.image_jobs()[0]
+        .image_automation
+        .clone()
+        .expect("an image trigger");
+
+    h.registry.serve(Ok(Some(resolved("latest", &digest('a')))));
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert_eq!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::AlreadyRunning
+    );
+
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.last_attempted_digest, Some(digest('a')));
+    assert!(stored.last_attempt_settled_at.is_some());
+    assert_ne!(
+        stored.last_attempt_seq,
+        Some(queued_for_b.attempt),
+        "B's queued request must no longer name the latest attempt"
+    );
+    assert_eq!(stored.last_attempt_seq, Some(claimed.claim_seq));
+    assert_eq!(h.queue.image_jobs().len(), 1);
+}
+
+/// A deployment request can be lost between the scan that recorded its
+/// attempt and the consumer: the process stops, or the queue is the
+/// in-memory one. Later scans see the digest as attempted. After a bounded
+/// time without a deployment the request is sent once more, under the same
+/// attempt number, and never a third time.
+#[tokio::test]
+async fn a_deployment_request_that_was_lost_is_sent_once_more_and_only_once() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    let image_ref = format!("ghcr.io/org/app@{}", digest('a'));
+    let scan = || async {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        h.reconciler.scan(&claimed).await
+    };
+    let attempted_minutes_ago = |minutes: u32| {
+        let db = h.db.clone();
+        async move {
+            db.execute_unprepared(&format!(
+                "UPDATE environment_image_sources \
+                 SET last_attempted_at = now() - interval '{minutes} minutes'"
+            ))
+            .await
+            .expect("age the attempt");
+        }
+    };
+
+    assert!(matches!(scan().await, ScanOutcome::Deployed { .. }));
+    let first = h.queue.image_jobs()[0].image_automation.clone().unwrap();
+
+    // Not yet: the request may simply be waiting its turn.
+    attempted_minutes_ago(9).await;
+    assert_eq!(scan().await, ScanOutcome::Unchanged);
+    assert_eq!(h.queue.image_jobs().len(), 1);
+
+    // The queue refuses the second send: the chance is given back.
+    attempted_minutes_ago(11).await;
+    h.queue.fail_next(1);
+    assert!(matches!(scan().await, ScanOutcome::Failed { .. }));
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.last_attempt_resent_at, None);
+    assert_eq!(
+        stored.last_attempted_digest,
+        Some(digest('a')),
+        "the attempt itself stays recorded"
+    );
+
+    assert_eq!(
+        scan().await,
+        ScanOutcome::Resent {
+            image_ref: image_ref.clone()
+        }
+    );
+    let jobs = h.queue.image_jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].image_ref, image_ref);
+    assert_eq!(
+        jobs[1].image_automation,
+        Some(first.clone()),
+        "the same attempt, so the consumer still creates one deployment"
+    );
+    assert!(reload(&h.db, source.id)
+        .await
+        .last_attempt_resent_at
+        .is_some());
+
+    // Once only, however long the deployment stays away.
+    attempted_minutes_ago(600).await;
+    assert_eq!(scan().await, ScanOutcome::Unchanged);
+    assert_eq!(scan().await, ScanOutcome::Unchanged);
+    assert_eq!(h.queue.image_jobs().len(), 2);
+}
+
+/// An attempt whose deployment was created is never sent again, and neither
+/// is one that is the environment's running image.
+#[tokio::test]
+async fn an_attempt_that_has_its_deployment_is_never_sent_again() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    // What the consumer does in the transaction that creates the deployment.
+    h.db.execute_unprepared(
+        "UPDATE environment_image_sources SET last_attempt_settled_at = now(), \
+             last_attempted_at = now() - interval '2 days'",
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        assert_eq!(h.reconciler.scan(&claimed).await, ScanOutcome::Unchanged);
+    }
+    assert_eq!(h.queue.image_jobs().len(), 1);
+}
+
+/// A queue that keeps refusing is a failing scan like any other: each
+/// failure waits longer than the one before. Recording the attempt must not
+/// reset the count the backoff grows from.
+#[tokio::test]
+async fn a_queue_that_keeps_refusing_backs_off_like_any_other_failure() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::failing(3),
+    );
+    let source = saved_source(&h.sources).await;
+
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        assert!(matches!(
+            h.reconciler.scan(&claimed).await,
+            ScanOutcome::Failed { .. }
+        ));
+        let stored = reload(&h.db, source.id).await;
+        assert_eq!(stored.last_attempted_digest, None);
+        waits.push((stored.next_scan_at - chrono::Utc::now()).num_seconds());
+    }
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.consecutive_failures, 3);
+    for (wait, expected) in waits.iter().zip([300, 600, 1200]) {
+        assert!((wait - expected).abs() <= 10, "{waits:?}");
+    }
+
+    // The queue recovers: the digest is deployed and the count starts over.
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    let recovered = reload(&h.db, source.id).await;
+    assert_eq!(recovered.consecutive_failures, 0);
+    assert_eq!(recovered.last_scan_status.as_deref(), Some("ok"));
+}
+
+/// A source claimed while this process is waiting for its registry is not
+/// scanned. It is scanned when the wait ends, not one whole interval after
+/// the claim that could not scan it.
+#[tokio::test]
+async fn a_source_claimed_during_its_registrys_wait_is_scanned_when_the_wait_ends() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([Err(rate_limited(Some(120)))]),
+        RecordingQueue::new(),
+    );
+    let limited = saved_source(&h.sources).await;
+    assert!(matches!(
+        h.reconciler.scan(&limited).await,
+        ScanOutcome::Failed { .. }
+    ));
+    // Added to the registry afterwards with a daily interval, and claimed as
+    // a row that knows of no wait is.
+    let mut daily = follow_tag("ghcr.io/org/api", "latest");
+    daily.interval_seconds = Some(86_400);
+    let added = h
+        .sources
+        .put(PROJECT, OTHER_ENVIRONMENT, daily, None, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    h.db.execute_unprepared(&format!(
+        "UPDATE environment_image_sources SET registry_wait_until = NULL WHERE id = {}",
+        added.id
+    ))
+    .await
+    .unwrap();
+    let claimed = claim(&h.sources, &h.db, added.id).await;
+    assert!((claimed.next_scan_at - chrono::Utc::now()).num_seconds() > 70_000);
+
+    assert_eq!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::RegistryWaiting
+    );
+
+    let waiting = reload(&h.db, added.id).await;
+    let wait = (waiting.next_scan_at - chrono::Utc::now()).num_seconds();
+    assert!((wait - 120).abs() <= 10, "{wait}");
+    assert_eq!(waiting.consecutive_failures, 0);
+    assert_eq!(h.registry.calls().len(), 1);
 }
 
 #[tokio::test]
@@ -647,7 +1031,7 @@ async fn a_paused_source_is_not_scanned() {
     let mut paused = follow_tag("ghcr.io/org/app", "latest");
     paused.paused = true;
     h.sources
-        .put(PROJECT, ENVIRONMENT, paused, Some(USER))
+        .put(PROJECT, ENVIRONMENT, paused, None, Some(USER))
         .await
         .unwrap();
 
@@ -668,15 +1052,16 @@ async fn a_sync_with_redeploy_deploys_the_same_digest_again() {
     saved_source(&h.sources).await;
     h.reconciler.tick().await.unwrap();
 
+    let version = shown_version(&h.sources).await;
     h.sources
-        .request_sync(PROJECT, ENVIRONMENT, false)
+        .request_sync(PROJECT, ENVIRONMENT, &version, false)
         .await
         .unwrap();
     h.reconciler.tick().await.unwrap();
     assert_eq!(h.queue.image_jobs().len(), 1, "a plain sync only scans");
 
     h.sources
-        .request_sync(PROJECT, ENVIRONMENT, true)
+        .request_sync(PROJECT, ENVIRONMENT, &version, true)
         .await
         .unwrap();
     h.reconciler.tick().await.unwrap();
@@ -707,6 +1092,7 @@ async fn a_tick_drains_more_sources_than_one_claim_holds() {
                 PROJECT,
                 environment,
                 follow_tag("ghcr.io/org/app", "latest"),
+                None,
                 Some(USER),
             )
             .await

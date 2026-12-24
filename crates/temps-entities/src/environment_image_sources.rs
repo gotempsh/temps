@@ -43,6 +43,11 @@ pub struct Model {
     /// Incremented by every configuration write. A scan stores its result
     /// only while the generation it read is still current.
     pub generation: i32,
+    /// Increased by every claim of the source for a scan, and by a request
+    /// to scan now. A scan stores a result only while the number it claimed
+    /// with is still this one, so of two scans running at once (a claim can
+    /// expire before its scan ends) only the one claimed last writes.
+    pub claim_seq: i64,
     /// When the source is next due. Claiming a scan moves it ahead.
     pub next_scan_at: DBDateTime,
     /// Until when the registry asked not to be called (it answered a scan of
@@ -70,6 +75,18 @@ pub struct Model {
     /// and a failed deployment is not retried in a loop.
     pub last_attempted_digest: Option<String>,
     pub last_attempted_at: Option<DBDateTime>,
+    /// `claim_seq` of the scan that recorded `last_attempted_digest`: the
+    /// identity of that attempt. The deployment request carries it, and a
+    /// request whose number is not this one any more creates no deployment.
+    /// `None` when nothing is attempted.
+    pub last_attempt_seq: Option<i64>,
+    /// When the attempt needed nothing more: its deployment was created, or
+    /// the environment already ran the image. `None` while the deployment
+    /// request is still on its way, or was lost.
+    pub last_attempt_settled_at: Option<DBDateTime>,
+    /// When the deployment request of an attempt that never settled was sent
+    /// a second time. It is sent again at most once per attempt.
+    pub last_attempt_resent_at: Option<DBDateTime>,
     /// The user who last wrote the configuration.
     pub configured_by: Option<i32>,
     pub created_at: DBDateTime,

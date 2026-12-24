@@ -210,6 +210,15 @@ impl ApiKeyScope {
                 "variables" | "domains" | "ip-access" | "deployments" | "logs" | "resource-limits"
                 | "scaling",
             ) => true,
+            // The image the environment follows in a registry (ADR-140), and
+            // asking for a scan of it: exactly these two routes. What the key
+            // may do there is still its permissions' to say: reading needs
+            // `deployments:read`, every write `deployments:create`.
+            Some("image-source") => match segments.next() {
+                None => true,
+                Some("sync") => segments.next().is_none(),
+                Some(_) => false,
+            },
             _ => false,
         }
     }
@@ -431,6 +440,60 @@ mod tests {
                     &Method::GET,
                     &format!("/api/projects/7/environments/9/deploy/{suffix}")
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_keys_reach_the_image_source_of_their_own_environments_only() {
+        let routes = ["image-source", "image-source/sync"];
+        for environment_id in [None, Some(9)] {
+            let scope = ApiKeyScope {
+                project_id: 7,
+                environment_id,
+            };
+            for route in routes {
+                for method in [Method::GET, Method::PUT, Method::POST, Method::DELETE] {
+                    assert!(
+                        scope.allows_request(
+                            &method,
+                            &format!("/api/projects/7/environments/9/{route}")
+                        ),
+                        "{method} {route} with environment {environment_id:?}"
+                    );
+                    assert!(
+                        !scope.allows_request(
+                            &method,
+                            &format!("/api/projects/8/environments/9/{route}")
+                        ),
+                        "another project: {method} {route}"
+                    );
+                    // A key bound to one environment stays out of its
+                    // siblings; a project key reaches each of the project's.
+                    assert_eq!(
+                        scope.allows_request(
+                            &method,
+                            &format!("/api/projects/7/environments/8/{route}")
+                        ),
+                        environment_id.is_none(),
+                        "a sibling environment: {method} {route}"
+                    );
+                }
+            }
+            // Nothing wider than the two routes.
+            for suffix in [
+                "image-source/sync/extra",
+                "image-source/history",
+                "image-sources",
+                "image-source-credentials",
+            ] {
+                assert!(
+                    !scope.allows_request(
+                        &Method::GET,
+                        &format!("/api/projects/7/environments/9/{suffix}")
+                    ),
+                    "{suffix}"
+                );
             }
         }
     }

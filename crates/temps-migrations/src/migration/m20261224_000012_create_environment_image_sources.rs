@@ -16,6 +16,15 @@
 //! scan the same source in the same interval. `generation` changes with every
 //! configuration write; a scan that started before the write cannot store its
 //! result over the new configuration.
+//!
+//! A claim can expire while its scan is still running (a registry slower than
+//! the interval), and then two scans of one source run at once. `claim_seq`
+//! is increased by every claim, and a scan stores a result only while the
+//! number it claimed with is still the row's: the scan claimed last is the
+//! only one that writes. The number a scan held when it recorded a digest as
+//! attempted stays in `last_attempt_seq` and travels with the deployment it
+//! asked for, so a deployment request that arrives after a newer attempt is
+//! recognised and creates nothing.
 
 use sea_orm_migration::prelude::*;
 
@@ -44,6 +53,7 @@ impl MigrationTrait for Migration {
                 interval_seconds integer NOT NULL DEFAULT 300,
                 paused boolean NOT NULL DEFAULT false,
                 generation integer NOT NULL DEFAULT 0,
+                claim_seq bigint NOT NULL DEFAULT 0,
                 next_scan_at timestamptz NOT NULL DEFAULT now(),
                 registry_wait_until timestamptz NULL,
                 consecutive_failures integer NOT NULL DEFAULT 0,
@@ -55,6 +65,9 @@ impl MigrationTrait for Migration {
                 last_attempted_tag text NULL,
                 last_attempted_digest text NULL,
                 last_attempted_at timestamptz NULL,
+                last_attempt_seq bigint NULL,
+                last_attempt_settled_at timestamptz NULL,
+                last_attempt_resent_at timestamptz NULL,
                 configured_by integer NULL
                     REFERENCES users(id) ON DELETE SET NULL,
                 created_at timestamptz NOT NULL DEFAULT now(),

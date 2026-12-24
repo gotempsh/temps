@@ -9,10 +9,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use temps_core::{AuditLogger, ProjectAccessChecker};
 use temps_entities::environment_image_sources as sources;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::policy::PolicyKind;
-use crate::services::{ImageSourceConfig, ImageSourceService, ImageSourceStatus};
+use crate::services::{config_version, ImageSourceConfig, ImageSourceService, ImageSourceStatus};
 
 pub struct ImageAutomationAppState {
     pub source_service: Arc<ImageSourceService>,
@@ -46,6 +46,12 @@ pub struct PutImageSourceRequest {
     /// Keep the configuration but stop scanning.
     #[serde(default)]
     pub paused: bool,
+    /// The `version` of the source this change was made from. When sent, the
+    /// change is saved only if the source is still that one, and refused
+    /// with `409` if somebody changed, replaced or removed it meanwhile.
+    /// Leave it out to create a source, or to replace whatever is there.
+    #[schema(example = "12.4")]
+    pub version: Option<String>,
 }
 
 impl From<PutImageSourceRequest> for ImageSourceConfig {
@@ -62,8 +68,24 @@ impl From<PutImageSourceRequest> for ImageSourceConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+/// Which image source a removal is for.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeleteImageSourceQuery {
+    /// The `version` the source had when it was read. The source is removed
+    /// only if it is still that one.
+    #[param(example = "12.4")]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct SyncImageSourceRequest {
+    /// The `version` the source had when it was read. The scan is asked for
+    /// only if the source is still that one, so an image somebody else
+    /// pointed the environment at meanwhile is not deployed on the strength
+    /// of what was shown before.
+    #[schema(example = "12.4")]
+    pub version: String,
     /// Also forget the digest that was last attempted, so the scan deploys
     /// what the registry serves even if it was deployed before. Use after a
     /// failed deployment, or to return to the registry's image after a
@@ -77,6 +99,13 @@ pub struct SyncImageSourceRequest {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ImageSourceResponse {
     pub id: i32,
+    /// Names this configuration of this source. It changes whenever the
+    /// configuration is saved, and a source removed and created again never
+    /// has an earlier one. Send it back with a change, a removal or a scan
+    /// request so that it applies to what was read. Opaque: compare it, do
+    /// not parse it.
+    #[schema(example = "12.4")]
+    pub version: String,
     pub project_id: i32,
     pub environment_id: i32,
     /// `registry_host/repository`.
@@ -121,6 +150,7 @@ impl From<sources::Model> for ImageSourceResponse {
     fn from(source: sources::Model) -> Self {
         Self {
             id: source.id,
+            version: config_version(&source),
             project_id: source.project_id,
             environment_id: source.environment_id,
             image: format!("{}/{}", source.registry_host, source.repository),

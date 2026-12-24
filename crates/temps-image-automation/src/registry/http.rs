@@ -15,7 +15,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, ACCEPT, LINK, RETRY_AFTER, WWW_AUTHENTICATE};
+use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, LINK, RETRY_AFTER, WWW_AUTHENTICATE};
 use reqwest::{Method, Response, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -37,6 +37,14 @@ const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
      application/vnd.docker.distribution.manifest.list.v2+json, \
      application/vnd.oci.image.manifest.v1+json, \
      application/vnd.docker.distribution.manifest.v2+json";
+
+/// The media types a manifest answer may have: the ones asked for.
+const MANIFEST_MEDIA_TYPES: [&str; 4] = [
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+];
 
 const TAG_PAGE_SIZE: usize = 1000;
 const MAX_TAGS: usize = 30_000;
@@ -110,6 +118,21 @@ impl ImageRegistry for HttpImageRegistry {
     }
 }
 
+/// Whether `body` is an image manifest or an index of them: a JSON object of
+/// schema version 2 that lists layers or manifests.
+fn is_manifest(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Manifest {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u32,
+        manifests: Option<Vec<serde::de::IgnoredAny>>,
+        layers: Option<Vec<serde::de::IgnoredAny>>,
+    }
+    serde_json::from_slice::<Manifest>(body).is_ok_and(|manifest| {
+        manifest.schema_version == 2 && (manifest.manifests.is_some() || manifest.layers.is_some())
+    })
+}
+
 enum Authorization {
     Anonymous,
     Basic,
@@ -159,6 +182,10 @@ impl<'a> Session<'a> {
     /// The digest `tag` resolves to. Asks with `HEAD`, which registries
     /// answer from metadata and do not count as a pull; falls back to
     /// hashing the manifest when the digest header is missing.
+    ///
+    /// What is hashed has to be a manifest: a `200` with an empty body, or
+    /// with the HTML of a login page or a proxy's error, has a hash too, and
+    /// it would be deployed as an image nobody published.
     async fn resolve_digest(&mut self, tag: &str) -> Result<String, RegistryError> {
         const OPERATION: &str = "resolve the tag's digest";
         let path = format!("/v2/{}/manifests/{}", self.repository.repository, tag);
@@ -179,8 +206,43 @@ impl<'a> Session<'a> {
         let get = self
             .send(Method::GET, &path, MANIFEST_ACCEPT, OPERATION, tag)
             .await?;
+        let invalid = |reason: &str| RegistryError::InvalidResponse {
+            host: self.host.clone(),
+            operation: OPERATION,
+            reason: reason.to_string(),
+        };
+        let media_type = get
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(|value| value.trim().to_ascii_lowercase());
+        if !media_type
+            .as_deref()
+            .is_some_and(|media_type| MANIFEST_MEDIA_TYPES.contains(&media_type))
+        {
+            return Err(invalid("the answer is not an image manifest"));
+        }
+        let stated = get
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_string());
         let body = self.read_capped(get, MAX_MANIFEST_BYTES, OPERATION).await?;
-        Ok(format!("sha256:{}", hex::encode(Sha256::digest(&body))))
+        if !is_manifest(&body) {
+            return Err(invalid("the answer is not an image manifest"));
+        }
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+        // A digest the registry states for this body has to be this body's.
+        if stated
+            .as_deref()
+            .is_some_and(|stated| stated.starts_with("sha256:") && stated != digest)
+        {
+            return Err(invalid(
+                "the manifest does not have the digest the registry states for it",
+            ));
+        }
+        Ok(digest)
     }
 
     /// Every tag of the repository that is a valid tag, following the
@@ -201,7 +263,7 @@ impl<'a> Session<'a> {
             let response = self
                 .send(Method::GET, &path, "application/json", OPERATION, "tags")
                 .await?;
-            let next = self.next_page(response.headers(), OPERATION)?;
+            let next = self.next_page(&path, response.headers(), OPERATION)?;
             let body = self
                 .read_capped(response, MAX_TAG_PAGE_BYTES, OPERATION)
                 .await?;
@@ -225,10 +287,22 @@ impl<'a> Session<'a> {
                 });
             }
             match next {
-                // A registry that keeps naming the page it just served would
-                // otherwise be read MAX_TAG_PAGES times for nothing.
-                Some(next) if next != path => path = next,
-                Some(_) | None => return Ok(tags),
+                None => return Ok(tags),
+                // The registry says there is more and names the page it just
+                // served. What was read is not the whole list, and a policy
+                // applied to part of it can select an older version than the
+                // one deployed: the scan fails instead, as it does at the
+                // page limit.
+                Some(next) if next == path => {
+                    return Err(RegistryError::InvalidResponse {
+                        host: self.host.clone(),
+                        operation: OPERATION,
+                        reason: "the next-page link names the page it came with, so the tag \
+                                 list cannot be read to its end"
+                            .to_string(),
+                    });
+                }
+                Some(next) => path = next,
             }
         }
         Err(RegistryError::InvalidResponse {
@@ -239,11 +313,14 @@ impl<'a> Session<'a> {
     }
 
     /// The path and query of the `rel="next"` link, if the response has one.
-    /// A link to another origin is an error rather than a request this
-    /// session would send its authorization to. The path is resolved again
-    /// by `send`, which holds the result to the same origin.
+    /// A relative link is resolved against the page it came with (`page`,
+    /// the path and query that was requested), as a link is. A link to
+    /// another origin is an error rather than a request this session would
+    /// send its authorization to. The path is resolved again by `send`,
+    /// which holds the result to the same origin.
     fn next_page(
         &self,
+        page: &str,
         headers: &HeaderMap,
         operation: &'static str,
     ) -> Result<Option<String>, RegistryError> {
@@ -270,7 +347,8 @@ impl<'a> Session<'a> {
                 let target = target.trim().trim_start_matches('<');
                 let url = self
                     .base
-                    .join(target)
+                    .join(page)
+                    .and_then(|page| page.join(target))
                     .map_err(|_| invalid("the next-page link is not a URL"))?;
                 // A path starting with `//` would resolve to another host
                 // when it is joined again.

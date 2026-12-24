@@ -27,6 +27,9 @@ pub(super) fn image_deployment_trigger_context(
             "image_source_id": automation.source_id,
             "image_tag": automation.tag,
             "image_digest": automation.digest,
+            // Which attempt of the source: one deployment is created per
+            // attempt, however often its request is delivered.
+            "image_attempt": automation.attempt,
             "durable_job_id": durable_job_id,
         }),
         None => serde_json::json!({
@@ -71,6 +74,7 @@ mod tests {
             source_id: 9,
             tag: "v1.4.0".to_string(),
             digest: "sha256:abc".to_string(),
+            attempt: 4,
         });
         let automation = image_deployment_trigger_context(&scanned, None);
         assert_eq!(automation["trigger"], "image_automation");
@@ -78,6 +82,7 @@ mod tests {
         assert_eq!(automation["image_source_id"], 9);
         assert_eq!(automation["image_tag"], "v1.4.0");
         assert_eq!(automation["image_digest"], "sha256:abc");
+        assert_eq!(automation["image_attempt"], 4);
         assert!(automation["durable_job_id"].is_null());
 
         // A failover recovery of a deployment that an image source created is

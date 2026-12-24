@@ -1,0 +1,698 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Whether a deployment that an image-source scan asked for (ADR-140) may
+//! still be created.
+//!
+//! The request travels through a queue, so it can arrive late, twice, or
+//! after the operator changed their mind. It names the attempt it belongs to
+//! (`ImageAutomationTrigger::attempt`), and the deployment is created only
+//! while that is still the source's latest attempt. Everything here runs in
+//! the transaction that creates the deployment, after the environment's row
+//! is locked, and locks the source's row too: the scanner records a newer
+//! attempt with an update of that row, so it waits for this transaction and
+//! then sees the deployment it created.
+
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+};
+use temps_core::ImageAutomationTrigger;
+use temps_entities::{deployments, environment_image_sources as sources};
+
+use super::job_processor::{
+    is_restart_interrupted_durable_deployment, DeploymentDuplicateKey, JobProcessorError,
+};
+
+/// Deployments that mean a later request already took effect: at work,
+/// finished well, or paused by the operator.
+const SUPERSEDING_STATES: [&str; 8] = [
+    "pending",
+    "running",
+    "deploying",
+    "built",
+    "ready",
+    "completed",
+    "deployed",
+    "paused",
+];
+
+/// What makes two deliveries of a queued image job the same request.
+///
+/// What a scan asked for is created once per attempt and only while the
+/// attempt is the source's latest. A failover recovery names the deployment
+/// it recovers and is deduplicated as before, even when that deployment came
+/// from a scan; so is every job without an image trigger.
+pub(super) fn duplicate_key(
+    job: &temps_core::DeployImageRequestedJob,
+    durable_job_id: Option<uuid::Uuid>,
+) -> DeploymentDuplicateKey {
+    match (&job.image_automation, job.recovery_of_deployment_id) {
+        (Some(trigger), None) => DeploymentDuplicateKey::ImageAttempt(trigger.clone()),
+        _ => durable_job_id.map_or_else(
+            || DeploymentDuplicateKey::Image(job.image_ref.clone()),
+            DeploymentDuplicateKey::DurableCommand,
+        ),
+    }
+}
+
+/// Refuse to create the deployment of a scan's request that was overtaken:
+/// `Err(ImageAttemptSuperseded)`, which the caller settles as done without a
+/// deployment. A request keyed by anything else is not looked at.
+pub(super) async fn refuse_superseded(
+    transaction: &DatabaseTransaction,
+    project_id: i32,
+    environment_id: i32,
+    key: &DeploymentDuplicateKey,
+) -> Result<(), JobProcessorError> {
+    let DeploymentDuplicateKey::ImageAttempt(trigger) = key else {
+        return Ok(());
+    };
+    let reason = superseded_reason(transaction, project_id, environment_id, trigger)
+        .await
+        .map_err(|error| JobProcessorError::DeploymentCreationFailed {
+            project_id,
+            environment_id,
+            operation: "check the image source's latest attempt for",
+            reason: error.to_string(),
+        })?;
+    match reason {
+        Some(reason) => Err(JobProcessorError::ImageAttemptSuperseded {
+            project_id,
+            environment_id,
+            source_id: trigger.source_id,
+            attempt: trigger.attempt,
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Why the deployment of `trigger`'s attempt must not be created, or `None`
+/// when it may.
+async fn superseded_reason(
+    transaction: &DatabaseTransaction,
+    project_id: i32,
+    environment_id: i32,
+    trigger: &ImageAutomationTrigger,
+) -> Result<Option<String>, DbErr> {
+    let Some(source) = sources::Entity::find_by_id(trigger.source_id)
+        .lock_exclusive()
+        .one(transaction)
+        .await?
+    else {
+        return Ok(Some(format!(
+            "image source {} no longer exists",
+            trigger.source_id
+        )));
+    };
+    if source.project_id != project_id || source.environment_id != environment_id {
+        return Ok(Some(format!(
+            "image source {} belongs to environment {} of project {}",
+            source.id, source.environment_id, source.project_id
+        )));
+    }
+    if source.paused {
+        return Ok(Some(format!("image source {} is paused", source.id)));
+    }
+    if source.last_attempt_seq != Some(trigger.attempt) {
+        return Ok(Some(match source.last_attempt_seq {
+            Some(latest) => format!(
+                "image source {} has a newer attempt ({latest}, digest {})",
+                source.id,
+                source.last_attempted_digest.as_deref().unwrap_or("unknown")
+            ),
+            None => format!(
+                "image source {} was pointed at something else or asked to redeploy",
+                source.id
+            ),
+        }));
+    }
+
+    // One deployment per attempt, however often its request is delivered.
+    let Some(existing) = deployments::Entity::find()
+        .filter(deployments::Column::ProjectId.eq(project_id))
+        .filter(deployments::Column::EnvironmentId.eq(environment_id))
+        .filter(Expr::cust_with_values(
+            "context_vars ->> 'image_source_id' = $1 AND context_vars ->> 'image_attempt' = $2",
+            [trigger.source_id.to_string(), trigger.attempt.to_string()],
+        ))
+        .order_by_desc(deployments::Column::CreatedAt)
+        .order_by_desc(deployments::Column::Id)
+        .one(transaction)
+        .await?
+    else {
+        return Ok(None);
+    };
+    // A restart cut that deployment short: the request stands, unless
+    // something newer took effect on the environment since.
+    if !is_restart_interrupted_durable_deployment(&existing) {
+        return Ok(Some(format!(
+            "deployment {} ({}) was already created for it",
+            existing.id, existing.state
+        )));
+    }
+    let newer = deployments::Entity::find()
+        .filter(deployments::Column::ProjectId.eq(project_id))
+        .filter(deployments::Column::EnvironmentId.eq(environment_id))
+        .filter(deployments::Column::State.is_in(SUPERSEDING_STATES))
+        .filter(
+            Condition::any()
+                .add(deployments::Column::CreatedAt.gt(existing.created_at))
+                .add(
+                    Condition::all()
+                        .add(deployments::Column::CreatedAt.eq(existing.created_at))
+                        .add(deployments::Column::Id.gt(existing.id)),
+                ),
+        )
+        .select_only()
+        .column(deployments::Column::Id)
+        .into_tuple::<i32>()
+        .one(transaction)
+        .await?;
+    Ok(newer.map(|deployment_id| {
+        format!(
+            "deployment {deployment_id} replaced the interrupted deployment {} of this attempt",
+            existing.id
+        )
+    }))
+}
+
+/// The attempt of a scan's request has its deployment: nothing sends the
+/// request again. A request keyed by anything else changes nothing.
+pub(super) async fn settle(
+    transaction: &DatabaseTransaction,
+    key: &DeploymentDuplicateKey,
+) -> Result<(), DbErr> {
+    let DeploymentDuplicateKey::ImageAttempt(trigger) = key else {
+        return Ok(());
+    };
+    sources::Entity::update_many()
+        .col_expr(sources::Column::LastAttemptSettledAt, Expr::cust("now()"))
+        .filter(sources::Column::Id.eq(trigger.source_id))
+        .filter(sources::Column::LastAttemptSeq.eq(trigger.attempt))
+        .exec(transaction)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sea_orm::{
+        ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+        Set, TransactionTrait,
+    };
+    use temps_core::{DeployImageRequestedJob, ImageAutomationTrigger};
+    use temps_entities::{deployments, environment_image_sources as sources};
+    use temps_test_utils::TestDatabase;
+
+    use super::super::image_trigger_context::image_deployment_trigger_context;
+    use super::super::job_processor::{
+        DeploymentCreationOutcome, DeploymentDuplicateKey, JobProcessorError, JobProcessorService,
+        SERVER_RESTART_CANCELLED_REASON,
+    };
+
+    const PROJECT: i32 = 8101;
+    const ENVIRONMENT: i32 = 8201;
+    const OTHER_ENVIRONMENT: i32 = 8202;
+    const SOURCE: i32 = 8301;
+
+    fn digest(character: char) -> String {
+        format!("sha256:{}", character.to_string().repeat(64))
+    }
+
+    /// A project with two environments, the first of which follows an image
+    /// and last recorded attempt `latest`. `None` (after saying so) when no
+    /// database can be started here.
+    async fn following(latest: Option<i64>) -> Option<(TestDatabase, Arc<DatabaseConnection>)> {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping: no database is available (Docker is not running)");
+            return None;
+        }
+        let test = TestDatabase::with_migrations()
+            .await
+            .expect("migrated test database");
+        let db = test.connection_arc();
+        let latest = latest.map_or("NULL".to_string(), |attempt| attempt.to_string());
+        db.execute_unprepared(&format!(
+            "INSERT INTO projects(id, name, repo_name, repo_owner, directory, main_branch, preset, \
+                 slug, created_at, updated_at) \
+             VALUES ({PROJECT}, 'Shop', 'repo', 'owner', '/', 'main', 'dockerfile', 'shop', now(), now()); \
+             INSERT INTO environments(id, name, slug, subdomain, host, upstreams, project_id, \
+                 created_at, updated_at) \
+             VALUES ({ENVIRONMENT}, 'Production', 'production', 'shop-production', '', '[]', \
+                 {PROJECT}, now(), now()), \
+                    ({OTHER_ENVIRONMENT}, 'Staging', 'staging', 'shop-staging', '', '[]', \
+                 {PROJECT}, now(), now()); \
+             INSERT INTO environment_image_sources(id, project_id, environment_id, registry_host, \
+                 repository, policy, tag, claim_seq, last_attempted_tag, last_attempted_digest, \
+                 last_attempted_at, last_attempt_seq) \
+             VALUES ({SOURCE}, {PROJECT}, {ENVIRONMENT}, 'ghcr.io', 'org/app', 'tag', 'latest', \
+                 coalesce({latest}, 0), 'latest', '{}', now(), {latest})",
+            digest('b')
+        ))
+        .await
+        .expect("seed project, environments and image source");
+        Some((test, db))
+    }
+
+    fn trigger(attempt: i64, character: char) -> ImageAutomationTrigger {
+        ImageAutomationTrigger {
+            source_id: SOURCE,
+            tag: "latest".to_string(),
+            digest: digest(character),
+            attempt,
+        }
+    }
+
+    /// What the queue consumer does with the deployment request of
+    /// `trigger`, delivered for `environment_id`.
+    async fn deliver(
+        db: &DatabaseConnection,
+        environment_id: i32,
+        trigger: &ImageAutomationTrigger,
+    ) -> Result<DeploymentCreationOutcome, JobProcessorError> {
+        let image_ref = format!("ghcr.io/org/app@{}", trigger.digest);
+        let job = DeployImageRequestedJob {
+            project_id: PROJECT,
+            target_environment_id: Some(environment_id),
+            image_ref: image_ref.clone(),
+            health_check_path: None,
+            command: None,
+            recovery_of_deployment_id: None,
+            docker_socket_authorized: false,
+            image_automation: Some(trigger.clone()),
+        };
+        let now = chrono::Utc::now();
+        JobProcessorService::create_deployment_with_generation_fence(
+            db,
+            PROJECT,
+            environment_id,
+            None,
+            DeploymentDuplicateKey::ImageAttempt(trigger.clone()),
+            deployments::ActiveModel {
+                project_id: Set(PROJECT),
+                environment_id: Set(environment_id),
+                slug: Set(format!("shop-{}", uuid::Uuid::new_v4())),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(Default::default())),
+                context_vars: Set(Some(image_deployment_trigger_context(&job, None))),
+                image_name: Set(Some(image_ref)),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    fn created(
+        outcome: Result<DeploymentCreationOutcome, JobProcessorError>,
+    ) -> deployments::Model {
+        match outcome {
+            Ok(DeploymentCreationOutcome::Created { deployment, .. }) => *deployment,
+            Ok(DeploymentCreationOutcome::Duplicate { deployment_id, .. }) => {
+                panic!("expected a deployment, got a duplicate of {deployment_id}")
+            }
+            Ok(DeploymentCreationOutcome::StaleRecovery { .. }) => {
+                panic!("expected a deployment, got a stale recovery")
+            }
+            Err(error) => panic!("expected a deployment, got: {error}"),
+        }
+    }
+
+    /// The reason the request was settled without a deployment.
+    fn superseded(outcome: Result<DeploymentCreationOutcome, JobProcessorError>) -> String {
+        match outcome {
+            Err(JobProcessorError::ImageAttemptSuperseded {
+                project_id,
+                source_id,
+                reason,
+                ..
+            }) => {
+                assert_eq!((project_id, source_id), (PROJECT, SOURCE));
+                reason
+            }
+            Err(error) => panic!("expected a superseded request, got the error: {error}"),
+            Ok(_) => panic!("expected a superseded request, and a deployment was decided"),
+        }
+    }
+
+    async fn all(db: &DatabaseConnection) -> Vec<deployments::Model> {
+        deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(PROJECT))
+            .order_by_asc(deployments::Column::Id)
+            .all(db)
+            .await
+            .expect("deployments")
+    }
+
+    async fn source(db: &DatabaseConnection) -> sources::Model {
+        sources::Entity::find_by_id(SOURCE)
+            .one(db)
+            .await
+            .expect("load image source")
+            .expect("image source exists")
+    }
+
+    #[tokio::test]
+    async fn the_latest_attempt_gets_one_deployment_however_often_it_is_delivered() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+
+        let deployment = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+        assert_eq!(deployment.state, "pending");
+        let context = deployment.context_vars.clone().expect("trigger context");
+        assert_eq!(context["image_source_id"], SOURCE);
+        assert_eq!(context["image_attempt"], 5);
+        assert!(
+            source(&db).await.last_attempt_settled_at.is_some(),
+            "the attempt has its deployment, so its request is never sent again"
+        );
+
+        // The queue delivers the request again, and the scanner sends it a
+        // second time after not seeing a deployment soon enough.
+        for _ in 0..2 {
+            let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+            assert!(reason.contains("already created"), "{reason}");
+        }
+        let rows = all(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "pending", "the redelivery cancelled it");
+
+        // Even once it failed: a failed deployment is the operator's to
+        // look at, not something a redelivery retries.
+        db.execute_unprepared("UPDATE deployments SET state = 'failed'")
+            .await
+            .unwrap();
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("already created"), "{reason}");
+        assert_eq!(all(&db).await.len(), 1);
+    }
+
+    /// The request for an older digest is delayed, or redelivered, and
+    /// arrives after the one for the newer digest. It must not create its
+    /// deployment over the newer one: that would cancel it and leave the
+    /// environment on the old image, with later scans seeing the newer
+    /// digest as already attempted.
+    #[tokio::test]
+    async fn a_request_that_arrives_after_a_newer_attempt_creates_nothing() {
+        let Some((_test, db)) = following(Some(6)).await else {
+            return;
+        };
+        // Before the newer attempt's own request was processed...
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'a')).await);
+        assert!(reason.contains("newer attempt (6"), "{reason}");
+        assert!(all(&db).await.is_empty());
+
+        // ...and after it.
+        let newer = created(deliver(&db, ENVIRONMENT, &trigger(6, 'b')).await);
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'a')).await);
+        assert!(reason.contains("newer attempt (6"), "{reason}");
+
+        let rows = all(&db).await;
+        assert_eq!(rows.len(), 1, "the older request created a deployment");
+        assert_eq!(rows[0].id, newer.id);
+        assert_eq!(
+            rows[0].state, "pending",
+            "the newer deployment was cancelled by the older request"
+        );
+        // A number from the future is not the latest either.
+        superseded(deliver(&db, ENVIRONMENT, &trigger(7, 'c')).await);
+        assert_eq!(all(&db).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_source_changed_under_it_creates_nothing() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        // Something else is on its way to the environment and must stay.
+        db.execute_unprepared(&format!(
+            "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 image_name, created_at, updated_at) \
+             VALUES (8401, {PROJECT}, {ENVIRONMENT}, 'shop-manual', 'running', '{{}}'::jsonb, \
+                 'ghcr.io/org/app:manual', now(), now())"
+        ))
+        .await
+        .unwrap();
+        let untouched = |db: Arc<DatabaseConnection>| async move {
+            let rows = all(&db).await;
+            assert_eq!(rows.len(), 1, "a deployment was created");
+            assert_eq!(
+                rows[0].state, "running",
+                "the running deployment was cancelled"
+            );
+        };
+
+        // Delivered for another environment than the source's.
+        let reason = superseded(deliver(&db, OTHER_ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("belongs to environment"), "{reason}");
+        untouched(db.clone()).await;
+
+        // Paused since the scan.
+        db.execute_unprepared("UPDATE environment_image_sources SET paused = true")
+            .await
+            .unwrap();
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("is paused"), "{reason}");
+        untouched(db.clone()).await;
+
+        // Pointed at another image, or asked to redeploy: either forgets the
+        // attempt (and a save also changes the generation).
+        db.execute_unprepared(
+            "UPDATE environment_image_sources SET paused = false, generation = generation + 1, \
+                 repository = 'org/other', last_attempted_digest = NULL, last_attempt_seq = NULL",
+        )
+        .await
+        .unwrap();
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("pointed at something else"), "{reason}");
+        untouched(db.clone()).await;
+
+        // Removed.
+        db.execute_unprepared("DELETE FROM environment_image_sources")
+            .await
+            .unwrap();
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("no longer exists"), "{reason}");
+        untouched(db.clone()).await;
+    }
+
+    /// Saving another interval while a request is in the queue changes the
+    /// source's generation and keeps its attempt. The image the operator
+    /// follows is the same one, so the deployment is still wanted: the
+    /// attempt, not the generation, is what the request is checked against.
+    #[tokio::test]
+    async fn a_schedule_only_save_does_not_strand_the_request_in_the_queue() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        db.execute_unprepared(
+            "UPDATE environment_image_sources \
+             SET generation = generation + 1, interval_seconds = 900",
+        )
+        .await
+        .unwrap();
+
+        let deployment = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+        assert_eq!(deployment.state, "pending");
+        assert!(source(&db).await.last_attempt_settled_at.is_some());
+    }
+
+    /// A restart cut the attempt's deployment short. Its request is
+    /// delivered again and stands, unless something newer took effect on
+    /// the environment meanwhile.
+    #[tokio::test]
+    async fn an_attempt_cut_short_by_a_restart_is_deployed_again_unless_something_newer_ran() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let interrupted = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        db.execute_unprepared(&format!(
+            "UPDATE deployments SET state = 'cancelled', \
+                 cancelled_reason = '{SERVER_RESTART_CANCELLED_REASON}' WHERE id = {}",
+            interrupted.id
+        ))
+        .await
+        .unwrap();
+
+        let replayed = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert_ne!(replayed.id, interrupted.id);
+
+        // Interrupted again, and this time an operator deployed something
+        // else before the request came back.
+        db.execute_unprepared(&format!(
+            "UPDATE deployments SET state = 'cancelled', \
+                 cancelled_reason = '{SERVER_RESTART_CANCELLED_REASON}' WHERE id = {}; \
+             INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 image_name, created_at, updated_at) \
+             VALUES (8401, {PROJECT}, {ENVIRONMENT}, 'shop-manual', 'completed', '{{}}'::jsonb, \
+                 'ghcr.io/org/app:manual', now() + interval '1 minute', now())",
+            replayed.id
+        ))
+        .await
+        .unwrap();
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(
+            reason.contains("replaced the interrupted deployment"),
+            "{reason}"
+        );
+        assert_eq!(all(&db).await.len(), 3);
+    }
+
+    /// The scanner records a newer attempt while the consumer is deciding
+    /// about the older one. The consumer holds the source's row from its
+    /// check to its commit, so it decides either wholly before the newer
+    /// attempt (and the scanner then sees the deployment it created) or
+    /// wholly after (and creates nothing). Here: after.
+    #[tokio::test]
+    async fn the_check_waits_for_a_newer_attempt_that_is_being_recorded() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let recording = db.begin().await.unwrap();
+        recording
+            .execute_unprepared(&format!(
+                "UPDATE environment_image_sources SET last_attempt_seq = 6, claim_seq = 6, \
+                     last_attempted_digest = '{}' WHERE id = {SOURCE}",
+                digest('c')
+            ))
+            .await
+            .unwrap();
+
+        let delivery = tokio::spawn({
+            let db = db.clone();
+            async move { deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !delivery.is_finished(),
+            "the consumer decided from a row somebody was changing"
+        );
+        recording.commit().await.unwrap();
+
+        let reason = superseded(delivery.await.expect("delivery task"));
+        assert!(reason.contains("newer attempt (6"), "{reason}");
+        assert!(all(&db).await.is_empty());
+    }
+
+    /// Two deliveries of one request at the same moment: one deployment.
+    #[tokio::test]
+    async fn two_deliveries_of_one_request_at_once_create_one_deployment() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let request = trigger(5, 'b');
+
+        let (first, second) = tokio::join!(
+            deliver(&db, ENVIRONMENT, &request),
+            deliver(&db, ENVIRONMENT, &request)
+        );
+
+        let (winner, loser) = if first.is_ok() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let deployment = created(winner);
+        let reason = superseded(loser);
+        assert!(reason.contains("already created"), "{reason}");
+        let rows = all(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, deployment.id);
+        assert_eq!(rows[0].state, "pending");
+    }
+
+    #[test]
+    fn only_a_scans_own_request_is_keyed_by_its_attempt() {
+        let job = |image_automation, recovery_of_deployment_id| DeployImageRequestedJob {
+            project_id: PROJECT,
+            target_environment_id: Some(ENVIRONMENT),
+            image_ref: "ghcr.io/org/app:manual".to_string(),
+            health_check_path: None,
+            command: None,
+            recovery_of_deployment_id,
+            docker_socket_authorized: false,
+            image_automation,
+        };
+        let durable = uuid::Uuid::new_v4();
+
+        // A scan's request, from the durable queue or the in-memory one.
+        for durable_job_id in [None, Some(durable)] {
+            assert!(matches!(
+                super::duplicate_key(&job(Some(trigger(5, 'b')), None), durable_job_id),
+                DeploymentDuplicateKey::ImageAttempt(found) if found == trigger(5, 'b')
+            ));
+        }
+        // Everything else is keyed exactly as before.
+        for image_automation in [None, Some(trigger(5, 'b'))] {
+            let recovery = job(image_automation, Some(77));
+            assert!(matches!(
+                super::duplicate_key(&recovery, Some(durable)),
+                DeploymentDuplicateKey::DurableCommand(id) if id == durable
+            ));
+            assert!(matches!(
+                super::duplicate_key(&recovery, None),
+                DeploymentDuplicateKey::Image(image) if image == "ghcr.io/org/app:manual"
+            ));
+        }
+        assert!(matches!(
+            super::duplicate_key(&job(None, None), Some(durable)),
+            DeploymentDuplicateKey::DurableCommand(id) if id == durable
+        ));
+        assert!(matches!(
+            super::duplicate_key(&job(None, None), None),
+            DeploymentDuplicateKey::Image(image) if image == "ghcr.io/org/app:manual"
+        ));
+    }
+
+    /// A request that names no image source (a template, a manual image
+    /// deploy) is not checked against one, whatever state the environment's
+    /// source is in.
+    #[tokio::test]
+    async fn a_request_without_an_image_trigger_is_not_checked_against_the_source() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        db.execute_unprepared("UPDATE environment_image_sources SET paused = true")
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let image_ref = "ghcr.io/org/app:manual".to_string();
+
+        let outcome = JobProcessorService::create_deployment_with_generation_fence(
+            &db,
+            PROJECT,
+            ENVIRONMENT,
+            None,
+            DeploymentDuplicateKey::Image(image_ref.clone()),
+            deployments::ActiveModel {
+                project_id: Set(PROJECT),
+                environment_id: Set(ENVIRONMENT),
+                slug: Set("shop-manual".to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(Default::default())),
+                image_name: Set(Some(image_ref)),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        created(outcome);
+        let stored = source(&db).await;
+        assert_eq!(stored.last_attempt_settled_at, None);
+        assert_eq!(stored.last_attempt_seq, Some(5));
+    }
+}

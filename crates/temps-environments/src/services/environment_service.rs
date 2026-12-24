@@ -561,6 +561,9 @@ impl EnvironmentService {
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
+            // A restored environment starts without an image source, also
+            // when it was deleted before deleting removed one.
+            Self::forget_image_source(&txn, project_id, deleted_env_id).await?;
             let mut active_env: environments::ActiveModel = deleted_env.into();
             active_env.deleted_at = Set(None);
             active_env.updated_at = Set(chrono::Utc::now());
@@ -815,6 +818,9 @@ impl EnvironmentService {
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
+            // A restored environment starts without an image source, also
+            // when it was deleted before deleting removed one.
+            Self::forget_image_source(&txn, project_id, deleted_env_id).await?;
             let mut active_env: environments::ActiveModel = deleted_env.into();
             active_env.deleted_at = Set(None);
             active_env.updated_at = Set(chrono::Utc::now());
@@ -947,6 +953,9 @@ impl EnvironmentService {
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
+            // A restored environment starts without an image source, also
+            // when it was deleted before deleting removed one.
+            Self::forget_image_source(&txn, project_id, deleted_env_id).await?;
             let mut active_env: environments::ActiveModel = deleted_env.into();
             active_env.deleted_at = Set(None);
             active_env.branch = Set(Some(branch));
@@ -1934,6 +1943,24 @@ impl EnvironmentService {
         Ok(())
     }
 
+    /// Remove the image source of an environment that is being deleted or
+    /// brought back (ADR-140). By the environment's key, within the project
+    /// the caller was authorized for.
+    async fn forget_image_source(
+        txn: &DatabaseTransaction,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), EnvironmentError> {
+        temps_entities::environment_image_sources::Entity::delete_many()
+            .filter(
+                temps_entities::environment_image_sources::Column::EnvironmentId.eq(environment_id),
+            )
+            .filter(temps_entities::environment_image_sources::Column::ProjectId.eq(project_id))
+            .exec(txn)
+            .await?;
+        Ok(())
+    }
+
     /// The checks and the soft delete of [`Self::delete_environment`], on
     /// `txn`. Returns the environment's name when this call deleted it, and
     /// `None` when it was already deleted.
@@ -1997,6 +2024,13 @@ impl EnvironmentService {
             .filter(temps_entities::api_keys::Column::EnvironmentId.eq(env_id))
             .exec(txn)
             .await?;
+
+        // The image the environment follows in a registry goes with it. The
+        // row itself stays, soft-deleted, and is reused when an environment
+        // with its name or branch is created again: a source left on it
+        // would start scanning and deploying the old image there. Saving a
+        // source locks this row too, so none is written behind this delete.
+        Self::forget_image_source(txn, project_id, env_id).await?;
 
         // Soft-delete: set deleted_at and clear current_deployment_id
         let environment_name = environment.name.clone();
@@ -2525,10 +2559,17 @@ mod tests {
             .append_query_results(vec![
                 Vec::<temps_entities::domain_delivery_bindings::Model>::new(),
             ])
-            .append_exec_results([MockExecResult {
-                rows_affected: 0,
-                last_insert_id: 0,
-            }])
+            // Scoped API keys deactivated, then the image source removed.
+            .append_exec_results([
+                MockExecResult {
+                    rows_affected: 0,
+                    last_insert_id: 0,
+                },
+                MockExecResult {
+                    rows_affected: 0,
+                    last_insert_id: 0,
+                },
+            ])
             .append_query_results(vec![vec![fenced.clone()]])
             .append_query_results(vec![vec![fenced]])
             .into_connection();
@@ -3569,10 +3610,17 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![env]])
             .append_query_results([Vec::<temps_entities::domain_delivery_bindings::Model>::new()])
-            .append_exec_results([MockExecResult {
-                rows_affected: 2,
-                last_insert_id: 0,
-            }])
+            // Two scoped API keys deactivated, then one image source removed.
+            .append_exec_results([
+                MockExecResult {
+                    rows_affected: 2,
+                    last_insert_id: 0,
+                },
+                MockExecResult {
+                    rows_affected: 1,
+                    last_insert_id: 0,
+                },
+            ])
             .append_query_results([vec![deleted]])
             .into_connection();
         let txn = db.begin().await.unwrap();
@@ -3599,6 +3647,14 @@ mod tests {
             .unwrap();
         assert!(revoke < fence);
         assert!(statements[revoke].contains("environment_id"));
+        let forget = statements
+            .iter()
+            .position(|sql| sql.starts_with("DELETE FROM \"environment_image_sources\""))
+            .expect("the image source is removed");
+        assert!(
+            forget < fence,
+            "removed in the deletion's transaction, before the row is marked deleted"
+        );
     }
 
     #[tokio::test]
@@ -4505,6 +4561,184 @@ mod tests {
             matches!(error, EnvironmentError::InvalidName { .. }),
             "{error:?}"
         );
+    }
+
+    /// Deleting an environment keeps its row, soft-deleted, and creating one
+    /// with the same name or branch brings that row back. The image the old
+    /// environment followed in a registry (ADR-140) must not come back with
+    /// it: the new environment would be scanned and deployed with an image
+    /// nobody chose for it.
+    #[tokio::test]
+    async fn an_environment_created_again_does_not_follow_the_image_its_deleted_row_followed() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment image source test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment image source test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::Dockerfile),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+        let follow = |environment_id: i32| {
+            let db = db.clone();
+            async move {
+                db.execute_unprepared(&format!(
+                    "INSERT INTO environment_image_sources (project_id, environment_id, \
+                         registry_host, repository, policy, tag, last_attempted_digest) \
+                     VALUES ({}, {environment_id}, 'ghcr.io', 'org/app', 'tag', 'latest', \
+                         'sha256:old')",
+                    project.id
+                ))
+                .await
+                .expect("follow an image");
+            }
+        };
+        let followed = |environment_id: i32| {
+            let db = db.clone();
+            async move {
+                temps_entities::environment_image_sources::Entity::find()
+                    .filter(
+                        temps_entities::environment_image_sources::Column::EnvironmentId
+                            .eq(environment_id),
+                    )
+                    .all(db.as_ref())
+                    .await
+                    .expect("read image sources")
+                    .len()
+            }
+        };
+
+        // Deleted and created again under its name.
+        let staging = service
+            .create_new_environment(project.id, "staging".to_string(), "main".to_string(), None)
+            .await
+            .expect("create staging");
+        let neighbour = service
+            .create_new_environment(project.id, "qa".to_string(), "main".to_string(), None)
+            .await
+            .expect("create qa");
+        follow(staging.id).await;
+        follow(neighbour.id).await;
+
+        service
+            .delete_environment(project.id, staging.id)
+            .await
+            .expect("delete staging");
+
+        assert_eq!(
+            followed(staging.id).await,
+            0,
+            "the image source outlived its environment"
+        );
+        assert_eq!(
+            followed(neighbour.id).await,
+            1,
+            "another environment's image source was removed"
+        );
+        let again = service
+            .create_new_environment(project.id, "staging".to_string(), "main".to_string(), None)
+            .await
+            .expect("create staging again");
+        assert_eq!(again.id, staging.id, "the deleted row is reused");
+        assert!(again.deleted_at.is_none());
+        assert_eq!(followed(again.id).await, 0);
+
+        // Rows deleted before a deletion removed the source still carry
+        // one. Each way of bringing a row back leaves it behind.
+        let deleted_with_a_source = |name: &'static str, branch: &'static str| {
+            let db = db.clone();
+            async move {
+                let environment = environments::ActiveModel {
+                    project_id: Set(project.id),
+                    name: Set(name.to_string()),
+                    slug: Set(format!("shop-{name}")),
+                    host: Set(String::new()),
+                    subdomain: Set(format!("shop-{name}")),
+                    branch: Set(Some(branch.to_string())),
+                    upstreams: Set(UpstreamList::default()),
+                    created_at: Set(chrono::Utc::now()),
+                    updated_at: Set(chrono::Utc::now()),
+                    deleted_at: Set(Some(chrono::Utc::now())),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .expect("insert soft-deleted environment");
+                environment
+            }
+        };
+        let by_name = deleted_with_a_source("canary", "release").await;
+        let by_branch = deleted_with_a_source("load", "load-tests").await;
+        let preview = deleted_with_a_source("feature-x", "feature/x").await;
+        for environment in [&by_name, &by_branch, &preview] {
+            follow(environment.id).await;
+        }
+
+        let restored = service
+            .create_new_environment(
+                project.id,
+                "canary".to_string(),
+                "release".to_string(),
+                None,
+            )
+            .await
+            .expect("restore by name");
+        assert_eq!(restored.id, by_name.id);
+        assert_eq!(followed(by_name.id).await, 0, "restored by name");
+
+        let restored = service
+            .create_environment(
+                project.id,
+                "load".to_string(),
+                None,
+                None,
+                None,
+                None,
+                "load-tests".to_string(),
+            )
+            .await
+            .expect("restore by branch");
+        assert_eq!(restored.id, by_branch.id);
+        assert_eq!(followed(by_branch.id).await, 0, "restored by branch");
+
+        let restored = service
+            .get_or_create_environment_for_branch(project.id, "feature/x")
+            .await
+            .expect("restore the branch's preview");
+        assert_eq!(restored.id, preview.id);
+        assert_eq!(followed(preview.id).await, 0, "restored as a preview");
+
+        assert_eq!(followed(neighbour.id).await, 1);
     }
 
     /// A settings save racing a node removal: the removal holds the node

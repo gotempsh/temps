@@ -15696,7 +15696,9 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
     let row = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
-            "SELECT interval_seconds, paused, generation, consecutive_failures, \
+            "SELECT interval_seconds, paused, generation, consecutive_failures, claim_seq, \
+             (last_attempt_seq IS NULL AND last_attempt_settled_at IS NULL \
+              AND last_attempt_resent_at IS NULL) AS no_attempt, \
              next_scan_at <= now() AS due FROM environment_image_sources \
              WHERE environment_id = 9811"
                 .to_string(),
@@ -15707,6 +15709,15 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
     assert!(!row.try_get::<bool>("", "paused")?);
     assert_eq!(row.try_get::<i32>("", "generation")?, 0);
     assert_eq!(row.try_get::<i32>("", "consecutive_failures")?, 0);
+    assert_eq!(
+        row.try_get::<i64>("", "claim_seq")?,
+        0,
+        "no scan has claimed it yet"
+    );
+    assert!(
+        row.try_get::<bool>("", "no_attempt")?,
+        "and nothing was attempted for it"
+    );
     assert!(
         row.try_get::<bool>("", "due")?,
         "a new source is scanned at the next tick, not an interval later"

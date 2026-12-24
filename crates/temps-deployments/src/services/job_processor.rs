@@ -23,56 +23,7 @@ use temps_entities::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
-#[derive(Debug)]
-pub enum JobProcessorError {
-    QueueError(String),
-    PipelineError(String),
-    DatabaseError(String),
-    FailoverRecoverySemaphoreClosed {
-        project_id: i32,
-        environment_id: Option<i32>,
-        recovery_kind: &'static str,
-        reason: String,
-    },
-    DeploymentCreationFailed {
-        project_id: i32,
-        environment_id: i32,
-        operation: &'static str,
-        reason: String,
-    },
-    Other(String),
-}
-
-impl std::fmt::Display for JobProcessorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            JobProcessorError::QueueError(msg) => write!(f, "Queue error: {}", msg),
-            JobProcessorError::PipelineError(msg) => write!(f, "Pipeline error: {}", msg),
-            JobProcessorError::DatabaseError(msg) => write!(f, "Database error: {}", msg),
-            JobProcessorError::FailoverRecoverySemaphoreClosed {
-                project_id,
-                environment_id,
-                recovery_kind,
-                reason,
-            } => write!(
-                f,
-                "Failover {recovery_kind} recovery for project {project_id}, environment {environment_id:?} could not acquire its deployment slot: {reason}"
-            ),
-            JobProcessorError::DeploymentCreationFailed {
-                project_id,
-                environment_id,
-                operation,
-                reason,
-            } => write!(
-                f,
-                "Failed to {operation} deployment for project {project_id}, environment {environment_id}: {reason}"
-            ),
-            JobProcessorError::Other(msg) => write!(f, "Other error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for JobProcessorError {}
+pub use super::job_processor_error::JobProcessorError;
 
 /// Commit information fetched from Git provider
 #[derive(Debug, Clone)]
@@ -107,10 +58,14 @@ pub(crate) fn source_bundle_lineage(
     ))
 }
 
-enum DeploymentDuplicateKey {
+pub(super) enum DeploymentDuplicateKey {
     Manual,
     Commit(String),
     Image(String),
+    /// A deployment an image-source scan asked for (ADR-140), keyed by the
+    /// attempt it belongs to: created at most once per attempt, and only
+    /// while that is still the source's latest (`image_attempt`).
+    ImageAttempt(temps_core::ImageAutomationTrigger),
     /// Uploaded-source redeploy, keyed by the retained archive path.
     SourceBundle(String),
     DurableCommand(uuid::Uuid),
@@ -129,7 +84,7 @@ enum DeploymentDuplicateKey {
 const IN_FLIGHT_DEPLOYMENT_STATES: [&str; 5] =
     ["pending", "running", "deploying", "built", "ready"];
 
-enum DeploymentCreationOutcome {
+pub(super) enum DeploymentCreationOutcome {
     Created {
         deployment: Box<deployments::Model>,
         cancellation_events: Vec<Job>,
@@ -150,7 +105,7 @@ const CONTROL_PLANE_RESTART_JOB_REASON: &str = "Control plane restarted while th
 pub(crate) const CONTROL_PLANE_RESTART_FAILED_REASON: &str =
     "Control plane restarted during deployment";
 
-fn is_restart_interrupted_durable_deployment(deployment: &deployments::Model) -> bool {
+pub(super) fn is_restart_interrupted_durable_deployment(deployment: &deployments::Model) -> bool {
     matches!(deployment.state.as_str(), "cancelled" | "failed")
         && matches!(
             deployment.cancelled_reason.as_deref(),
@@ -317,7 +272,7 @@ impl JobProcessorService {
     /// Serialize deployment generation changes on the environment row. Every
     /// caller, including ordinary webhooks and manual deploys, takes the same
     /// lock so the order in which jobs supersede each other is deterministic.
-    async fn create_deployment_with_generation_fence(
+    pub(super) async fn create_deployment_with_generation_fence(
         db: &DbConnection,
         project_id: i32,
         environment_id: i32,
@@ -384,6 +339,14 @@ impl JobProcessorService {
                 });
             }
         }
+
+        super::image_attempt::refuse_superseded(
+            &transaction,
+            project_id,
+            environment_id,
+            &duplicate_key,
+        )
+        .await?;
 
         let should_check_duplicate = recovery_of_deployment_id.is_some()
             || matches!(
@@ -463,6 +426,14 @@ impl JobProcessorService {
                         "ready",
                     ]))
                     .filter(deployments::Column::ImageName.eq(image.clone())),
+                // Only reached for a recovery, which never carries this key;
+                // an attempt's own duplicate was refused above.
+                DeploymentDuplicateKey::ImageAttempt(trigger) => duplicate_query
+                    .filter(deployments::Column::State.is_in(IN_FLIGHT_DEPLOYMENT_STATES))
+                    .filter(Expr::cust_with_values(
+                        "context_vars ->> 'image_source_id' = $1 AND context_vars ->> 'image_attempt' = $2",
+                        [trigger.source_id.to_string(), trigger.attempt.to_string()],
+                    )),
                 DeploymentDuplicateKey::SourceBundle(bundle_path) => duplicate_query
                     .filter(deployments::Column::State.is_in(vec![
                         "pending",
@@ -582,6 +553,9 @@ impl JobProcessorService {
             .insert(&transaction)
             .await
             .map_err(|error| creation_error("insert", error))?;
+        super::image_attempt::settle(&transaction, &duplicate_key)
+            .await
+            .map_err(|error| creation_error("record the image attempt of", error))?;
         transaction
             .commit()
             .await
@@ -1350,14 +1324,28 @@ WHERE d.id = a.deployment_id
                     project.id,
                     environment.id,
                     job.recovery_of_deployment_id,
-                    durable_job_id.map_or_else(
-                        || DeploymentDuplicateKey::Image(job.image_ref.clone()),
-                        DeploymentDuplicateKey::DurableCommand,
-                    ),
+                    super::image_attempt::duplicate_key(&job, durable_job_id),
                     new_deployment,
                 )
                 .await
                 {
+                    Err(JobProcessorError::ImageAttemptSuperseded {
+                        source_id,
+                        attempt,
+                        reason,
+                        ..
+                    }) => {
+                        info!(
+                            project_id = project.id,
+                            environment_id = environment.id,
+                            source_id,
+                            attempt,
+                            image_ref = %job.image_ref,
+                            reason = %reason,
+                            "Image deployment asked for by a scan was superseded; nothing created"
+                        );
+                        continue;
+                    }
                     Ok(DeploymentCreationOutcome::Created {
                         deployment,
                         cancellation_events,

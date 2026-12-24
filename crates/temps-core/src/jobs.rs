@@ -126,6 +126,13 @@ pub struct ImageAutomationTrigger {
     pub tag: String,
     /// The manifest digest that tag resolved to (`sha256:...`).
     pub digest: String,
+    /// Which attempt of the source this is
+    /// (`environment_image_sources.last_attempt_seq` when it was recorded).
+    /// The consumer creates the deployment only while this is still the
+    /// source's latest attempt: a request delivered late, after a newer scan
+    /// attempted another digest or the operator changed what is followed,
+    /// creates nothing.
+    pub attempt: i64,
 }
 
 /// Request to deploy a prebuilt Docker image to a project (no build step).
@@ -897,17 +904,21 @@ mod tests {
             source_id: 3,
             tag: "v1.4.0".to_string(),
             digest: "sha256:abc".to_string(),
+            attempt: 12,
         };
         let job: DeployImageRequestedJob = serde_json::from_value(serde_json::json!({
             "project_id": 42,
             "image_ref": "ghcr.io/org/app@sha256:abc",
-            "image_automation": { "source_id": 3, "tag": "v1.4.0", "digest": "sha256:abc" }
+            "image_automation": {
+                "source_id": 3, "tag": "v1.4.0", "digest": "sha256:abc", "attempt": 12
+            }
         }))
         .expect("payload");
 
         assert_eq!(job.image_automation, Some(trigger));
         let written = serde_json::to_value(&job).expect("json");
         assert_eq!(written["image_automation"]["source_id"], 3);
+        assert_eq!(written["image_automation"]["attempt"], 12);
     }
 
     #[test]
