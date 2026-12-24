@@ -212,6 +212,12 @@ impl FromJobRecord for DeployImageJob {
             service.egress_recorder.get().map(std::sync::Arc::as_ref),
         ))
         .egress_recorder(service.egress_recorder.get().cloned())
+        // The environment's own choice, read now so it applies to this
+        // deployment's replicas whichever host or runtime creates them.
+        .credential_delivery(environment.credential_delivery)
+        .secret_variables(crate::services::credential_delivery::read_secret_variables(
+            config,
+        ))
         .secrets(secrets)
         .resources(resources)
         .log_id(db_job.log_id.clone())

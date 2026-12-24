@@ -556,6 +556,7 @@ pub async fn cli_device_approve(
         .create_api_key(
             user.id,
             CreateApiKeyRequest {
+                allowed_cidrs: None,
                 project_id: None,
                 environment_id: None,
                 name: key_name,
@@ -590,6 +591,7 @@ pub async fn cli_device_approve(
         environment_id: created.environment_id,
         role_type: role_name.clone(),
         permissions: None,
+        allowed_cidrs: created.allowed_cidrs.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&key_audit).await {
         error!(
@@ -1181,6 +1183,7 @@ mod tests {
             updated_at: now,
         };
         let api_key = temps_entities::api_keys::Model {
+            allowed_cidrs: None,
             project_id: None,
             environment_id: None,
             bundle_id: None,
@@ -1382,6 +1385,7 @@ mod tests {
             let cli_key = format!("Bearer {}", polled["api_key"].as_str().unwrap());
 
             let mint = |name: &str, role: &str| CreateApiKeyRequest {
+                allowed_cidrs: None,
                 project_id: None,
                 environment_id: None,
                 name: name.to_string(),

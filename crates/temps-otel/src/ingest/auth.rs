@@ -8,13 +8,21 @@
 //!   to identify the target project.
 //! - **Deployment tokens (`dt_`)**: Project-scoped. Project, environment, and
 //!   deployment IDs are inferred from the token record itself.
+//!
+//! An API key or service token stored with allowed source networks
+//! (`api_keys.allowed_cidrs`, ADR-137) is accepted only from them, as on
+//! every other path that verifies a key. The parsed list is cached with the
+//! rest of the key's verdict, so the check costs at most 32 prefix
+//! comparisons per request and no query or allocation.
 
 use moka::future::Cache;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use temps_core::crypto::sha256_hex;
+use temps_core::source_networks::AllowedSources;
 use tracing::warn;
 
 use crate::error::{db_err_kind, OtelError, StorageErrorKind};
@@ -75,6 +83,45 @@ pub enum IngestAuth {
     Service(ServiceAuth),
 }
 
+/// What an unknown, expired or refused API key gets: a key presented from
+/// outside its allowed networks learns nothing more than an unknown one.
+const INVALID_API_KEY: &str = "Invalid or expired API key, or project not found";
+/// The same for a service ingest token.
+const INVALID_SERVICE_TOKEN: &str = "Invalid or expired service ingest token";
+
+/// The allowed source networks stored on the key row `key_id`.
+fn stored_sources(row: &sea_orm::QueryResult, key_id: i32) -> Result<AllowedSources, OtelError> {
+    let stored: Option<Vec<String>> =
+        row.try_get("", "allowed_cidrs")
+            .map_err(|_| OtelError::AuthFailed {
+                reason: format!("Could not read the allowed source networks of key {key_id}"),
+            })?;
+    Ok(AllowedSources::from_stored(stored.as_deref()))
+}
+
+/// Refuse key `token_id` when `source` is outside its allowed networks, with
+/// the answer an unknown key gets. Logged with the key's id, so an operator
+/// can tell a refused source from a wrong key.
+fn refuse_outside_sources(
+    sources: &AllowedSources,
+    source: Option<IpAddr>,
+    token_id: i32,
+    unknown_key: &'static str,
+) -> Result<(), OtelError> {
+    if sources.allows(source) {
+        return Ok(());
+    }
+    warn!(
+        api_key_id = token_id,
+        source = %source.map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
+        "Telemetry ingest refused key {token_id}: presented from a source address outside its \
+         allowed networks"
+    );
+    Err(OtelError::AuthFailed {
+        reason: unknown_key.into(),
+    })
+}
+
 const AUTH_CACHE_TTL: Duration = Duration::from_secs(5);
 const AUTH_CACHE_CAPACITY: u64 = 10_000;
 const LAST_USED_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
@@ -89,8 +136,10 @@ enum AuthCacheKey {
 
 #[derive(Debug, Clone)]
 enum CachedAuth {
-    Project(ProjectAuth),
-    Service(ServiceAuth),
+    /// With where the token may be presented from: anywhere for a
+    /// deployment token, the key's stored list for an API key.
+    Project(ProjectAuth, AllowedSources),
+    Service(ServiceAuth, AllowedSources),
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +153,49 @@ enum CachedAuthError {
         message: String,
         kind: StorageErrorKind,
     },
+    /// The key exists and is refused for what it may do (its grants, its
+    /// owner's project access). Carries its allowed networks so each request
+    /// sharing the lookup decides for its own source whether it may see
+    /// that reason or only the answer an unknown key gets.
+    KeyRefused {
+        key_id: i32,
+        sources: AllowedSources,
+        error: Box<CachedAuthError>,
+    },
+}
+
+/// What the shared lookup of an API key fails with.
+enum ApiKeyLookupError {
+    /// See [`CachedAuthError::KeyRefused`].
+    KeyRefused {
+        key_id: i32,
+        sources: AllowedSources,
+        error: OtelError,
+    },
+    Failed(OtelError),
+}
+
+impl From<OtelError> for ApiKeyLookupError {
+    fn from(error: OtelError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ApiKeyLookupError> for CachedAuthError {
+    fn from(error: ApiKeyLookupError) -> Self {
+        match error {
+            ApiKeyLookupError::KeyRefused {
+                key_id,
+                sources,
+                error,
+            } => Self::KeyRefused {
+                key_id,
+                sources,
+                error: Box::new(error.into()),
+            },
+            ApiKeyLookupError::Failed(error) => error.into(),
+        }
+    }
 }
 
 impl From<OtelError> for CachedAuthError {
@@ -143,6 +235,7 @@ impl From<&CachedAuthError> for OtelError {
                 message: message.clone(),
                 kind: *kind,
             },
+            CachedAuthError::KeyRefused { error, .. } => Self::from(error.as_ref()),
         }
     }
 }
@@ -320,17 +413,22 @@ impl OtelAuthService {
     ///
     /// Routes `si_` tokens to `authenticate_service_token`; all others fall
     /// through to the existing `authenticate` method.
+    ///
+    /// `source` is the request's client address
+    /// (`temps_core::client_ip::resolve_client_ip_addr`), checked against a
+    /// key's allowed source networks.
     pub async fn authenticate_any(
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<IpAddr>,
     ) -> Result<IngestAuth, OtelError> {
         if token.starts_with("si_") {
-            self.authenticate_service_token(token)
+            self.authenticate_service_token(token, source)
                 .await
                 .map(IngestAuth::Service)
         } else {
-            self.authenticate(token, header_project_id)
+            self.authenticate(token, header_project_id, source)
                 .await
                 .map(IngestAuth::Project)
         }
@@ -340,7 +438,11 @@ impl OtelAuthService {
     ///
     /// The token must exist in `api_keys` with `role_type = 'metrics_ingest'`
     /// and have a non-NULL `service_id` linking it to `external_services`.
-    async fn authenticate_service_token(&self, token: &str) -> Result<ServiceAuth, OtelError> {
+    async fn authenticate_service_token(
+        &self,
+        token: &str,
+        source: Option<IpAddr>,
+    ) -> Result<ServiceAuth, OtelError> {
         if token.len() < 10 {
             return Err(OtelError::InvalidApiKey);
         }
@@ -354,7 +456,7 @@ impl OtelAuthService {
             .try_get_with(cache_key, async {
                 self.lookup_service_token(key_hash)
                     .await
-                    .map(CachedAuth::Service)
+                    .map(|(auth, sources)| CachedAuth::Service(auth, sources))
                     .map_err(CachedAuthError::from)
             })
             .await
@@ -366,11 +468,12 @@ impl OtelAuthService {
         // `Project` value can never be read back here. Kept as a defensive
         // fallback (mapped to a generic 500, no cache internals leaked)
         // rather than `unreachable!()`, in case that invariant ever changes.
-        let CachedAuth::Service(auth) = cached else {
+        let CachedAuth::Service(auth, sources) = cached else {
             return Err(OtelError::Internal {
                 message: "Project auth found in service-token cache entry".into(),
             });
         };
+        refuse_outside_sources(&sources, source, auth.token_id, INVALID_SERVICE_TOKEN)?;
         self.touch_last_used(TokenUsageKey {
             table: TokenTable::ApiKeys,
             token_id: auth.token_id,
@@ -379,9 +482,12 @@ impl OtelAuthService {
         Ok(auth)
     }
 
-    async fn lookup_service_token(&self, key_hash: String) -> Result<ServiceAuth, OtelError> {
+    async fn lookup_service_token(
+        &self,
+        key_hash: String,
+    ) -> Result<(ServiceAuth, AllowedSources), OtelError> {
         let sql = r#"
-            SELECT ak.id AS key_id, ak.service_id, es.name AS service_name
+            SELECT ak.id AS key_id, ak.service_id, es.name AS service_name, ak.allowed_cidrs
             FROM api_keys ak
             JOIN external_services es ON es.id = ak.service_id
             WHERE ak.key_hash = $1
@@ -422,14 +528,19 @@ impl OtelAuthService {
                             reason: "Failed to parse service_name".into(),
                         })?;
 
-                Ok(ServiceAuth {
-                    service_id,
-                    service_name,
-                    token_id: key_id,
-                })
+                let sources = stored_sources(&row, key_id)?;
+
+                Ok((
+                    ServiceAuth {
+                        service_id,
+                        service_name,
+                        token_id: key_id,
+                    },
+                    sources,
+                ))
             }
             None => Err(OtelError::AuthFailed {
-                reason: "Invalid or expired service ingest token".into(),
+                reason: INVALID_SERVICE_TOKEN.into(),
             }),
         }
     }
@@ -441,15 +552,21 @@ impl OtelAuthService {
     ///
     /// For `dt_` (deployment token) tokens the project/environment/deployment
     /// are resolved from the token record; `header_project_id` is ignored.
+    ///
+    /// `source` is the request's client address; an API key with allowed
+    /// source networks is refused from outside them, and from an unknown
+    /// source, with the answer an unknown key gets.
     pub async fn authenticate(
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<IpAddr>,
     ) -> Result<ProjectAuth, OtelError> {
         if token.starts_with("dt_") {
             self.authenticate_deployment_token(token).await
         } else if token.starts_with("tk_") {
-            self.authenticate_api_key(token, header_project_id).await
+            self.authenticate_api_key(token, header_project_id, source)
+                .await
         } else {
             Err(OtelError::InvalidApiKey)
         }
@@ -464,6 +581,7 @@ impl OtelAuthService {
         &self,
         api_key: &str,
         header_project_id: Option<i32>,
+        source: Option<IpAddr>,
     ) -> Result<ProjectAuth, OtelError> {
         if api_key.len() < 10 {
             return Err(OtelError::InvalidApiKey);
@@ -485,20 +603,34 @@ impl OtelAuthService {
             .try_get_with(cache_key, async {
                 self.lookup_api_key(key_hash, project_id)
                     .await
-                    .map(CachedAuth::Project)
+                    .map(|(auth, sources)| CachedAuth::Project(auth, sources))
                     .map_err(CachedAuthError::from)
             })
             .await
-            .map_err(|error| OtelError::from(error.as_ref()))?;
+            .map_err(|error| match error.as_ref() {
+                // Concurrent requests for one key share this lookup and its
+                // failure: each decides here, for its own source, whether it
+                // may see why the key was refused.
+                CachedAuthError::KeyRefused {
+                    key_id,
+                    sources,
+                    error,
+                } => refuse_outside_sources(sources, source, *key_id, INVALID_API_KEY)
+                    .err()
+                    .unwrap_or_else(|| OtelError::from(error.as_ref())),
+                other => OtelError::from(other),
+            })?;
 
         // Unreachable in practice: see the matching comment in
         // `authenticate_service_token` — `AuthCacheKey::ApiKey` never shares
         // a cache slot with a `Service`-typed value.
-        let CachedAuth::Project(auth) = cached else {
+        let CachedAuth::Project(auth, sources) = cached else {
             return Err(OtelError::Internal {
                 message: "Service auth found in API-key cache entry".into(),
             });
         };
+        // Before the key counts as used.
+        refuse_outside_sources(&sources, source, auth.token_id, INVALID_API_KEY)?;
         self.touch_last_used(TokenUsageKey {
             table: TokenTable::ApiKeys,
             token_id: auth.token_id,
@@ -507,18 +639,26 @@ impl OtelAuthService {
         Ok(auth)
     }
 
+    /// Independent of any request's source, because concurrent requests for
+    /// one key share it: a key that passes is cached with its networks, and
+    /// a key refused for what it may do comes back as
+    /// [`ApiKeyLookupError::KeyRefused`] with them. The caller checks each
+    /// request's source against them, so one presented from outside its
+    /// allowed networks gets the answer an unknown key gets, never a reason
+    /// that shows the key exists, and never another request's answer.
     async fn lookup_api_key(
         &self,
         key_hash: String,
         project_id: i32,
-    ) -> Result<ProjectAuth, OtelError> {
+    ) -> Result<(ProjectAuth, AllowedSources), ApiKeyLookupError> {
         // Look up the key and confirm the target project exists. The JOIN on a
         // bound constant only proves project existence — the user→project
         // access check happens below via the ADR-028 ProjectAccessChecker,
         // mirroring `project_access_guard!` (admin bypass, fail-closed on
         // infrastructure errors, allow when no checker is registered).
         let sql = r#"
-            SELECT ak.id AS key_id, ak.user_id, ak.role_type, ak.permissions, p.name AS project_name,
+            SELECT ak.id AS key_id, ak.user_id, ak.role_type, ak.permissions, ak.allowed_cidrs,
+                   p.name AS project_name,
                    EXISTS (
                        SELECT 1
                        FROM user_roles ur
@@ -581,25 +721,38 @@ impl OtelAuthService {
                         .map_err(|_| OtelError::AuthFailed {
                             reason: "Could not read API key grants".into(),
                         })?;
-                if !api_key_can_ingest(&role_type, permissions.as_deref()) {
-                    return Err(OtelError::AuthFailed {
+                let sources = stored_sources(&row, key_id)?;
+                let refused = if !api_key_can_ingest(&role_type, permissions.as_deref()) {
+                    Err(OtelError::AuthFailed {
                         reason: "OTel ingestion requires otel:write".into(),
+                    })
+                } else {
+                    self.check_project_access(user_id, &role_type, owner_is_admin, project_id)
+                        .await
+                };
+                if let Err(error) = refused {
+                    return Err(ApiKeyLookupError::KeyRefused {
+                        key_id,
+                        sources,
+                        error,
                     });
                 }
-                self.check_project_access(user_id, &role_type, owner_is_admin, project_id)
-                    .await?;
 
-                Ok(ProjectAuth {
-                    project_id,
-                    environment_id: None,
-                    deployment_id: None,
-                    token_id: key_id,
-                    project_name,
-                })
+                Ok((
+                    ProjectAuth {
+                        project_id,
+                        environment_id: None,
+                        deployment_id: None,
+                        token_id: key_id,
+                        project_name,
+                    },
+                    sources,
+                ))
             }
             None => Err(OtelError::AuthFailed {
-                reason: "Invalid or expired API key, or project not found".into(),
-            }),
+                reason: INVALID_API_KEY.into(),
+            }
+            .into()),
         }
     }
 
@@ -693,7 +846,7 @@ impl OtelAuthService {
             .try_get_with(cache_key, async {
                 self.lookup_deployment_token(token_hash)
                     .await
-                    .map(CachedAuth::Project)
+                    .map(|auth| CachedAuth::Project(auth, AllowedSources::ANYWHERE))
                     .map_err(CachedAuthError::from)
             })
             .await
@@ -702,7 +855,7 @@ impl OtelAuthService {
         // Unreachable in practice: see the matching comment in
         // `authenticate_service_token` — `AuthCacheKey::DeploymentToken`
         // never shares a cache slot with a `Service`-typed value.
-        let CachedAuth::Project(auth) = cached else {
+        let CachedAuth::Project(auth, _) = cached else {
             return Err(OtelError::Internal {
                 message: "Service auth found in deployment-token cache entry".into(),
             });
@@ -828,524 +981,4 @@ impl OtelAuthService {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ingest_requires_a_write_grant_from_the_correct_credential_class() {
-        for role in ["admin", "user", "platform_admin"] {
-            assert!(api_key_can_ingest(role, None));
-        }
-        for role in ["reader", "api_reader", "metrics_ingest", "unknown"] {
-            assert!(!api_key_can_ingest(role, Some(r#"["otel:write"]"#)));
-        }
-        for grants in [None, Some("invalid"), Some("[]"), Some(r#"["otel:read"]"#)] {
-            assert!(!api_key_can_ingest("custom", grants));
-        }
-        assert!(api_key_can_ingest("custom", Some(r#"["otel:write"]"#)));
-        assert!(!deployment_can_ingest(None));
-        assert!(!deployment_can_ingest(Some(serde_json::json!([
-            "analytics:read"
-        ]))));
-        for grant in ["events:write", "*"] {
-            assert!(deployment_can_ingest(Some(serde_json::json!([grant]))));
-        }
-    }
-
-    #[tokio::test]
-    async fn read_only_ingest_grants_are_denied_before_caching() {
-        use sea_orm::MockDatabase;
-        use std::collections::BTreeMap;
-
-        let mut key: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
-        key.insert("user_id", 19_i32.into());
-        key.insert("key_id", 17_i32.into());
-        key.insert("role_type", "custom".into());
-        key.insert("permissions", r#"["otel:read"]"#.into());
-        key.insert("owner_is_admin", true.into());
-        key.insert("project_name", "demo".into());
-        let mut deployment: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
-        deployment.insert("permissions", serde_json::json!(["analytics:read"]).into());
-        deployment.insert("token_id", 17_i32.into());
-        deployment.insert("project_id", 23_i32.into());
-        deployment.insert("environment_id", Option::<i32>::None.into());
-        deployment.insert("deployment_id", Option::<i32>::None.into());
-        deployment.insert("project_name", "demo".into());
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![key], vec![deployment]])
-            .into_connection();
-        let service = OtelAuthService::new(Arc::new(db));
-        for (token, project) in [("tk_abcdefghij", Some(23)), ("dt_abcdefghij", None)] {
-            assert!(matches!(
-                service.authenticate(token, project).await,
-                Err(OtelError::AuthFailed { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn test_invalid_api_key_format() {
-        // Key too short
-        assert!(matches!(
-            validate_key_format("tk_ab"),
-            Err(OtelError::InvalidApiKey)
-        ));
-
-        // Wrong prefix — neither tk_ nor dt_
-        assert!(matches!(
-            validate_key_format("xx_abcdefghij"),
-            Err(OtelError::InvalidApiKey)
-        ));
-
-        // Valid tk_ format
-        assert!(validate_key_format("tk_abcdefghij").is_ok());
-
-        // Valid dt_ format
-        assert!(validate_key_format("dt_abcdefghij").is_ok());
-
-        // Valid si_ format
-        assert!(validate_key_format("si_abcdefghij").is_ok());
-    }
-
-    fn validate_key_format(key: &str) -> Result<(), OtelError> {
-        if key.len() < 10 {
-            return Err(OtelError::InvalidApiKey);
-        }
-        if !key.starts_with("tk_") && !key.starts_with("dt_") && !key.starts_with("si_") {
-            return Err(OtelError::InvalidApiKey);
-        }
-        Ok(())
-    }
-
-    // ── Token format validation ──────────────────────────────────────────────
-
-    #[test]
-    fn test_si_token_prefix_recognized() {
-        // si_ prefix should route to service auth path in authenticate_any
-        let token = "si_abcdefghij1234567890";
-        assert!(token.starts_with("si_"));
-        assert!(token.len() >= 10);
-    }
-
-    #[test]
-    fn test_si_token_too_short_rejected() {
-        // Token under 10 chars should fail length check
-        let token = "si_abc";
-        assert!(token.len() < 10);
-    }
-
-    #[test]
-    fn test_tk_prefix_still_routes_to_project_auth() {
-        let token = "tk_abcdefghij";
-        assert!(!token.starts_with("si_"));
-        assert!(token.starts_with("tk_"));
-    }
-
-    #[test]
-    fn test_dt_prefix_still_routes_to_deployment_auth() {
-        let token = "dt_abcdefghij";
-        assert!(!token.starts_with("si_"));
-        assert!(token.starts_with("dt_"));
-    }
-
-    #[test]
-    fn test_unknown_prefix_rejected() {
-        let token = "xx_abcdefghij";
-        assert!(!token.starts_with("si_"));
-        assert!(!token.starts_with("tk_"));
-        assert!(!token.starts_with("dt_"));
-    }
-
-    // ── check_project_access (ADR-028 enforcement on tk_ ingest) ─────────────
-
-    /// Stub checker: `Some(bool)` answers, `None` simulates infrastructure
-    /// failure. Counts calls so admin-bypass tests can assert it was skipped.
-    struct StubChecker {
-        allow: Option<bool>,
-        /// What `effective_project_permissions` reports: `Ok(None)` (no
-        /// project-specific grants), `Ok(Some(grants))`, or an error.
-        grants: Result<Option<Vec<String>>, &'static str>,
-        calls: std::sync::atomic::AtomicU32,
-    }
-
-    #[async_trait::async_trait]
-    impl temps_core::ProjectAccessChecker for StubChecker {
-        async fn user_can_access_project(
-            &self,
-            _user_id: i32,
-            _project_id: i32,
-        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            match self.allow {
-                Some(b) => Ok(b),
-                None => Err("checker database unreachable".into()),
-            }
-        }
-
-        async fn effective_project_permissions(
-            &self,
-            _user_id: i32,
-            _project_id: i32,
-        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
-            self.grants.clone().map_err(Into::into)
-        }
-    }
-
-    fn service_with_checker(allow: Option<bool>) -> (OtelAuthService, Arc<StubChecker>) {
-        service_with_grants(allow, Ok(None))
-    }
-
-    fn service_with_grants(
-        allow: Option<bool>,
-        grants: Result<Option<Vec<String>>, &'static str>,
-    ) -> (OtelAuthService, Arc<StubChecker>) {
-        let db = Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
-        );
-        let svc = OtelAuthService::new(db);
-        let checker = Arc::new(StubChecker {
-            allow,
-            grants,
-            calls: std::sync::atomic::AtomicU32::new(0),
-        });
-        svc.set_project_access_checker(checker.clone());
-        (svc, checker)
-    }
-
-    #[tokio::test]
-    async fn access_allowed_without_registered_checker() {
-        // Plain OSS binary: no checker plugin → allow (guard no-op parity).
-        let db = Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
-        );
-        let svc = OtelAuthService::new(db);
-        assert!(svc.check_project_access(1, "user", true, 42).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn admin_roles_bypass_checker() {
-        let (svc, checker) = service_with_checker(Some(false)); // would deny
-        assert!(svc.check_project_access(1, "admin", true, 42).await.is_ok());
-        assert!(svc
-            .check_project_access(1, "platform_admin", true, 42)
-            .await
-            .is_ok());
-        assert_eq!(
-            checker.calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "instance admins must not consult the checker"
-        );
-    }
-
-    #[tokio::test]
-    async fn admin_key_of_a_demoted_owner_does_not_bypass_checker() {
-        // The key row still says "admin", but its owner no longer holds the
-        // admin role: the checker must decide, and here it denies.
-        let (svc, checker) = service_with_checker(Some(false));
-        assert!(matches!(
-            svc.check_project_access(1, "admin", false, 42).await,
-            Err(OtelError::AuthFailed { .. })
-        ));
-        assert!(svc
-            .check_project_access(1, "platform_admin", false, 42)
-            .await
-            .is_err());
-        assert_eq!(checker.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn checker_verdict_is_enforced_for_non_admins() {
-        let (svc, _) = service_with_checker(Some(true));
-        assert!(svc.check_project_access(1, "user", true, 42).await.is_ok());
-
-        let (svc, _) = service_with_checker(Some(false));
-        assert!(matches!(
-            svc.check_project_access(1, "user", true, 42).await,
-            Err(OtelError::AuthFailed { .. })
-        ));
-
-        // Unknown/custom role strings get no bypass either.
-        let (svc, _) = service_with_checker(Some(false));
-        assert!(svc
-            .check_project_access(1, "custom", true, 42)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn checker_infrastructure_failure_is_fail_closed() {
-        let (svc, _) = service_with_checker(None); // simulates Err from checker
-        assert!(matches!(
-            svc.check_project_access(1, "user", true, 42).await,
-            Err(OtelError::AuthFailed { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn project_specific_grants_must_include_otel_write() {
-        let grants = |names: &[&str]| Ok(Some(names.iter().map(|n| n.to_string()).collect()));
-
-        let (svc, _) = service_with_grants(Some(true), grants(&["otel:read"]));
-        assert!(matches!(
-            svc.check_project_access(1, "user", true, 42).await,
-            Err(OtelError::AuthFailed { .. })
-        ));
-
-        let (svc, _) = service_with_grants(Some(true), grants(&["otel:write"]));
-        assert!(svc.check_project_access(1, "user", true, 42).await.is_ok());
-
-        let (svc, _) = service_with_grants(Some(true), Err("grant lookup failed"));
-        assert!(matches!(
-            svc.check_project_access(1, "user", true, 42).await,
-            Err(OtelError::AuthFailed { .. })
-        ));
-    }
-
-    // ── ServiceAuth struct ───────────────────────────────────────────────────
-
-    #[test]
-    fn test_service_auth_fields() {
-        let auth = ServiceAuth {
-            service_id: 42,
-            service_name: "my-rustfs".to_string(),
-            token_id: 7,
-        };
-        assert_eq!(auth.service_id, 42);
-        assert_eq!(auth.service_name, "my-rustfs");
-        assert_eq!(auth.token_id, 7);
-    }
-
-    // ── IngestAuth enum ──────────────────────────────────────────────────────
-
-    #[test]
-    fn test_ingest_auth_service_variant() {
-        let auth = IngestAuth::Service(ServiceAuth {
-            service_id: 1,
-            service_name: "rustfs-prod".to_string(),
-            token_id: 99,
-        });
-        match auth {
-            IngestAuth::Service(sa) => assert_eq!(sa.service_id, 1),
-            IngestAuth::Project(_) => panic!("expected Service variant"),
-        }
-    }
-
-    #[test]
-    fn test_ingest_auth_project_variant() {
-        let auth = IngestAuth::Project(ProjectAuth {
-            project_id: 5,
-            environment_id: None,
-            deployment_id: None,
-            token_id: 3,
-            project_name: "my-project".to_string(),
-        });
-        match auth {
-            IngestAuth::Project(pa) => assert_eq!(pa.project_id, 5),
-            IngestAuth::Service(_) => panic!("expected Project variant"),
-        }
-    }
-
-    #[test]
-    fn last_used_tracker_coalesces_updates_until_interval_elapses() {
-        let tracker = LastUsedTracker::default();
-        let key = TokenUsageKey {
-            table: TokenTable::ApiKeys,
-            token_id: 7,
-        };
-        let now = Instant::now();
-
-        assert!(tracker.mark_if_due(key, now));
-        assert!(!tracker.mark_if_due(key, now + Duration::from_secs(59)));
-        assert!(tracker.mark_if_due(key, now + Duration::from_secs(60)));
-    }
-
-    #[test]
-    fn last_used_tracker_retries_after_failed_update() {
-        let tracker = LastUsedTracker::default();
-        let key = TokenUsageKey {
-            table: TokenTable::DeploymentTokens,
-            token_id: 11,
-        };
-        let now = Instant::now();
-
-        assert!(tracker.mark_if_due(key, now));
-        tracker.forget(key);
-        assert!(tracker.mark_if_due(key, now));
-    }
-
-    #[tokio::test]
-    async fn deployment_auth_cache_avoids_repeated_database_queries_and_updates() {
-        use sea_orm::{MockDatabase, MockExecResult};
-        use std::collections::BTreeMap;
-
-        let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
-        row.insert("token_id", 17_i32.into());
-        row.insert("permissions", serde_json::json!(["events:write"]).into());
-        row.insert("project_id", 23_i32.into());
-        row.insert("environment_id", Option::<i32>::None.into());
-        row.insert("deployment_id", Option::<i32>::None.into());
-        row.insert("project_name", "cached-project".into());
-
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![vec![row]])
-                .append_exec_results(vec![MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
-        let service = OtelAuthService::new(db);
-
-        let first = service.authenticate("dt_abcdefghij", None).await;
-        let second = service.authenticate("dt_abcdefghij", None).await;
-
-        assert!(first.is_ok());
-        assert!(second.is_ok());
-        assert_eq!(second.unwrap().project_id, 23);
-    }
-
-    #[tokio::test]
-    async fn api_key_cache_does_not_reuse_access_verdict_across_projects() {
-        use sea_orm::{MockDatabase, MockExecResult};
-        use std::collections::BTreeMap;
-
-        struct ProjectSpecificChecker;
-
-        #[async_trait::async_trait]
-        impl temps_core::ProjectAccessChecker for ProjectSpecificChecker {
-            async fn user_can_access_project(
-                &self,
-                _user_id: i32,
-                project_id: i32,
-            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-                Ok(project_id == 23)
-            }
-        }
-
-        fn auth_row(project_name: &'static str) -> BTreeMap<&'static str, sea_orm::Value> {
-            let mut row = BTreeMap::new();
-            row.insert("key_id", 17_i32.into());
-            row.insert("user_id", 19_i32.into());
-            row.insert("role_type", "user".into());
-            row.insert("permissions", Option::<String>::None.into());
-            row.insert("project_name", project_name.into());
-            row.insert("owner_is_admin", false.into());
-            row
-        }
-
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![
-                    vec![auth_row("allowed-project")],
-                    vec![auth_row("denied-project")],
-                ])
-                .append_exec_results(vec![MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
-        let service = OtelAuthService::new(db);
-        service.set_project_access_checker(Arc::new(ProjectSpecificChecker));
-
-        assert!(service
-            .authenticate("tk_abcdefghij", Some(23))
-            .await
-            .is_ok());
-        assert!(matches!(
-            service.authenticate("tk_abcdefghij", Some(24)).await,
-            Err(OtelError::AuthFailed { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn deployment_auth_cache_does_not_cache_failed_lookups() {
-        use sea_orm::{MockDatabase, MockExecResult};
-        use std::collections::BTreeMap;
-
-        let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
-        row.insert("token_id", 17_i32.into());
-        row.insert("permissions", serde_json::json!(["events:write"]).into());
-        row.insert("project_id", 23_i32.into());
-        row.insert("environment_id", Option::<i32>::None.into());
-        row.insert("deployment_id", Option::<i32>::None.into());
-        row.insert("project_name", "recovered-project".into());
-
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![
-                    // First lookup: no matching row (revoked/never existed).
-                    Vec::<BTreeMap<&str, sea_orm::Value>>::new(),
-                    // Second lookup, same token: now succeeds. If the first
-                    // failure had been cached (moka's `try_get_with` is
-                    // documented to only persist `Ok` values, never `Err`),
-                    // this second call would incorrectly return the same
-                    // cached failure instead of re-querying.
-                    vec![row],
-                ])
-                .append_exec_results(vec![MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
-        let service = OtelAuthService::new(db);
-
-        let first = service.authenticate("dt_abcdefghij", None).await;
-        assert!(matches!(first, Err(OtelError::AuthFailed { .. })));
-
-        let second = service.authenticate("dt_abcdefghij", None).await;
-        assert_eq!(second.unwrap().project_id, 23);
-    }
-
-    /// NOTE on what this test does and does not prove: `sea_orm::MockDatabase`
-    /// resolves synchronously (it never actually yields the executor), so
-    /// under `tokio::join!` the first `authenticate` future typically runs to
-    /// completion — including the moka cache insert — before the second is
-    /// ever polled. This test therefore exercises "a second call for the same
-    /// key issued immediately after the first reuses the cached result and
-    /// does not re-query", not a genuine mid-flight race between two
-    /// in-flight lookups. The stronger single-flight guarantee (concurrent
-    /// callers for the same key share one in-flight computation rather than
-    /// each starting their own) comes from moka's documented `try_get_with`
-    /// semantics and isn't independently re-verified here. Kept as a
-    /// regression guard: if cache-sharing were accidentally removed, this
-    /// would fail (the mock has only one query result queued).
-    #[tokio::test]
-    async fn deployment_auth_cache_reuses_result_for_joined_calls_to_same_token() {
-        use sea_orm::{MockDatabase, MockExecResult};
-        use std::collections::BTreeMap;
-
-        let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
-        row.insert("token_id", 17_i32.into());
-        row.insert("permissions", serde_json::json!(["events:write"]).into());
-        row.insert("project_id", 23_i32.into());
-        row.insert("environment_id", Option::<i32>::None.into());
-        row.insert("deployment_id", Option::<i32>::None.into());
-        row.insert("project_name", "cached-project".into());
-
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                // Only ONE query result is queued. If the second call above
-                // issued its own DB lookup instead of reusing the cached
-                // verdict, it would find the mock's result queue exhausted
-                // and fail/panic.
-                .append_query_results(vec![vec![row]])
-                .append_exec_results(vec![MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
-        let service = OtelAuthService::new(db);
-
-        let (first, second) = tokio::join!(
-            service.authenticate("dt_abcdefghij", None),
-            service.authenticate("dt_abcdefghij", None)
-        );
-
-        assert_eq!(first.unwrap().project_id, 23);
-        assert_eq!(second.unwrap().project_id, 23);
-    }
-}
+mod tests;

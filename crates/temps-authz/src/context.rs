@@ -113,6 +113,12 @@ pub enum AuthSource {
         /// session start can refuse one a rotation replaced meanwhile.
         #[serde(skip)]
         credential: Option<AgentKeyCredential>,
+        /// The address the key was presented from, so work that outlives the
+        /// request can hold the key to its allowed networks again (ADR-137).
+        /// `None` when it was not recorded, which a restricted key is
+        /// refused for.
+        #[serde(skip)]
+        source_ip: Option<std::net::IpAddr>,
     },
     /// Deployment token for machine-to-machine API access
     /// Used by deployed applications to access Temps APIs
@@ -239,6 +245,7 @@ impl AuthContext {
                 scope: None,
                 bundle_id: None,
                 credential: None,
+                source_ip: None,
             },
             effective_role: role.unwrap_or(Role::Custom),
             custom_permissions: permissions,
@@ -297,6 +304,30 @@ impl AuthContext {
             *credential = presented;
         }
         self
+    }
+
+    /// Records the address an API key was presented from.
+    pub fn with_api_key_source(mut self, source: Option<std::net::IpAddr>) -> Self {
+        if let AuthSource::ApiKey { source_ip, .. } = &mut self.source {
+            *source_ip = source;
+        }
+        self
+    }
+
+    /// The address this request's API key was presented from, when known.
+    pub fn api_key_source(&self) -> Option<std::net::IpAddr> {
+        match &self.source {
+            AuthSource::ApiKey { source_ip, .. } => *source_ip,
+            _ => None,
+        }
+    }
+
+    /// The id of the API key behind this request, if one is.
+    pub fn api_key_id(&self) -> Option<i32> {
+        match &self.source {
+            AuthSource::ApiKey { key_id, .. } => Some(*key_id),
+            _ => None,
+        }
     }
 
     /// Which secret of an agent key authenticated this request, when known.
