@@ -1028,14 +1028,28 @@ mod tests {
             let mut enrolled: users::ActiveModel = user.clone().into();
             enrolled.mfa_enabled = Set(true);
             enrolled.mfa_secret = Set(Some(secret.clone()));
+            let (recovery_code, canonical) = crate::mfa_guard::generate_recovery_code();
+            let recovery_hash = argon2::PasswordHasher::hash_password(
+                &argon2::Argon2::default(),
+                canonical.as_bytes(),
+            )
+            .unwrap()
+            .to_string();
+            let recovery_codes = serde_json::json!([recovery_hash]).to_string();
+            enrolled.mfa_recovery_codes = Set(Some(recovery_codes.clone()));
             enrolled.update(fx.db.as_ref()).await.unwrap();
             fx.set_settings(settings).await;
+            let code = if allowed {
+                totp_now(&secret)
+            } else {
+                recovery_code
+            };
             let (status, body) = send(
                 &fx.app,
                 "DELETE",
                 "/users/me/mfa",
                 Some(("cookie", &cookie)),
-                Some(serde_json::json!({ "code": totp_now(&secret) })),
+                Some(serde_json::json!({ "code": code })),
             )
             .await;
             let stored = fx.reload(user.id).await;
@@ -1045,6 +1059,11 @@ mod tests {
             } else {
                 assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
                 assert!(stored.mfa_enabled && stored.mfa_secret.is_some(), "{case}");
+                assert_eq!(
+                    stored.mfa_recovery_codes,
+                    Some(recovery_codes),
+                    "{case}: a refusal must not spend the recovery code"
+                );
                 assert!(fx.reaches_the_console(&cookie).await, "{case}");
             }
         }

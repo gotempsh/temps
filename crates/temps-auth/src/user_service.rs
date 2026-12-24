@@ -1813,14 +1813,19 @@ impl UserService {
         user_id: i32,
         code: &str,
     ) -> Result<(), UserServiceError> {
-        // First verify the code
+        // Before the code, which is spent once it verifies: a refusal must
+        // not cost a recovery code.
+        if crate::auth_service::needs_to_keep_mfa_on(self.db.as_ref(), user_id).await? {
+            return Err(UserServiceError::MfaNeededToSignIn { user_id });
+        }
         if !self.verify_mfa_code(user_id, code).await? {
             return Err(UserServiceError::Validation(
                 "Invalid verification code".to_string(),
             ));
         }
 
-        // If verification succeeds, disable MFA
+        // If verification succeeds, disable MFA. It asks again under the
+        // user row lock, as the settings and the roles may have changed.
         self.disable_mfa(user_id).await
     }
 }
