@@ -808,8 +808,8 @@ describe('environments container-exec', () => {
   })
 
   // Regression: on a server whose host policy denies `container_exec`, the
-  // command said "Container exec allowed" and that the containers "now
-  // accept" exec, while every session was refused.
+  // command said "Container exec allowed" and that the containers accept
+  // exec, while every session was refused.
   describe('on a server whose host policy refuses container exec', () => {
     const AVAILABILITY = 'GET /projects/4/environments/7/container-exec'
     const reason = 'Host policy on control-plane denies `container_exec` (opening an exec session or terminal in a workload). Edit the host policy file on that machine and restart Temps there.'
@@ -862,7 +862,7 @@ describe('environments container-exec', () => {
       expect(output(run)).toContain('saved as allowed for app/production, but this server refuses it')
       expect(output(run)).toContain(reason)
       expect(output(run)).not.toContain('Container exec allowed for')
-      expect(output(run)).not.toContain('now accept')
+      expect(output(run)).not.toContain('This allows')
     })
 
     test('--enable --json carries the denial too', async () => {
@@ -898,7 +898,23 @@ describe('environments container-exec', () => {
       expect(output(run)).toContain('Container exec refused for app/production')
     })
 
-    test('a server that does not refuse it reports the setting as before', async () => {
+    test('--enable says so when the host policy could not be read', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--enable'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(false)],
+          'PUT /projects/4/environments/7/settings': environment(true),
+          [AVAILABILITY]: new Response('{}', { status: 500 }),
+        })
+      expect(run.error).toBeUndefined()
+      expect(run.exitCode).toBe(0)
+      expect(output(run)).toContain('Container exec allowed for app/production')
+      expect(output(run)).toContain('unless the host policy of the machine a container runs on refuses them')
+      expect(output(run)).toContain('Could not check this server\'s own host policy')
+    })
+
+    test('a server that does not refuse it reports the setting, not that containers accept exec', async () => {
       const run = await runWithApi(registerEnvironmentsCommands,
         ['environments', 'container-exec', 'production', '-p', 'app', '--enable'],
         {
@@ -908,8 +924,9 @@ describe('environments container-exec', () => {
           [AVAILABILITY]: allowedHere,
         })
       expect(output(run)).toContain('Container exec allowed for app/production')
-      expect(output(run)).toContain('now accept')
-      expect(output(run)).not.toContain('host policy')
+      expect(output(run)).toContain('unless the host policy of the machine a container runs on refuses them')
+      expect(output(run)).not.toContain('refused by')
+      expect(output(run)).not.toContain('Could not check')
 
       const status = await runWithApi(registerEnvironmentsCommands,
         ['environments', 'container-exec', 'production', '-p', 'app', '--json'],

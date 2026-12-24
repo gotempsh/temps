@@ -1851,7 +1851,10 @@ async function containerExecCmd(environment: string, options: ContainerExecOptio
   printContainerExecHostPolicy(hostPolicy)
   if (enabled && !refusedHere) {
     newline()
-    info(`Containers of this environment now accept ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket`)
+    // Only the setting is known: the answer covers this server, not the
+    // worker a container runs on, and it may not have come at all.
+    info(`This allows ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket, unless the host policy of the machine a container runs on refuses them`)
+    if (hostPolicy.denied === null) info('Could not check this server\'s own host policy')
   }
   newline()
 }
