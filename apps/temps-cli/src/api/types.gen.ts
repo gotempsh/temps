@@ -53910,7 +53910,7 @@ export type CreateOidcProviderErrors = {
      */
     403: ProblemDetails;
     /**
-     * Another OIDC provider already uses that name
+     * Another OIDC provider already uses that name, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
 };
@@ -54001,7 +54001,7 @@ export type UpdateOidcProviderErrors = {
      */
     403: ProblemDetails;
     /**
-     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed
      */
     409: ProblemDetails;
 };
@@ -54050,7 +54050,7 @@ export type CreateOidcRoleMappingErrors = {
      */
     403: ProblemDetails;
     /**
-     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed
      */
     409: ProblemDetails;
 };
@@ -54144,7 +54144,7 @@ export type DeleteOidcRoleMappingErrors = {
      */
     403: ProblemDetails;
     /**
-     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed
      */
     409: ProblemDetails;
 };
@@ -64709,7 +64709,7 @@ export type EnrollCloudErrors = {
      */
     403: unknown;
     /**
-     * Cloud console access was turned on while this installation was being linked; the link was left as it was
+     * Cloud console access was turned on while this installation was being linked, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; the link was left as it was
      */
     409: unknown;
 };
@@ -64736,6 +64736,10 @@ export type UpdateCloudFeaturesErrors = {
      * Missing permission, or `APPROVAL_REQUIRED`: turning console access on lets the administrators of the linked Cloud organization sign in here, and now waits for a second person's approval
      */
     403: unknown;
+    /**
+     * An approved request was held against another link (`error_code` `APPROVED_CHANGE_STALE`), approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), or console access was turned off meanwhile; nothing was changed
+     */
+    409: unknown;
 };
 
 export type UpdateCloudFeaturesResponses = {
@@ -82164,6 +82168,14 @@ export type CreateNotificationProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
+     */
+    403: unknown;
+    /**
+     * Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -82258,6 +82270,14 @@ export type CreateNotificationEmailProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
+     */
+    403: unknown;
+    /**
+     * Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -82290,11 +82310,15 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
+     */
+    403: unknown;
+    /**
      * Provider not found
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
      */
     409: unknown;
     /**
@@ -82615,9 +82639,17 @@ export type UpdateNotificationProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
+     */
+    403: unknown;
+    /**
      * Provider not found
      */
     404: unknown;
+    /**
+     * Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -87357,7 +87389,7 @@ export type ClearGroupRepositoryErrors = {
      */
     404: unknown;
     /**
-     * A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now; nothing was changed. Retry the request
+     * A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`); nothing was changed. Retry the request
      */
     409: unknown;
 };
@@ -87425,7 +87457,7 @@ export type SetGroupRepositoryErrors = {
      */
     404: unknown;
     /**
-     * A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now; nothing was changed. Retry the request
+     * A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`); nothing was changed. Retry the request
      */
     409: unknown;
     /**
@@ -88008,7 +88040,7 @@ export type UpdateComposeSecurityErrors = {
      */
     404: unknown;
     /**
-     * Policy changed; refresh before retrying
+     * The policy changed; refresh before retrying. Or an approved policy no longer matches the one it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
 };
@@ -88418,6 +88450,10 @@ export type TriggerProjectPipelineErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * The project changed after the pipeline was held (`error_code` `APPROVED_CHANGE_STALE`); nothing was queued, make the request again
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -96275,7 +96311,7 @@ export type PromoteDeploymentErrors = {
      */
     404: unknown;
     /**
-     * `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
+     * `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
      */
     409: unknown;
     /**
@@ -96367,7 +96403,7 @@ export type RollbackToDeploymentErrors = {
      */
     404: unknown;
     /**
-     * The deployment's image is no longer on this server and it records no commit to rebuild it from, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
+     * The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
      */
     409: unknown;
     /**
@@ -97934,7 +97970,7 @@ export type CreateEnvironmentErrors = {
      */
     404: unknown;
     /**
-     * An environment with this name already exists in the project, or `APPROVED_CHANGE_STALE` / `ENVIRONMENT_RESTORE_NOT_CHECKED`: the deleted environment it would restore changed meanwhile
+     * An environment with this name already exists in the project, or `APPROVED_CHANGE_STALE` / `ENVIRONMENT_RESTORE_NOT_CHECKED`: the deleted environment it would restore changed meanwhile, or `APPROVAL_NOW_REQUIRED`: restoring it needs a second person since the request was checked; send it again
      */
     409: ProblemDetails;
     /**
@@ -98413,7 +98449,7 @@ export type UpdateEnvironmentSettingsErrors = {
      */
     404: unknown;
     /**
-     * The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`); nothing was saved
+     * The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was saved
      */
     409: unknown;
     /**
@@ -116615,7 +116651,7 @@ export type UpdateSettingsErrors = {
      */
     401: unknown;
     /**
-     * `expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, or the public ingress hostname is in use; nothing was saved
+     * `expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved
      */
     409: unknown;
     /**
@@ -122478,7 +122514,7 @@ export type UpdateUserErrors = {
      */
     404: unknown;
     /**
-     * Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
+     * Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
     /**
@@ -122522,7 +122558,7 @@ export type ResetUserMfaErrors = {
      */
     404: unknown;
     /**
-     * User is deleted, or has no MFA enrolled, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
+     * User is deleted, or has no MFA enrolled, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
     /**
@@ -122570,7 +122606,7 @@ export type ResetUserPasswordErrors = {
      */
     404: unknown;
     /**
-     * User is deleted, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
+     * User is deleted, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
     /**
@@ -122622,7 +122658,7 @@ export type RestoreUserErrors = {
      */
     404: unknown;
     /**
-     * The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
+     * The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
     /**
@@ -122670,7 +122706,7 @@ export type AssignRoleErrors = {
      */
     404: unknown;
     /**
-     * An approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     * An approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed
      */
     409: unknown;
     /**
