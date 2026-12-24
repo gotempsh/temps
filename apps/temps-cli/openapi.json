@@ -7272,6 +7272,11 @@
             "description": "When `true`, any user holding the `Admin` role must have MFA enrolled\n(`users.mfa_enabled = true`) to sign in. A **password** login without\nit is refused (enrolment there would let a stolen password claim the\nsecond factor). An **SSO/OIDC** login without it does not get a\nsession: the callback opens a pending challenge from which the\nadministrator enrols (`POST /auth/mfa-enrollment`) and confirms with a\ncode (`POST /auth/verify-mfa`) before the session is issued, so the\nsign-in can be used for nothing else until then. Defaults to off.\nModeled as a settings row (not an env var) per CLAUDE.md so an\noperator can flip it at runtime via the Settings API without\nrestarting the binary.",
             "type": "boolean"
           },
+          "require_mfa_for_all_users": {
+            "default": false,
+            "description": "When `true`, every person needs a second factor to sign in, whatever\ntheir role. One who has none sets it up while signing in, with a\npassword or through single sign-on, before a session is issued. A\nsession that began without a second factor stops working, and its\nowner signs in again. API keys, deployment tokens and existing CLI\nlogins are not sign-ins and keep working; a new one approved in the\nbrowser needs the second factor too. Defaults to off.\n\n`require_mfa_for_admins` stays the stricter rule for administrators:\nwith both on, an administrator without a second factor cannot set one\nup with a password alone.",
+            "type": "boolean"
+          },
           "screenshots": {
             "$ref": "#/components/schemas/ScreenshotSettings",
             "default": {
@@ -7583,6 +7588,10 @@
             "description": "When enabled, Admin-role accounts without MFA enrolled are rejected\nat password login (bherila/temps#32), and must enrol before an\nSSO/OIDC sign-in issues them a session.",
             "type": "boolean"
           },
+          "require_mfa_for_all_users": {
+            "description": "When enabled, everybody needs a second factor to sign in. Whoever has\nnone sets it up while signing in, and sessions that began without one\nstop working. API keys and existing CLI logins are not affected; a new\none approved in the browser needs one too.",
+            "type": "boolean"
+          },
           "revision": {
             "description": "Revision of these settings. Send it back as `expected_revision` when\nsaving, so a save made by someone else since this read is not\nsilently reverted.",
             "type": "string"
@@ -7672,6 +7681,7 @@
           "trusted_private_networks",
           "setup_complete",
           "require_mfa_for_admins",
+          "require_mfa_for_all_users",
           "session_lifetime_hours",
           "on_demand_tls",
           "cluster_dns",
@@ -128653,7 +128663,7 @@
     },
     "/auth/mfa-enrollment": {
       "post": {
-        "description": "Authenticated by the pending challenge cookie the SSO callback set, not by\na session: an administrator who must enrol has none yet. Returns the new\nsecret and recovery codes once; confirm with `POST /auth/verify-mfa`.",
+        "description": "Authenticated by the pending challenge cookie the sign-in set, not by a\nsession: whoever must enrol has none yet. Returns the new\nsecret and recovery codes once; confirm with `POST /auth/verify-mfa`.",
         "operationId": "start_sso_mfa_enrollment",
         "responses": {
           "200": {
@@ -128667,10 +128677,10 @@
             "description": "Enrolment material, shown once"
           },
           "401": {
-            "description": "No live pending single sign-on challenge"
+            "description": "No live pending sign-in challenge"
           },
           "403": {
-            "description": "The challenge was not opened by single sign-on, or the request came from another origin"
+            "description": "A password may not enrol this user, or the request came from another origin"
           },
           "409": {
             "description": "The user already has a second factor, or does not need one"
@@ -128679,7 +128689,7 @@
             "description": "Internal server error"
           }
         },
-        "summary": "Start the second-factor enrolment a single sign-on is waiting for.",
+        "summary": "Start the second-factor enrolment a sign-in is waiting for.",
         "tags": [
           "Authentication"
         ]
@@ -225090,6 +225100,9 @@
           "403": {
             "description": "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"
           },
+          "409": {
+            "description": "The caller is an administrator who could not sign in again without a second factor"
+          },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
           },
@@ -225732,7 +225745,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "User is deleted, or has no MFA enrolled"
+            "description": "User is deleted, has no MFA enrolled, or is the only administrator who can sign in"
           },
           "428": {
             "description": "Recent identity verification (step-up) required"

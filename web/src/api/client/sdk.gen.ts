@@ -2547,10 +2547,10 @@ export const login = <ThrowOnError extends boolean = false>(options: Options<Log
 });
 
 /**
- * Start the second-factor enrolment a single sign-on is waiting for.
+ * Start the second-factor enrolment a sign-in is waiting for.
  *
- * Authenticated by the pending challenge cookie the SSO callback set, not by
- * a session: an administrator who must enrol has none yet. Returns the new
+ * Authenticated by the pending challenge cookie the sign-in set, not by a
+ * session: whoever must enrol has none yet. Returns the new
  * secret and recovery codes once; confirm with `POST /auth/verify-mfa`.
  */
 export const startSsoMfaEnrollment = <ThrowOnError extends boolean = false>(options?: Options<StartSsoMfaEnrollmentData, ThrowOnError>): RequestResult<StartSsoMfaEnrollmentResponses, StartSsoMfaEnrollmentErrors, ThrowOnError> => (options?.client ?? client).post<StartSsoMfaEnrollmentResponses, StartSsoMfaEnrollmentErrors, ThrowOnError>({ url: '/auth/mfa-enrollment', ...options });

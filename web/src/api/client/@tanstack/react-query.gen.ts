@@ -5308,10 +5308,10 @@ export const loginMutation = (options?: Partial<Options<LoginData>>): UseMutatio
 };
 
 /**
- * Start the second-factor enrolment a single sign-on is waiting for.
+ * Start the second-factor enrolment a sign-in is waiting for.
  *
- * Authenticated by the pending challenge cookie the SSO callback set, not by
- * a session: an administrator who must enrol has none yet. Returns the new
+ * Authenticated by the pending challenge cookie the sign-in set, not by a
+ * session: whoever must enrol has none yet. Returns the new
  * secret and recovery codes once; confirm with `POST /auth/verify-mfa`.
  */
 export const startSsoMfaEnrollmentMutation = (options?: Partial<Options<StartSsoMfaEnrollmentData>>): UseMutationOptions<StartSsoMfaEnrollmentResponse, DefaultError, Options<StartSsoMfaEnrollmentData>> => {
