@@ -60,6 +60,7 @@ impl temps_deployer::ImageBuilder for InspectOnlyBuilder {
             created: None,
             working_dir: None,
             config: None,
+            repo_digests: Vec::new(),
         })
     }
     fn get_native_platform(&self) -> String {

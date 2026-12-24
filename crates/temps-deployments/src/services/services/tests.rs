@@ -84,6 +84,7 @@ impl temps_deployer::ImageBuilder for NoopImageBuilder {
             created: None,
             working_dir: None,
             config: None,
+            repo_digests: Vec::new(),
         })
     }
 
@@ -925,6 +926,7 @@ pub(super) fn create_deployment_service_for_test_with(
         audit_logger: std::sync::OnceLock::new(),
         node_scheduler: std::sync::OnceLock::new(),
         egress_recorder: std::sync::OnceLock::new(),
+        image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
     }
@@ -1017,6 +1019,7 @@ pub(crate) fn create_cleanup_service_for_test(
         audit_logger: std::sync::OnceLock::new(),
         node_scheduler: std::sync::OnceLock::new(),
         egress_recorder: std::sync::OnceLock::new(),
+        image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
     }
@@ -5114,6 +5117,7 @@ fn create_deployment_service_for_rebuild(
         audit_logger: std::sync::OnceLock::new(),
         node_scheduler: std::sync::OnceLock::new(),
         egress_recorder: std::sync::OnceLock::new(),
+        image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
     }
