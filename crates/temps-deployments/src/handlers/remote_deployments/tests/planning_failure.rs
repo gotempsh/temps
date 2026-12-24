@@ -8,8 +8,9 @@
 use axum::http::StatusCode;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use temps_entities::deployments::{self, DeploymentMetadata};
+use temps_entities::types::JobStatus;
 use temps_entities::upstream_config::UpstreamList;
-use temps_entities::{environments, projects};
+use temps_entities::{deployment_jobs, environments, projects};
 use temps_test_utils::TestDatabase;
 
 use super::super::refuse_unplanned_deployment;
@@ -39,12 +40,32 @@ async fn pending_deployment(
     .expect("insert deployment")
 }
 
+async fn pending_job(
+    db: &sea_orm::DatabaseConnection,
+    deployment_id: i32,
+) -> deployment_jobs::Model {
+    deployment_jobs::ActiveModel {
+        deployment_id: Set(deployment_id),
+        job_id: Set("pull_external_image".to_string()),
+        job_type: Set("PullExternalImageJob".to_string()),
+        name: Set("Pull external image".to_string()),
+        status: Set(JobStatus::Pending),
+        log_id: Set(format!("planning-failure-{deployment_id}")),
+        execution_order: Set(Some(0)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert a planned job")
+}
+
 /// The three deploy handlers recorded a deployment they could not plan as
 /// failed on the row only, so no `DeploymentFailed` went out: no alarm, no
 /// notification, no webhook. It is announced now, exactly once, with the
 /// classified cause and never the planner's text; that text is stored on
 /// the deployment for the console, as before. A neighbouring deployment
-/// that is still pending is left alone.
+/// that is still pending is left alone, and so are its jobs; the job rows
+/// planning wrote before it failed are closed.
 #[tokio::test]
 async fn a_deployment_that_could_not_be_planned_is_failed_and_announced_once() {
     let test_db = match TestDatabase::with_migrations().await {
@@ -87,6 +108,10 @@ async fn a_deployment_that_could_not_be_planned_is_failed_and_announced_once() {
     .expect("insert environment");
     let unplanned = pending_deployment(db.as_ref(), &environment, "image-project-unplanned").await;
     let neighbour = pending_deployment(db.as_ref(), &environment, "image-project-next").await;
+    // Planning writes its job rows one by one: the first was written before
+    // a later one failed.
+    let left_behind = pending_job(db.as_ref(), unplanned.id).await;
+    let neighbour_job = pending_job(db.as_ref(), neighbour.id).await;
     let mut events = state.queue_service.subscribe();
 
     let planning_error = anyhow::anyhow!(PLANNING_ERROR);
@@ -142,6 +167,27 @@ async fn a_deployment_that_could_not_be_planned_is_failed_and_announced_once() {
     assert_eq!(untouched.state, "pending");
     assert_eq!(untouched.cancelled_reason, None);
     assert_eq!(untouched.finished_at, None);
+
+    // The job planning left behind is closed, or the stages view would poll
+    // it forever; it does not carry the planner's text. The neighbour's job
+    // still waits for its workflow.
+    let closed = deployment_jobs::Entity::find_by_id(left_behind.id)
+        .one(db.as_ref())
+        .await
+        .expect("read the job")
+        .expect("the job is kept");
+    assert_eq!(closed.status, JobStatus::Cancelled);
+    assert!(closed.finished_at.is_some());
+    let closed_with = closed.error_message.unwrap_or_default();
+    assert!(!closed_with.is_empty());
+    assert!(!closed_with.contains("s3cr3t-token"), "{closed_with}");
+    let waiting = deployment_jobs::Entity::find_by_id(neighbour_job.id)
+        .one(db.as_ref())
+        .await
+        .expect("read the neighbour job")
+        .expect("the neighbour job is kept");
+    assert_eq!(waiting.status, JobStatus::Pending);
+    assert_eq!(waiting.finished_at, None);
 
     std::fs::remove_dir_all(&temp_dir).ok();
 }

@@ -36,6 +36,11 @@ const ENDED_DEPLOYMENT_STATES: [&str; 5] =
 /// announcement is given up.
 const RECORDED_FAILURE_LOOKUP_ATTEMPTS: u32 = 3;
 
+/// Recorded on the job rows planning left `Pending` for a deployment it
+/// could not finish planning. Not the planner's error, which stays on the
+/// deployment alone.
+const UNPLANNED_JOB_REASON: &str = "The deployment could not be planned, so this job never ran";
+
 /// What the `DeploymentFailed` event of a recorded failure says went wrong.
 #[derive(Debug, Clone, Copy)]
 enum Announced {
@@ -86,13 +91,36 @@ impl WorkflowExecutionService {
     /// For a deployment an API request created and could not plan. `reason`
     /// is stored on the deployment, where the console shows it to whoever
     /// may read the deployment; the event carries only its classified cause.
+    ///
+    /// Planning writes its job rows one by one, so one that fails partway
+    /// leaves the earlier ones `Pending` with nothing to run them: they are
+    /// closed here, for a deployment this call failed and for one that had
+    /// already ended (cancelled while it was being planned) alike.
     pub async fn mark_planning_failed(
         &self,
         deployment_id: i32,
         reason: String,
     ) -> Result<(), WorkflowExecutionError> {
-        self.record_failure(deployment_id, Some(reason), Announced::ClassifiedCause)
-            .await
+        let recorded = self
+            .record_failure(deployment_id, Some(reason), Announced::ClassifiedCause)
+            .await;
+        // After the announcement, which nothing else would send. The close
+        // checks the deployment's state itself, so it is tried even when the
+        // write above failed.
+        if let Err(error) = crate::services::job_tracker::close_pending_jobs_of_ended_deployment(
+            self.db.as_ref(),
+            deployment_id,
+            UNPLANNED_JOB_REASON,
+        )
+        .await
+        {
+            error!(
+                deployment_id,
+                %error,
+                "Could not close the pending jobs of a deployment that could not be planned"
+            );
+        }
+        recorded
     }
 
     /// Record the deployment of a workflow that ended with `error_message`
