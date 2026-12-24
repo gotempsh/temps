@@ -26,6 +26,7 @@ use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopb
 use std::path::{Path, PathBuf};
 use temps_auth::UserService;
 use temps_config::AppSettings;
+use temps_core::outbound::OutboundCall;
 use temps_core::{url_validation::validate_ipv4, EncryptionService};
 use temps_dns::providers::credentials::{
     AzureCredentials, CloudflareCredentials, DigitalOceanCredentials, GcpCredentials,
@@ -814,6 +815,12 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
+    // Setup puts the address in A records and generated names, which hold
+    // IPv4 only; an IPv6 address entered in the settings is of no use here.
+    if let Some(address @ std::net::IpAddr::V4(_)) = temps_core::outbound::public_address() {
+        return Ok(address.to_string());
+    }
+    temps_core::outbound::permit(OutboundCall::PublicIpLookup)?;
     let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
@@ -1781,6 +1788,9 @@ impl SetupCommand {
                 print_substep(&format!("{} Database reachable", "✓".bright_green()));
                 print_substep("Running migrations...");
                 print_substep(&format!("{} Migrations applied", "✓".bright_green()));
+                // Running setup again on a private server asks no third party
+                // for its address.
+                rt.block_on(temps_config::private_server::publish_stored(&db))?;
                 db
             }
             Err(e) => {
@@ -3197,6 +3207,38 @@ impl DockerPoolsStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a private server the address is the one entered, or unknown: no
+    /// lookup service is asked.
+    #[tokio::test]
+    async fn a_private_server_does_not_look_its_public_address_up() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let error = detect_public_ip().await.unwrap_err();
+        let blocked = error.downcast_ref::<temps_core::outbound::OutboundBlocked>();
+        assert_eq!(
+            blocked.map(|blocked| blocked.call),
+            Some(OutboundCall::PublicIpLookup),
+            "{error}"
+        );
+
+        let _entered =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(detect_public_ip().await.unwrap(), "203.0.113.7");
+    }
+
+    /// Everything setup does with the address needs IPv4, so an entered IPv6
+    /// address does not stand in for it: a private server has none then.
+    #[tokio::test]
+    async fn an_entered_ipv6_address_is_not_used_for_ipv4_names() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let _entered =
+            temps_core::outbound::testing::public_address("2001:4860:4860::8888".parse().unwrap());
+        let error = detect_public_ip().await.unwrap_err();
+        assert!(
+            error.is::<temps_core::outbound::OutboundBlocked>(),
+            "{error}"
+        );
+    }
 
     #[test]
     fn a_rejected_cloudflare_token_says_to_limit_it_to_the_domain_zone() {

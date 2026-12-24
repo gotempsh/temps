@@ -51,7 +51,7 @@ pub use admission::{
     admit, admit_data_service, AdmissionInput, AdmissionPolicy, AdmissionRule, ImageAllowList,
     Quotas, DEFAULT_JOB_TIMEOUT_SECS, DEFAULT_JOB_TTL_SECS,
 };
-pub use env::{EnvSource, NoEnvSource};
+pub use env::{EnvSource, ImportedEnv, NoEnvSource};
 pub use error::{AdmissionError, PlaneError};
 pub use node::{Placed, Placement as AttemptPlacement, StreamNodeDriver, STREAM_DRIVER};
 pub use plane::{

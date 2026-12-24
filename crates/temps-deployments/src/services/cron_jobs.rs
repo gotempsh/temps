@@ -27,7 +27,7 @@ use temps_workload::{
     WorkloadKind, WorkloadPhase, WorkloadRef, WorkloadSpec,
 };
 use temps_workload_env::SecretResolver;
-use temps_workload_plane::{EnvSource, Finalizer, WorkloadView};
+use temps_workload_plane::{EnvSource, Finalizer, ImportedEnv, WorkloadView};
 
 use crate::jobs::configure_crons::{CronConfig, JobCronConfig};
 use crate::services::DeploymentService;
@@ -512,7 +512,8 @@ impl Finalizer for CronRunFinalizer {
 
 /// A run's variables: those of a running container of the deployment it
 /// runs beside, read from that container on this host and recomputed from
-/// its deployment on a worker (see
+/// its deployment on a worker, or when that container was created with its
+/// credentials as files, which then reach the run as files too (see
 /// [`DeploymentService::job_import_env_variables`]).
 pub struct DeploymentEnvSource {
     deployment_service: Arc<DeploymentService>,
@@ -537,14 +538,14 @@ impl SecretResolver for DeploymentEnvSource {
 
 #[async_trait]
 impl EnvSource for DeploymentEnvSource {
-    async fn import(&self, source: &str) -> Result<Vec<(String, String)>, String> {
+    async fn import(&self, source: &str) -> Result<ImportedEnv, String> {
         let (project_id, environment_id, container_id) = parse_import(source).ok_or_else(|| {
             format!(
                 "unsupported import '{source}'; expected \
                  {DEPLOYMENT_CONTAINER_IMPORT}:<project_id>:<environment_id>:<container_id>"
             )
         })?;
-        let vars = self
+        let mut imported = self
             .deployment_service
             .job_import_env_variables(project_id, environment_id, container_id.to_string())
             .await
@@ -554,10 +555,10 @@ impl EnvSource for DeploymentEnvSource {
                      environment {environment_id}) failed: {e}"
                 )
             })?;
-        Ok(vars
-            .into_iter()
-            .filter(|(name, _)| !NOT_IMPORTED.contains(&name.as_str()))
-            .collect())
+        imported
+            .vars
+            .retain(|(name, _)| !NOT_IMPORTED.contains(&name.as_str()));
+        Ok(imported)
     }
 }
 

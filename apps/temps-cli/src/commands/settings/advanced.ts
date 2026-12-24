@@ -167,6 +167,10 @@ export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
  */
 export const OWN_COMMAND_SETTINGS: Record<string, Readonly<Record<string, string>>> = {
   preview_gateway: { enabled: 'temps preview-gateway configure --enable | --disable' },
+  private_server: {
+    enabled: 'temps settings outbound --private | --public',
+    public_address: 'temps settings outbound --public-address <ip>',
+  },
 }
 
 /**

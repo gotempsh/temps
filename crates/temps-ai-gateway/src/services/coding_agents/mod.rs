@@ -35,6 +35,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use temps_ai_agent_cli::harness_update::{harness_packages, HarnessPackage};
+use temps_core::outbound::OutboundCall;
 use temps_core::{AuditLogger, AuditOperation};
 use temps_entities::ai_agent_cli_settings;
 use tracing::{debug, info, warn};
@@ -146,6 +147,31 @@ pub struct CodingAgentService {
     /// cooldown on every pass, so it holds at most the workspaces seen in it.
     attempts: std::sync::Mutex<HashMap<(&'static str, i32), DateTime<Utc>>>,
     pass: tokio::sync::Mutex<()>,
+}
+
+fn release_view(package: HarnessPackage, cached: CachedRelease) -> CodingAgentRelease {
+    CodingAgentRelease {
+        provider_id: package.provider_id.to_string(),
+        name: package.name.to_string(),
+        binary: package.binary.to_string(),
+        npm_package: package.npm_package.to_string(),
+        latest_version: cached.latest_version,
+        checked_at: Some(cached.checked_at),
+        error: cached.error,
+    }
+}
+
+/// Whether the server became private while a workspace was being examined.
+/// The caller then records no attempt, so the workspace is tried again on the
+/// first pass after the setting is switched off.
+fn became_private() -> bool {
+    match temps_core::outbound::permit(OutboundCall::CodingAgentVersions) {
+        Ok(()) => false,
+        Err(blocked) => {
+            debug!("{blocked}");
+            true
+        }
+    }
 }
 
 impl CodingAgentService {
@@ -275,6 +301,20 @@ impl CodingAgentService {
                             error: None,
                             checked_at: now,
                         },
+                        // Not remembered: switching the setting off applies
+                        // to the next read. The last version known stays.
+                        Err(CodingAgentError::PrivateServer(blocked)) => {
+                            return release_view(
+                                package,
+                                CachedRelease {
+                                    latest_version: releases
+                                        .get(package.provider_id)
+                                        .and_then(|previous| previous.latest_version.clone()),
+                                    error: Some(blocked.to_string()),
+                                    checked_at: now,
+                                },
+                            );
+                        }
                         Err(error) => {
                             warn!(
                                 provider_id = package.provider_id,
@@ -296,15 +336,7 @@ impl CodingAgentService {
                 fetched
             }
         };
-        CodingAgentRelease {
-            provider_id: package.provider_id.to_string(),
-            name: package.name.to_string(),
-            binary: package.binary.to_string(),
-            npm_package: package.npm_package.to_string(),
-            latest_version: cached.latest_version,
-            checked_at: Some(cached.checked_at),
-            error: cached.error,
-        }
+        release_view(package, cached)
     }
 
     /// One automatic-update pass. Does nothing unless `auto_update` is on.
@@ -331,6 +363,14 @@ impl CodingAgentService {
                 }
                 if self.attempted_recently(package.provider_id, principal_id, now) {
                     continue;
+                }
+                // Before every workspace, so a pass that is running stops
+                // too. No attempt is recorded: the next pass starts afresh.
+                if let Err(blocked) =
+                    temps_core::outbound::permit(OutboundCall::CodingAgentVersions)
+                {
+                    debug!("{blocked}");
+                    break 'packages;
                 }
                 outcome.checked += 1;
                 self.auto_update_workspace(*package, principal_id, now, &mut outcome)
@@ -379,6 +419,9 @@ impl CodingAgentService {
         // workspace could not report its version (a broken install). Either
         // is a failed check, not an up-to-date CLI.
         if status.latest_version.is_none() || status.installed_version.is_none() {
+            if became_private() {
+                return;
+            }
             self.record_attempt(provider_id, principal_id, now);
             outcome.failed += 1;
             warn!(
@@ -400,7 +443,11 @@ impl CodingAgentService {
         }
         match self
             .ai_service
-            .update_workspace_harness(provider_id, principal_id)
+            .update_workspace_harness(
+                provider_id,
+                principal_id,
+                temps_ai::HarnessUpdateTrigger::Automatic,
+            )
             .await
         {
             Ok(updated) if !update_took_effect(&status, &updated) => {
@@ -454,6 +501,16 @@ impl CodingAgentService {
                 debug!(
                     provider_id,
                     principal_id, "Workspace busy; automatic update deferred"
+                );
+            }
+            // Refused before the installer started: not an attempt, whatever
+            // the setting says by now.
+            Err(temps_ai::AiError::Provider { purpose, .. })
+                if purpose == temps_ai::HARNESS_UPDATE_PRIVATE_SERVER =>
+            {
+                debug!(
+                    provider_id,
+                    principal_id, "This server is private; automatic update deferred"
                 );
             }
             Err(error) => {

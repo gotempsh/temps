@@ -103,6 +103,17 @@ describe('settings apply helpers', () => {
     expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
   })
 
+  test('the private server setting is refused with its own command, not silently kept', () => {
+    for (const field of ['enabled=true', 'public_address=203.0.113.7']) {
+      expect(() => mergeSettings(current, undefined, settingsAssignments([`private_server.${field}`], undefined))).toThrow(
+        /is not changed by a settings save. Use: temps settings outbound/,
+      )
+    }
+    expect(() => mergeSettings(current, { private_server: { enabled: true } }, [])).toThrow(/Use: temps settings outbound --private/)
+    const stored = { ...current, private_server: { enabled: true, public_address: null } }
+    expect(mergeSettings(stored, { private_server: { enabled: true, public_address: null } }, [])).toEqual(stored)
+  })
+
   test('a field with its own command is refused with that command', () => {
     const withGateway = { ...current, preview_gateway: { enabled: true, image: 'gateway:1' } }
     for (const value of ['false', 'true']) {

@@ -245,6 +245,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["delete_private_ingress", "put_private_ingress"],
     ),
     (
+        "decides which addresses this server may contact on its own; the operator chooses it in the console or CLI",
+        &["update_private_server"],
+    ),
+    (
         "the first-run record is the operator's own progress through the welcome flow, which the console writes",
         &["update_onboarding"],
     ),
@@ -494,6 +498,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "turns the record of a workload's outbound connections on or off; that record exists to catch a workload doing what it was told not to, so a prompt injection must not be able to switch it off",
         &["set_egress_recording", "set_environment_egress_recording"],
+    ),
+    (
+        "decides whether an environment's credentials are container environment variables or files only; a prompt injection must not be able to move them back into the environment",
+        &["set_environment_credential_delivery"],
     ),
     (
         "answers whether an email or name belongs to an account; an exact-match lookup for a person sharing a project, which a prompt injection could turn into account enumeration",

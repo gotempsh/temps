@@ -2969,6 +2969,11 @@ export type ApiKeyListResponse = {
 };
 
 export type ApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     created_at: string;
     /**
      * ID of the instance admin who issued this key for its owner, when applicable.
@@ -3464,6 +3469,12 @@ export type AppSettings = {
      * to match; the generic settings update preserves the stored value.
      */
     preview_gateway?: PreviewGatewaySettings;
+    /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
     /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
@@ -9837,10 +9848,19 @@ export type CreateAnalyticsIngestKeyRequest = {
 };
 
 export type CreateApiKeyRequest = {
+    /**
+     * Source networks the key may be used from: IP addresses or IPv4/IPv6
+     * CIDRs, at most 32. A request presenting the key from any other
+     * address is refused with 401. Left out or empty, the key works from
+     * any address. When an API key with such a list creates the key, a list
+     * left out is that key's own, and one given must lie within it.
+     */
+    allowed_cidrs?: Array<string> | null;
     environment_id?: number | null;
     /**
-     * When the key stops working. Must be in the future. Defaults to one
-     * year after creation when left out: API keys always expire.
+     * When the key stops working. Must be in the future. Defaults to 90
+     * days after creation when left out: API keys always expire. An API key
+     * cannot create one that outlives it.
      */
     expires_at?: string | null;
     /**
@@ -9874,6 +9894,11 @@ export type CreateApiKeyRequest = {
 };
 
 export type CreateApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     api_key: string;
     created_at: string;
     /**
@@ -9892,9 +9917,10 @@ export type CreateApiKeyResponse = {
     project_id?: number | null;
     role_type: string;
     /**
-     * Set only when rotating an agent key whose ended sessions the agent
-     * proxy has not confirmed are cut. The rotation stands (this response
-     * carries its new secret); this says when those sessions stop.
+     * Set only when rotating: the key took on the stricter networks or
+     * expiry of the API key that rotated it, or the agent proxy has not
+     * confirmed that an agent key's ended sessions are cut. The rotation
+     * stands (this response carries its new secret).
      */
     warning?: string | null;
 };
@@ -12119,6 +12145,38 @@ export type CredentialDelivery = {
      */
     headers?: Array<RequestHeader>;
 };
+
+/**
+ * An environment's credential delivery, and whether `file` can be selected.
+ */
+export type CredentialDeliveryStatus = {
+    environment_id: number;
+    /**
+     * Whether `file` can be selected for this environment.
+     */
+    file_supported: boolean;
+    /**
+     * `env`: every variable is in the container's configured environment.
+     * `file`: variables that hold a credential are only files under
+     * `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
+    project_id: number;
+    /**
+     * Where the files are mounted in the container.
+     */
+    secrets_dir: string;
+    /**
+     * The same, as a sentence for the operator.
+     */
+    unsupported_reason?: string | null;
+    unsupported_reason_code?: CredentialDeliveryUnsupported | null;
+};
+
+/**
+ * Why `file` delivery cannot be selected for an environment.
+ */
+export type CredentialDeliveryUnsupported = 'compose_stack' | 'micro_vm';
 
 /**
  * The credential is one stored secret. Formats differ only in how it is sent.
@@ -17276,6 +17334,8 @@ export type EnvironmentConfiguration = {
     subdomain: string;
 };
 
+export type EnvironmentCredentialDelivery = 'env' | 'file';
+
 export type EnvironmentDeliveryOverride = {
     environment_id: number;
     profile_id?: number | null;
@@ -20672,8 +20732,9 @@ export type GeoDatabaseStatusResponse = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt; `null` when none
-     * has run yet
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -20847,7 +20908,9 @@ export type GeoSettingsMasked = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt.
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -22334,6 +22397,11 @@ export type HeartbeatResponse = {
      */
     labels_refused?: string | null;
     message: string;
+    /**
+     * The private server setting: the node stops the calls Temps makes on
+     * its own. Absent from older servers, which have no such setting.
+     */
+    private_server: boolean;
     status: string;
 };
 
@@ -30229,6 +30297,72 @@ export type OtelS3ArchiveSettingsMasked = {
 };
 
 /**
+ * One declared destination and whether it can be contacted now.
+ */
+export type OutboundConnection = {
+    /**
+     * Hostnames contacted. A `*` stands for any one label.
+     */
+    hosts: Array<string>;
+    /**
+     * Stable name.
+     */
+    id: string;
+    /**
+     * Ports and protocol, e.g. `443/tcp`.
+     */
+    ports: Array<string>;
+    /**
+     * Why, and what is lost without it.
+     */
+    purpose: string;
+    /**
+     * The private server setting is on and stops this one.
+     */
+    stopped: boolean;
+    /**
+     * What stops it.
+     */
+    stopped_by: string;
+    /**
+     * Whether the private server setting stops it.
+     */
+    stopped_by_private_server: boolean;
+    /**
+     * What Temps does there.
+     */
+    title: string;
+    trigger: OutboundTrigger;
+    /**
+     * When it happens.
+     */
+    when: string;
+};
+
+/**
+ * Every address Temps contacts, and whether this server is private.
+ */
+export type OutboundConnectionsResponse = {
+    /**
+     * What Temps contacts, most automatic first.
+     */
+    destinations: Array<OutboundConnection>;
+    /**
+     * Temps stops the calls marked `stopped_by_private_server`.
+     */
+    private_server: boolean;
+    /**
+     * The address entered for this server, when one is.
+     */
+    public_address?: string | null;
+};
+
+/**
+ * What makes Temps contact an address.
+ */
+export type OutboundTrigger = 'automatic' | 'configured' | 'on_request';
+
+/**
  * Outlier detection algorithm.
  */
 export type OutlierAlgorithm = 'dbscan' | 'scaled_dbscan' | 'mad' | 'scaled_mad';
@@ -33431,6 +33565,24 @@ export type PrivateNetworkOption = {
      */
     problem?: string | null;
     tailscale: boolean;
+};
+
+/**
+ * Whether this server stops the calls it makes on its own, and the address
+ * it would otherwise have asked a third party for.
+ */
+export type PrivateServerSettings = {
+    /**
+     * Stop update checks, usage statistics, list downloads and address
+     * lookups. What an operator connected (a Git provider, certificates,
+     * container images) keeps working.
+     */
+    enabled?: boolean;
+    /**
+     * The address DNS records should point at. When it is set, no third
+     * party is asked for it, private or not.
+     */
+    public_address?: string | null;
 };
 
 /**
@@ -42177,6 +42329,15 @@ export type SetConnectorNodesRequest = {
     node_ids: Array<number>;
 };
 
+export type SetCredentialDeliveryBody = {
+    /**
+     * `env`: every variable is part of the container's configured
+     * environment. `file`: variables that hold a credential are delivered
+     * only as files under `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
+};
+
 /**
  * Turn recording of the workload's outbound connections on or off.
  */
@@ -45427,7 +45588,7 @@ export type TelemetryStatusResponse = {
 /**
  * What decided the current telemetry state.
  */
-export type TelemetryStatusSource = 'environment' | 'admin_setting' | 'default' | 'unavailable';
+export type TelemetryStatusSource = 'environment' | 'private_server' | 'admin_setting' | 'default' | 'unavailable';
 
 /**
  * Why an interval opened.
@@ -47352,6 +47513,14 @@ export type UpdateAnalyticsIngestKeyRequest = {
 
 export type UpdateApiKeyRequest = {
     /**
+     * Replaces the source networks the key may be used from (IP addresses
+     * or CIDRs, at most 32). An empty list removes the restriction; leave
+     * the field out to keep the stored one. An API key can only narrow the
+     * list; widening or clearing it takes a person signed in to the console,
+     * who may be asked to verify themselves (428).
+     */
+    allowed_cidrs?: Array<string> | null;
+    /**
      * A new expiry, which must be in the future. Leave it out, or send the
      * key's current expiry back unchanged (even one that has passed), to
      * keep it: an expired key can be renamed or deactivated without
@@ -48698,6 +48867,22 @@ export type UpdatePreviewAccessBody = {
      * its network address. Empty = any client address.
      */
     allowed_cidrs: Array<string>;
+};
+
+/**
+ * What to change. A field left out stays as it is stored.
+ */
+export type UpdatePrivateServerRequest = {
+    /**
+     * Stop the calls Temps makes on its own.
+     */
+    enabled?: boolean | null;
+    /**
+     * The IPv4 or IPv6 address DNS records should point at. `null` forgets
+     * the stored one: a private server then has to be told it wherever it is
+     * needed.
+     */
+    public_address?: string | null;
 };
 
 /**
@@ -52234,6 +52419,12 @@ export type AppSettingsWritable = {
      * to match; the generic settings update preserves the stored value.
      */
     preview_gateway?: PreviewGatewaySettings;
+    /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
     /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
@@ -61784,7 +61975,7 @@ export type CreateApiKeyData = {
 
 export type CreateApiKeyErrors = {
     /**
-     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner
+     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -61792,7 +61983,7 @@ export type CreateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner
+     * Forbidden: only instance admins can issue a key for another user, the permissions must be held by the caller and owner, and an API key cannot issue one with wider allowed networks or a later expiry than its own
      */
     403: unknown;
     /**
@@ -61978,7 +62169,7 @@ export type UpdateApiKeyData = {
 
 export type UpdateApiKeyErrors = {
     /**
-     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)
+     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -61986,7 +62177,7 @@ export type UpdateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden: also when an API key widens or clears a list of allowed networks, or moves an expiry past its own
      */
     403: unknown;
     /**
@@ -61997,6 +62188,10 @@ export type UpdateApiKeyErrors = {
      * Conflict - API key name already exists
      */
     409: unknown;
+    /**
+     * Recent MFA verification is required to widen or clear the allowed networks
+     */
+    428: unknown;
     /**
      * Internal server error
      */
@@ -62118,7 +62313,7 @@ export type RotateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden: also when the key shares no allowed network with the API key rotating it
      */
     403: unknown;
     /**
@@ -77600,6 +77795,10 @@ export type AdminSetEnvironmentWorkloadIsolationErrors = {
      * Environment not found
      */
     404: ProblemDetails;
+    /**
+     * The environment delivers its credentials as files, which a microVM cannot mount
+     */
+    409: ProblemDetails;
     /**
      * Storage failed
      */
@@ -99336,6 +99535,106 @@ export type StopContainerResponses = {
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
 
+export type GetEnvironmentCredentialDeliveryData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type GetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetEnvironmentCredentialDeliveryError = GetEnvironmentCredentialDeliveryErrors[keyof GetEnvironmentCredentialDeliveryErrors];
+
+export type GetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type GetEnvironmentCredentialDeliveryResponse = GetEnvironmentCredentialDeliveryResponses[keyof GetEnvironmentCredentialDeliveryResponses];
+
+export type SetEnvironmentCredentialDeliveryData = {
+    body: SetCredentialDeliveryBody;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type SetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Invalid body
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * File delivery is not available for this environment
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type SetEnvironmentCredentialDeliveryError = SetEnvironmentCredentialDeliveryErrors[keyof SetEnvironmentCredentialDeliveryErrors];
+
+export type SetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery updated
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type SetEnvironmentCredentialDeliveryResponse = SetEnvironmentCredentialDeliveryResponses[keyof SetEnvironmentCredentialDeliveryResponses];
+
 export type DeployFromImageData = {
     body: DeployFromImageRequest;
     path: {
@@ -117968,6 +118267,37 @@ export type UpdateOnboardingResponses = {
 
 export type UpdateOnboardingResponse = UpdateOnboardingResponses[keyof UpdateOnboardingResponses];
 
+export type GetOutboundConnectionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/outbound-connections';
+};
+
+export type GetOutboundConnectionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be read
+     */
+    500: unknown;
+};
+
+export type GetOutboundConnectionsResponses = {
+    /**
+     * The declared destinations
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type GetOutboundConnectionsResponse = GetOutboundConnectionsResponses[keyof GetOutboundConnectionsResponses];
+
 export type GetPreviewDomainStatusData = {
     body?: never;
     path?: never;
@@ -118096,6 +118426,41 @@ export type PutPrivateIngressResponses = {
 };
 
 export type PutPrivateIngressResponse = PutPrivateIngressResponses[keyof PutPrivateIngressResponses];
+
+export type UpdatePrivateServerData = {
+    body: UpdatePrivateServerRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/private-server';
+};
+
+export type UpdatePrivateServerErrors = {
+    /**
+     * The address is not one this server can be reached at
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be written
+     */
+    500: unknown;
+};
+
+export type UpdatePrivateServerResponses = {
+    /**
+     * The stored setting and what it stops
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type UpdatePrivateServerResponse = UpdatePrivateServerResponses[keyof UpdatePrivateServerResponses];
 
 export type GetPublicIngressStatusData = {
     body?: never;

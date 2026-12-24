@@ -189,6 +189,12 @@ function describeGeoStatus(geo: PlatformSettings['geo'] | undefined): {
 
   // Not refreshing by configuration, not by failure. Say so, with the fix —
   // otherwise "last checked today, never updated" reads as a broken job.
+  if (geo.last_check_status === 'skipped_private_server') {
+    return {
+      headline: 'The last refresh was skipped',
+      detail: `The server was private at that time, so nothing was downloaded. Lookups use the database on disk, if there is one (${refreshed}).`,
+    }
+  }
   if (geo.last_check_status === 'skipped_no_license_key') {
     return {
       headline: 'Automatic refreshes are not running',

@@ -14,7 +14,41 @@
 //! the socket peer. Direct callers cannot override their address.
 
 use axum::http::HeaderMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+
+/// Resolve the real client address for a request, or `None` without a peer.
+///
+/// The same resolution as [`resolve_client_ip`], for callers that decide on
+/// the address (an API key's allowed source networks) rather than print it.
+/// An IPv4 client seen through a dual-stack socket (`::ffff:a.b.c.d`) is
+/// returned as IPv4, so it compares against IPv4 networks.
+///
+/// `None` too when the request was forwarded and still resolves to loopback.
+/// A proxy on this host whose own forwarded address is not trusted
+/// (`trust_loopback_forwarded_ip` off) reaches Temps from `127.0.0.1` for
+/// every visitor, so that address says nothing about who is calling: a key
+/// limited to `127.0.0.1` would work from anywhere. Only a request that
+/// arrives without a forwarding header is this machine's own.
+pub fn resolve_client_ip_addr(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
+    let peer = peer?;
+    let resolved = crate::trusted_proxies::resolve_trusted_proxy_ip(peer.ip(), headers, true)
+        .unwrap_or(peer.ip());
+    let resolved = match resolved {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    if resolved.is_loopback() && was_forwarded(headers) {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Whether a proxy handled the request, as its headers tell.
+fn was_forwarded(headers: &HeaderMap) -> bool {
+    ["x-forwarded-for", "x-real-ip", "forwarded"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
 
 /// Resolve the real client IP for a request.
 ///
@@ -45,6 +79,66 @@ mod tests {
 
     fn parse_addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    /// The address form agrees with the printed one, cannot be forged by a
+    /// direct caller, and reads an IPv4-mapped peer as IPv4.
+    #[test]
+    fn the_address_form_follows_the_same_trust_rules() {
+        let forwarded = make_headers(&[("x-forwarded-for", "203.0.113.9")]);
+        assert_eq!(
+            resolve_client_ip_addr(&forwarded, Some(parse_addr("127.0.0.1:1234"))),
+            Some("203.0.113.9".parse().unwrap()),
+            "the local proxy's forwarded address is the client"
+        );
+        assert_eq!(
+            resolve_client_ip_addr(&forwarded, Some(parse_addr("198.51.100.7:443"))),
+            Some("198.51.100.7".parse().unwrap()),
+            "a direct caller cannot claim another address"
+        );
+        assert_eq!(
+            resolve_client_ip_addr(
+                &HeaderMap::new(),
+                Some(parse_addr("[::ffff:198.51.100.7]:443"))
+            ),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        assert_eq!(resolve_client_ip_addr(&forwarded, None), None);
+    }
+
+    /// Behind a proxy on this host whose forwarded address is not trusted,
+    /// every visitor looks like loopback: the address is unknown, not local.
+    #[test]
+    fn a_forwarded_request_never_resolves_to_loopback() {
+        for peer in ["127.0.0.1:1234", "[::1]:1234", "[::ffff:127.0.0.1]:1234"] {
+            for headers in [
+                make_headers(&[("x-forwarded-for", "127.0.0.1")]),
+                make_headers(&[("x-forwarded-for", "203.0.113.9, 127.0.0.1")]),
+                make_headers(&[("x-forwarded-for", "::1")]),
+                make_headers(&[("x-forwarded-for", "::ffff:127.0.0.1")]),
+                make_headers(&[("x-forwarded-for", "not an address")]),
+                make_headers(&[("x-real-ip", "127.0.0.1")]),
+                make_headers(&[("forwarded", "for=203.0.113.9")]),
+            ] {
+                let resolved = resolve_client_ip_addr(&headers, Some(parse_addr(peer)));
+                assert!(
+                    resolved.is_none_or(|ip| !ip.is_loopback()),
+                    "{peer} {headers:?}: {resolved:?}"
+                );
+            }
+            // A caller on this machine that no proxy handled is loopback.
+            assert!(
+                resolve_client_ip_addr(&HeaderMap::new(), Some(parse_addr(peer)))
+                    .is_some_and(|ip| ip.is_loopback()),
+                "{peer}"
+            );
+        }
+        // The printed address, for audit logs, is unchanged.
+        let forwarded = make_headers(&[("x-forwarded-for", "127.0.0.1")]);
+        assert_eq!(
+            resolve_client_ip(&forwarded, Some(parse_addr("127.0.0.1:1234"))),
+            "127.0.0.1"
+        );
     }
 
     /// Loopback peer with multi-hop XFF → rightmost entry (proxy-appended).

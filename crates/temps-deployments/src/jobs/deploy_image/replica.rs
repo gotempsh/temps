@@ -369,11 +369,20 @@ impl DeployImageJob {
         )
         .await?;
 
+        // Last, so it sees every variable the replica gets, whoever set it.
+        let (environment_vars, secrets) = self
+            .deliver_replica_credentials(context, environment_vars)
+            .await?;
+        crate::services::credential_delivery::label_delivery(
+            &mut labels,
+            self.config.credential_delivery,
+        );
+
         let request = DeployRequest {
             image_name: image_tag.to_string(),
             container_name,
             environment_vars,
-            secrets: self.config.secrets.clone(),
+            secrets,
             port_mappings,
             network_name: None,
             extra_networks: Vec::new(),
@@ -415,6 +424,66 @@ impl DeployImageJob {
             health,
             node_name,
         })
+    }
+
+    /// Split the replica's variables into the container's configured
+    /// environment and its secret files, per the environment's
+    /// `credential_delivery` (ADR-137).
+    ///
+    /// Under `env` the variables and the declared secrets are returned as
+    /// they are. Under `file` every variable that holds a credential leaves
+    /// the environment and becomes a file beside the declared secrets, so
+    /// the request this host, a worker or the workload plane creates the
+    /// container from carries none of them as a variable. The deployment
+    /// log names what moved, never a value.
+    async fn deliver_replica_credentials(
+        &self,
+        context: &WorkflowContext,
+        environment_vars: HashMap<String, String>,
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), WorkflowError> {
+        let delivered = crate::services::credential_delivery::deliver(
+            self.config.credential_delivery,
+            environment_vars,
+            self.config.secrets.clone(),
+            &self.config.secret_variables,
+        )
+        .map_err(|error| {
+            WorkflowError::JobValidationFailed(format!(
+                "Deployment {} cannot deliver its credentials as files: {error}",
+                context.deployment_id
+            ))
+        })?;
+        if !delivered.moved.is_empty() {
+            self.log_at(
+                context,
+                LogLevel::Info,
+                format!(
+                    "Delivering {} credential variable(s) as files under {} instead of the \
+                     container environment: {}. Each has a <NAME>_FILE variable with its path",
+                    delivered.moved.len(),
+                    temps_workload_env::SECRETS_DIR,
+                    delivered.moved.join(", ")
+                ),
+            )
+            .await?;
+        }
+        if !delivered.shadowed.is_empty() {
+            self.log_at(
+                context,
+                LogLevel::Warning,
+                format!(
+                    "Variable(s) {} share a name with a secret: the secret's value is the one \
+                     delivered at {}/<NAME>, and the variable's value is not delivered",
+                    delivered.shadowed.join(", "),
+                    temps_workload_env::SECRETS_DIR
+                ),
+            )
+            .await?;
+        }
+        Ok((
+            delivered.env.into_iter().collect(),
+            delivered.secret_files.into_iter().collect(),
+        ))
     }
 
     /// The health probe to run: the repository's `.temps.yaml` when the build

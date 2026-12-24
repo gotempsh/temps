@@ -55,7 +55,7 @@ Each key has a role that decides what it can do:
 
 You cannot give a key permissions you do not have yourself. `GET /api/api-keys/permissions` lists every permission name.
 
-Keys expire after 365 days unless you choose another expiry. You can deactivate, reactivate and rotate them from the console or the API. If you have MFA enabled, the console asks you to verify again before it creates or rotates a key.
+Keys expire after 90 days unless you choose another expiry. A key can also list the networks it is accepted from (`allowed_cidrs`: IP addresses or CIDRs, up to 32); a request presenting it from any other address is refused with `401`. A key without a list works from any address. You can deactivate, reactivate and rotate them from the console or the API. If you have MFA enabled, the console asks you to verify again before it creates or rotates a key.
 
 Server operators can also create a key from the shell of the Temps host, for example to bootstrap automation on a new instance:
 
