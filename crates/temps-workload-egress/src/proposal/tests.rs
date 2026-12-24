@@ -79,6 +79,91 @@ fn a_destination_seen_only_by_address_has_no_host() {
     );
 }
 
+/// The store groups by what was recorded; the same destination written two
+/// ways is one line, not two with one key.
+#[test]
+fn a_destination_recorded_in_two_ways_is_listed_once() {
+    let mut mapped = seen(
+        Some("[::ffff:203.0.113.7]"),
+        Some("::ffff:203.0.113.7"),
+        Some("443"),
+    );
+    mapped.connections = 4;
+    mapped.first_seen -= Duration::days(2);
+    let listed = destinations(
+        &[
+            seen(Some("api.example.com"), Some("203.0.113.9"), Some("443")),
+            seen(Some("203.0.113.7"), Some("203.0.113.7"), Some("443")),
+            mapped.clone(),
+            seen(None, Some("203.0.113.7"), Some("8443")),
+        ],
+        &[],
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|d| (d.address.as_deref(), d.port, d.connections))
+            .collect::<Vec<_>>(),
+        [
+            (Some("203.0.113.7"), Some(443), 7),
+            (Some("203.0.113.7"), Some(8443), 3),
+            (Some("203.0.113.9"), Some(443), 3),
+        ]
+    );
+    assert_eq!(listed[0].first_seen, mapped.first_seen);
+}
+
+/// Allowing a destination a deny rule covers would change nothing.
+#[test]
+fn a_destination_behind_a_deny_rule_is_reported() {
+    let rule = |action: &str, peer: &str, port: Option<i32>| {
+        let now = Utc::now();
+        ParsedRule::from_row(&network_policy_rules::Model {
+            id: 1,
+            subject_kind: "deployment".into(),
+            subject_id: 1,
+            direction: "egress".into(),
+            peer_kind: "cidr".into(),
+            peer_ref: peer.into(),
+            port_start: port,
+            port_end: port,
+            protocol: "tcp".into(),
+            action: action.into(),
+            origin: "operator".into(),
+            link_table: None,
+            link_id: None,
+            description: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap()
+    };
+    let listed = destinations(
+        &[
+            seen(Some("a.example.com"), Some("203.0.113.7"), Some("443")),
+            seen(Some("b.example.com"), Some("203.0.113.7"), Some("443")),
+            seen(Some("c.example.com"), Some("198.51.100.1"), Some("443")),
+            seen(Some("d.example.com"), None, None),
+        ],
+        &[],
+    );
+    let warning = denied_warning(&listed, &[rule("deny", "203.0.113.0/24", None)]).unwrap();
+    assert_eq!(warning.code, "denied_by_rules");
+    assert!(
+        warning.message.starts_with("1 destination"),
+        "{}",
+        warning.message
+    );
+    for other in [
+        rule("allow", "203.0.113.0/24", None),
+        rule("deny", "203.0.113.0/24", Some(80)),
+        rule("deny", "192.0.2.0/24", None),
+    ] {
+        assert_eq!(denied_warning(&listed, &[other]), None);
+    }
+}
+
 /// A record without a usable address or port is shown, so the operator
 /// knows about it, and marked so it cannot be applied.
 #[test]

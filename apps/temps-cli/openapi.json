@@ -73904,7 +73904,7 @@
         "description": "Something the operator must know before relying on a proposal.",
         "properties": {
           "code": {
-            "description": "`recording_off`, `recording_not_working`, `recording_short`,\n`recording_start_unknown`, `node_not_recording`, `storage_full`,\n`list_truncated`, `changing_addresses`, `not_enforced`,\n`https_only` or `recording_and_restricting`.",
+            "description": "`recording_off`, `recording_not_working`, `recording_short`,\n`recording_start_unknown`, `node_not_recording`, `storage_full`,\n`list_truncated`, `changing_addresses`, `denied_by_rules`,\n`not_enforced`, `https_only` or `recording_and_restricting`.",
             "type": "string"
           },
           "message": {

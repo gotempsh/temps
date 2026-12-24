@@ -201,10 +201,19 @@ impl ParsedRule {
 
     /// Whether this rule lets its subject open a TCP connection to `address`
     /// on `port`. Only address rules answer: a service or workload peer has
-    /// no fixed address.
+    /// no fixed address. A deny rule wins over it ([`Self::denies_egress`]).
     pub fn allows_egress(&self, address: std::net::IpAddr, port: u16) -> bool {
+        self.action == Action::Allow && self.covers_egress(address, port)
+    }
+
+    /// Whether this rule stops its subject from opening a TCP connection to
+    /// `address` on `port`, whatever its allow rules say.
+    pub fn denies_egress(&self, address: std::net::IpAddr, port: u16) -> bool {
+        self.action == Action::Deny && self.covers_egress(address, port)
+    }
+
+    fn covers_egress(&self, address: std::net::IpAddr, port: u16) -> bool {
         self.direction == Direction::Egress
-            && self.action == Action::Allow
             && matches!(self.protocol, L4Protocol::Tcp | L4Protocol::Any)
             && matches!(&self.peer, PeerSpec::Cidr(block) if block.contains(address))
             && self

@@ -54,8 +54,8 @@ pub const TRUSTED_DAYS: i64 = 7;
 pub struct ProposalWarning {
     /// `recording_off`, `recording_not_working`, `recording_short`,
     /// `recording_start_unknown`, `node_not_recording`, `storage_full`,
-    /// `list_truncated`, `changing_addresses`, `not_enforced`,
-    /// `https_only` or `recording_and_restricting`.
+    /// `list_truncated`, `changing_addresses`, `denied_by_rules`,
+    /// `not_enforced`, `https_only` or `recording_and_restricting`.
     pub code: String,
     pub message: String,
 }
@@ -255,6 +255,7 @@ impl EgressProposalService {
                 ),
             ));
         }
+        warnings.extend(denied_warning(&destinations, &rules));
         if policy.enforcing_nodes.is_empty() {
             warnings.push(ProposalWarning::new(
                 "not_enforced",
@@ -358,42 +359,73 @@ fn policy_error(
     move |source| EgressRecordingError::Policy { noun, id, source }
 }
 
-/// The recorded destinations as an operator reviews them.
-fn destinations(recorded: &[LogDestination], rules: &[ParsedRule]) -> Vec<ProposedDestination> {
-    let parsed: Vec<_> = recorded
+/// A deny rule wins over the allow rule a destination would get, so allowing
+/// it changes nothing until the deny rule goes.
+fn denied_warning(
+    destinations: &[ProposedDestination],
+    rules: &[ParsedRule],
+) -> Option<ProposalWarning> {
+    let denied = destinations
         .iter()
-        .map(|row| {
-            let address = row
-                .address
-                .as_deref()
-                .and_then(|value| value.parse::<IpAddr>().ok())
-                .map(|address| address.to_canonical());
-            let port = row
-                .port
-                .as_deref()
-                .and_then(|value| value.parse::<u16>().ok())
-                .filter(|port| *port != 0);
-            // An app that connects to an address "asks for" that address.
-            let host = row
-                .host
-                .as_deref()
-                .filter(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_err())
-                .map(str::to_string);
-            (row, host, address, port)
-        })
-        .collect();
-    let mut addresses: BTreeMap<&str, BTreeSet<IpAddr>> = BTreeMap::new();
-    for (_, host, address, _) in &parsed {
+        .filter_map(|d| Some((d.address.as_deref()?.parse::<IpAddr>().ok()?, d.port?)))
+        .filter(|(address, port)| rules.iter().any(|rule| rule.denies_egress(*address, *port)))
+        .collect::<BTreeSet<_>>()
+        .len();
+    (denied > 0).then(|| {
+        ProposalWarning::new(
+            "denied_by_rules",
+            format!(
+                "{denied} destination(s) are blocked by a deny rule, which wins over allow rules. \
+                 Delete the deny rule to let them through."
+            ),
+        )
+    })
+}
+
+/// The recorded destinations as an operator reviews them, most used first.
+fn destinations(recorded: &[LogDestination], rules: &[ParsedRule]) -> Vec<ProposedDestination> {
+    // Different records can name one destination (an address asked for with
+    // and without brackets, or as IPv4 inside IPv6): it is listed once.
+    type Destination = (Option<String>, Option<IpAddr>, Option<u16>);
+    let mut merged: BTreeMap<Destination, LogDestination> = BTreeMap::new();
+    for row in recorded {
+        let address = row
+            .address
+            .as_deref()
+            .and_then(|value| value.parse::<IpAddr>().ok())
+            .map(|address| address.to_canonical());
+        let port = row
+            .port
+            .as_deref()
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port != 0);
+        // An app that connects to an address "asks for" that address.
+        let host = row
+            .host
+            .as_deref()
+            .filter(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_err())
+            .map(str::to_string);
+        merged
+            .entry((host, address, port))
+            .and_modify(|seen| {
+                seen.connections = seen.connections.saturating_add(row.connections);
+                seen.first_seen = seen.first_seen.min(row.first_seen);
+                seen.last_seen = seen.last_seen.max(row.last_seen);
+            })
+            .or_insert_with(|| row.clone());
+    }
+    let mut addresses: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    for (host, address, _) in merged.keys() {
         if let (Some(host), Some(address)) = (host, address) {
-            addresses.entry(host).or_default().insert(*address);
+            addresses.entry(host.clone()).or_default().insert(*address);
         }
     }
-    parsed
-        .iter()
-        .map(|(row, host, address, port)| ProposedDestination {
+    let mut listed: Vec<_> = merged
+        .into_iter()
+        .map(|((host, address, port), row)| ProposedDestination {
             already_allowed: match (address, port) {
                 (Some(address), Some(port)) => {
-                    rules.iter().any(|rule| rule.allows_egress(*address, *port))
+                    rules.iter().any(|rule| rule.allows_egress(address, port))
                 }
                 _ => false,
             },
@@ -401,14 +433,17 @@ fn destinations(recorded: &[LogDestination], rules: &[ParsedRule]) -> Vec<Propos
                 .as_deref()
                 .and_then(|host| addresses.get(host))
                 .map_or(0, |seen| u32::try_from(seen.len()).unwrap_or(u32::MAX)),
-            host: host.clone(),
+            host,
             address: address.map(|address| address.to_string()),
-            port: *port,
+            port,
             connections: row.connections,
             first_seen: row.first_seen,
             last_seen: row.last_seen,
         })
-        .collect()
+        .collect();
+    // Stable: equally used destinations stay in name order.
+    listed.sort_by_key(|destination| std::cmp::Reverse(destination.connections));
+    listed
 }
 
 /// Whether recording saw enough to trust the list.
