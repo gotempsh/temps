@@ -244,7 +244,11 @@ impl DeploymentService {
             .filter(deployments::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| DeploymentError::NotFound("Deployment not found".to_string()))?;
+            .ok_or_else(|| {
+                DeploymentError::NotFound(format!(
+                    "Cannot cancel deployment {deployment_id}: not found in project {project_id}"
+                ))
+            })?;
 
         info!(
             "Deployment {} current state: '{}' - checking if cancellable",
@@ -258,7 +262,7 @@ impl DeploymentService {
                 deployment_id, deployment.state
             );
             return Err(DeploymentError::InvalidInput(format!(
-                "Cannot cancel deployment in '{}' state. Only 'pending' or 'running' deployments can be cancelled.",
+                "Cannot cancel deployment {deployment_id} of project {project_id} in '{}' state. Only 'pending' or 'running' deployments can be cancelled.",
                 deployment.state
             )));
         }
@@ -323,14 +327,18 @@ impl DeploymentService {
                 .filter(deployments::Column::ProjectId.eq(project_id))
                 .one(self.db.as_ref())
                 .await?
-                .ok_or_else(|| DeploymentError::NotFound("Deployment not found".to_string()))?
+                .ok_or_else(|| {
+                    DeploymentError::NotFound(format!(
+                    "Cannot cancel deployment {deployment_id}: not found in project {project_id}"
+                ))
+                })?
                 .state;
             info!(
                 "Cannot cancel deployment {} - it reached '{}' state while being cancelled",
                 deployment_id, state
             );
             return Err(DeploymentError::InvalidInput(format!(
-                "Cannot cancel deployment in '{state}' state. Only 'pending' or 'running' deployments can be cancelled."
+                "Cannot cancel deployment {deployment_id} of project {project_id} in '{state}' state. Only 'pending' or 'running' deployments can be cancelled."
             )));
         }
 

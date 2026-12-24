@@ -4236,8 +4236,12 @@ async fn a_cancellation_that_loses_to_a_failure_leaves_the_deployment_failed(
     let (cancelled, committed) = tokio::join!(cancellation, failure_commits);
     committed?;
 
+    let refused = format!(
+        "Cannot cancel deployment {} of project {} in 'failed' state",
+        deployment.id, project.id
+    );
     assert!(
-        matches!(&cancelled, Err(DeploymentError::InvalidInput(reason)) if reason.contains("'failed'")),
+        matches!(&cancelled, Err(DeploymentError::InvalidInput(reason)) if reason.starts_with(&refused)),
         "the cancellation is refused: {cancelled:?}"
     );
     let persisted = deployments::Entity::find_by_id(deployment.id)
@@ -4262,6 +4266,21 @@ async fn a_cancellation_that_loses_to_a_failure_leaves_the_deployment_failed(
         "no DeploymentCancelled for a failed deployment"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_deployment_the_project_does_not_have_names_both() {
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([Vec::<deployments::Model>::new()])
+        .into_connection();
+    let service = create_deployment_service_for_test(Arc::new(db));
+
+    let cancelled = service.cancel_deployment(7, 42).await;
+    assert!(
+        matches!(&cancelled, Err(DeploymentError::NotFound(reason))
+            if reason == "Cannot cancel deployment 42: not found in project 7"),
+        "{cancelled:?}"
+    );
 }
 
 /// Cancels the deployment created after `previous_id` once its deploy step
