@@ -60,6 +60,36 @@ fn nothing_temps_does_on_its_own_survives_the_setting() {
     }
 }
 
+/// An environment that follows an image has its registry read on an
+/// interval. An operator set that up, as they did the image itself, so it is
+/// listed with the other registry calls and ends with the image source, not
+/// with the private server setting: an installation with no route to the
+/// internet follows images in a registry of its own.
+#[test]
+fn reading_the_registry_of_a_followed_image_is_listed_and_ends_with_its_source() {
+    let images = declared()
+        .iter()
+        .find(|destination| destination.id == "container_images")
+        .expect("container_images is declared");
+    assert_eq!(images.trigger, OutboundTrigger::Configured);
+    assert!(!images.stopped_by_private_server);
+    assert!(
+        images.purpose.contains("image an environment follows"),
+        "{}",
+        images.purpose
+    );
+    assert!(
+        images.when.contains("image an environment follows"),
+        "{}",
+        images.when
+    );
+    assert!(
+        images.stopped_by.contains("image source"),
+        "{}",
+        images.stopped_by
+    );
+}
+
 #[test]
 fn a_call_has_the_same_name_in_the_api_and_the_list() {
     for call in OutboundCall::ALL {

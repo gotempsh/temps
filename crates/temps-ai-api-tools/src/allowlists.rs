@@ -1166,6 +1166,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // The image an environment follows in a registry and how its last scan
+    // went (ADR-140): repository, policy, the tag and digest it resolved, and
+    // the registry's error when a scan failed. No credential is in it.
+    // Changing what is followed is withheld (see `EXCLUDED`).
+    "get_image_source",
     // How an environment's containers receive credential-like variables
     // (ADR-137): the mode, whether files can be selected and why not. A
     // setting, never a variable's name or value. Changing it is withheld
