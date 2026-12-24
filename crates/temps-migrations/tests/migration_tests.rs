@@ -15635,8 +15635,9 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
 
 /// Existing connections get a scope from what they are: a GitHub App
 /// installation or an ownerless connection is shared with the team, a token is
-/// personal, also when nobody is recorded as its owner. A row inserted without a scope (the previous binary after a
-/// rollback) is personal, and `down` removes both columns.
+/// personal, also when nobody is recorded as its owner. A row inserted without
+/// a scope (the previous binary after a rollback) is personal, and `down`
+/// removes both columns.
 #[tokio::test]
 async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261225_000001_git_connection_scope";
