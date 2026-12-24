@@ -123,7 +123,9 @@ impl SignInNetworkService {
     /// Calls for one account are serialized by a database lock, so the limit
     /// holds however many processes remember networks at once. An account
     /// deleted in the meantime has nothing to remember, and that is not an
-    /// error.
+    /// error. Deleting an account only marks it and forgets its networks, so
+    /// the account is locked while its network is stored: the two cannot
+    /// pass each other and leave the network behind.
     pub async fn remember(&self, user_id: i32, network_key: &str) -> Result<(), DbErr> {
         let txn = self.db.begin().await?;
         txn.execute(Statement::from_sql_and_values(
@@ -135,7 +137,7 @@ impl SignInNetworkService {
         txn.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO user_sign_in_networks (user_id, network_key, first_seen_at, last_seen_at)
-             SELECT id, $2, now(), now() FROM users WHERE id = $1
+             SELECT id, $2, now(), now() FROM users WHERE id = $1 AND deleted_at IS NULL FOR SHARE
              ON CONFLICT (user_id, network_key) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at",
             [user_id.into(), network_key.into()],
         ))
@@ -314,6 +316,52 @@ mod tests {
         // An account deleted before its network was remembered.
         service.remember(user + 1000, "as64500:PT").await.unwrap();
         assert!(remembered(db.as_ref(), user + 1000).await.is_empty());
+
+        // One marked as deleted, which keeps its row, like one that was
+        // deleted while its sign-in waited to be notified.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE users SET deleted_at = now() WHERE id = $1",
+            [user.into()],
+        ))
+        .await
+        .unwrap();
+        service.remember(user, "as64501:PT").await.unwrap();
+        assert_eq!(remembered(db.as_ref(), user).await, ["as64500:PT"]);
+        drop(service);
+        test.cleanup().await;
+    }
+
+    /// A sign-in remembered while its account is being deleted waits for the
+    /// deletion, and then stores nothing.
+    #[tokio::test]
+    async fn a_sign_in_waits_for_the_deletion_of_its_account() {
+        let Some(mut test) = test_db().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        let user = insert_user(db.as_ref(), "leaving@example.test").await;
+        let service = SignInNetworkService::new(db.clone());
+
+        let deletion = db.begin().await.unwrap();
+        deletion
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE users SET deleted_at = now() WHERE id = $1",
+                [user.into()],
+            ))
+            .await
+            .unwrap();
+        let mut sign_in = Box::pin(service.remember(user, "as64500:PT"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut sign_in)
+                .await
+                .is_err(),
+            "the network was stored while the account was being deleted"
+        );
+        deletion.commit().await.unwrap();
+        sign_in.await.unwrap();
+        assert!(remembered(db.as_ref(), user).await.is_empty());
         drop(service);
         test.cleanup().await;
     }

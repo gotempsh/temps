@@ -17,7 +17,7 @@
 //! - `user_sign_in_networks`: the networks an administrator has signed in
 //!   from, used to tell a sign-in from a new network. Bounded by the code
 //!   that writes it (a fixed number of most recently seen networks per
-//!   account); rows go with the account.
+//!   account); deleting the account, which only marks it, deletes them too.
 //!
 //! The tables are new and nothing existing is altered, so the previous binary
 //! keeps working against this schema. `down` refuses while an administrator's

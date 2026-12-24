@@ -16,6 +16,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use temps_core::UtcDateTime;
 use temps_entities::types::RoleType;
+use temps_entities::user_sign_in_networks;
 use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use totp_rs::{Algorithm, Builder};
@@ -1082,6 +1083,14 @@ impl UserService {
         user_update.email = Set(deleted_email);
 
         let deleted_user = user_update.update(&transaction).await?;
+        // The row stays, so the networks the account signed in from do not go
+        // with it by themselves. The update above comes first: a sign-in
+        // being remembered now holds the row until its network is stored, and
+        // one that comes later finds the account deleted.
+        user_sign_in_networks::Entity::delete_many()
+            .filter(user_sign_in_networks::Column::UserId.eq(user_id))
+            .exec(&transaction)
+            .await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id)
             .await
             .map_err(|e| UserServiceError::IngressGrantRevocation {
@@ -2966,6 +2975,61 @@ mod tests {
                 "{unrecoverable:?}"
             );
         }
+    }
+
+    /// Deleting an account only marks it, so the networks it signed in from
+    /// are deleted with it here and not by the database. Another account that
+    /// signed in from the same network keeps its own.
+    #[tokio::test]
+    async fn deleting_a_user_forgets_the_networks_they_signed_in_from() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let mut ids = Vec::new();
+        for email in ["leaving@example.test", "staying@example.test"] {
+            let created = service
+                .create_user(
+                    "Administrator".to_string(),
+                    email.to_string(),
+                    Some("Password123!".to_string()),
+                    vec![RoleType::Admin],
+                    false,
+                )
+                .await
+                .unwrap();
+            ids.push(created.user.id);
+            user_sign_in_networks::Entity::insert(user_sign_in_networks::ActiveModel {
+                user_id: Set(created.user.id),
+                network_key: Set("as64500:PT".to_string()),
+                first_seen_at: Set(Utc::now()),
+                last_seen_at: Set(Utc::now()),
+            })
+            .exec_without_returning(db.db.as_ref())
+            .await
+            .unwrap();
+        }
+
+        service.delete_user(ids[0]).await.unwrap();
+
+        let kept: Vec<i32> = user_sign_in_networks::Entity::find()
+            .all(db.db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|network| network.user_id)
+            .collect();
+        assert_eq!(kept, [ids[1]]);
+        // Restored, the account has no known network until it signs in again.
+        service.restore_user(ids[0]).await.unwrap();
+        assert_eq!(
+            user_sign_in_networks::Entity::find()
+                .all(db.db.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
