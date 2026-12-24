@@ -390,9 +390,20 @@ impl HttpChecksService {
         }
     }
 
-    /// The severities a check's alerts are routed at: each alert priority as
-    /// notifications read it when no severity is set (high is error, normal
-    /// is warning).
+    /// The severity the alert of a check in `status` is routed at: its
+    /// priority as notifications read it when no severity is set (high is
+    /// error, normal is warning).
+    fn alert_severity(status: &CheckStatus) -> &'static str {
+        match Self::alert_priority(status) {
+            NotificationPriority::Low => "info",
+            NotificationPriority::Normal => "warning",
+            NotificationPriority::High => "error",
+            NotificationPriority::Critical => "critical",
+        }
+    }
+
+    /// The severities a check's alerts are routed at
+    /// ([`Self::alert_severity`]), each once.
     fn alert_severities() -> Vec<&'static str> {
         let mut severities: Vec<&'static str> = [
             CheckStatus::Healthy,
@@ -400,17 +411,46 @@ impl HttpChecksService {
             CheckStatus::Warning,
             CheckStatus::Unknown,
         ]
-        .into_iter()
-        .map(|status| match Self::alert_priority(&status) {
-            NotificationPriority::Low => "info",
-            NotificationPriority::Normal => "warning",
-            NotificationPriority::High => "error",
-            NotificationPriority::Critical => "critical",
-        })
+        .iter()
+        .map(Self::alert_severity)
         .collect();
         severities.sort_unstable();
         severities.dedup();
         severities
+    }
+
+    /// Whether the alert of a check of `project_id` in `status` would reach
+    /// a destination now: a route for its severity, project and kind, or
+    /// Temps Cloud.
+    ///
+    /// Asked before the alert is sent, because a send records the alert's
+    /// throttle window before it looks for destinations. An alert that
+    /// reaches nobody would spend that window, and stay throttled after a
+    /// route for it is added. Only a known "none" holds the alert back: an
+    /// answer that cannot be established counts as a destination, so a
+    /// failed read never makes the alert go quiet.
+    async fn alert_has_destination(&self, project_id: i32, status: &CheckStatus) -> bool {
+        let scope = Self::alert_scope(project_id);
+        let severity = Self::alert_severity(status);
+        match self.notifications.destination_count(severity, &scope).await {
+            Ok(Some(count)) => count > 0,
+            // The service cannot count: whether any route takes the project
+            // and kind is the closest it can say.
+            Ok(None) => self
+                .notifications
+                .is_configured_for(&scope)
+                .await
+                .unwrap_or(true),
+            Err(error) => {
+                tracing::warn!(
+                    project_id,
+                    severity,
+                    %error,
+                    "Could not count the destinations of an HTTP check alert; sending it anyway"
+                );
+                true
+            }
+        }
     }
 
     /// What a check's alert carries, which notification routes match on.
@@ -970,10 +1010,8 @@ impl HttpChecksService {
         let mut retry = false;
         if should_notify
             && self
-                .notifications
-                .is_configured_for(&Self::alert_scope(row.project_id))
+                .alert_has_destination(row.project_id, &result.status)
                 .await
-                .unwrap_or(false)
         {
             let severity = match result.status {
                 CheckStatus::Healthy => "recovered",
@@ -1221,6 +1259,8 @@ impl HttpChecksService {
     }
 }
 
+#[cfg(test)]
+mod alert_delivery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

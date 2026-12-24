@@ -15044,6 +15044,7 @@ dependencies = [
  "temps-entities",
  "temps-metrics",
  "temps-migrations",
+ "temps-notifications",
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
