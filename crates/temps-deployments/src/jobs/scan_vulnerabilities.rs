@@ -36,6 +36,8 @@ use tracing::{debug, error, info, warn};
 use crate::jobs::builder_node::{image_builder_for_build, BuilderNodeResolver};
 use crate::jobs::ImageOutput;
 
+use super::node_image::{same_image_id, NodeImageCopy};
+
 /// Output from ScanVulnerabilitiesJob
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanVulnerabilitiesOutput {
@@ -172,8 +174,11 @@ impl ScanVulnerabilitiesJob {
 
     /// Write log message to job-specific log file
     async fn log(&self, message: String) -> Result<(), WorkflowError> {
-        let level = Self::detect_log_level(&message);
+        self.log_at(Self::detect_log_level(&message), message).await
+    }
 
+    /// As [`Self::log`], at a level that does not depend on the wording.
+    async fn log_at(&self, level: LogLevel, message: String) -> Result<(), WorkflowError> {
         if let (Some(log_id), Some(log_service)) = (&self.log_id, &self.log_service) {
             log_service
                 .append_structured_log(log_id, level, message)
@@ -260,7 +265,7 @@ impl NodeImageScanner {
     /// The node's agent cannot scan: bring the image here and scan it.
     async fn scan_copy_locally(&self, image_name: &str) -> Result<ScanResult, ScannerError> {
         let node_name = format!("node {}", self.node_id);
-        match super::node_image::copy_node_built_image(
+        let image_id = match super::node_image::copy_node_built_image(
             self.node.as_ref(),
             &node_name,
             self.local_builder.as_ref(),
@@ -269,7 +274,7 @@ impl NodeImageScanner {
         )
         .await
         {
-            Ok(_) => {}
+            Ok(NodeImageCopy::AlreadyPresent(id) | NodeImageCopy::Transferred(id)) => id,
             Err(error) => {
                 let reason = match &error {
                     WorkflowError::JobExecutionFailed(message) => message.clone(),
@@ -282,8 +287,19 @@ impl NodeImageScanner {
                     self.node_id
                 )));
             }
+        };
+        // As the node does when it scans the image itself: findings of another
+        // image are not this deployment's.
+        if let Some(expected) = self.expected_image_id.as_deref() {
+            if !same_image_id(&image_id, expected) {
+                return Err(ScannerError::Execution(format!(
+                    "Image '{image_name}' on build node {} is now {image_id}, not the {expected} \
+                     built for the deployment; not scanning it",
+                    self.node_id
+                )));
+            }
         }
-        self.local.scan_image(image_name).await
+        self.local.scan_image(&image_id).await
     }
 }
 
@@ -546,15 +562,10 @@ impl WorkflowTask for ScanVulnerabilitiesJob {
         self.log("Running Trivy image scan (this may take a few minutes)...".to_string())
             .await?;
 
-        let scan_result = match scan_service.execute_image_scan(scan_id, image_tag).await {
-            Ok(result) => {
-                self.log(format!(
-                    "✅ Scan complete - Found {} vulnerabilities",
-                    result.total_count
-                ))
-                .await?;
-                result
-            }
+        // The service stores a scan that failed and returns its row, so `Ok`
+        // only says that there is a row to read.
+        let scan = match scan_service.execute_image_scan(scan_id, image_tag).await {
+            Ok(scan) => scan,
             Err(e) => {
                 let error_msg = format!("Image scan execution failed: {}", e);
                 error!("{}", error_msg);
@@ -562,6 +573,34 @@ impl WorkflowTask for ScanVulnerabilitiesJob {
                 return Err(WorkflowError::JobExecutionFailed(error_msg));
             }
         };
+        self.report_scan(&context, scan).await
+    }
+}
+
+impl ScanVulnerabilitiesJob {
+    /// Writes the stored `scan` to the deployment log and turns it into this
+    /// job's result. A scan that did not complete has no findings to count:
+    /// it fails the job, with the reason, before anything is said about them.
+    async fn report_scan(
+        &self,
+        context: &WorkflowContext,
+        scan_result: temps_entities::vulnerability_scans::Model,
+    ) -> Result<JobResult, WorkflowError> {
+        let scan_id = scan_result.id;
+        if let Some(failure) = scan_failure(&scan_result) {
+            error!(
+                "Vulnerability scan for deployment {}: {}",
+                self.deployment_id, failure
+            );
+            self.log_at(LogLevel::Error, format!("❌ {failure}"))
+                .await?;
+            return Err(WorkflowError::JobExecutionFailed(failure));
+        }
+        self.log(format!(
+            "✅ Scan complete - Found {} vulnerabilities",
+            scan_result.total_count
+        ))
+        .await?;
 
         // Log summary by severity
         if scan_result.critical_count > 0 {
@@ -595,8 +634,16 @@ impl WorkflowTask for ScanVulnerabilitiesJob {
             self.deployment_id, scan_result.total_count, scan_result.critical_count, scan_result.high_count
         );
 
-        self.log("✅ Vulnerability scan completed successfully".to_string())
-            .await?;
+        // A scan with an old database completes, and finds only what that
+        // database lists: the log says so instead of calling it a success.
+        match stale_database_warning(&scan_result) {
+            // The reason is the scanner's own wording, so the level is given.
+            Some(warning) => self.log_at(LogLevel::Warning, warning).await?,
+            None => {
+                self.log("✅ Vulnerability scan completed successfully".to_string())
+                    .await?
+            }
+        }
 
         // Set output in context
         let mut updated_context = context.clone();
@@ -611,6 +658,69 @@ impl WorkflowTask for ScanVulnerabilitiesJob {
 
         Ok(JobResult::success(updated_context))
     }
+}
+
+/// Why the stored `scan` has no result to report, and nothing for a scan that
+/// completed. A scan the scanner could not run (an image that is not the
+/// deployment's, a node that timed out) is stored as failed with zero counts,
+/// which are not "no vulnerabilities".
+fn scan_failure(scan: &temps_entities::vulnerability_scans::Model) -> Option<String> {
+    if scan.status == "completed" {
+        return None;
+    }
+    Some(format!(
+        "Vulnerability scan {} did not complete (status '{}'): {}",
+        scan.id,
+        scan.status,
+        scan.error_message
+            .as_deref()
+            .unwrap_or("no reason was recorded")
+    ))
+}
+
+/// What the deployment log says about a completed scan made with a database
+/// that could not be refreshed, and nothing for any other scan. Each database
+/// has its own date: the one given is that of the database that is old, never
+/// that of the other, and both when neither could be refreshed.
+fn stale_database_warning(scan: &temps_entities::vulnerability_scans::Model) -> Option<String> {
+    use temps_vulnerability_scanner::StaleDatabase;
+    let reason = scan.database_refresh_error.as_deref()?;
+    let published = |date: Option<chrono::DateTime<chrono::Utc>>| {
+        date.map(|date| date.format("%Y-%m-%d %H:%M UTC").to_string())
+    };
+    let stale = scan
+        .stale_database
+        .as_deref()
+        .and_then(StaleDatabase::from_label);
+    let database = || match published(scan.database_updated_at) {
+        Some(date) => format!("the vulnerability database published {date}"),
+        None => "an older vulnerability database".to_string(),
+    };
+    let index = || match published(scan.java_database_updated_at) {
+        Some(date) => format!("the Java index published {date}"),
+        None => "an older Java index".to_string(),
+    };
+    let scanned_with = match stale {
+        Some(StaleDatabase::Vulnerability) => format!(
+            "Scanned with {}. It could not be refreshed, so newer advisories are missing",
+            database()
+        ),
+        Some(StaleDatabase::Java) => format!(
+            "Scanned with {}. It could not be refreshed, so newer Java libraries may not be \
+             recognised",
+            index()
+        ),
+        Some(StaleDatabase::Both) => format!(
+            "Scanned with {} and {}. Neither could be refreshed, so newer advisories are \
+             missing and newer Java libraries may not be recognised",
+            database(),
+            index()
+        ),
+        None => "Scanned with a database that could not be refreshed, so what was added to it \
+                 since is missing"
+            .to_string(),
+    };
+    Some(format!("⚠️  {scanned_with}: {reason}"))
 }
 
 #[cfg(test)]
@@ -741,6 +851,10 @@ mod tests {
             image_id: "sha256:built".to_string(),
             scanner: "trivy".to_string(),
             scanner_version: Some("0.58.1".to_string()),
+            database_updated_at: None,
+            database_refresh_error: None,
+            stale_database: None,
+            java_database_updated_at: None,
             findings: (0..findings)
                 .map(|index| ImageScanFinding {
                     vulnerability_id: format!("CVE-2000-{index:04}"),
@@ -812,6 +926,225 @@ mod tests {
         assert!(fixture.local_scanner.scanned.lock().unwrap().is_empty());
     }
 
+    /// What a node says about its database arrives with its findings: a scan
+    /// that found nothing with an old database is not mistaken for a clean one.
+    #[tokio::test]
+    async fn node_report_carries_a_database_that_could_not_be_refreshed() {
+        let published = chrono::DateTime::from_timestamp(1_766_000_000, 0);
+        let node = ScanningNode::new(
+            FakeImageStore::default(),
+            Ok(Some(ImageScanReport {
+                database_updated_at: published,
+                database_refresh_error: Some("failed to download vulnerability DB".to_string()),
+                stale_database: Some("vulnerability".to_string()),
+                ..report(0)
+            })),
+        );
+        let result = fixture(node).scanner.scan_image("app:1").await.unwrap();
+        assert_eq!(result.total_count, 0);
+        assert_eq!(result.database_updated_at, published);
+        assert_eq!(
+            result.stale_database,
+            Some(temps_vulnerability_scanner::StaleDatabase::Vulnerability)
+        );
+        assert_eq!(
+            result.database_refresh_error.as_deref(),
+            Some("failed to download vulnerability DB")
+        );
+    }
+
+    fn completed_scan(
+        database_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+        database_refresh_error: Option<&str>,
+    ) -> temps_entities::vulnerability_scans::Model {
+        let now = chrono::Utc::now();
+        temps_entities::vulnerability_scans::Model {
+            id: 7,
+            project_id: 1,
+            environment_id: None,
+            deployment_id: None,
+            branch: None,
+            commit_hash: None,
+            scanner_type: "trivy".to_string(),
+            scanner_version: None,
+            status: "completed".to_string(),
+            total_count: 0,
+            critical_count: 0,
+            high_count: 0,
+            medium_count: 0,
+            low_count: 0,
+            unknown_count: 0,
+            error_message: None,
+            database_updated_at,
+            database_refresh_error: database_refresh_error.map(str::to_string),
+            stale_database: database_refresh_error.map(|_| "vulnerability".to_string()),
+            java_database_updated_at: None,
+            started_at: now,
+            completed_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// The deployment log warns about a scan that could not refresh its
+    /// database, with the date of the one it used when that is known.
+    #[test]
+    fn the_deployment_log_warns_about_a_scan_with_an_old_database() {
+        let published = chrono::DateTime::from_timestamp(1_766_000_000, 0);
+        assert_eq!(
+            stale_database_warning(&completed_scan(published, None)),
+            None
+        );
+        assert_eq!(stale_database_warning(&completed_scan(None, None)), None);
+
+        let dated =
+            stale_database_warning(&completed_scan(published, Some("timeout"))).expect("a warning");
+        assert!(
+            dated.contains("the vulnerability database published 2025-12-17 19:33 UTC"),
+            "{dated}"
+        );
+        assert!(dated.ends_with("missing: timeout"), "{dated}");
+
+        let undated =
+            stale_database_warning(&completed_scan(None, Some("timeout"))).expect("a warning");
+        assert!(
+            undated.contains("an older vulnerability database"),
+            "{undated}"
+        );
+    }
+
+    /// When the index of Java libraries is the old one, the vulnerability
+    /// database was refreshed: its date is not the one the warning gives, and
+    /// its advisories are not said to be missing.
+    #[test]
+    fn the_deployment_log_dates_an_old_java_index_and_not_the_database() {
+        let database = chrono::DateTime::from_timestamp(1_766_000_000, 0);
+        let index = chrono::DateTime::from_timestamp(1_759_000_000, 0);
+        let scan = |java_database_updated_at| temps_entities::vulnerability_scans::Model {
+            stale_database: Some("java".to_string()),
+            java_database_updated_at,
+            ..completed_scan(database, Some("failed to download Java DB"))
+        };
+
+        let dated = stale_database_warning(&scan(index)).expect("a warning");
+        assert!(
+            dated.contains("the Java index published 2025-09-27 19:06 UTC"),
+            "{dated}"
+        );
+        assert!(!dated.contains("2025-12-17"), "{dated}");
+        assert!(!dated.contains("advisories"), "{dated}");
+        assert!(dated.ends_with(": failed to download Java DB"), "{dated}");
+
+        let undated = stale_database_warning(&scan(None)).expect("a warning");
+        assert!(undated.contains("an older Java index"), "{undated}");
+        assert!(!undated.contains("2025-12-17"), "{undated}");
+
+        // When neither could be refreshed, both are named, each with its date.
+        let both = stale_database_warning(&temps_entities::vulnerability_scans::Model {
+            stale_database: Some("both".to_string()),
+            ..scan(index)
+        })
+        .expect("a warning");
+        assert!(
+            both.contains(
+                "the vulnerability database published 2025-12-17 19:33 UTC and the Java index \
+                 published 2025-09-27 19:06 UTC"
+            ),
+            "{both}"
+        );
+        assert!(
+            both.contains("advisories") && both.contains("Java libraries"),
+            "{both}"
+        );
+
+        // A scanner that does not say which database it is gives no date.
+        let unnamed = stale_database_warning(&temps_entities::vulnerability_scans::Model {
+            stale_database: None,
+            ..completed_scan(database, Some("timeout"))
+        })
+        .expect("a warning");
+        assert!(
+            unnamed.contains("a database that could not be refreshed"),
+            "{unnamed}"
+        );
+        assert!(!unnamed.contains("2025-12-17"), "{unnamed}");
+    }
+
+    fn job() -> ScanVulnerabilitiesJob {
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        ScanVulnerabilitiesJob::new(
+            "scan_vulnerabilities".to_string(),
+            1,
+            1,
+            1,
+            "main".to_string(),
+            String::new(),
+            "download_repo".to_string(),
+            "build_image".to_string(),
+            Arc::new(db),
+            Arc::new(DockerHandle::disabled(
+                temps_core::PROFILE_CONTROL_PLANE,
+                "not used by this test",
+            )),
+        )
+    }
+
+    /// The service stores a scan it could not run (here: a copied image that
+    /// is not the deployment's) as failed, with zero counts, and returns the
+    /// row. That is a failed job, not a scan that found nothing.
+    #[tokio::test]
+    async fn a_scan_stored_as_failed_fails_the_job_instead_of_reporting_no_findings() {
+        let context = crate::test_utils::create_test_context("test".to_string(), 1, 1, 1);
+        let failed = temps_entities::vulnerability_scans::Model {
+            status: "failed".to_string(),
+            error_message: Some("the copied image is sha256:later".to_string()),
+            completed_at: None,
+            ..completed_scan(None, None)
+        };
+        let error = match job().report_scan(&context, failed).await {
+            Ok(result) => panic!("reported as {:?}", result.status),
+            Err(error) => error,
+        };
+        let WorkflowError::JobExecutionFailed(message) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(message.contains("did not complete"), "{message}");
+        assert!(message.contains("status 'failed'"), "{message}");
+        assert!(message.contains("sha256:later"), "{message}");
+
+        // Any state but completed: a row left running has no counts either.
+        let running = temps_entities::vulnerability_scans::Model {
+            status: "running".to_string(),
+            ..completed_scan(None, None)
+        };
+        assert!(job().report_scan(&context, running).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_completed_scan_is_the_job_s_result() {
+        let context = crate::test_utils::create_test_context("test".to_string(), 1, 1, 1);
+        let scan = temps_entities::vulnerability_scans::Model {
+            total_count: 3,
+            critical_count: 1,
+            high_count: 2,
+            ..completed_scan(None, None)
+        };
+        let result = job()
+            .report_scan(&context, scan)
+            .await
+            .expect("a completed scan");
+        let output = |key: &str| {
+            result
+                .context
+                .get_output::<i32>("scan_vulnerabilities", key)
+                .expect("readable")
+        };
+        assert_eq!(output("scan_id"), Some(7));
+        assert_eq!(output("total_vulnerabilities"), Some(3));
+        assert_eq!(output("critical_count"), Some(1));
+        assert_eq!(output("high_count"), Some(2));
+    }
+
     /// A clean image is a successful scan with no findings.
     #[tokio::test]
     async fn node_report_without_findings_is_a_completed_scan() {
@@ -835,8 +1168,26 @@ mod tests {
         );
         assert_eq!(
             *fixture.local_scanner.scanned.lock().unwrap(),
-            vec!["app:1".to_string()]
+            vec!["sha256:built".to_string()],
+            "by id: the tag can be moved once the copy was verified"
         );
+    }
+
+    /// The tag was moved on the node, so what was copied is not the image of
+    /// the deployment.
+    #[tokio::test]
+    async fn a_copy_of_another_image_is_not_scanned_for_the_deployment() {
+        let node = ScanningNode::new(FakeImageStore::holding("app:1", "sha256:later"), Ok(None));
+        let fixture = fixture(node);
+
+        let error = fixture
+            .scanner
+            .scan_image("app:1")
+            .await
+            .expect_err("another image");
+
+        assert!(error.to_string().contains("sha256:later"), "{error}");
+        assert!(fixture.local_scanner.scanned.lock().unwrap().is_empty());
     }
 
     /// The fallback cannot run (no copy to scan): the scan fails with a

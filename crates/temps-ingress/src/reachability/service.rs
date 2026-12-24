@@ -4680,6 +4680,7 @@ impl RunOps for LiveOps {
                     temps_dns::DnsError::Request(_)
                         | temps_dns::DnsError::ConnectionFailed(_)
                         | temps_dns::DnsError::ApiError(_)
+                        | temps_dns::DnsError::WriteUnconfirmed { .. }
                         | temps_dns::DnsError::Database(_)
                 );
                 WriteError {

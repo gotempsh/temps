@@ -3,7 +3,7 @@
 
 //! Rollback to an earlier deployment of the same environment.
 
-use super::reuse::{clean_up_failed_completion, deployment_asset_origin};
+use super::reuse::deployment_asset_origin;
 use super::*;
 
 /// How long a rollback waits for this control plane's image store to say
@@ -838,13 +838,20 @@ impl DeploymentService {
                     active_complete.error_message = Set(Some("Deploy job failed".to_string()));
                     let _ = active_complete.update(self.db.as_ref()).await;
 
-                    // Mark the rollback deployment as failed
-                    let mut active_dep: deployments::ActiveModel =
-                        rollback_deployment.clone().into();
-                    active_dep.state = Set("failed".to_string());
-                    active_dep.finished_at = Set(Some(chrono::Utc::now()));
-                    active_dep.cancelled_reason = Set(Some(failure_message.clone()));
-                    let _ = active_dep.update(self.db.as_ref()).await;
+                    // Only while it is unfinished: a deployment cancelled during
+                    // the deploy step stays cancelled and publishes no failure.
+                    // The caller's fail_reuse_deployment then finds the state
+                    // recorded, or records it when this write failed.
+                    if let Err(error) = self
+                        .record_reuse_failure(rollback_deployment_id, &failure_message)
+                        .await
+                    {
+                        warn!(
+                            deployment_id = rollback_deployment_id,
+                            error = %error,
+                            "Could not record the failed rollback deploy step yet"
+                        );
+                    }
 
                     return Err(DeploymentError::Other(format!(
                         "Failed to deploy image during rollback: {failure_message}"
@@ -915,13 +922,13 @@ impl DeploymentService {
                     // deployment that already reached completed/deployed
                     // alone, so a late failure never tears down a serving
                     // deployment.
-                    let failure_message = clean_up_failed_completion(
-                        &mark_complete_job,
-                        &cleanup_context,
-                        &e,
-                        "rollback",
-                    )
-                    .await;
+                    //
+                    // A job that rejected the deployment already marked it
+                    // failed: its failure is published here, since the
+                    // outer handler then finds nothing left to mark.
+                    let failure_message = self
+                        .end_failed_completion(&mark_complete_job, &cleanup_context, &e, "rollback")
+                        .await;
 
                     let mut active_job: deployment_jobs::ActiveModel = complete_job_model.into();
                     active_job.status = Set(temps_entities::types::JobStatus::Failure);

@@ -24,6 +24,10 @@ pub use temps_nodes::services::wireguard_mesh;
 pub use temps_nodes::services::worker_metrics_collector;
 
 pub mod credential_delivery;
+pub mod deployment_failure_alarms;
+pub use deployment_failure_alarms::{
+    DeploymentFailureAlarmError, DeploymentFailureAlarmOutcome, DeploymentFailureAlarms,
+};
 pub mod egress_recording;
 pub mod failover_recovery_alarms;
 pub use failover_recovery_alarms::{FailoverRecoveryAlarmError, FailoverRecoveryAlarms};
