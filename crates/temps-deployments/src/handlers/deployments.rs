@@ -585,19 +585,11 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Deployment Number Allocation Failed")
                     .with_detail(err.to_string())
             }
-            DeploymentError::DeclaredSecretsUnreadable { .. } => {
+            DeploymentError::DeclaredSecretsUnreadable { .. }
+            | DeploymentError::DeclaredSecretsPlannerMissing { .. }
+            | DeploymentError::JobContainerUnreadable { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Declared Secrets Unreadable")
-                    .with_detail(err.to_string())
-            }
-            DeploymentError::DeclaredSecretsPlannerMissing { .. } => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Declared Secrets Unavailable")
-                    .with_detail(err.to_string())
-            }
-            DeploymentError::JobContainerUnreadable { .. } => {
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Container Unreadable")
+                    .with_title("Container Credentials Unavailable")
                     .with_detail(err.to_string())
             }
             // Fixed by renaming the variable the detail names, not by a retry.
