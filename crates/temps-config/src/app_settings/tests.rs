@@ -1057,6 +1057,23 @@ fn legacy_preview_gateway_settings_default_to_enabled() {
 }
 
 #[test]
+fn the_recorded_serve_profile_survives_a_malformed_sibling_section() {
+    for (stored, expected) in [
+        (serde_json::json!("control-plane"), Some("control-plane")),
+        (serde_json::json!("full"), Some("full")),
+        (serde_json::json!(null), None),
+        // Not a profile name: still recorded, and no profile the proxy knows.
+        (serde_json::json!(7), Some("7")),
+    ] {
+        let settings = AppSettings::from_json(serde_json::json!({
+            "serve_profile": stored,
+            "trusted_proxy_cidrs": 42
+        }));
+        assert_eq!(settings.serve_profile.as_deref(), expected);
+    }
+}
+
+#[test]
 fn preview_gateway_choice_survives_a_malformed_sibling_section() {
     // An administrator's "off" must not read as the default (on) because an
     // unrelated field does not parse.

@@ -161,7 +161,7 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 11] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 12] = [
     PRIVATE_SERVER_KEY,
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
@@ -173,6 +173,7 @@ const KEPT_FROM_LOCKED_ROW: [&str; 11] = [
     "shield",
     "trusted_private_networks",
     "trusted_proxy_cidrs",
+    "serve_profile",
 ];
 
 /// Whether a write merged onto `base` would revert something stored in
@@ -2432,6 +2433,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Shield's platform settings are owned by `update_shield_settings`
         // (`PUT /settings/shield`), which audits each change.
         settings.shield = locked_settings.shield.clone();
+        // The serve profile is recorded by a starting console through
+        // `record_serve_profile`. A save prepared before that start must not
+        // put the previous profile back: a standalone proxy decides by it
+        // whether to run containers on the control plane.
+        settings.serve_profile = locked_settings.serve_profile.clone();
         preserve_provider_credential_proof(&mut settings, &locked_settings);
 
         match second_factor_rule::locks_every_administrator_out(&txn, &locked_settings, &settings)
@@ -3071,6 +3077,21 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             *current = shield
         })
         .await
+    }
+
+    /// Record the serve profile (`full` or `control-plane`) of the console
+    /// that is starting, under the settings-row lock. Generic settings saves
+    /// restore it from the locked row, so this is its only write path.
+    ///
+    /// Whatever was recorded before is replaced, readable or not, and the
+    /// rest of the document is not decoded: a bad value elsewhere must not
+    /// keep the profile from being recorded.
+    pub async fn record_serve_profile(&self, profile: &str) -> Result<(), ConfigServiceError> {
+        self.update_settings_section("serve_profile", |recorded: &mut serde_json::Value| {
+            *recorded = serde_json::Value::from(profile);
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Change only the `docker_registry` section, under the settings-row lock.
@@ -7602,6 +7623,117 @@ mod tests {
                 submitted
             );
         }
+    }
+
+    /// A save prepared while the previous console ran waits for the row, and
+    /// finds the new profile in it.
+    #[tokio::test]
+    async fn a_stale_settings_save_cannot_restore_the_previous_serve_profile() {
+        let mut locked = settings_row("example.test");
+        locked.data["serve_profile"] = serde_json::json!("control-plane");
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results([
+                vec![locked.clone()],
+                vec![locked.clone()],
+                vec![locked.clone()],
+                vec![locked],
+            ])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        svc.update_settings(AppSettings {
+            serve_profile: Some("full".to_string()),
+            ..AppSettings::default()
+        })
+        .await
+        .expect("stale save");
+        assert_eq!(
+            svc.get_settings()
+                .await
+                .expect("rebased cache")
+                .serve_profile
+                .as_deref(),
+            Some("control-plane")
+        );
+    }
+
+    /// The save keeps the recorded profile whatever its merge base says, so a
+    /// console that starts meanwhile is no reason to refuse it.
+    #[test]
+    fn a_profile_recorded_during_a_settings_save_does_not_make_the_save_stale() {
+        let base = AppSettings {
+            serve_profile: Some("full".to_string()),
+            ..AppSettings::default()
+        };
+        let mut locked = AppSettings {
+            serve_profile: Some("control-plane".to_string()),
+            ..base.clone()
+        };
+        assert!(!merge_base_is_stale(&base, &locked));
+
+        locked.preview_domain = "changed.example.test".to_string();
+        assert!(merge_base_is_stale(&base, &locked));
+    }
+
+    #[tokio::test]
+    async fn postgres_the_recorded_serve_profile_is_the_last_console_start() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping serve profile test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("serve profile test database failed: {error}"),
+        };
+        let svc = ConfigService::new(test_config(), database.db.clone());
+        let stored = || async {
+            svc.get_settings_uncached()
+                .await
+                .expect("stored settings")
+                .serve_profile
+        };
+        svc.record_serve_profile("full").await.expect("first start");
+        assert_eq!(stored().await.as_deref(), Some("full"));
+
+        let mut stale = svc.get_settings().await.expect("snapshot of a save");
+        svc.record_serve_profile("control-plane")
+            .await
+            .expect("restart");
+        stale.preview_domain = "saved.example.test".to_string();
+        svc.update_settings(stale).await.expect("stale save");
+        assert_eq!(stored().await.as_deref(), Some("control-plane"));
+        assert_eq!(
+            svc.get_settings().await.expect("cache").preview_domain,
+            "saved.example.test",
+            "the rest of the save is kept"
+        );
+
+        // Neither an unreadable record nor a bad value elsewhere keeps the
+        // next start from recording its profile, and the bad value stays.
+        let row = settings::Entity::find_by_id(1)
+            .one(database.db.as_ref())
+            .await
+            .expect("read the row")
+            .expect("settings row");
+        let mut data = row.data.clone();
+        data["serve_profile"] = serde_json::json!(7);
+        data["trusted_proxy_cidrs"] = serde_json::json!(42);
+        let mut row: settings::ActiveModel = row.into();
+        row.data = Set(data);
+        row.update(database.db.as_ref()).await.expect("break it");
+        svc.record_serve_profile("full").await.expect("next start");
+        let row = settings::Entity::find_by_id(1)
+            .one(database.db.as_ref())
+            .await
+            .expect("read the row")
+            .expect("settings row");
+        assert_eq!(row.data["serve_profile"], serde_json::json!("full"));
+        assert_eq!(row.data["trusted_proxy_cidrs"], serde_json::json!(42));
     }
 
     #[tokio::test]

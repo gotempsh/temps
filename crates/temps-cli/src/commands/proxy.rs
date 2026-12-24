@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use async_trait::async_trait;
 use clap::Args;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use std::time::Duration;
 use temps_config::ServerConfig;
 use temps_core::CookieCrypto;
 use temps_database::DbConnection;
-use temps_proxy::on_demand::{ContainerLifecycle, OnDemandManager};
+use temps_proxy::on_demand::{ContainerLifecycle, OnDemandError, OnDemandManager};
 use temps_proxy::ProxyShutdownSignal;
 use tracing::{debug, error, info, warn};
 
@@ -55,18 +56,21 @@ pub fn compare_versions(proxy: &str, console: Option<&str>) -> SkewStatus {
     }
 }
 
-/// Shutdown signal implementation for Ctrl+C with resource cleanup and timeout
+/// Shutdown signal implementation for Ctrl+C with resource cleanup and timeout.
+///
+/// Holds no database handle (ADR-134): this process's cleanup is the
+/// temporary directory under its data directory, and the connection pool is
+/// closed when the process exits. Every dependency a proxy component keeps is
+/// one more place the control plane's credentials are reachable from.
 struct CtrlCShutdownSignal {
     cleanup_timeout: Duration,
-    db: Arc<DbConnection>,
     data_dir: PathBuf,
 }
 
 impl CtrlCShutdownSignal {
-    fn new(cleanup_timeout: Duration, db: Arc<DbConnection>, data_dir: PathBuf) -> Self {
+    fn new(cleanup_timeout: Duration, data_dir: PathBuf) -> Self {
         Self {
             cleanup_timeout,
-            db,
             data_dir,
         }
     }
@@ -76,9 +80,6 @@ impl CtrlCShutdownSignal {
         info!("Starting resource cleanup...");
 
         let cleanup_future = async {
-            // Database cleanup
-            self.cleanup_database().await;
-
             // File system cleanup
             self.cleanup_files().await;
 
@@ -97,19 +98,6 @@ impl CtrlCShutdownSignal {
                 );
             }
         }
-    }
-
-    async fn cleanup_database(&self) {
-        debug!("Cleaning up database connections...");
-
-        // Close the database connection gracefully
-        // if let Err(e) = &self.db.close().await {
-        //     warn!("Error closing database connection: {}", e);
-        // } else {
-        //     debug!("Database connection closed successfully");
-        // }
-
-        debug!("Database cleanup completed");
     }
 
     async fn cleanup_files(&self) {
@@ -139,7 +127,6 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = temps_proxy::ProxyShutdownKind> + Send>>
     {
         let cleanup_timeout = self.cleanup_timeout;
-        let db = Arc::clone(&self.db);
         let data_dir = self.data_dir.clone();
 
         Box::pin(async move {
@@ -155,7 +142,7 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
             info!("Received Ctrl+C, initiating graceful shutdown...");
 
             // Create a new instance for cleanup since we moved into the async block
-            let cleanup_handler = CtrlCShutdownSignal::new(cleanup_timeout, db, data_dir);
+            let cleanup_handler = CtrlCShutdownSignal::new(cleanup_timeout, data_dir);
             cleanup_handler.cleanup_resources().await;
 
             info!("Graceful shutdown completed");
@@ -613,44 +600,39 @@ impl ProxyCommand {
         // table, and the sleeping callback calls `notify_route_reloaded()`. The
         // wake caller's `wait_for_route_reload` then unblocks — and the bounded
         // re-resolve loop is the correctness guarantee if the signal is missed.
-        let on_demand_manager: Option<Arc<OnDemandManager>> = {
-            let docker = rt.block_on(async {
-                let docker = bollard::Docker::connect_with_defaults()
-                    .map_err(|e| anyhow::anyhow!("Docker connect failed: {}", e))?;
-                docker
-                    .ping()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Docker ping failed: {}", e))?;
-                Ok::<_, anyhow::Error>(docker)
-            });
-            match crate::commands::serve::proxy::optional_docker_feature(
-                docker,
-                "on-demand scale-to-zero wake for this proxy",
-            ) {
-                Some(docker) => {
-                    let docker_runtime = temps_deployer::docker::DockerRuntime::new(
-                        Arc::new(docker),
-                        true,
-                        "temps".to_string(),
-                    );
-                    let adapter = crate::commands::serve::proxy::ContainerLifecycleAdapter::new(
-                        Arc::new(docker_runtime) as Arc<dyn temps_deployer::ContainerDeployer>,
-                        runtime_context.clone(),
-                    );
-                    Some(Arc::new(OnDemandManager::new(
-                        db.clone(),
-                        Arc::new(adapter) as Arc<dyn ContainerLifecycle>,
-                        queue.clone(),
-                        // Standalone proxy on the control-plane host: locally
-                        // deployed containers carry node_id=NULL (treated as
-                        // local); remote-worker containers are skipped. Same
-                        // semantics as `temps serve`. See issue #126.
-                        None,
-                    )))
-                }
-                None => None,
-            }
-        };
+        let docker = rt.block_on(async {
+            let docker = bollard::Docker::connect_with_defaults()
+                .map_err(|e| anyhow::anyhow!("Docker connect failed: {}", e))?;
+            docker
+                .ping()
+                .await
+                .map_err(|e| anyhow::anyhow!("Docker ping failed: {}", e))?;
+            Ok::<_, anyhow::Error>(docker)
+        });
+        let containers = crate::commands::serve::proxy::optional_docker_feature(
+            docker,
+            "on-demand scale-to-zero wake for this proxy",
+        )
+        .map(|docker| {
+            let docker_runtime = temps_deployer::docker::DockerRuntime::new(
+                Arc::new(docker),
+                true,
+                "temps".to_string(),
+            );
+            Arc::new(
+                crate::commands::serve::proxy::ContainerLifecycleAdapter::new(
+                    Arc::new(docker_runtime) as Arc<dyn temps_deployer::ContainerDeployer>,
+                    runtime_context.clone(),
+                ),
+            ) as Arc<dyn ContainerLifecycle>
+        });
+        let on_demand_manager = on_demand_manager_for(
+            settings.as_ref(),
+            containers,
+            db.clone(),
+            config_service.clone(),
+            queue.clone(),
+        );
 
         // Register the sleeping-domain callback on the route table BEFORE the
         // listener's initial load, so sleeping domains + on-demand configs are
@@ -760,7 +742,6 @@ impl ProxyCommand {
 
         let shutdown_signal = Box::new(CtrlCShutdownSignal::new(
             Duration::from_secs(30),
-            db.clone(),
             data_dir.clone(),
         )) as Box<dyn ProxyShutdownSignal>;
         let stateless_instance_id =
@@ -809,6 +790,93 @@ impl ProxyCommand {
                 Err(anyhow::anyhow!("Failed to start proxy server: {}", e))
             }
         }
+    }
+}
+
+/// The on-demand manager of a standalone proxy, or `None` when it has no Docker
+/// to reach `containers` through.
+///
+/// The console's profile decides whether this machine runs application
+/// containers at all (ADR-134). It is asked before every wake and sleep
+/// ([`ProfileGatedLifecycle`]): the console may restart with another one while
+/// this process keeps running. The manager is built under `control-plane` too,
+/// because a static site has no container and still has to wake.
+fn on_demand_manager_for(
+    settings: Option<&temps_config::AppSettings>,
+    containers: Option<Arc<dyn ContainerLifecycle>>,
+    db: Arc<DbConnection>,
+    config_service: Arc<temps_config::ConfigService>,
+    queue: Arc<dyn temps_core::JobQueue>,
+) -> Option<Arc<OnDemandManager>> {
+    if let Some(settings) = settings {
+        match settings.serve_profile.as_deref() {
+            None => warn!(
+                "The console has not recorded its serve profile, so this proxy wakes and sleeps \
+                 application containers on this machine as before. Restart `temps serve` on this \
+                 version to record it"
+            ),
+            Some(temps_core::PROFILE_CONTROL_PLANE) => info!(
+                "The console runs with --profile control-plane: this proxy starts and stops no \
+                 application container here"
+            ),
+            Some(_) => {}
+        }
+    }
+    let inner = containers?;
+    Some(Arc::new(OnDemandManager::new(
+        db,
+        Arc::new(ProfileGatedLifecycle {
+            inner,
+            config_service,
+        }) as Arc<dyn ContainerLifecycle>,
+        queue,
+        // Standalone proxy on the control-plane host: locally deployed
+        // containers carry node_id=NULL (treated as local); remote-worker
+        // containers are skipped. Same semantics as `temps serve`. See issue
+        // #126.
+        None,
+    )))
+}
+
+/// The local containers of a standalone proxy, left alone while the console's
+/// stored profile takes no workloads (ADR-134). A profile that cannot be read
+/// refuses too: it may be `control-plane`. A profile that was never recorded
+/// does not: no console that records one has started, so waking and sleeping
+/// go on as they did before it.
+struct ProfileGatedLifecycle {
+    inner: Arc<dyn ContainerLifecycle>,
+    config_service: Arc<temps_config::ConfigService>,
+}
+
+#[async_trait]
+impl ContainerLifecycle for ProfileGatedLifecycle {
+    async fn ensure_local_workloads(&self) -> Result<(), OnDemandError> {
+        // Uncached: a wake or a sleep is rare, and a profile change must hold
+        // from the next one.
+        let reason = match self.config_service.get_settings_uncached().await {
+            Ok(settings) => match settings.serve_profile.as_deref() {
+                // No console of this version has started yet: wake and sleep
+                // as before it. Startup warned once.
+                None | Some(temps_core::PROFILE_FULL) => {
+                    return self.inner.ensure_local_workloads().await
+                }
+                Some(profile) => format!("the console runs with --profile {profile}"),
+            },
+            Err(error) => format!("the console's profile could not be read: {error}"),
+        };
+        Err(OnDemandError::LocalWorkloadsRefused { reason })
+    }
+
+    async fn start_container(&self, container_id: &str) -> Result<(), OnDemandError> {
+        self.inner.start_container(container_id).await
+    }
+
+    async fn stop_container(&self, container_id: &str) -> Result<(), OnDemandError> {
+        self.inner.stop_container(container_id).await
+    }
+
+    async fn is_container_healthy(&self, container_id: &str) -> Result<bool, OnDemandError> {
+        self.inner.is_container_healthy(container_id).await
     }
 }
 
@@ -861,9 +929,7 @@ fn register_on_demand_sleeping_callback(
 #[cfg(test)]
 mod on_demand_callback_tests {
     use super::*;
-    use async_trait::async_trait;
     use sea_orm::{DatabaseBackend, MockDatabase};
-    use temps_proxy::on_demand::OnDemandError;
     use temps_routes::route_table::{OnDemandConfigEntry, SleepingEnvironmentEntry};
 
     /// A `ContainerLifecycle` that does nothing — these tests exercise the
@@ -894,6 +960,169 @@ mod on_demand_callback_tests {
             queue,
             None,
         ))
+    }
+
+    fn config_service(db: MockDatabase) -> Arc<temps_config::ConfigService> {
+        let config = temps_config::ServerConfig::new(
+            "127.0.0.1:0".to_string(),
+            "postgres://temps@localhost/temps".to_string(),
+            None,
+            Some("127.0.0.1:0".to_string()),
+        )
+        .expect("server config");
+        Arc::new(temps_config::ConfigService::new(
+            Arc::new(config),
+            Arc::new(db.into_connection()),
+        ))
+    }
+
+    fn gated(db: MockDatabase) -> ProfileGatedLifecycle {
+        ProfileGatedLifecycle {
+            inner: Arc::new(NoopLifecycle),
+            config_service: config_service(db),
+        }
+    }
+
+    fn settings_row(serve_profile: Option<&str>) -> temps_entities::settings::Model {
+        temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({ "serve_profile": serve_profile }),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    /// The console may restart with another profile while this proxy runs, so
+    /// each wake and sleep follows the stored one.
+    #[tokio::test]
+    async fn local_containers_follow_the_profile_the_console_stored_last() {
+        let gate = gated(
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results(vec![
+                vec![settings_row(Some("full"))],
+                vec![settings_row(Some("control-plane"))],
+                vec![settings_row(Some("something-newer"))],
+            ]),
+        );
+        gate.ensure_local_workloads()
+            .await
+            .expect("full runs workloads here");
+        for expected in ["control-plane", "something-newer"] {
+            match gate.ensure_local_workloads().await {
+                Err(OnDemandError::LocalWorkloadsRefused { reason }) => {
+                    assert!(reason.contains(expected), "{reason}");
+                }
+                other => panic!("expected a refusal naming '{expected}', got {other:?}"),
+            }
+        }
+    }
+
+    /// Upgrading the proxy before the console must not cost an install its
+    /// on-demand wake: no console has recorded a profile yet.
+    #[tokio::test]
+    async fn a_profile_never_recorded_keeps_waking_local_containers() {
+        let gate = gated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row(None)]]),
+        );
+        gate.ensure_local_workloads()
+            .await
+            .expect("wakes and sleeps as before the profile was recorded");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_profile_refuses_local_containers() {
+        let gate = gated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors(vec![sea_orm::DbErr::Custom("connection reset".to_string())]),
+        );
+        assert!(matches!(
+            gate.ensure_local_workloads().await,
+            Err(OnDemandError::LocalWorkloadsRefused { .. })
+        ));
+    }
+
+    fn sleeping_static_site() -> temps_entities::environments::Model {
+        temps_entities::environments::Model {
+            id: 1,
+            name: "production".to_string(),
+            slug: "production".to_string(),
+            subdomain: "site".to_string(),
+            last_deployment: None,
+            host: String::new(),
+            upstreams: temps_entities::upstream_config::UpstreamList::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            project_id: 7,
+            current_deployment_id: Some(100),
+            branch: None,
+            deleted_at: None,
+            deployment_config: None,
+            is_preview: false,
+            protected: false,
+            sleeping: true,
+            attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
+            force_https: None,
+            last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            credential_delivery: Default::default(),
+            workload_mode: Default::default(),
+        }
+    }
+
+    /// A proxy that starts while the console already records `control-plane`
+    /// still builds its on-demand manager: nothing else clears the sleeping
+    /// flag of a static site, which has no container to start.
+    #[tokio::test]
+    async fn a_proxy_started_under_control_plane_still_wakes_a_static_site() {
+        let no_containers = Vec::<temps_entities::deployment_containers::Model>::new;
+        let changed = sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                // Read once to see that no container is involved, once to wake.
+                .append_query_results(vec![vec![sleeping_static_site()]])
+                .append_query_results(vec![no_containers()])
+                .append_query_results(vec![vec![sleeping_static_site()]])
+                .append_query_results(vec![no_containers()])
+                .append_exec_results(vec![changed.clone(), changed])
+                .into_connection(),
+        );
+        let (queue, _rx): (Arc<dyn temps_core::JobQueue>, _) =
+            temps_queue::BroadcastQueueService::create_job_queue_arc_with_receiver(16);
+        let settings = temps_config::AppSettings {
+            serve_profile: Some(temps_core::PROFILE_CONTROL_PLANE.to_string()),
+            ..Default::default()
+        };
+
+        let manager = on_demand_manager_for(
+            Some(&settings),
+            Some(Arc::new(NoopLifecycle)),
+            db.clone(),
+            config_service(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![settings_row(Some("control-plane"))]]),
+            ),
+            queue,
+        )
+        .expect("a proxy with Docker has an on-demand manager under every profile");
+        manager
+            .wake_environment(1, 1)
+            .await
+            .expect("a static site wakes without a container");
+
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("manager dropped, leaving one DB reference")
+            .into_transaction_log();
+        assert!(
+            format!("{log:?}").contains("SET sleeping = false"),
+            "{log:?}"
+        );
     }
 
     fn sleeping_entry(domain: &str, env_id: i32) -> SleepingEnvironmentEntry {
@@ -964,6 +1193,42 @@ mod on_demand_callback_tests {
             "a domain absent from the latest load must be cleared"
         );
         assert!(manager.get_sleeping_environment("b.example.com").is_some());
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    /// The standalone proxy's shutdown path is built from the data directory
+    /// alone: it takes and keeps no database handle (ADR-134), and its
+    /// cleanup removes its own temporary directory and nothing beside it.
+    #[tokio::test]
+    async fn shutdown_cleanup_is_built_from_the_data_directory_alone() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let temp = dir.path().join("temp");
+        std::fs::create_dir_all(temp.join("upload")).expect("create temp");
+        std::fs::write(temp.join("upload").join("part"), b"partial").expect("write temp file");
+        let kept = dir.path().join("dns");
+        std::fs::create_dir_all(&kept).expect("create a sibling directory");
+        std::fs::write(kept.join("snapshot.json"), b"{}").expect("write a sibling file");
+
+        let signal = CtrlCShutdownSignal::new(Duration::from_secs(5), dir.path().to_path_buf());
+        signal.cleanup_resources().await;
+
+        assert!(!temp.exists(), "the temporary directory is removed");
+        assert!(
+            kept.join("snapshot.json").exists(),
+            "nothing else in the data directory is touched"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cleanup_without_a_temporary_directory_does_nothing() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let signal = CtrlCShutdownSignal::new(Duration::from_secs(5), dir.path().to_path_buf());
+        signal.cleanup_resources().await;
+        assert!(dir.path().exists());
     }
 }
 

@@ -107,6 +107,11 @@ export function touchedSections(assignments: Assignment[], document: JsonObject 
  * document, so starting from the current one keeps every other setting.
  */
 export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefined, assignments: Assignment[]): JsonObject {
+  // The server keeps its own value and reports success, so refuse it here.
+  const recorded = [...Object.keys(fromFile ?? {}), ...assignments.map((a) => a.path[0] as string)].find((name) =>
+    SERVER_RECORDED_SETTINGS.has(name),
+  )
+  if (recorded) throw new ValidationError(`"${recorded}" is recorded by Temps itself and cannot be set`)
   if (fromFile) {
     rejectUnknownSectionFields(fromFile)
     rejectOwnCommandChanges(current, fromFile)
@@ -152,6 +157,13 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
 export const WRITE_ONLY_SETTINGS: Record<string, readonly string[]> = {
   geo: ['maxmind_license_key', 'clear_maxmind_license_key'],
 }
+
+/**
+ * Whole settings a starting server records about itself. A write never
+ * changes them and no response shows them, so a file saved from
+ * `temps settings get` does not carry them.
+ */
+export const SERVER_RECORDED_SETTINGS: ReadonlySet<string> = new Set(['console_version', 'serve_profile'])
 
 /**
  * What the server records about itself. A response shows them and a settings

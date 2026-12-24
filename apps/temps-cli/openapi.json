@@ -7311,6 +7311,14 @@
               }
             ]
           },
+          "serve_profile": {
+            "default": null,
+            "description": "Serve profile (`full` or `control-plane`) the console last started\nwith. A standalone `temps proxy` reads it before it starts or stops a\nlocal container; `None` (never recorded) restricts nothing.\nSelf-recorded like `console_version`: never in or through the API.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session_lifetime_hours": {
             "default": 168,
             "description": "How long a console session lasts after sign-in, in hours. Applies to\nsessions issued after a change; existing sessions keep the expiry\nthey were issued with. Defaults to 168 (7 days). Values outside\n[`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are\nrefused by the settings API and clamped on read\n([`AppSettings::effective_session_lifetime_hours`]).",
@@ -19100,6 +19108,34 @@
         ],
         "type": "object"
       },
+      "ControlPlaneMachine": {
+        "description": "The control plane's machine.",
+        "properties": {
+          "database_address": {
+            "$ref": "#/components/schemas/DatabaseAddressKind"
+          },
+          "key_material": {
+            "$ref": "#/components/schemas/KeyMaterialLocation"
+          },
+          "public_proxy": {
+            "$ref": "#/components/schemas/PublicProxyPlacement"
+          },
+          "roles": {
+            "description": "What this machine does.",
+            "items": {
+              "$ref": "#/components/schemas/TopologyRole"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roles",
+          "key_material",
+          "database_address",
+          "public_proxy"
+        ],
+        "type": "object"
+      },
       "ControlPlaneReachCause": {
         "description": "Which of the two checks found containers cannot reach Temps.",
         "enum": [
@@ -19221,6 +19257,14 @@
           }
         },
         "type": "object"
+      },
+      "ControlPlaneWorkloads": {
+        "description": "Whether applications, builds and managed services are placed on the\nmachine that holds the installation key and the database credentials.\n\nThis is the placement policy, not a check of what runs there.",
+        "enum": [
+          "placed_here",
+          "not_placed_existing_unchecked"
+        ],
+        "type": "string"
       },
       "ConversationContext": {
         "description": "How much of the model's context the chat fills right now: the prompt size\nof its latest request, which is the whole conversation, the system framing\nand the tool definitions as the model last saw them.",
@@ -26028,6 +26072,15 @@
           "max_target_length"
         ],
         "type": "object"
+      },
+      "DatabaseAddressKind": {
+        "description": "The kind of address the control plane reaches its database at. It does not\nsay which machine PostgreSQL runs on.",
+        "enum": [
+          "local_address",
+          "other_address",
+          "unknown"
+        ],
+        "type": "string"
       },
       "DatabaseBackupListResponse": {
         "properties": {
@@ -48379,6 +48432,13 @@
             "description": "Full platform string (e.g., \"linux/amd64\")",
             "type": "string"
           },
+          "repo_digests": {
+            "description": "Registry digests of this image (`repository@sha256:...`). Empty for an\nimage that never touched a registry, and when the agent that answered\npredates this field.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "size_bytes": {
             "description": "Image size in bytes",
             "format": "int64",
@@ -53759,6 +53819,16 @@
         "enum": [
           "workspace",
           "chat"
+        ],
+        "type": "string"
+      },
+      "KeyMaterialLocation": {
+        "description": "Where the control plane read the installation key from.",
+        "enum": [
+          "data_directory",
+          "injected_file",
+          "environment",
+          "unknown"
         ],
         "type": "string"
       },
@@ -74095,6 +74165,31 @@
         ],
         "type": "object"
       },
+      "ProxyMachine": {
+        "description": "A separate `temps proxy` process (split topology).",
+        "properties": {
+          "holds_key_material": {
+            "description": "A separate proxy reads the database and the installation key like the\ncontrol plane does, so its machine holds them too.",
+            "type": "boolean"
+          },
+          "hostname": {
+            "description": "The host name the process reported.",
+            "type": "string"
+          },
+          "shares_control_plane_host_name": {
+            "description": "Whether it reported the same host name as the control plane. `None`\nwhen the control plane's own host name is unknown. A host name is not\na machine identity (two machines can share one, and containers on one\nmachine report different ones), so this is never taken as proof that\nthe proxy runs on the control plane's machine.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hostname",
+          "holds_key_material"
+        ],
+        "type": "object"
+      },
       "PublicAccessResponse": {
         "description": "A sandbox's public-access rules.",
         "properties": {
@@ -75024,6 +75119,16 @@
           "presets"
         ],
         "type": "object"
+      },
+      "PublicProxyPlacement": {
+        "description": "Which process takes public traffic on the control plane.",
+        "enum": [
+          "in_process",
+          "separate_process",
+          "not_reporting",
+          "unknown"
+        ],
+        "type": "string"
       },
       "PublicRepositoryInfo": {
         "description": "Public repository information",
@@ -97914,6 +98019,77 @@
         },
         "type": "object"
       },
+      "TopologyLayout": {
+        "description": "The shape of the installation, by where new workloads are placed.",
+        "enum": [
+          "single_host",
+          "workers_and_control_plane",
+          "workers_only"
+        ],
+        "type": "string"
+      },
+      "TopologyRole": {
+        "description": "Something a machine does.",
+        "enum": [
+          "console_api",
+          "public_ingest",
+          "public_proxy",
+          "key_material",
+          "workloads",
+          "builds"
+        ],
+        "type": "string"
+      },
+      "TopologyStatus": {
+        "description": "Which roles this installation runs on which machines.",
+        "properties": {
+          "control_plane": {
+            "$ref": "#/components/schemas/ControlPlaneMachine"
+          },
+          "control_plane_workloads": {
+            "$ref": "#/components/schemas/ControlPlaneWorkloads"
+          },
+          "docs_url": {
+            "description": "Where the layouts and what each protects are documented.",
+            "example": "https://temps.sh/docs/multi-node#trust-boundaries",
+            "type": "string"
+          },
+          "layout": {
+            "$ref": "#/components/schemas/TopologyLayout"
+          },
+          "profile": {
+            "description": "The serve profile: `full` or `control-plane`.",
+            "example": "full",
+            "type": "string"
+          },
+          "proxies": {
+            "description": "Separate proxy processes that are reporting, at most 20.",
+            "items": {
+              "$ref": "#/components/schemas/ProxyMachine"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "description": "The layout in one or two plain sentences.",
+            "example": "Applications and builds are placed on the same machine as the console, the database credentials and the installation key.",
+            "type": "string"
+          },
+          "workers": {
+            "$ref": "#/components/schemas/WorkerRoles"
+          }
+        },
+        "required": [
+          "layout",
+          "summary",
+          "control_plane_workloads",
+          "profile",
+          "control_plane",
+          "proxies",
+          "workers",
+          "docs_url"
+        ],
+        "type": "object"
+      },
       "TraceProject": {
         "properties": {
           "id": {
@@ -109035,6 +109211,77 @@
             "type": "object"
           }
         ]
+      },
+      "WorkerRoles": {
+        "description": "Worker nodes, counted by what they are for and by what they can take now.\nThe node list names each one.",
+        "properties": {
+          "accepting_applications": {
+            "description": "Workers any deployment can be placed on now, by the scheduler's rules:\nactive, a recent heartbeat, not dedicated, and nothing blocking\nplacement.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "accepting_builds": {
+            "description": "Build-only nodes a build can be placed on now, by the same rules.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "accepting_dedicated": {
+            "description": "Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by\nthe same rules, but only from environments that select them.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "active": {
+            "description": "Workers whose status is `active`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "applications": {
+            "description": "Joined workers that are for applications, whatever their state.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "builders": {
+            "description": "Joined build-only nodes (`temps.sh/role=builder`), whatever their state.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "edges": {
+            "description": "Dedicated edges (`temps.sh/role=edge`): public traffic, no workloads.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "public_ingress": {
+            "description": "Workers an administrator turned public ingress on for.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Every joined worker, whatever its state.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "active",
+          "applications",
+          "builders",
+          "accepting_applications",
+          "accepting_dedicated",
+          "accepting_builds",
+          "edges",
+          "public_ingress"
+        ],
+        "type": "object"
       },
       "WorkflowAwaitedEventResponse": {
         "description": "The event a waiting run is suspended on.",
@@ -168976,6 +169223,63 @@
           }
         ],
         "summary": "Get public IP address of the server",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
+    "/platform/topology": {
+      "get": {
+        "description": "States where the console, the public proxy, the installation key and the\ndatabase credentials are, and whether applications and builds are placed on\nthat same machine. It reports the placement policy; it does not check what\nalready runs there. Always present, in every profile and with no worker\njoined: a single machine is a layout too.",
+        "operationId": "get_topology",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyStatus"
+                }
+              }
+            },
+            "description": "The roles each machine runs"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The nodes could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Which roles this installation runs on which machines.",
         "tags": [
           "Platform"
         ]
