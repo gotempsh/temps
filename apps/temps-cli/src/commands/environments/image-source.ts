@@ -18,7 +18,8 @@ import type {
   PolicyKind,
   PutImageSourceRequest,
 } from '../../api/types.gen.js'
-import { call, confirmRisk, parseIntegerFlag } from '../../lib/command-kit.js'
+import { call, confirmRisk, fail, parseIntegerFlag } from '../../lib/command-kit.js'
+import { withSpinner } from '../../ui/spinner.js'
 import { ValidationError } from '../../utils/errors.js'
 import { formatRelativeTime, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
 import { connect, resolveTarget } from './workload.js'
@@ -170,9 +171,14 @@ export function buildImageSourceRequest(options: SetOptions): PutImageSourceRequ
   }
 }
 
-/** A saved source's configuration with only `paused` changed. */
+/**
+ * A saved source's configuration with only `paused` changed, for the version
+ * that was read: if the source is another one by the time this arrives, the
+ * server refuses it instead of putting the configuration read here back.
+ */
 export function withPaused(source: ImageSourceResponse, paused: boolean): PutImageSourceRequest {
   return {
+    version: source.version,
     image: source.image,
     policy: source.policy,
     tag: source.tag ?? null,
@@ -239,8 +245,50 @@ function printSource(name: string, source: ImageSourceResponse): void {
   newline()
 }
 
-async function fetchStatus(path: { project_id: number; environment_id: number }): Promise<ImageSourceStatusResponse> {
+interface SourcePath {
+  project_id: number
+  environment_id: number
+}
+
+async function fetchStatus(path: SourcePath): Promise<ImageSourceStatusResponse> {
   return call('Could not read the image source', () => getImageSource({ client, path }), 'Fetching image source...')
+}
+
+/** Whether a write was refused because the source is not the version it named any more. */
+function sourceChanged(response: Response | undefined, error: unknown): boolean {
+  return (
+    response?.status === 409 &&
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { title?: unknown }).title === 'Image Source Changed'
+  )
+}
+
+/**
+ * Send a write that names the version of the source this command read. When
+ * the server refuses it because the source changed meanwhile, read it again
+ * and say what it is now: nothing was written, and whether to repeat the
+ * command depends on what somebody else just did.
+ */
+async function write<T>(
+  what: string,
+  spinner: string,
+  name: string,
+  path: SourcePath,
+  request: () => Promise<{ data?: T; error?: unknown; response?: Response }>,
+): Promise<T> {
+  const { data, error, response } = await withSpinner(spinner, request)
+  if (sourceChanged(response, error)) {
+    const now = (await fetchStatus(path)).source
+    const state = now
+      ? `${name} now follows ${now.image} (${describePolicy(now)}${now.paused ? ', paused' : ''})`
+      : `${name} no longer follows an image`
+    throw new Error(
+      `${what}: the image source was changed or removed while this command ran, so nothing was written. ${state}. Run the command again if it still applies.`,
+    )
+  }
+  if (response ? !response.ok : error !== undefined && error !== null) fail(what, error)
+  return data as T
 }
 
 async function showCmd(environment: string, options: TargetOptions): Promise<void> {
@@ -264,16 +312,17 @@ async function setCmd(environment: string, options: SetOptions): Promise<void> {
   const body = buildImageSourceRequest(options)
   await connect()
   const target = await resolveTarget(options.project, environment)
-  const saved = await call(
-    'Could not save the image source',
-    () => putImageSource({ client, path: { project_id: target.projectId, environment_id: target.environmentId }, body }),
-    'Saving image source...',
+  const path = { project_id: target.projectId, environment_id: target.environmentId }
+  const name = `${target.projectSlug}/${target.environmentSlug}`
+  // Replaces the source that is there now, and only that one.
+  const current = (await fetchStatus(path)).source
+  const saved = await write('Could not save the image source', 'Saving image source...', name, path, () =>
+    putImageSource({ client, path, body: current ? { ...body, version: current.version } : body }),
   )
   if (options.json) {
     json(saved)
     return
   }
-  const name = `${target.projectSlug}/${target.environmentSlug}`
   success(saved.paused ? `${name} is set to follow ${saved.image} (paused)` : `${name} follows ${saved.image}; the next scan deploys what it finds`)
   printSource(name, saved)
 }
@@ -282,15 +331,12 @@ async function syncCmd(environment: string, options: SyncOptions): Promise<void>
   await connect()
   const target = await resolveTarget(options.project, environment)
   const redeploy = options.redeploy ?? false
-  const synced = await call(
-    'Could not request a scan',
-    () =>
-      syncImageSource({
-        client,
-        path: { project_id: target.projectId, environment_id: target.environmentId },
-        body: { redeploy },
-      }),
-    'Requesting a scan...',
+  const path = { project_id: target.projectId, environment_id: target.environmentId }
+  const name = `${target.projectSlug}/${target.environmentSlug}`
+  const current = (await fetchStatus(path)).source
+  if (!current) throw new Error(`${name} follows no image, so there is nothing to scan`)
+  const synced = await write('Could not request a scan', 'Requesting a scan...', name, path, () =>
+    syncImageSource({ client, path, body: { version: current.version, redeploy } }),
   )
   if (options.json) {
     json(synced)
@@ -298,8 +344,8 @@ async function syncCmd(environment: string, options: SyncOptions): Promise<void>
   }
   success(
     redeploy
-      ? `Scan requested for ${target.projectSlug}/${target.environmentSlug}; it deploys what the registry serves unless the environment already runs it`
-      : `Scan requested for ${target.projectSlug}/${target.environmentSlug}; a new image is deployed when found`,
+      ? `Scan requested for ${name} (${synced.image}); it deploys what the registry serves unless the environment already runs it`
+      : `Scan requested for ${name} (${synced.image}); a new image is deployed when found`,
   )
 }
 
@@ -310,10 +356,13 @@ async function pauseCmd(environment: string, options: TargetOptions, paused: boo
   const name = `${target.projectSlug}/${target.environmentSlug}`
   const status = await fetchStatus(path)
   if (!status.source) throw new Error(`${name} follows no image, so there is nothing to ${paused ? 'pause' : 'resume'}`)
-  const saved = await call(
+  const current = status.source
+  const saved = await write(
     paused ? 'Could not pause the image source' : 'Could not resume the image source',
-    () => putImageSource({ client, path, body: withPaused(status.source as ImageSourceResponse, paused) }),
     paused ? 'Pausing...' : 'Resuming...',
+    name,
+    path,
+    () => putImageSource({ client, path, body: withPaused(current, paused) }),
   )
   if (options.json) {
     json(saved)
@@ -333,12 +382,17 @@ async function removeCmd(environment: string, options: RemoveOptions): Promise<v
     [`${name} will stop following ${status.source.image}. It keeps its current deployment and is no longer redeployed when the registry changes.`],
     'Stop following this image?',
     options.yes,
+    options.json,
   )
   if (!confirmed) return
-  await call('Could not remove the image source', () => deleteImageSource({ client, path }), 'Removing image source...')
+  // The source that was named in the question, and no other.
+  const current = status.source
+  await write('Could not remove the image source', 'Removing image source...', name, path, () =>
+    deleteImageSource({ client, path, query: { version: current.version } }),
+  )
   if (options.json) {
-    json({ removed: true, image: status.source.image })
+    json({ removed: true, image: current.image })
     return
   }
-  success(`${name} no longer follows ${status.source.image}`)
+  success(`${name} no longer follows ${current.image}`)
 }

@@ -42,9 +42,11 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { problemDetail } from '@/lib/api-problem'
 import {
   POLICIES,
+  describeFollowed,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
+  isSourceChanged,
   nextPoll,
   requestOf,
   scanSummary,
@@ -118,6 +120,7 @@ export function EnvironmentImageSourceCard({
       )}
       {query.data && (
         <ImageSourceForm
+          key={environmentId}
           projectId={projectId}
           environmentId={environmentId}
           status={query.data}
@@ -141,12 +144,19 @@ function ImageSourceForm({
   const queryClient = useQueryClient()
   const [confirmRemove, setConfirmRemove] = useState(false)
 
-  // `values` follows what the server saved: the form reloads after a save,
-  // and stays as typed while scan results (which are not form values) arrive.
+  // The saved source the form holds. It follows what the server saved while
+  // nothing is being edited. While something is, the edits stay whatever a
+  // refetch brings, and saving them names this version, so the server
+  // refuses them rather than replace a change somebody else made meanwhile.
+  const [loaded, setLoaded] = useState(source)
   const form = useForm<ImageSourceFormValues>({
     resolver: zodResolver(imageSourceSchema),
-    values: formValuesOf(source),
+    values: formValuesOf(loaded),
   })
+  const dirty = form.formState.isDirty
+  const changedElsewhere =
+    (source?.version ?? null) !== (loaded?.version ?? null)
+  if (changedElsewhere && !dirty) setLoaded(source)
 
   // A read that started before the change would put the old state back when
   // it lands, so it is cancelled before the answer to the change is stored.
@@ -156,16 +166,30 @@ function ImageSourceForm({
     queryClient.setQueryData(queryKey, next)
   }
 
+  // A write was refused because the source is not the one this page read.
+  // Read it again, show it, and say that nothing was written.
+  const reloadAfterConflict = async (what: string) => {
+    const queryKey = getImageSourceQueryKey({ path })
+    await queryClient.invalidateQueries({ queryKey })
+    const fresh = queryClient.getQueryData<ImageSourceStatusResponse>(queryKey)
+    setLoaded(fresh?.source ?? null)
+    setConfirmRemove(false)
+    toast.error('The image source was changed elsewhere', {
+      description: `${what} The page now shows what is saved.`,
+    })
+  }
+
   const save = useMutation({
     mutationFn: async (values: ImageSourceFormValues) =>
       (
         await putImageSource({
           path,
-          body: requestOf(values),
+          body: requestOf(values, loaded?.version),
           throwOnError: true,
         })
       ).data,
     onSuccess: async (saved) => {
+      setLoaded(saved)
       await store({ ...status, configured: true, source: saved })
       toast.success(
         source
@@ -174,9 +198,13 @@ function ImageSourceForm({
       )
     },
     onError: (error) =>
-      toast.error('Could not save the image source', {
-        description: problemDetail(error, 'Nothing was changed.'),
-      }),
+      isSourceChanged(error)
+        ? reloadAfterConflict(
+            'Your changes were not saved; make them again if they still apply.'
+          )
+        : toast.error('Could not save the image source', {
+            description: problemDetail(error, 'Nothing was changed.'),
+          }),
   })
 
   const scan = useMutation({
@@ -184,7 +212,7 @@ function ImageSourceForm({
       (
         await syncImageSource({
           path,
-          body: { redeploy },
+          body: { version: source?.version ?? '', redeploy },
           throwOnError: true,
         })
       ).data,
@@ -197,16 +225,23 @@ function ImageSourceForm({
       )
     },
     onError: (error) =>
-      toast.error('Could not request a scan', {
-        description: problemDetail(error, 'Try again.'),
-      }),
+      isSourceChanged(error)
+        ? reloadAfterConflict('No scan was requested.')
+        : toast.error('Could not request a scan', {
+            description: problemDetail(error, 'Try again.'),
+          }),
   })
 
   const remove = useMutation({
     mutationFn: async () => {
-      await deleteImageSource({ path, throwOnError: true })
+      await deleteImageSource({
+        path,
+        query: { version: source?.version ?? '' },
+        throwOnError: true,
+      })
     },
     onSuccess: async () => {
+      setLoaded(null)
       await store({ ...status, configured: false, source: null })
       // Whether an image can be followed here is not in the answer to a
       // removal, and nothing polls once the source is gone: ask again, so a
@@ -218,14 +253,18 @@ function ImageSourceForm({
       toast.success('The environment no longer follows an image')
     },
     onError: (error) =>
-      toast.error('Could not remove the image source', {
-        description: problemDetail(error, 'It was left in place.'),
-      }),
+      isSourceChanged(error)
+        ? reloadAfterConflict('It was not removed.')
+        : toast.error('Could not remove the image source', {
+            description: problemDetail(error, 'It was left in place.'),
+          }),
   })
 
   const policy = useWatch({ control: form.control, name: 'policy' })
   const busy = save.isPending || scan.isPending || remove.isPending
   const editable = status.available
+  // A scan reads what is saved, not what is typed.
+  const saved = source ? describeFollowed(source) : ''
 
   return (
     <div className="space-y-4">
@@ -240,6 +279,28 @@ function ImageSourceForm({
       )}
 
       {source && <ImageSourceState source={source} />}
+
+      {changedElsewhere && dirty && (
+        <Alert variant="warning">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>The image source was changed elsewhere</AlertTitle>
+          <AlertDescription className="space-y-2">
+            <p className="[overflow-wrap:anywhere]">
+              {source
+                ? `It now follows ${saved}. Your edits were made on an earlier version and cannot be saved over it.`
+                : 'It was removed. Your edits were made on it and cannot be saved.'}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setLoaded(source)}
+            >
+              Load saved
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
 
       <Form {...form}>
         <form
@@ -412,6 +473,13 @@ function ImageSourceForm({
                     <FormDescription>
                       Keep this configuration and stop checking the registry.
                     </FormDescription>
+                    {loaded && field.value !== loaded.paused && (
+                      <p className="text-xs text-warning-strong">
+                        {field.value
+                          ? 'Not paused yet: the registry is still checked until you save.'
+                          : 'Still paused: the registry is not checked until you save.'}
+                      </p>
+                    )}
                   </div>
                   <FormControl>
                     <Switch
@@ -430,21 +498,35 @@ function ImageSourceForm({
             <Button
               type="submit"
               size="sm"
-              disabled={!editable || busy || !form.formState.isDirty}
+              disabled={
+                !editable || busy || !dirty || (changedElsewhere && dirty)
+              }
             >
               {save.isPending && (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               )}
               {source ? 'Save' : 'Follow image'}
             </Button>
+            {source && dirty && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={() => form.reset()}
+              >
+                Discard
+              </Button>
+            )}
             {source && (
               <>
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={!editable || busy || source.paused}
-                  title="Read the registry now instead of waiting for the next check"
+                  disabled={!editable || busy || source.paused || dirty}
+                  aria-describedby={dirty ? 'image-source-unsaved' : undefined}
+                  title={`Read the registry now for ${saved}, instead of waiting for the next check`}
                   onClick={() => scan.mutate(false)}
                 >
                   {scan.isPending && scan.variables === false && (
@@ -456,8 +538,9 @@ function ImageSourceForm({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={!editable || busy || source.paused}
-                  title="Deploy what the registry serves now, even if it was deployed before: after a failed deployment, or to return to it after a rollback. Nothing happens if it is already running."
+                  disabled={!editable || busy || source.paused || dirty}
+                  aria-describedby={dirty ? 'image-source-unsaved' : undefined}
+                  title={`Deploy what the registry serves now for ${saved}, even if it was deployed before: after a failed deployment, or to return to it after a rollback. Nothing happens if it is already running.`}
                   onClick={() => scan.mutate(true)}
                 >
                   {scan.isPending && scan.variables === true && (
@@ -478,6 +561,15 @@ function ImageSourceForm({
               </>
             )}
           </div>
+          {source && dirty && (
+            <p
+              id="image-source-unsaved"
+              className="text-xs text-muted-foreground [overflow-wrap:anywhere]"
+            >
+              Scan now and Deploy again read the saved image, {saved}, not what
+              is typed here. Save or discard your changes to use them.
+            </p>
+          )}
         </form>
       </Form>
 

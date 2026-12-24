@@ -526,6 +526,20 @@ export const PROJECT_SETTINGS_INDEX: readonly ProjectSettingEntry[] = [
     keywords: ['volume', 'disk', 'persistent storage', 'mount'],
   },
   {
+    anchor: settingAnchor('environment-image-source'),
+    title: 'Image source',
+    page: ENVIRONMENT,
+    query: ENVIRONMENT_SETTINGS,
+    keywords: [
+      'follow an image',
+      'registry',
+      'image tag',
+      'deploy when the image changes',
+      'pull',
+      'scan',
+    ],
+  },
+  {
     anchor: settingAnchor('environment-access-control'),
     title: 'Environment access control',
     page: ENVIRONMENT,

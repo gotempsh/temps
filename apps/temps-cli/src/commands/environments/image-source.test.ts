@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { registerEnvironmentsCommands } from './index.js'
 import { buildImageSourceRequest, describeNextScan, withPaused } from './image-source.js'
 import type { ImageSourceResponse } from '../../api/types.gen.js'
 import { runWithApi } from '../../lib/mock-api.js'
+import * as prompts from '../../ui/prompts.js'
 
 const DIGEST = `sha256:${'ab12'.repeat(16)}`
 const SOURCE = '/projects/4/environments/7/image-source'
@@ -13,6 +14,7 @@ const SOURCE = '/projects/4/environments/7/image-source'
 function source(overrides: Partial<ImageSourceResponse> = {}): ImageSourceResponse {
   return {
     id: 1,
+    version: '1.0',
     project_id: 4,
     environment_id: 7,
     image: 'ghcr.io/org/app',
@@ -116,9 +118,10 @@ describe('buildImageSourceRequest', () => {
   })
 })
 
-test('withPaused changes nothing but the pause', () => {
-  const saved = source({ policy: 'semver', tag: null, semver_range: '>=1.0.0', tag_pattern: 'v(.*)', interval_seconds: 900 })
+test('withPaused changes nothing but the pause, for the version that was read', () => {
+  const saved = source({ version: '1.3', policy: 'semver', tag: null, semver_range: '>=1.0.0', tag_pattern: 'v(.*)', interval_seconds: 900 })
   expect(withPaused(saved, true)).toEqual({
+    version: '1.3',
     image: 'ghcr.io/org/app',
     policy: 'semver',
     tag: null,
@@ -149,7 +152,7 @@ describe('temps environments image-source', () => {
     const run = await runWithApi(
       registerEnvironmentsCommands,
       [...base, 'set', 'production', '-p', '4', '--image', 'ghcr.io/org/app', '--tag', 'latest', '--interval', '120'],
-      { ...ENVIRONMENTS, [`PUT ${SOURCE}`]: source({ interval_seconds: 120 }) },
+      { ...ENVIRONMENTS, [`GET ${SOURCE}`]: status(null), [`PUT ${SOURCE}`]: source({ interval_seconds: 120 }) },
     )
     expect(run.error).toBeUndefined()
     expect(run.bodies).toEqual([
@@ -162,12 +165,32 @@ describe('temps environments image-source', () => {
     expect(run.stdout).toContain('tag latest')
   })
 
+  test('set replaces the source it read, and no other', async () => {
+    const run = await runWithApi(
+      registerEnvironmentsCommands,
+      [...base, 'set', 'production', '-p', '4', '--image', 'ghcr.io/org/api', '--tag', 'stable'],
+      {
+        ...ENVIRONMENTS,
+        [`GET ${SOURCE}`]: status(source({ version: '1.6' })),
+        [`PUT ${SOURCE}`]: source({ version: '1.7', image: 'ghcr.io/org/api', tag: 'stable' }),
+      },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.bodies).toEqual([
+      {
+        request: `PUT ${SOURCE}`,
+        body: { version: '1.6', image: 'ghcr.io/org/api', policy: 'tag', tag: 'stable', semver_range: null, tag_pattern: null, paused: false },
+      },
+    ])
+  })
+
   test('a refused save names the reason and exits non-zero', async () => {
     const run = await runWithApi(
       registerEnvironmentsCommands,
       [...base, 'set', 'production', '-p', '4', '--image', 'ghcr.io/org/app', '--tag', 'latest'],
       {
         ...ENVIRONMENTS,
+        [`GET ${SOURCE}`]: status(null),
         [`PUT ${SOURCE}`]: Response.json(
           { title: 'Insufficient Permissions', status: 403, detail: 'This operation requires the deployments:create permission' },
           { status: 403 },
@@ -220,11 +243,22 @@ describe('temps environments image-source', () => {
   test('sync --redeploy asks for a redeploy', async () => {
     const run = await runWithApi(registerEnvironmentsCommands, [...base, 'sync', 'production', '-p', '4', '--redeploy'], {
       ...ENVIRONMENTS,
-      [`POST ${SOURCE}/sync`]: source(),
+      [`GET ${SOURCE}`]: status(source({ version: '1.2' })),
+      [`POST ${SOURCE}/sync`]: source({ version: '1.2' }),
     })
     expect(run.error).toBeUndefined()
-    expect(run.bodies).toEqual([{ request: `POST ${SOURCE}/sync`, body: { redeploy: true } }])
+    expect(run.bodies).toEqual([{ request: `POST ${SOURCE}/sync`, body: { version: '1.2', redeploy: true } }])
     expect(run.stdout).toContain('deploys what the registry serves unless the environment already runs it')
+    expect(run.stdout).toContain('ghcr.io/org/app')
+  })
+
+  test('sync on an environment that follows nothing asks for no scan', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, 'sync', 'production', '-p', '4'], {
+      ...ENVIRONMENTS,
+      [`GET ${SOURCE}`]: status(null),
+    })
+    expect(run.error?.message).toContain('follows no image')
+    expect(run.requests.some(request => request.startsWith('POST '))).toBe(false)
   })
 
   test('pause saves the same configuration, paused', async () => {
@@ -238,10 +272,76 @@ describe('temps environments image-source', () => {
     expect(run.bodies).toEqual([
       {
         request: `PUT ${SOURCE}`,
-        body: { image: 'ghcr.io/org/app', policy: 'semver', tag: null, semver_range: '>=1.0.0', tag_pattern: null, interval_seconds: 900, paused: true },
+        body: { version: '1.0', image: 'ghcr.io/org/app', policy: 'semver', tag: null, semver_range: '>=1.0.0', tag_pattern: null, interval_seconds: 900, paused: true },
       },
     ])
     expect(run.stdout).toContain('no longer scans ghcr.io/org/app')
+  })
+
+  // Somebody points the environment at another image between this command's
+  // read and its write. Sending the configuration that was read would put
+  // the old image back; the server refuses it, and the command says what the
+  // environment follows now instead of a bare "conflict".
+  const CHANGED = () =>
+    Response.json(
+      { title: 'Image Source Changed', status: 409, detail: 'The image source is not the one this request was made for' },
+      { status: 409 },
+    )
+
+  test.each([
+    ['pause', ['pause', 'production', '-p', '4'], `PUT ${SOURCE}`, 'Could not pause the image source'],
+    ['resume', ['resume', 'production', '-p', '4'], `PUT ${SOURCE}`, 'Could not resume the image source'],
+    ['set', ['set', 'production', '-p', '4', '--image', 'ghcr.io/org/app', '--tag', 'latest'], `PUT ${SOURCE}`, 'Could not save the image source'],
+    ['sync', ['sync', 'production', '-p', '4', '--redeploy'], `POST ${SOURCE}/sync`, 'Could not request a scan'],
+    ['remove', ['remove', 'production', '-p', '4', '--yes'], `DELETE ${SOURCE}`, 'Could not remove the image source'],
+  ])('%s of a source that changed meanwhile writes nothing and says what is followed now', async (_name, argv, write, what) => {
+    let reads = 0
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, ...argv], {
+      ...ENVIRONMENTS,
+      'GET /projects/4': { id: 4, slug: 'web', name: 'Web' },
+      [`GET ${SOURCE}`]: () => {
+        reads += 1
+        return status(reads === 1 ? source({ version: '1.0' }) : source({ version: '1.1', image: 'ghcr.io/org/api', tag: 'stable', paused: true }))
+      },
+      [write]: CHANGED,
+    })
+    expect(run.error?.message).toContain(what)
+    expect(run.error?.message).toContain('changed or removed while this command ran, so nothing was written')
+    expect(run.error?.message).toContain('now follows ghcr.io/org/api (tag stable, paused)')
+    expect(run.error?.message).toContain('Run the command again if it still applies')
+    expect(reads).toBe(2)
+    // One write, naming the version that was read; it is not repeated.
+    expect(run.requests.filter(request => request.startsWith(write)).length).toBe(1)
+    const sent = run.bodies.find(body => body.request === write)?.body as { version?: string } | undefined
+    if (sent) expect(sent.version).toBe('1.0')
+    else expect(run.requests).toContain(`${write}?version=1.0`)
+  })
+
+  test('a source removed meanwhile is reported as removed', async () => {
+    let reads = 0
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, 'pause', 'production', '-p', '4'], {
+      ...ENVIRONMENTS,
+      [`GET ${SOURCE}`]: () => {
+        reads += 1
+        return status(reads === 1 ? source() : null)
+      },
+      [`PUT ${SOURCE}`]: CHANGED,
+    })
+    expect(run.error?.message).toContain('no longer follows an image')
+  })
+
+  test('another conflict is reported as the server put it', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, 'sync', 'production', '-p', '4'], {
+      ...ENVIRONMENTS,
+      [`GET ${SOURCE}`]: status(source({ paused: true })),
+      [`POST ${SOURCE}/sync`]: Response.json(
+        { title: 'Image Source Is Paused', status: 409, detail: 'The image source of environment 7 in project 4 is paused' },
+        { status: 409 },
+      ),
+    })
+    expect(run.error?.message).toContain('Could not request a scan')
+    expect(run.error?.message).toContain('is paused')
+    expect(run.requests.filter(request => request === `GET ${SOURCE}`).length).toBe(1)
   })
 
   test('pause on an environment that follows nothing changes nothing', async () => {
@@ -260,8 +360,28 @@ describe('temps environments image-source', () => {
       [`DELETE ${SOURCE}`]: new Response(null, { status: 204 }),
     })
     expect(run.error).toBeUndefined()
-    expect(run.requests).toContain(`DELETE ${SOURCE}`)
+    expect(run.requests).toContain(`DELETE ${SOURCE}?version=1.0`)
     expect(run.stdout).toContain('no longer follows ghcr.io/org/app')
+  })
+
+  test('remove --json keeps its question off stdout', async () => {
+    const asked: Array<boolean | undefined> = []
+    const confirm = spyOn(prompts, 'promptConfirm').mockImplementation(async (options) => {
+      asked.push(options.toStderr)
+      return true
+    })
+    try {
+      const run = await runWithApi(registerEnvironmentsCommands, [...base, 'remove', 'production', '-p', '4', '--json'], {
+        ...ENVIRONMENTS,
+        [`GET ${SOURCE}`]: status(source()),
+        [`DELETE ${SOURCE}`]: new Response(null, { status: 204 }),
+      })
+      expect(run.error).toBeUndefined()
+      expect(JSON.parse(run.stdout)).toEqual({ removed: true, image: 'ghcr.io/org/app' })
+    } finally {
+      confirm.mockRestore()
+    }
+    expect(asked).toEqual([true])
   })
 
   test('remove without --yes and without a terminal deletes nothing', async () => {
@@ -271,6 +391,6 @@ describe('temps environments image-source', () => {
       { ...ENVIRONMENTS, [`GET ${SOURCE}`]: status(source()) },
       { stdin: '' },
     )
-    expect(run.requests).not.toContain(`DELETE ${SOURCE}`)
+    expect(run.requests.some(request => request.startsWith('DELETE '))).toBe(false)
   })
 })

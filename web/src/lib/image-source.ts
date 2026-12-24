@@ -138,13 +138,20 @@ export function formValuesOf(
  * are sent: the server refuses a tag with a version policy and a range or a
  * pattern with the tag policy, and a field hidden by a policy change may
  * still hold what was typed before.
+ *
+ * `version` is the saved source the form was loaded from. With it the server
+ * applies the change only if that is still what is saved, so an edit made on
+ * a page that is out of date is refused instead of replacing what somebody
+ * else saved meanwhile. A first save has none.
  */
 export function requestOf(
-  values: ImageSourceFormValues
+  values: ImageSourceFormValues,
+  version?: string | null
 ): PutImageSourceRequest {
   const text = (value: string) => (value.trim() === '' ? null : value.trim())
   const followsOneTag = values.policy === 'tag'
   return {
+    ...(version ? { version } : {}),
     image: values.image.trim(),
     policy: values.policy,
     tag: followsOneTag ? text(values.tag) : null,
@@ -152,6 +159,34 @@ export function requestOf(
     tag_pattern: followsOneTag ? null : text(values.tagPattern),
     interval_seconds: Number(values.intervalSeconds),
     paused: values.paused,
+  }
+}
+
+/**
+ * Whether a write was refused because the image source is not the one the
+ * page read any more: somebody changed, replaced or removed it meanwhile.
+ * Nothing was written; the page has to read it again.
+ */
+export function isSourceChanged(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const problem = error as { status?: unknown; title?: unknown }
+  return problem.status === 409 && problem.title === 'Image Source Changed'
+}
+
+/** What a saved source follows, in a few words: the image and how its tag is picked. */
+export function describeFollowed(source: ImageSourceResponse): string {
+  const pattern = source.tag_pattern
+    ? `, tags matching ${source.tag_pattern}`
+    : ''
+  switch (source.policy) {
+    case 'tag':
+      return `${source.image}:${source.tag ?? ''}`
+    case 'semver':
+      return `${source.image}, highest version in ${source.semver_range ?? '*'}${pattern}`
+    case 'numerical':
+      return `${source.image}, highest number${pattern}`
+    case 'alphabetical':
+      return `${source.image}, last in order${pattern}`
   }
 }
 

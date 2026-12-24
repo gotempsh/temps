@@ -5,9 +5,11 @@ import { expect, test } from 'bun:test'
 import type { ImageSourceResponse } from '@/api/client'
 import {
   EMPTY_IMAGE_SOURCE,
+  describeFollowed,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
+  isSourceChanged,
   nextPoll,
   requestOf,
   scanIsDue,
@@ -22,6 +24,7 @@ function source(
 ): ImageSourceResponse {
   return {
     id: 1,
+    version: '1.0',
     project_id: 3,
     environment_id: 8,
     image: 'ghcr.io/org/app',
@@ -184,6 +187,49 @@ test('a saved source fills the form, and saving it unchanged sends it back', () 
     paused: true,
   })
   expect(formValuesOf(null)).toEqual(EMPTY_IMAGE_SOURCE)
+})
+
+test('a change names the saved source it was made on, and a first save names none', () => {
+  const values = formValuesOf(source())
+  expect(requestOf(values, '1.0')).toEqual({
+    ...requestOf(values),
+    version: '1.0',
+  })
+  for (const none of [undefined, null, '']) {
+    expect('version' in requestOf(values, none)).toBe(false)
+  }
+})
+
+test('only the refusal for a source that changed is told apart from other conflicts', () => {
+  expect(
+    isSourceChanged({ status: 409, title: 'Image Source Changed', detail: '…' })
+  ).toBe(true)
+  // A paused source also answers 409, and is not a reason to reload.
+  expect(
+    isSourceChanged({ status: 409, title: 'Image Source Is Paused' })
+  ).toBe(false)
+  expect(isSourceChanged({ status: 403, title: 'Image Source Changed' })).toBe(
+    false
+  )
+  expect(isSourceChanged(new Error('offline'))).toBe(false)
+  expect(isSourceChanged(null)).toBe(false)
+})
+
+test('what a saved source follows is named with its image and its policy', () => {
+  expect(describeFollowed(source())).toBe('ghcr.io/org/app:latest')
+  expect(
+    describeFollowed(
+      source({ policy: 'semver', tag: null, semver_range: '>=1.0.0, <2.0.0' })
+    )
+  ).toBe('ghcr.io/org/app, highest version in >=1.0.0, <2.0.0')
+  expect(
+    describeFollowed(
+      source({ policy: 'numerical', tag: null, tag_pattern: 'build-(\\d+)' })
+    )
+  ).toBe('ghcr.io/org/app, highest number, tags matching build-(\\d+)')
+  expect(describeFollowed(source({ policy: 'alphabetical', tag: null }))).toBe(
+    'ghcr.io/org/app, last in order'
+  )
 })
 
 test('an interval set through the API stays selectable', () => {

@@ -32,6 +32,7 @@ function source(
 ): ImageSourceResponse {
   return {
     id: 1,
+    version: '1.0',
     project_id: 3,
     environment_id: 8,
     image: 'ghcr.io/org/app',
@@ -306,7 +307,269 @@ test('scan now and deploy again ask the server for different things', async () =
     )
   ).toBeTruthy()
 
-  expect(bodies).toEqual([{ redeploy: false }, { redeploy: true }])
+  // Each names the saved source it was asked for.
+  expect(bodies).toEqual([
+    { version: '1.0', redeploy: false },
+    { version: '1.0', redeploy: true },
+  ])
+  api.restore()
+})
+
+const CHANGED = {
+  title: 'Image Source Changed',
+  status: 409,
+  detail:
+    'The image source of environment 8 in project 3 is not the one this request was made for',
+}
+
+function button(view: ReturnType<typeof render>, name: string) {
+  return view.getByRole('button', { name }) as HTMLButtonElement
+}
+
+test('scan now and deploy again wait for unsaved edits, and say which image they read', async () => {
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse(configured()),
+    [`POST ${SOURCE}/sync`]: () => jsonResponse(source(), 202),
+  })
+  const view = renderCard()
+  await view.findByRole('button', { name: 'Scan now' })
+  expect(button(view, 'Scan now').disabled).toBe(false)
+  expect(button(view, 'Scan now').title).toContain('ghcr.io/org/app:latest')
+  expect(button(view, 'Deploy again').title).toContain('ghcr.io/org/app:latest')
+
+  // Another image is typed and not saved: a scan would still read the saved one.
+  await type(view, 'Image', 'ghcr.io/org/other')
+
+  expect(button(view, 'Scan now').disabled).toBe(true)
+  expect(button(view, 'Deploy again').disabled).toBe(true)
+  const reason = view.getByText(
+    /read the saved image, ghcr\.io\/org\/app:latest/
+  )
+  expect(reason.textContent).toContain('Save or discard your changes')
+  expect(button(view, 'Scan now').getAttribute('aria-describedby')).toBe(
+    reason.id
+  )
+  expect(api.called('POST', `${SOURCE}/sync`)).toBe(false)
+
+  await click(view, 'Discard')
+  expect((view.getByLabelText('Image') as HTMLInputElement).value).toBe(
+    'ghcr.io/org/app'
+  )
+  expect(button(view, 'Scan now').disabled).toBe(false)
+  expect(view.queryByText(/read the saved image/)).toBeNull()
+  api.restore()
+})
+
+test('a save names the version the form was loaded from, and a refused one reloads what is saved', async () => {
+  const bodies: unknown[] = []
+  let saved = source()
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse({ ...configured(), source: saved }),
+    [`PUT ${SOURCE}`]: async (request) => {
+      bodies.push(await request.json())
+      // Somebody else pointed the environment at another image meanwhile.
+      saved = source({
+        version: '1.4',
+        image: 'ghcr.io/org/api',
+        tag: 'stable',
+      })
+      return jsonResponse(CHANGED, 409)
+    },
+  })
+  const view = renderCard()
+  await view.findByRole('button', { name: 'Save' })
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('switch', { name: 'Paused' }))
+  })
+  await click(view, 'Save')
+
+  expect(
+    await view.findByText('The image source was changed elsewhere')
+  ).toBeTruthy()
+  expect(
+    await view.findByText(
+      'Your changes were not saved; make them again if they still apply. The page now shows what is saved.'
+    )
+  ).toBeTruthy()
+  expect(bodies).toEqual([
+    {
+      version: '1.0',
+      image: 'ghcr.io/org/app',
+      policy: 'tag',
+      tag: 'latest',
+      semver_range: null,
+      tag_pattern: null,
+      interval_seconds: 300,
+      paused: true,
+    },
+  ])
+  // What is saved now, not the edit that was refused.
+  await waitFor(() =>
+    expect((view.getByLabelText('Image') as HTMLInputElement).value).toBe(
+      'ghcr.io/org/api'
+    )
+  )
+  expect((view.getByLabelText('Tag') as HTMLInputElement).value).toBe('stable')
+  expect(
+    view.getByRole('switch', { name: 'Paused' }).getAttribute('aria-checked')
+  ).toBe('false')
+  expect(button(view, 'Save').disabled).toBe(true)
+  api.restore()
+})
+
+test('a scan or a removal asked for a source that changed is refused, said so, and reloaded', async () => {
+  let saved: ImageSourceResponse | null = source()
+  const removals: string[] = []
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () =>
+      jsonResponse(saved ? { ...configured(), source: saved } : notConfigured),
+    [`POST ${SOURCE}/sync`]: () => {
+      saved = source({ version: '1.1', tag: 'stable' })
+      return jsonResponse(CHANGED, 409)
+    },
+    [`DELETE ${SOURCE}`]: (request) => {
+      removals.push(new URL(request.url).search)
+      saved = null
+      return jsonResponse(CHANGED, 409)
+    },
+  })
+  const view = renderCard()
+  await view.findByRole('button', { name: 'Deploy again' })
+
+  await click(view, 'Deploy again')
+  expect(
+    await view.findByText(
+      'No scan was requested. The page now shows what is saved.'
+    )
+  ).toBeTruthy()
+  await waitFor(() =>
+    expect((view.getByLabelText('Tag') as HTMLInputElement).value).toBe(
+      'stable'
+    )
+  )
+
+  await click(view, 'Stop following')
+  await view.findByText('Stop following image ghcr.io/org/app?')
+  const buttons = view.getAllByRole('button', { name: 'Stop following' })
+  await act(async () => {
+    fireEvent.click(buttons[buttons.length - 1])
+  })
+  expect(
+    await view.findByText(
+      'It was not removed. The page now shows what is saved.'
+    )
+  ).toBeTruthy()
+  // The removal named the source the dialog showed.
+  expect(removals).toEqual(['?version=1.1'])
+  // Somebody else had removed it: the page shows that.
+  expect(await view.findByRole('button', { name: 'Follow image' })).toBeTruthy()
+  api.restore()
+})
+
+test('edits survive a refetch that brings another configuration, and cannot be saved over it', async () => {
+  let saved = source()
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse({ ...configured(), source: saved }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const view = renderCard(client)
+  await view.findByRole('button', { name: 'Save' })
+  await type(view, 'Tag', 'canary')
+
+  // A refetch with only a new scan result changes nothing in the form.
+  saved = source({ last_scan_status: 'no_match', last_scan_at: LATER })
+  await act(async () => {
+    await client.refetchQueries()
+  })
+  expect(await view.findByText(/No tag matches the policy/)).toBeTruthy()
+  expect((view.getByLabelText('Tag') as HTMLInputElement).value).toBe('canary')
+  expect(button(view, 'Save').disabled).toBe(false)
+
+  // Somebody else saves another image.
+  saved = source({ version: '1.1', image: 'ghcr.io/org/api', tag: 'stable' })
+  await act(async () => {
+    await client.refetchQueries()
+  })
+
+  expect(
+    await view.findByText('The image source was changed elsewhere')
+  ).toBeTruthy()
+  expect(
+    view.getByText(/It now follows ghcr\.io\/org\/api:stable/)
+  ).toBeTruthy()
+  expect((view.getByLabelText('Tag') as HTMLInputElement).value).toBe('canary')
+  expect(button(view, 'Save').disabled).toBe(true)
+  expect(api.called('PUT', SOURCE)).toBe(false)
+
+  await click(view, 'Load saved')
+  expect((view.getByLabelText('Image') as HTMLInputElement).value).toBe(
+    'ghcr.io/org/api'
+  )
+  expect((view.getByLabelText('Tag') as HTMLInputElement).value).toBe('stable')
+  expect(view.queryByText('The image source was changed elsewhere')).toBeNull()
+  api.restore()
+})
+
+test('a configuration changed elsewhere is shown when nothing is being edited', async () => {
+  let saved = source()
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse({ ...configured(), source: saved }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const view = renderCard(client)
+  await view.findByRole('button', { name: 'Save' })
+
+  saved = source({ version: '1.1', tag: 'stable' })
+  await act(async () => {
+    await client.refetchQueries()
+  })
+
+  await waitFor(() =>
+    expect((view.getByLabelText('Tag') as HTMLInputElement).value).toBe(
+      'stable'
+    )
+  )
+  expect(view.queryByText('The image source was changed elsewhere')).toBeNull()
+  api.restore()
+})
+
+test('the Paused switch says it is not applied until it is saved', async () => {
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse(configured()),
+    [`PUT ${SOURCE}`]: () =>
+      jsonResponse(source({ version: '1.1', paused: true })),
+  })
+  const view = renderCard()
+  await view.findByRole('button', { name: 'Save' })
+  expect(view.queryByText(/until you save/)).toBeNull()
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('switch', { name: 'Paused' }))
+  })
+  expect(
+    view.getByText(
+      'Not paused yet: the registry is still checked until you save.'
+    )
+  ).toBeTruthy()
+  // The state panel still says what is true.
+  expect(view.queryByText('Paused', { selector: 'span' })).toBeNull()
+
+  await click(view, 'Save')
+  await waitFor(() => expect(api.called('PUT', SOURCE)).toBe(true))
+  await waitFor(() => expect(view.queryByText(/until you save/)).toBeNull())
+  expect(view.getByText('Paused', { selector: 'span' })).toBeTruthy()
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('switch', { name: 'Paused' }))
+  })
+  expect(
+    view.getByText('Still paused: the registry is not checked until you save.')
+  ).toBeTruthy()
   api.restore()
 })
 

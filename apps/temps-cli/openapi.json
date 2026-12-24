@@ -48421,10 +48421,16 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "version": {
+            "description": "Names this configuration of this source. It changes whenever the\nconfiguration is saved, and a source removed and created again never\nhas an earlier one. Send it back with a change, a removal or a scan\nrequest so that it applies to what was read. Opaque: compare it, do\nnot parse it.",
+            "example": "12.4",
+            "type": "string"
           }
         },
         "required": [
           "id",
+          "version",
           "project_id",
           "environment_id",
           "image",
@@ -75244,6 +75250,14 @@
               "string",
               "null"
             ]
+          },
+          "version": {
+            "description": "The `version` of the source this change was made from. When sent, the\nchange is saved only if the source is still that one, and refused\nwith `409` if somebody changed, replaced or removed it meanwhile.\nLeave it out to create a source, or to replace whatever is there.",
+            "example": "12.4",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -94184,8 +94198,16 @@
           "redeploy": {
             "description": "Also forget the digest that was last attempted, so the scan deploys\nwhat the registry serves even if it was deployed before. Use after a\nfailed deployment, or to return to the registry's image after a\nrollback. Nothing is deployed when the environment already runs\nexactly that image.",
             "type": "boolean"
+          },
+          "version": {
+            "description": "The `version` the source had when it was read. The scan is asked for\nonly if the source is still that one, so an image somebody else\npointed the environment at meanwhile is not deployed on the strength\nof what was shown before.",
+            "example": "12.4",
+            "type": "string"
           }
         },
+        "required": [
+          "version"
+        ],
         "type": "object"
       },
       "SyncedRepositoryListQuery": {
@@ -188689,6 +188711,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/image-source": {
       "delete": {
+        "description": "`version` names the source that was read: only that one is removed. If\nthe environment follows something else by now the answer is `409` and the\nsource stays.",
         "operationId": "delete_image_source",
         "parameters": [
           {
@@ -188710,11 +188733,24 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "description": "The `version` the source had when it was read. The source is removed\nonly if it is still that one.",
+            "example": "12.4",
+            "in": "query",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "204": {
             "description": "Image source removed"
+          },
+          "400": {
+            "description": "No `version` was sent"
           },
           "401": {
             "description": "Unauthorized"
@@ -188724,6 +188760,9 @@
           },
           "404": {
             "description": "Environment not found, or it follows no image"
+          },
+          "409": {
+            "description": "The source is not the `version` the request names any more; nothing was removed"
           },
           "500": {
             "description": "Internal server error"
@@ -188798,7 +188837,7 @@
         ]
       },
       "put": {
-        "description": "Changing the repository or the policy forgets the scan state: the next\nscan deploys what it resolves. Changing only the interval or `paused`\nkeeps it.",
+        "description": "Changing the repository or the policy forgets the scan state: the next\nscan deploys what it resolves. Changing only the interval or `paused`\nkeeps it.\n\nSend the `version` of the source the change was made from to have it\nrefused with `409`, and nothing written, when somebody else changed the\nsource meanwhile.",
         "operationId": "put_image_source",
         "parameters": [
           {
@@ -188856,7 +188895,7 @@
             "description": "Project or environment not found"
           },
           "409": {
-            "description": "The project cannot follow an image, or the source changed concurrently"
+            "description": "The project cannot follow an image, or the source is not the `version` the request names any more"
           },
           "500": {
             "description": "Internal server error"
@@ -188875,7 +188914,7 @@
     },
     "/projects/{project_id}/environments/{environment_id}/image-source/sync": {
       "post": {
-        "description": "The scan runs in the background; read the source again to see its result.\nWith `redeploy`, the digest that was last attempted is forgotten first, so\nthe scan deploys what the registry serves even if it was deployed before,\nunless the environment already runs exactly that image.",
+        "description": "The scan runs in the background; read the source again to see its result.\nWith `redeploy`, the digest that was last attempted is forgotten first, so\nthe scan deploys what the registry serves even if it was deployed before,\nunless the environment already runs exactly that image.\n\n`version` names the source that was read: if the environment follows\nsomething else by now the answer is `409` and no scan is asked for.",
         "operationId": "sync_image_source",
         "parameters": [
           {
@@ -188903,18 +188942,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "oneOf": [
-                  {
-                    "$ref": "#/components/schemas/SyncImageSourceRequest"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/components/schemas/SyncImageSourceRequest"
               }
             }
           },
-          "description": "Optional; an empty request scans without forgetting the attempted digest"
+          "required": true
         },
         "responses": {
           "202": {
@@ -188927,6 +188959,9 @@
             },
             "description": "Scan scheduled"
           },
+          "400": {
+            "description": "No `version` was sent"
+          },
           "401": {
             "description": "Unauthorized"
           },
@@ -188937,7 +188972,7 @@
             "description": "Environment not found, or it follows no image"
           },
           "409": {
-            "description": "The image source is paused"
+            "description": "The image source is paused, or it is not the `version` the request names any more"
           },
           "500": {
             "description": "Internal server error"

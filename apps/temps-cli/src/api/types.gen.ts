@@ -23000,6 +23000,14 @@ export type ImageSourceResponse = {
     tag?: string | null;
     tag_pattern?: string | null;
     updated_at: string;
+    /**
+     * Names this configuration of this source. It changes whenever the
+     * configuration is saved, and a source removed and created again never
+     * has an earlier one. Send it back with a change, a removal or a scan
+     * request so that it applies to what was read. Opaque: compare it, do
+     * not parse it.
+     */
+    version: string;
 };
 
 /**
@@ -35637,6 +35645,13 @@ export type PutImageSourceRequest = {
      * the text that is compared.
      */
     tag_pattern?: string | null;
+    /**
+     * The `version` of the source this change was made from. When sent, the
+     * change is saved only if the source is still that one, and refused
+     * with `409` if somebody changed, replaced or removed it meanwhile.
+     * Leave it out to create a source, or to replace whatever is there.
+     */
+    version?: string | null;
 };
 
 export type QueryDataRequest = {
@@ -44452,6 +44467,13 @@ export type SyncImageSourceRequest = {
      * exactly that image.
      */
     redeploy?: boolean;
+    /**
+     * The `version` the source had when it was read. The scan is asked for
+     * only if the source is still that one, so an image somebody else
+     * pointed the environment at meanwhile is not deployed on the strength
+     * of what was shown before.
+     */
+    version: string;
 };
 
 export type SyncedRepositoryListQuery = {
@@ -99271,11 +99293,21 @@ export type DeleteImageSourceData = {
          */
         environment_id: number;
     };
-    query?: never;
+    query: {
+        /**
+         * The `version` the source had when it was read. The source is removed
+         * only if it is still that one.
+         */
+        version: string;
+    };
     url: '/projects/{project_id}/environments/{environment_id}/image-source';
 };
 
 export type DeleteImageSourceErrors = {
+    /**
+     * No `version` was sent
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -99288,6 +99320,10 @@ export type DeleteImageSourceErrors = {
      * Environment not found, or it follows no image
      */
     404: unknown;
+    /**
+     * The source is not the `version` the request names any more; nothing was removed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -99381,7 +99417,7 @@ export type PutImageSourceErrors = {
      */
     404: unknown;
     /**
-     * The project cannot follow an image, or the source changed concurrently
+     * The project cannot follow an image, or the source is not the `version` the request names any more
      */
     409: unknown;
     /**
@@ -99400,10 +99436,7 @@ export type PutImageSourceResponses = {
 export type PutImageSourceResponse = PutImageSourceResponses[keyof PutImageSourceResponses];
 
 export type SyncImageSourceData = {
-    /**
-     * Optional; an empty request scans without forgetting the attempted digest
-     */
-    body?: SyncImageSourceRequest | null;
+    body: SyncImageSourceRequest;
     path: {
         /**
          * Project ID
@@ -99420,6 +99453,10 @@ export type SyncImageSourceData = {
 
 export type SyncImageSourceErrors = {
     /**
+     * No `version` was sent
+     */
+    400: unknown;
+    /**
      * Unauthorized
      */
     401: unknown;
@@ -99432,7 +99469,7 @@ export type SyncImageSourceErrors = {
      */
     404: unknown;
     /**
-     * The image source is paused
+     * The image source is paused, or it is not the `version` the request names any more
      */
     409: unknown;
     /**
