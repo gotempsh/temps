@@ -3,8 +3,8 @@
 
 //! Deleting the sign-in provider Temps Cloud manages is a change to single
 //! sign-on: one "Single sign-on changed" notification for each deletion,
-//! whether console access was switched off or the instance disconnected, and
-//! none when there was no provider to delete.
+//! whether console access was switched off, the instance disconnected or
+//! Temps Cloud asked for it, and none when there was no provider to delete.
 
 use super::*;
 use temps_core::security_events::classify_security_event;
@@ -185,4 +185,44 @@ async fn disconnecting_without_a_provider_reports_nothing_about_sign_on() {
 
     assert_eq!(operations, ["CLOUD_LINK_DISCONNECTED"]);
     assert_eq!(alerts, 0);
+}
+
+/// Temps Cloud asks over the link to delete the provider it manages. No
+/// request of an operator records that deletion, so the link's own handler
+/// does: one audit record naming no user and saying who asked, which is one
+/// notification, and nothing when there was no provider to delete.
+#[tokio::test]
+async fn a_deletion_temps_cloud_asks_for_is_recorded_and_reported_once() {
+    for provider in [true, false] {
+        let (_temp, service) = cloud_service_on(sea_orm::MockDatabase::new(
+            sea_orm::DatabaseBackend::Postgres,
+        ));
+        service.set_oidc_service(oidc_holding(provider));
+        let audit = Arc::new(PayloadAudit::default());
+        let from_cloud = crate::ConsoleOidcAdapter::new(service, audit.clone());
+
+        temps_cloud_client::ConsoleOidcSink::on_revoke(&from_cloud).await;
+
+        let recorded = audit.0.lock().expect("not poisoned").clone();
+        if !provider {
+            assert!(recorded.is_empty(), "{recorded:?}");
+            continue;
+        }
+        let [(operation, payload)] = recorded.as_slice() else {
+            panic!("one audit record for the one deletion: {recorded:?}");
+        };
+        assert_eq!(operation, "cloud.console_oidc_provider.revoked");
+        assert!(payload["context"]["user_id"].is_null(), "{payload}");
+        let matched = classify_security_event(operation, None, &payload.to_string())
+            .expect("an audit payload is classified")
+            .expect("the deletion is a security event");
+        assert_eq!(matched.rule.key, "single_sign_on_changed");
+        assert!(
+            matched
+                .details
+                .contains(&("Requested by", "Temps Cloud".to_string())),
+            "{:?}",
+            matched.details
+        );
+    }
 }

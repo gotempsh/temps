@@ -77,7 +77,13 @@ pub struct CloudFeatureSwitchesRequest {
 pub enum CloudEnrollmentActor {
     Operator(AuditContext),
     UnattendedBootstrap,
+    /// Temps Cloud asked for it over the link; no user of this instance did.
+    TempsCloud,
 }
+
+/// User agent recorded on audit rows written by
+/// [`CloudEnrollmentActor::TempsCloud`].
+pub const TEMPS_CLOUD_REQUEST_USER_AGENT: &str = "temps-cloud/link-request";
 
 /// User agent recorded on audit rows written by
 /// [`CloudEnrollmentActor::UnattendedBootstrap`].
@@ -92,6 +98,10 @@ struct CloudAuditActor {
     user_id: Option<i32>,
     ip_address: Option<String>,
     user_agent: String,
+    /// Who asked, when it was no user of this instance. A security
+    /// notification shows it, having no account to name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_by: Option<&'static str>,
 }
 
 impl From<CloudEnrollmentActor> for CloudAuditActor {
@@ -101,11 +111,19 @@ impl From<CloudEnrollmentActor> for CloudAuditActor {
                 user_id: Some(context.user_id),
                 ip_address: context.ip_address,
                 user_agent: context.user_agent,
+                requested_by: None,
             },
             CloudEnrollmentActor::UnattendedBootstrap => Self {
                 user_id: None,
                 ip_address: None,
                 user_agent: UNATTENDED_ENROLLMENT_USER_AGENT.to_string(),
+                requested_by: None,
+            },
+            CloudEnrollmentActor::TempsCloud => Self {
+                user_id: None,
+                ip_address: None,
+                user_agent: TEMPS_CLOUD_REQUEST_USER_AGENT.to_string(),
+                requested_by: Some("Temps Cloud"),
             },
         }
     }
@@ -851,6 +869,21 @@ async fn write_cloud_link_audit(
     if let Err(error) = audit.create_audit_log(&event).await {
         tracing::error!(%error, action, "failed to record managed control-plane audit event");
     }
+}
+
+/// [`CLOUD_CONSOLE_OIDC_REVOKED_OPERATION`] for a deletion Temps Cloud asked
+/// for over the link. No request of an operator records that one, and it
+/// ends sessions like any other.
+pub(crate) async fn record_console_oidc_revoked_by_cloud(audit: &dyn AuditLogger) {
+    write_cloud_link_audit(
+        audit,
+        CloudEnrollmentActor::TempsCloud,
+        CLOUD_CONSOLE_OIDC_REVOKED_OPERATION,
+        None,
+        None,
+        false,
+    )
+    .await;
 }
 
 /// The audit records a successful [`CloudService::enroll`] must leave behind,

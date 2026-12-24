@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use temps_cloud_client::ConsoleOidcSink;
 use temps_cloud_protocol::console_proxy::ConsoleOidcConfig;
+use temps_core::AuditLogger;
 
 use crate::CloudService;
 
@@ -20,11 +21,12 @@ use crate::CloudService;
 /// [`ConsoleOidcSink`] shape a console-proxy connection drives.
 pub struct ConsoleOidcAdapter {
     service: Arc<CloudService>,
+    audit: Arc<dyn AuditLogger>,
 }
 
 impl ConsoleOidcAdapter {
-    pub fn new(service: Arc<CloudService>) -> Self {
-        Self { service }
+    pub fn new(service: Arc<CloudService>, audit: Arc<dyn AuditLogger>) -> Self {
+        Self { service, audit }
     }
 }
 
@@ -46,11 +48,18 @@ impl ConsoleOidcSink for ConsoleOidcAdapter {
     }
 
     async fn on_revoke(&self) {
-        if let Err(error) = self.service.revoke_console_oidc_provider().await {
-            tracing::error!(
+        match self.service.revoke_console_oidc_provider().await {
+            // Recorded like the deletion an operator's switch causes, which
+            // is also what tells the administrators.
+            Ok(true) => {
+                crate::handler::record_console_oidc_revoked_by_cloud(self.audit.as_ref()).await
+            }
+            // A second revoke, or console access was never used.
+            Ok(false) => {}
+            Err(error) => tracing::error!(
                 %error,
                 "failed to revoke the managed console-access OIDC provider on Cloud's request"
-            );
+            ),
         }
     }
 }

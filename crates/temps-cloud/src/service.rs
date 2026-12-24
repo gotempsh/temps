@@ -823,14 +823,23 @@ impl CloudService {
     /// re-checked before every connection attempt), and a mid-connection
     /// flip to off closes the tunnel. `dispatch` is the slot the host
     /// process fills with the console router once that router exists.
-    pub fn start_console_proxy_worker(self: &Arc<Self>, dispatch: ConsoleDispatchSlot) {
+    ///
+    /// `audit` records the provider Temps Cloud asks to delete.
+    pub fn start_console_proxy_worker(
+        self: &Arc<Self>,
+        dispatch: ConsoleDispatchSlot,
+        audit: Arc<dyn temps_core::AuditLogger>,
+    ) {
         let mut task = self
             .console_proxy_task
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if task.is_none() {
             tracing::info!("Cloud service launching console-proxy worker task");
-            let sink = Arc::new(crate::console_oidc::ConsoleOidcAdapter::new(self.clone()));
+            let sink = Arc::new(crate::console_oidc::ConsoleOidcAdapter::new(
+                self.clone(),
+                audit,
+            ));
             *task = Some(ConsoleProxyWorker::spawn(
                 self.link.clone(),
                 self.console_access_enabled_rx(),

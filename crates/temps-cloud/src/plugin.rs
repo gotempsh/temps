@@ -157,6 +157,7 @@ impl TempsPlugin for CloudPlugin {
                         .require_service::<temps_cloud_client::ConsoleDispatchSlot>()
                         .as_ref()
                         .clone(),
+                    context.require_service::<dyn temps_core::AuditLogger>(),
                 );
                 service.start_backup_lifecycle_notify(
                     context.require_service::<dyn temps_core::JobQueue>(),

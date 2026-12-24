@@ -198,10 +198,10 @@ pub const CLOUD_CONNECTED_OPERATION: &str = "CLOUD_LINK_CONNECTED";
 pub const CLOUD_DISCONNECTED_OPERATION: &str = "CLOUD_LINK_DISCONNECTED";
 
 /// Audit operation recorded when the OIDC provider Temps Cloud manages for
-/// console access was deleted: console access switched off, or the instance
-/// disconnected. Recorded only when a provider really was deleted, so it is
-/// one notification for each deletion and none when there was nothing to
-/// remove.
+/// console access was deleted: console access switched off, the instance
+/// disconnected, or Temps Cloud asked for it over the link. Recorded only
+/// when a provider really was deleted, so it is one notification for each
+/// deletion and none when there was nothing to remove.
 pub const CLOUD_CONSOLE_OIDC_REVOKED_OPERATION: &str = "cloud.console_oidc_provider.revoked";
 
 /// Payload field of a change to a notification provider or to the Temps Cloud
@@ -352,6 +352,7 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
             detail("Mapping ID", "mapping_id"),
             detail("Identity provider group", "idp_group"),
             detail("Mapped role", "role"),
+            detail("Requested by", "context.requested_by"),
         ],
         can_be_turned_off: true,
     },
