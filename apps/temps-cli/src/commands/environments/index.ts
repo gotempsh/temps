@@ -24,6 +24,7 @@ import {
   getCronById,
   getCronExecutions,
   adminExplainEnvironmentPlacement,
+  getContainerExecAvailability,
 } from '../../api/sdk.gen.js'
 import type { EnvironmentResponse, EnvironmentVariableResponse, CronInfo, CronExecutionInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -1710,10 +1711,66 @@ interface ContainerExecOptions {
   json?: boolean
 }
 
-export function describeContainerExec(enabled: boolean | null | undefined): string {
+/**
+ * Whether this server's host policy refuses container exec whatever the
+ * environment's setting says: `true`, `false`, or `null` when the server did
+ * not say (an older server, or a read it refused).
+ */
+export interface ContainerExecHostPolicy {
+  denied: boolean | null
+  reason: string | null
+}
+
+const HOST_POLICY_UNKNOWN: ContainerExecHostPolicy = { denied: null, reason: null }
+
+export function describeContainerExec(enabled: boolean | null | undefined, deniedByHostPolicy = false): string {
+  if (deniedByHostPolicy) {
+    return enabled === true
+      ? colors.warning('allowed here, but refused by this server\'s host policy (no session opens)')
+      : colors.muted('refused (and this server\'s host policy refuses it too)')
+  }
   return enabled === true
     ? colors.warning('allowed (exec and terminal sessions open a shell in the containers)')
     : colors.muted('refused')
+}
+
+/** What `--json` prints: the saved setting, and whether this server refuses exec anyway. */
+export function containerExecJson(
+  environment: string,
+  enabled: boolean,
+  hostPolicy: ContainerExecHostPolicy
+): Record<string, unknown> {
+  return {
+    environment,
+    container_exec_enabled: enabled,
+    denied_by_host_policy: hostPolicy.denied,
+    host_policy_reason: hostPolicy.reason,
+  }
+}
+
+/**
+ * Ask the server whether its host policy refuses container exec. Never fails
+ * the command: the setting can be read and changed without the answer, and
+ * turning it off must not depend on it.
+ */
+async function readContainerExecHostPolicy(projectId: number, environmentId: number): Promise<ContainerExecHostPolicy> {
+  try {
+    const { data, error } = await getContainerExecAvailability({
+      client,
+      path: { project_id: projectId, environment_id: environmentId },
+    })
+    if (error || !data) return HOST_POLICY_UNKNOWN
+    return { denied: data.denied_by_host_policy, reason: data.reason ?? null }
+  } catch {
+    return HOST_POLICY_UNKNOWN
+  }
+}
+
+function printContainerExecHostPolicy(hostPolicy: ContainerExecHostPolicy): void {
+  if (hostPolicy.denied !== true) return
+  newline()
+  warning('This server\'s host policy refuses container exec: the setting is kept, and has no effect until the denial is lifted')
+  if (hostPolicy.reason) info(hostPolicy.reason)
 }
 
 async function containerExecCmd(environment: string, options: ContainerExecOptions): Promise<void> {
@@ -1749,14 +1806,16 @@ async function containerExecCmd(environment: string, options: ContainerExecOptio
 
   if (!options.enable && !options.disable) {
     const enabled = targetEnv.deployment_config?.containerExecEnabled ?? false
+    const hostPolicy = await readContainerExecHostPolicy(projectId, targetEnv.id)
     if (options.json) {
-      json({ environment: targetEnv.slug, container_exec_enabled: enabled })
+      json(containerExecJson(targetEnv.slug, enabled, hostPolicy))
       return
     }
     newline()
     header(`${icons.folder} Container exec for ${resolved.slug}/${targetEnv.slug}`)
     newline()
-    keyValue('Exec and terminal', describeContainerExec(enabled))
+    keyValue('Exec and terminal', describeContainerExec(enabled, hostPolicy.denied === true))
+    printContainerExecHostPolicy(hostPolicy)
     newline()
     info('Set it with --enable or --disable')
     newline()
@@ -1774,19 +1833,30 @@ async function containerExecCmd(environment: string, options: ContainerExecOptio
     return data
   })
   const enabled = updatedEnv?.deployment_config?.containerExecEnabled ?? nextValue
+  // After the write, so the setting is saved whatever this read does.
+  const hostPolicy = await readContainerExecHostPolicy(projectId, targetEnv.id)
+  const refusedHere = hostPolicy.denied === true
 
   if (options.json) {
-    json({ environment: updatedEnv?.slug ?? targetEnv.slug, container_exec_enabled: enabled })
+    json(containerExecJson(updatedEnv?.slug ?? targetEnv.slug, enabled, hostPolicy))
     return
   }
 
   newline()
-  success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  if (enabled && refusedHere) {
+    warning(`Container exec saved as allowed for ${resolved.slug}/${targetEnv.slug}, but this server refuses it`)
+  } else {
+    success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  }
   newline()
-  keyValue('Exec and terminal', describeContainerExec(enabled))
-  if (enabled) {
+  keyValue('Exec and terminal', describeContainerExec(enabled, refusedHere))
+  printContainerExecHostPolicy(hostPolicy)
+  if (enabled && !refusedHere) {
     newline()
-    info(`Containers of this environment now accept ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket`)
+    // Only the setting is known: the answer covers this server, not the
+    // worker a container runs on, and it may not have come at all.
+    info(`This allows ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket, unless the host policy of the machine a container runs on refuses them`)
+    if (hostPolicy.denied === null) info('Could not check this server\'s own host policy')
   }
   newline()
 }

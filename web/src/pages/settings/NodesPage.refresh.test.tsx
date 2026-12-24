@@ -20,12 +20,23 @@ import { NodesPage } from './NodesPage'
 installBrowserWindow()
 afterEach(cleanup)
 
-test('Refresh also reloads the mesh, cluster network and node transport shown with the nodes', async () => {
+test('Refresh also reloads the mesh, cluster network, node transport and host policy shown with the nodes', async () => {
   const api = mockApi({
     'GET /internal/nodes': () => jsonResponse([]),
     'GET /nodes/wireguard': () =>
       jsonResponse({ state: 'disabled', nodes: [] }),
     'GET /settings/cluster-network': () => jsonResponse({}),
+    'GET /host-policy': () =>
+      jsonResponse({
+        control_plane: {
+          node: 'control-plane',
+          reported: true,
+          denied_capabilities: [],
+          pinned_compose_checks: [],
+        },
+        nodes: [],
+        capabilities: [],
+      }),
     'GET /nodes/transport': () =>
       jsonResponse({
         mtls: {
@@ -65,6 +76,7 @@ test('Refresh also reloads the mesh, cluster network and node transport shown wi
   await waitFor(() => {
     expect(reads('/nodes/wireguard')).toBe(1)
     expect(reads('/settings/cluster-network')).toBe(1)
+    expect(reads('/host-policy')).toBe(1)
     expect(reads('/nodes/transport')).toBeGreaterThan(0)
   })
   const transportReads = reads('/nodes/transport')
@@ -74,6 +86,7 @@ test('Refresh also reloads the mesh, cluster network and node transport shown wi
   await waitFor(() => {
     expect(reads('/nodes/wireguard')).toBe(2)
     expect(reads('/settings/cluster-network')).toBe(2)
+    expect(reads('/host-policy')).toBe(2)
     // A re-enrolled node shows up on mutual TLS without reloading the page.
     expect(reads('/nodes/transport')).toBe(transportReads + 1)
   })

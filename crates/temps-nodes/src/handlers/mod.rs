@@ -5,6 +5,9 @@ pub mod audit;
 pub mod cluster_dns;
 pub mod cluster_network;
 pub mod compose_placement;
+pub mod host_policy;
+#[cfg(test)]
+mod host_policy_audit_tests;
 pub mod network;
 pub mod node_labels;
 pub mod node_pairings;

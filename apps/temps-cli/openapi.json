@@ -17135,6 +17135,27 @@
             },
             "type": "array"
           },
+          "host_pinned_checks": {
+            "description": "Checks this server's host policy file pins. An exception for one of\nthem cannot be saved, by anyone, through the API. Empty when the\nserver has no host policy.",
+            "items": {
+              "$ref": "#/components/schemas/ComposeSecurityCheck"
+            },
+            "type": "array"
+          },
+          "host_policy_notice": {
+            "description": "Why checks are pinned and how to change it. Absent when none are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inactive_exceptions": {
+            "description": "Saved exceptions that stopped applying because this server's host\npolicy now pins their check. They are still stored; the next\ndeployment that needs one is refused.",
+            "items": {
+              "$ref": "#/components/schemas/ComposeSecurityCheck"
+            },
+            "type": "array"
+          },
           "legacy_migration_pending": {
             "type": "boolean"
           },
@@ -17146,7 +17167,9 @@
           "policy",
           "checks",
           "can_edit",
-          "legacy_migration_pending"
+          "legacy_migration_pending",
+          "host_pinned_checks",
+          "inactive_exceptions"
         ],
         "type": "object"
       },
@@ -18099,6 +18122,73 @@
         },
         "required": [
           "value"
+        ],
+        "type": "object"
+      },
+      "ContainerExecAvailabilityResponse": {
+        "description": "Whether container exec can work on this server at all, for the people who\nsee an environment's \"Container exec\" setting. Only that: which machines\ndeny what is `GET /host-policy`, for `settings:read`.",
+        "properties": {
+          "denied_by_host_policy": {
+            "description": "`true` when this server's host policy file denies `container_exec`:\nevery exec and terminal request is refused, whatever the environment's\nsetting says. The setting is kept and can still be changed.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why, and how an operator changes it. Absent when it is not denied.",
+            "example": "Host policy on control-plane denies `container_exec` (opening an exec session or terminal in a workload).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "denied_by_host_policy"
+        ],
+        "type": "object"
+      },
+      "ContainerExecRequest": {
+        "properties": {
+          "command": {
+            "description": "Command to execute (e.g. [\"sh\", \"-c\", \"ls -la\"])",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_seconds": {
+            "description": "Timeout in seconds (default: 30, max: 300)",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "ContainerExecResponse": {
+        "properties": {
+          "exit_code": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stdout",
+          "stderr"
         ],
         "type": "object"
       },
@@ -47267,6 +47357,54 @@
         ],
         "type": "object"
       },
+      "HostCapabilityStatusResponse": {
+        "description": "One capability of the catalog across every machine, in the shape of the\nother capability endpoints: whether it is denied, why, and where.",
+        "properties": {
+          "denied": {
+            "description": "Whether this control plane's own file denies it.",
+            "type": "boolean"
+          },
+          "enforced": {
+            "description": "Whether this version of Temps enforces it. A file that denies a\ncapability this version does not enforce stops the process from\nstarting, so only these can be denied.",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "A short label for the console.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name used in the policy file, e.g. `container_exec`.",
+            "type": "string"
+          },
+          "nodes": {
+            "description": "Every machine that denies it, the control plane first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why it is unavailable or restricted, and how to change it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refuses": {
+            "description": "What a machine that denies it refuses.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label",
+          "refuses",
+          "enforced",
+          "denied",
+          "nodes"
+        ],
+        "type": "object"
+      },
       "HostFacts": {
         "description": "The control plane's machine, as the welcome flow's first screen shows it.",
         "properties": {
@@ -47423,6 +47561,89 @@
           "eligible",
           "keep_prepared",
           "stale_images"
+        ],
+        "type": "object"
+      },
+      "HostPolicyMachineResponse": {
+        "description": "One machine's host policy.",
+        "properties": {
+          "denied_capabilities": {
+            "description": "Capabilities the machine refuses.",
+            "example": [
+              "container_exec"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "node": {
+            "description": "`control-plane`, or the worker's name.",
+            "type": "string"
+          },
+          "node_id": {
+            "description": "The worker's node ID; absent for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pinned_compose_checks": {
+            "description": "Compose checks no project can disable there, or `[\"all\"]`.",
+            "example": [
+              "privileged",
+              "docker_socket"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reported": {
+            "description": "`false` when the worker's agent advertises no host policy (it is older\nthan the file): what it refuses is unknown, not \"nothing\".",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "node",
+          "reported",
+          "denied_capabilities",
+          "pinned_compose_checks"
+        ],
+        "type": "object"
+      },
+      "HostPolicyResponse": {
+        "description": "What each machine refuses whatever the API is asked.",
+        "properties": {
+          "capabilities": {
+            "description": "Each catalog capability across all machines.",
+            "items": {
+              "$ref": "#/components/schemas/HostCapabilityStatusResponse"
+            },
+            "type": "array"
+          },
+          "change_instructions": {
+            "description": "How an operator changes a machine's policy: it cannot be done here.",
+            "type": "string"
+          },
+          "control_plane": {
+            "$ref": "#/components/schemas/HostPolicyMachineResponse",
+            "description": "This control plane's policy, from the file it read at startup."
+          },
+          "nodes": {
+            "description": "Each worker's policy, as its agent advertises it.",
+            "items": {
+              "$ref": "#/components/schemas/HostPolicyMachineResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "control_plane",
+          "nodes",
+          "capabilities",
+          "change_instructions"
         ],
         "type": "object"
       },
@@ -85637,6 +85858,7 @@
         "description": "Why a one-click update is unavailable. Exactly one is reported — the most\nfundamental blocker wins, so the operator fixes the real problem first\nrather than clearing one only to hit the next.",
         "enum": [
           "disabled_by_flag",
+          "disabled_by_host_policy",
           "disabled_by_setting",
           "not_supported",
           "binary_not_writable",
@@ -150452,6 +150674,41 @@
         ]
       }
     },
+    "/host-policy": {
+      "get": {
+        "operationId": "get_host_policy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostPolicyResponse"
+                }
+              }
+            },
+            "description": "Each machine's host policy and each capability's status"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The nodes could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What each machine's host policy file refuses. Read-only: the file is\nedited on the machine and takes effect when Temps restarts there.",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
     "/imports/discover": {
       "post": {
         "operationId": "discover_workloads",
@@ -159563,7 +159820,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)"
           },
           "409": {
             "description": "The mesh is off or not ready, or too many enrollments are running"
@@ -159669,7 +159926,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)"
           },
           "428": {
             "description": "Re-authentication required"
@@ -171195,7 +171452,7 @@
             }
           },
           "400": {
-            "description": "Invalid settings or missing acknowledgement"
+            "description": "Invalid settings, missing acknowledgement, or a new exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)"
           },
           "403": {
             "description": "Instance administrator required"
@@ -188600,6 +188857,67 @@
         ]
       }
     },
+    "/projects/{project_id}/environments/{environment_id}/container-exec": {
+      "get": {
+        "description": "An environment keeps its \"Container exec\" setting when the host policy\nfile of this server denies `container_exec` (ADR-135), but the setting\nthen has no effect. This says so, to anyone who can read the environment.",
+        "operationId": "get_container_exec_availability",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerExecAvailabilityResponse"
+                }
+              }
+            },
+            "description": "Whether this server's host policy refuses container exec"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "500": {
+            "description": "The environment could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether this server refuses container exec whatever an environment's\nsetting says",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
     "/projects/{project_id}/environments/{environment_id}/container-history": {
       "get": {
         "operationId": "list_container_history",
@@ -188999,6 +189317,88 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec": {
+      "post": {
+        "operationId": "exec_command",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Container ID",
+            "in": "path",
+            "name": "container_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContainerExecRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerExecResponse"
+                }
+              }
+            },
+            "description": "Command executed"
+          },
+          "400": {
+            "description": "Exec not enabled for this project"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"
+          },
+          "404": {
+            "description": "Container not found"
+          },
+          "500": {
+            "description": "Exec failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One-shot command execution in a container",
         "tags": [
           "Containers"
         ]
@@ -189511,6 +189911,78 @@
           }
         },
         "summary": "Stop a specific container",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal": {
+      "get": {
+        "description": "Protocol:\n- Client sends binary frames -> written to container stdin (PTY)\n- Server sends binary frames -> raw PTY output for xterm.js\n- Client sends text `{\"type\":\"resize\",\"cols\":N,\"rows\":N}` -> resize PTY\n- Server sends text `{\"type\":\"exit\",\"code\":N}` when exec ends",
+        "operationId": "container_terminal",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Container ID",
+            "in": "path",
+            "name": "container_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket connection established for terminal"
+          },
+          "400": {
+            "description": "Exec not enabled"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"
+          },
+          "404": {
+            "description": "Container not found"
+          },
+          "500": {
+            "description": "The terminal could not be opened"
+          },
+          "502": {
+            "description": "The container's node did not open the terminal"
+          },
+          "504": {
+            "description": "The container's node did not answer in time"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Persistent terminal session via WebSocket (xterm.js compatible)",
         "tags": [
           "Containers"
         ]
@@ -221989,7 +222461,14 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or this server's host policy denies `self_update` (`code`: `host_policy_denied`)"
           },
           "409": {
             "content": {

@@ -60,7 +60,42 @@ pub struct SharedNetwork {
     pub node_endpoint: temps_network::primary_endpoint::NodeEndpointSlot,
 }
 
+/// Every route that runs a command inside a container, behind this worker's
+/// own `container_exec` decision (ADR-135), whatever the control plane asks.
+///
+/// The deployment probe route is one of them: it runs whatever command it is
+/// sent, so a worker that denies exec refuses exec health checks too, and a
+/// deployment on it needs an HTTP, TCP or process check instead. Grouping the
+/// routes under one `route_layer` keeps a new exec route from being added
+/// without the gate. The managed-service exec route is not in this group yet;
+/// see ADR-135 "Not implemented".
+fn container_exec_routes(
+    exec_gate: crate::host_policy_gate::HostPolicyGate,
+) -> Router<Arc<AgentState>> {
+    Router::new()
+        .route(
+            "/agent/containers/{id}/exec",
+            post(handlers::exec_container),
+        )
+        .route(
+            "/agent/containers/{id}/health-exec",
+            post(handlers::exec_health_probe),
+        )
+        .route(
+            "/agent/containers/{id}/terminal",
+            get(handlers::terminal_container),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            exec_gate,
+            crate::host_policy_gate::refuse_when_denied,
+        ))
+}
+
 /// Build the agent Axum router with authentication middleware.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct dependency the router's handlers share; the host policy is the eighth and has nothing to be grouped with"
+)]
 pub fn build_router(
     container_deployer: Arc<dyn ContainerDeployer>,
     image_builder: Arc<dyn ImageBuilder>,
@@ -69,6 +104,7 @@ pub fn build_router(
     network: SharedNetwork,
     platform: SharedPlatform,
     engines: AgentEngines,
+    host_policy: temps_host_policy::LocalHostPolicy,
 ) -> Router {
     // ADR-048: the worker hosts sandboxes with the same Docker provider the
     // control plane uses for local ones.
@@ -104,6 +140,7 @@ pub fn build_router(
             docker.clone(),
             config.compose_data_dir(),
             network.host_bind_address.clone(),
+            host_policy.clone(),
         )
         .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(
             network.node_endpoint.clone(),
@@ -135,6 +172,10 @@ pub fn build_router(
     let worker_metrics_routes = crate::worker_metrics::router(config, auth.clone());
     let uptime_probe_routes = crate::uptime_probe::router(auth.clone(), sealed_requests.clone());
 
+    let exec_gate = crate::host_policy_gate::HostPolicyGate::new(
+        host_policy.clone(),
+        temps_host_policy::HostCapability::ContainerExec,
+    );
     // API routes — all protected by bearer token auth
     let api_routes = Router::new()
         // Container management routes
@@ -155,18 +196,7 @@ pub fn build_router(
             "/agent/containers/{id}/start",
             post(handlers::start_container),
         )
-        .route(
-            "/agent/containers/{id}/exec",
-            post(handlers::exec_container),
-        )
-        .route(
-            "/agent/containers/{id}/health-exec",
-            post(handlers::exec_health_probe),
-        )
-        .route(
-            "/agent/containers/{id}/terminal",
-            get(handlers::terminal_container),
-        )
+        .merge(container_exec_routes(exec_gate))
         .route("/agent/containers/{id}", delete(handlers::remove_container))
         .route(
             "/agent/containers/{id}/logs",
@@ -247,6 +277,9 @@ pub fn build_router(
             "/agent/services/{name}/status",
             get(service_handlers::service_status),
         )
+        // Not behind the container_exec gate (ADR-135 "Not implemented"):
+        // managed-service maintenance runs here, and nothing the worker can
+        // check yet proves which containers are managed services.
         .route("/agent/services/exec", post(service_handlers::service_exec))
         // ADR-055 Phase 4: databases created from their workload spec.
         .route(
@@ -683,6 +716,7 @@ fn spawn_heartbeat_loop(
     wakers: HeartbeatWakers,
     resolver_address: Arc<std::sync::RwLock<Option<std::net::IpAddr>>>,
     labels_settings: crate::labels::LabelsSettings,
+    host_policy_advertisement: temps_host_policy::HostPolicyAdvertisement,
 ) {
     let HeartbeatWakers {
         mesh_listener,
@@ -796,6 +830,10 @@ fn spawn_heartbeat_loop(
             last_beat = Some(tokio::time::Instant::now());
 
             let mut capacity = capacity_sampler.sample().await;
+            // ADR-135: this worker's effective denials, for the control
+            // plane's views. Information only: this agent enforces its own
+            // file whatever the control plane believes about it.
+            host_policy_advertisement.write_to(&mut capacity);
             // ADR-119 D3: an edge's cache counters ride in `capacity`, like
             // every other agent-derived figure the console shows.
             if let Some(stats) = crate::public_ingress::edge_cache_stats() {
@@ -1511,14 +1549,20 @@ pub struct AgentServerOptions {
     /// Where the reported labels come from, and whether they are reloaded
     /// from `agent.json` (ADR-091). The default reloads nothing.
     pub labels: crate::labels::LabelsSettings,
+    /// What this worker refuses whatever the control plane asks (ADR-135),
+    /// loaded by the binary from this machine's host policy file before the
+    /// agent starts. The agent enforces it at each execution site and
+    /// advertises it in its heartbeat.
+    pub host_policy: temps_host_policy::LocalHostPolicy,
 }
 
 impl AgentServerOptions {
-    pub fn new(engines: AgentEngines) -> Self {
+    pub fn new(engines: AgentEngines, host_policy: temps_host_policy::LocalHostPolicy) -> Self {
         Self {
             state_stream: true,
             engines,
             labels: crate::labels::LabelsSettings::default(),
+            host_policy,
         }
     }
 }
@@ -1532,6 +1576,10 @@ pub struct AgentEngines {
 }
 
 /// Start the agent server. This blocks until the server shuts down.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors start_agent_server_with's dependencies plus the engines and the host policy that become its options"
+)]
 pub async fn start_agent_server(
     container_deployer: Arc<dyn ContainerDeployer>,
     image_builder: Arc<dyn ImageBuilder>,
@@ -1540,6 +1588,7 @@ pub async fn start_agent_server(
     network: SharedNetwork,
     docker_socket_grant: DockerSocketGrant,
     engines: AgentEngines,
+    host_policy: temps_host_policy::LocalHostPolicy,
 ) -> Result<(), crate::AgentError> {
     start_agent_server_with(
         container_deployer,
@@ -1548,7 +1597,7 @@ pub async fn start_agent_server(
         config,
         network,
         docker_socket_grant,
-        AgentServerOptions::new(engines),
+        AgentServerOptions::new(engines, host_policy),
     )
     .await
 }
@@ -1597,6 +1646,7 @@ pub async fn start_agent_server_with(
         network.clone(),
         platform.clone(),
         options.engines.clone(),
+        options.host_policy.clone(),
     );
     // ADR-095: the resolver's report and test resolution. The same slot
     // goes to the network-sync loop, which starts the resolver.
@@ -1693,6 +1743,7 @@ pub async fn start_agent_server_with(
         },
         network.overlay_bridge_address.clone(),
         options.labels.clone(),
+        temps_host_policy::HostPolicyAdvertisement::of(options.host_policy.policy()),
     );
 
     // Start the multi-host network sync loop. Failures here NEVER stop the
@@ -2177,6 +2228,11 @@ pub(crate) mod tests {
                 origin: crate::labels::LabelsOrigin::AgentJson,
                 data_dir: Some(dir.path().to_path_buf()),
             },
+            // ADR-135: what this worker's host policy denies rides in every beat.
+            temps_host_policy::HostPolicyAdvertisement {
+                denied_capabilities: vec!["container_exec".into()],
+                pinned_compose_checks: vec!["privileged".into()],
+            },
         );
 
         let accepted = |labels: serde_json::Value| {
@@ -2210,6 +2266,16 @@ pub(crate) mod tests {
         // Sent early, not at the next 30-second tick.
         assert!(beats.len() > first_beats);
         assert_eq!(beats.last().unwrap()["labels"], wanted);
+        // Every beat advertises the host policy in `capacity` (ADR-135).
+        for beat in beats.iter() {
+            assert_eq!(
+                beat["capacity"]["host_policy"],
+                serde_json::json!({
+                    "denied_capabilities": ["container_exec"],
+                    "pinned_compose_checks": ["privileged"],
+                })
+            );
+        }
         let status = crate::labels::read_status(dir.path()).unwrap();
         assert_eq!(status.origin, crate::labels::LabelsOrigin::AgentJson);
         assert!(status.awaiting_approval);
@@ -2486,6 +2552,7 @@ pub(crate) mod tests {
                 service_runtime: crate::test_engines::service_runtime(),
                 plugin_builder: crate::test_engines::plugin_builder(),
             },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         )
     }
 
@@ -2744,6 +2811,7 @@ pub(crate) mod tests {
                 service_runtime: crate::test_engines::service_runtime(),
                 plugin_builder: crate::test_engines::plugin_builder(),
             },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let agent_url = format!("http://{}", listener.local_addr().unwrap());
@@ -2862,6 +2930,7 @@ pub(crate) mod tests {
                 service_runtime: crate::test_engines::service_runtime(),
                 plugin_builder: crate::test_engines::plugin_builder(),
             },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let agent_url = format!("http://{}", listener.local_addr().unwrap());
@@ -2946,6 +3015,7 @@ pub(crate) mod tests {
                 service_runtime: crate::test_engines::service_runtime(),
                 plugin_builder: crate::test_engines::plugin_builder(),
             },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
         for route in ["/agent/containers/deploy", "/agent/v2/containers/deploy"] {
             for (token, status) in [(None, 401), (Some("wrong"), 401), (Some("secret"), 422)] {
@@ -2958,6 +3028,109 @@ pub(crate) mod tests {
             }
             assert!(AgentApiDoc::openapi().paths.paths.contains_key(route));
         }
+    }
+
+    /// The agent's container exec routes are refused while this worker's host
+    /// policy denies `container_exec`, the deployment probe route included:
+    /// it runs whatever command it is sent.
+    #[tokio::test]
+    async fn every_exec_route_is_refused_while_the_worker_denies_container_exec() {
+        use tower::ServiceExt;
+        let app = |policy: temps_host_policy::LocalHostPolicy| {
+            let remote = Arc::new(
+                temps_deployer::remote::RemoteNodeDeployer::new(
+                    "http://127.0.0.1:9".into(),
+                    "unused".into(),
+                    "no-io".into(),
+                )
+                .unwrap(),
+            );
+            build_router(
+                remote.clone(),
+                remote,
+                None,
+                &test_agent_config(false),
+                SharedNetwork {
+                    overlay_bridge_address: Default::default(),
+                    overlay_peers: Default::default(),
+                    host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
+                    dns_policy: temps_node_dns::open_dns_policy_slot(),
+                    node_endpoint: Default::default(),
+                },
+                Default::default(),
+                AgentEngines {
+                    service_runtime: crate::test_engines::service_runtime(),
+                    plugin_builder: crate::test_engines::plugin_builder(),
+                },
+                policy,
+            )
+        };
+        let denying = app(temps_host_policy::LocalHostPolicy::new(
+            Arc::new(temps_host_policy::HostPolicy::from_denials(
+                [temps_host_policy::HostCapability::ContainerExec],
+                temps_host_policy::ComposePins::default(),
+            )),
+            "worker-1",
+        ));
+        let command = br#"{"command":["sh","-c","true"]}"#.to_vec();
+        let terminal = || {
+            axum::http::Request::get("/agent/containers/abc/terminal")
+                .header(axum::http::header::AUTHORIZATION, "Bearer secret")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let requests = [
+            post_json(
+                "/agent/containers/abc/exec",
+                Some("secret"),
+                command.clone(),
+            ),
+            post_json(
+                "/agent/containers/abc/health-exec",
+                Some("secret"),
+                command.clone(),
+            ),
+            terminal(),
+        ];
+        for request in requests {
+            let path = request.uri().path().to_string();
+            let response = denying.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), 403, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["host_policy_denied"]["capability"], "container_exec",
+                "{path}: {body}"
+            );
+        }
+
+        // The managed-service exec route stays outside the gate (ADR-135 "Not
+        // implemented"): refusing it would turn backup tool detection into a
+        // silent fallback to logical dumps. Pinned so it is not regrouped.
+        let response = denying
+            .clone()
+            .oneshot(post_json(
+                "/agent/services/exec",
+                Some("secret"),
+                br#"{"container_name":"abc","command":["sh","-c","true"]}"#.to_vec(),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(response.status().as_u16(), 403);
+
+        // Without the denial the probe route reaches its handler: whatever it
+        // answers without a container runtime, it is not the policy's 403.
+        let response = app(temps_host_policy::LocalHostPolicy::unrestricted())
+            .oneshot(post_json(
+                "/agent/containers/abc/health-exec",
+                Some("secret"),
+                command,
+            ))
+            .await
+            .unwrap();
+        assert_ne!(response.status().as_u16(), 403);
     }
 
     /// The image removal route exists, is documented, refuses callers
@@ -2990,6 +3163,7 @@ pub(crate) mod tests {
                 service_runtime: crate::test_engines::service_runtime(),
                 plugin_builder: crate::test_engines::plugin_builder(),
             },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         );
         let route = temps_deployer::remote::REMOVE_IMAGES_PATH;
         let one = br#"{"images":[{"reference":"app-1:latest"}]}"#.to_vec();

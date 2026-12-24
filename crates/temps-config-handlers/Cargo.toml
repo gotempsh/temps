@@ -17,6 +17,8 @@ temps-auth = { path = "../temps-auth" }
 temps-core = { path = "../temps-core" }
 temps-audit = { path = "../temps-audit" }
 temps-entities = { path = "../temps-entities" }
+# This server's host policy (ADR-135): refuses `self_update` when it is denied.
+temps-host-policy = { path = "../temps-host-policy" }
 temps-clickhouse = { path = "../temps-clickhouse" }
 serde = { workspace = true }
 serde_json = { workspace = true }

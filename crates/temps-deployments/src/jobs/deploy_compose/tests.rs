@@ -1312,6 +1312,77 @@ async fn an_image_that_cannot_be_pulled_leaves_the_running_stack_alone() {
     assert_eq!(agent.routes(), [PREPARE, DISCARD]);
 }
 
+/// The worker that merges files this server could not is sent the project's
+/// policy without the exceptions this server's pins need checked.
+#[tokio::test]
+async fn a_worker_that_merges_unread_files_is_not_sent_exceptions_that_could_break_a_pin() {
+    use temps_entities::compose_security::{ComposeSecurityCheck as Check, ComposeSecurityPolicy};
+    use temps_host_policy::{ComposePins, HostPolicy};
+
+    let agent = fake_compose_agent(ComposeHostEvent::Prepared, None).await;
+    let mut job = job_on_worker(test_db(), &agent, sealed_to_a_key());
+    let project = ComposeSecurityPolicy {
+        disabled_checks: [Check::Include, Check::LifecycleHooks].into(),
+    };
+    let pins = ComposePins::Checks([Check::Privileged].into());
+    job.compose_executor = Arc::new(
+        ComposeExecutor::new_with_handle(
+            Arc::new(temps_core::DockerHandle::disabled(
+                temps_core::PROFILE_CONTROL_PLANE,
+                temps_core::CONTROL_PLANE_DOCKER_REASON,
+            )),
+            std::env::temp_dir(),
+        )
+        .with_host_policy(
+            Arc::new(HostPolicy::from_denials([], pins)),
+            "control-plane",
+        )
+        .with_security_policy(project.clone()),
+    );
+    let ComposeStackHost::Worker { policy, .. } = &mut job.host else {
+        panic!("the job runs on a worker");
+    };
+    *policy = project.clone();
+
+    let web = "services:\n  web:\n    image: example/web:1\n";
+    let sent = |content: String| {
+        let job = &job;
+        async move {
+            let environment = HashMap::new();
+            let checked = job
+                .compose_executor
+                .check_configuration(&ComposeCheckInput {
+                    project_name: "temps-2-3",
+                    project_dir: None,
+                    compose_file: "compose.yaml",
+                    content: &content,
+                    override_content: None,
+                    excluded_services: &[],
+                    environment: &environment,
+                    repository_env: None,
+                    filesystem_checks: false,
+                    allow_cli: false,
+                    defer_unknown_required: false,
+                })
+                .await
+                .expect("the main file is allowed");
+            match job.prepare_host(&checked.resolution).await {
+                ComposeStackHost::Worker { policy, .. } => policy,
+                ComposeStackHost::ControlPlane => panic!("the host changed"),
+            }
+        }
+    };
+
+    assert_eq!(
+        sent(format!("include:\n  - other.yaml\n{web}"))
+            .await
+            .disabled_checks,
+        [Check::Include].into()
+    );
+    // Read in full here, so nothing is kept back.
+    assert_eq!(sent(web.to_string()).await, project);
+}
+
 /// Prepared, but the placement could not be confirmed: nothing was stopped.
 #[tokio::test]
 async fn a_failure_after_prepare_but_before_stopping_leaves_the_running_stack_alone() {
