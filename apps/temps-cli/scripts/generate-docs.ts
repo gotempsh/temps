@@ -35,6 +35,7 @@ import { registerApiKeysCommands } from '../src/commands/apikeys/index.js'
 import { registerMonitorsCommands } from '../src/commands/monitors/index.js'
 import { registerWebhooksCommands } from '../src/commands/webhooks/index.js'
 import { registerContainersCommands } from '../src/commands/containers/index.js'
+import { registerNodesCommands } from '../src/commands/nodes/index.js'
 import { registerFlagsCommands } from '../src/commands/flags/index.js'
 import { registerDataCommands } from '../src/commands/data/index.js'
 import { registerAnalyticsCommands } from '../src/commands/analytics/index.js'
@@ -382,6 +383,7 @@ registerProjectsCommands(program)
   registerMonitorsCommands(program)
   registerWebhooksCommands(program)
   registerContainersCommands(program)
+  registerNodesCommands(program)
   registerFlagsCommands(program)
   registerDataCommands(program)
   registerAnalyticsCommands(program)
