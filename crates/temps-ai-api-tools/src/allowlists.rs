@@ -99,6 +99,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // (the *_value reveal endpoints are intentionally excluded)
     "get_environments",
     "get_environment",
+    // Whether this server's host policy refuses container exec whatever the
+    // environment's setting says (ADR-135), EnvironmentsRead: a boolean and
+    // the reason, no machine list and no secrets.
+    "get_container_exec_availability",
     "get_environment_domains",
     "get_environment_crons",
     // Where a Compose stack lives, drift and a pending move: node ids

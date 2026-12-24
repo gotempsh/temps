@@ -309,6 +309,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "ack_node_state",
             "attach_application_workspace_terminal",
             "attach_global_workspace_terminal",
+            "container_terminal",
             "get_dns_changes",
             "list_primary_endpoints",
             "mesh_enroll",
@@ -320,6 +321,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "register_node",
             "stream_container_metrics",
         ],
+    ),
+    (
+        "runs a command inside a deployed container, with the application's data, its secrets and, on some projects, the host's Docker socket in reach; a person holding containers:exec does it, never a prompt",
+        &["exec_command"],
     ),
     (
         "configures the assistant's own model provider; it must not reconfigure itself",
