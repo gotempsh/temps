@@ -2024,25 +2024,7 @@ impl NotificationRoutingService {
         between().await;
         let candidates: Vec<notification_routes::Model> = routes
             .into_iter()
-            .filter(|route| {
-                let minimum = NotificationSeverity::from_str(&route.min_severity);
-                let maximum = NotificationSeverity::from_str(&route.max_severity);
-                match (minimum, maximum) {
-                    (Some(minimum), Some(maximum)) => {
-                        severity.is_none_or(|severity| severity >= minimum && severity <= maximum)
-                            && query.matches_sources(route.sources.as_deref())
-                    }
-                    _ => {
-                        tracing::error!(
-                            route_id = route.id,
-                            minimum_severity = %route.min_severity,
-                            maximum_severity = %route.max_severity,
-                            "Notification route has an invalid severity range and was skipped"
-                        );
-                        false
-                    }
-                }
-            })
+            .filter(|route| Self::accepts(route, severity, query))
             .collect();
         let filtered_route_ids: Vec<i32> = candidates
             .iter()
@@ -2084,6 +2066,150 @@ impl NotificationRoutingService {
                 source,
             })?;
         Ok((matching_route_ids, providers))
+    }
+
+    /// Whether `route`'s severity range contains `severity` (any valid range
+    /// when `None`) and its source filter accepts `query`. Its project
+    /// filter is checked apart, on the rows read for it.
+    fn accepts(
+        route: &notification_routes::Model,
+        severity: Option<NotificationSeverity>,
+        query: &RouteQuery,
+    ) -> bool {
+        let minimum = NotificationSeverity::from_str(&route.min_severity);
+        let maximum = NotificationSeverity::from_str(&route.max_severity);
+        match (minimum, maximum) {
+            (Some(minimum), Some(maximum)) => {
+                severity.is_none_or(|severity| severity >= minimum && severity <= maximum)
+                    && query.matches_sources(route.sources.as_deref())
+            }
+            _ => {
+                tracing::error!(
+                    route_id = route.id,
+                    minimum_severity = %route.min_severity,
+                    maximum_severity = %route.max_severity,
+                    "Notification route has an invalid severity range and was skipped"
+                );
+                false
+            }
+        }
+    }
+
+    /// How many enabled providers each of `cases` would reach: a
+    /// notification at that severity about that query, in the order given.
+    ///
+    /// Every case is answered from the same REPEATABLE READ snapshot, with
+    /// one read of the routes, of their projects and of their providers
+    /// however many cases there are. So a caller asking about one alarm for
+    /// each of several projects does not load the route table once per
+    /// project, and a route moved from one project to another meanwhile is
+    /// not counted for both or for neither.
+    pub async fn provider_counts(
+        &self,
+        cases: &[(NotificationSeverity, RouteQuery)],
+    ) -> Result<Vec<usize>, NotificationRouteError> {
+        if cases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let snapshot = self
+            .db
+            .begin_with_config(
+                Some(sea_orm::IsolationLevel::RepeatableRead),
+                Some(sea_orm::AccessMode::ReadOnly),
+            )
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "begin counting destinations of",
+                source,
+            })?;
+        let routes = notification_routes::Entity::find()
+            .filter(Self::enabled_condition())
+            .order_by_asc(notification_routes::Column::Id)
+            .all(&snapshot)
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "load enabled routes for",
+                source,
+            })?;
+        // Per case, the routes whose severity range and source filter accept it.
+        let candidates: Vec<Vec<&notification_routes::Model>> = cases
+            .iter()
+            .map(|(severity, query)| {
+                routes
+                    .iter()
+                    .filter(|route| Self::accepts(route, Some(*severity), query))
+                    .collect()
+            })
+            .collect();
+        let mut filtered_route_ids: Vec<i32> = candidates
+            .iter()
+            .flatten()
+            .filter(|route| route.project_filter)
+            .map(|route| route.id)
+            .collect();
+        filtered_route_ids.sort_unstable();
+        filtered_route_ids.dedup();
+        let projects = Self::load_projects(&snapshot, &filtered_route_ids, None).await?;
+        let matching: Vec<Vec<i32>> = cases
+            .iter()
+            .zip(candidates)
+            .map(|((_, query), candidates)| {
+                candidates
+                    .into_iter()
+                    .filter(|route| {
+                        let rows = projects.get(&route.id).map_or(&[][..], Vec::as_slice);
+                        query.matches_projects(route.project_filter, rows)
+                    })
+                    .map(|route| route.id)
+                    .collect()
+            })
+            .collect();
+        let mut matching_route_ids: Vec<i32> = matching.iter().flatten().copied().collect();
+        matching_route_ids.sort_unstable();
+        matching_route_ids.dedup();
+        let assignments = Self::load_provider_ids(&snapshot, &matching_route_ids, None).await?;
+        let provider_ids: HashSet<i32> = assignments.values().flatten().copied().collect();
+        let enabled: HashSet<i32> = if provider_ids.is_empty() {
+            HashSet::new()
+        } else {
+            notification_providers::Entity::find()
+                .select_only()
+                .column(notification_providers::Column::Id)
+                .filter(notification_providers::Column::Enabled.eq(true))
+                .filter(notification_providers::Column::Id.is_in(provider_ids))
+                .into_tuple::<i32>()
+                .all(&snapshot)
+                .await
+                .map_err(|source| NotificationRouteError::Database {
+                    route_id: None,
+                    operation: "resolve providers for",
+                    source,
+                })?
+                .into_iter()
+                .collect()
+        };
+        snapshot
+            .commit()
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "finish counting destinations of",
+                source,
+            })?;
+        Ok(matching
+            .iter()
+            .map(|route_ids| {
+                route_ids
+                    .iter()
+                    .filter_map(|route_id| assignments.get(route_id))
+                    .flatten()
+                    .filter(|provider_id| enabled.contains(*provider_id))
+                    .collect::<HashSet<_>>()
+                    .len()
+            })
+            .collect())
     }
 
     pub async fn resolve_provider_models(

@@ -2907,3 +2907,113 @@ async fn a_recovery_reaches_the_providers_of_its_alarms_severity() {
         assert_eq!(reached, vec![provider], "recovery of a {severity} alarm");
     }
 }
+
+/// Several alarms asked about at once are each counted as if asked alone:
+/// severity range, project filter and disabled providers all apply per case.
+#[tokio::test]
+async fn destinations_of_several_alarms_are_counted_together() {
+    let test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let insert_provider = |name: &'static str, enabled: bool| notification_providers::ActiveModel {
+        name: Set(name.to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(enabled),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let shop_channel = insert_provider("shop channel", true)
+        .insert(db)
+        .await
+        .expect("provider");
+    let muted = insert_provider("muted channel", false)
+        .insert(db)
+        .await
+        .expect("provider");
+    let blog_channel = insert_provider("blog channel", true)
+        .insert(db)
+        .await
+        .expect("provider");
+    let on_call = insert_provider("on call", true)
+        .insert(db)
+        .await
+        .expect("provider");
+    let (shop, _) = insert_project(db, "shop").await;
+    let (blog, _) = insert_project(db, "blog").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let route = |name: &str, minimum: &str, maximum: &str, provider_ids: Vec<i32>, projects| {
+        CreateNotificationRoute {
+            name: name.to_string(),
+            enabled: true,
+            min_severity: minimum.to_string(),
+            max_severity: maximum.to_string(),
+            provider_ids,
+            projects,
+            sources: Vec::new(),
+        }
+    };
+    for created in [
+        route(
+            "Shop, critical",
+            "critical",
+            "critical",
+            vec![shop_channel.id, muted.id],
+            vec![row(shop, None)],
+        ),
+        route(
+            "Blog, warnings and errors",
+            "warning",
+            "error",
+            vec![blog_channel.id],
+            vec![row(blog, None)],
+        ),
+        route(
+            "Everything critical",
+            "critical",
+            "emergency",
+            vec![on_call.id, shop_channel.id],
+            Vec::new(),
+        ),
+    ] {
+        service.create(created).await.expect("route should create");
+    }
+
+    assert!(service
+        .provider_counts(&[])
+        .await
+        .expect("no case is no read")
+        .is_empty());
+
+    let metric = Some(NotificationSource::MetricAlert);
+    let critical = NotificationSeverity::Critical;
+    let warning = NotificationSeverity::Warning;
+    let cases = [
+        (critical, notification_in(Some(shop), None, metric)),
+        (warning, notification_in(Some(shop), None, metric)),
+        (critical, notification_in(Some(blog), None, metric)),
+        (warning, notification_in(Some(blog), None, metric)),
+        (critical, notification_in(None, None, metric)),
+    ];
+    let counts = service
+        .provider_counts(&cases)
+        .await
+        .expect("destinations should count");
+    // Shop critical reaches its own channel (once, though two routes name
+    // it) and on call, never the muted one; shop warnings reach nobody. Blog
+    // critical is above its own route and reaches the two of the route for
+    // everything critical, as does a critical alarm without a project.
+    assert_eq!(counts, vec![2, 0, 2, 1, 2]);
+    for ((severity, query), count) in cases.iter().zip(&counts) {
+        let alone = service
+            .resolve_provider_models(*severity, query)
+            .await
+            .expect("routing should resolve")
+            .len();
+        assert_eq!(
+            *count, alone,
+            "asked together or alone, the answer is the same"
+        );
+    }
+}

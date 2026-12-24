@@ -310,6 +310,19 @@ impl AlarmSeverity {
         }
     }
 
+    /// The severity of an alarm an alert rule raises, from the severity the
+    /// rule stores: read without regard to case, and anything that is not
+    /// `critical` or `info` is a warning, so an unexpected value still
+    /// raises an alarm. Kept in one place so that whoever predicts where the
+    /// alarm goes (alarm coverage) reads it as the evaluator raising it does.
+    pub fn of_rule(stored: &str) -> Self {
+        match stored.to_lowercase().as_str() {
+            "critical" => Self::Critical,
+            "info" => Self::Info,
+            _ => Self::Warning,
+        }
+    }
+
     /// The severity an alarm row stores, `None` for one this server cannot
     /// read.
     fn parse(severity: &str) -> Option<Self> {

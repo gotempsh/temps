@@ -3737,6 +3737,30 @@ impl NotificationService {
             .await
     }
 
+    /// [`Self::scoped_destination_count`] for several notifications, in the
+    /// order given, all counted on one snapshot of the routes
+    /// ([`NotificationRoutingService::provider_counts`]).
+    pub async fn scoped_destination_counts(
+        &self,
+        cases: &[(
+            NotificationSeverity,
+            temps_core::notifications::NotificationScope,
+        )],
+    ) -> std::result::Result<Vec<usize>, NotificationRouteError> {
+        let queries: Vec<(NotificationSeverity, RouteQuery)> = cases
+            .iter()
+            .map(|(severity, scope)| (*severity, RouteQuery::exactly(scope)))
+            .collect();
+        let cloud = usize::from(self.cloud_notifications_enabled());
+        Ok(self
+            .routing_service
+            .provider_counts(&queries)
+            .await?
+            .into_iter()
+            .map(|routed| routed + cloud)
+            .collect())
+    }
+
     /// Whether a notification about exactly `scope`, at some severity, would
     /// reach a destination: Temps Cloud, or an enabled provider on a route
     /// whose project and source filters accept it.
@@ -4061,6 +4085,24 @@ impl CoreNotificationService for NotificationService {
         self.scoped_destination_count(severity, scope)
             .await
             .map(Some)
+            .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
+    }
+
+    async fn destination_counts(
+        &self,
+        cases: &[(String, temps_core::notifications::NotificationScope)],
+    ) -> Result<Vec<Option<usize>>, CoreNotificationError> {
+        let cases = cases
+            .iter()
+            .map(|(severity, scope)| {
+                NotificationRoutingService::parse_severity(severity)
+                    .map(|severity| (severity, *scope))
+                    .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.scoped_destination_counts(&cases)
+            .await
+            .map(|counts| counts.into_iter().map(Some).collect())
             .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
     }
 

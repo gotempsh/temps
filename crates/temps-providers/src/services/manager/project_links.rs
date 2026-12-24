@@ -517,6 +517,43 @@ impl ExternalServiceManager {
             .await?)
     }
 
+    /// The severities the service's WAL archiving alarms are raised at: that
+    /// of each enabled "WAL archiving failing" and "WAL backlog" rule, as
+    /// the alert evaluator reads the severity a rule stores
+    /// ([`temps_alarms::AlarmSeverity::of_rule`]), each named once. The two
+    /// rules are retuned independently, so there may be two. Empty when
+    /// neither rule is on (switched off, or deleted): no WAL archiving alarm
+    /// is raised then. A silenced rule counts, because it raises again when
+    /// the silence ends.
+    pub async fn wal_alarm_severities(
+        &self,
+        service_id_val: i32,
+    ) -> Result<Vec<temps_alarms::AlarmSeverity>, ExternalServiceError> {
+        use temps_alarms::default_rules::{PG_ARCHIVING_FAILING_METRIC, PG_WAL_BACKLOG_METRIC};
+        use temps_entities::monitoring_alert_rules;
+        let stored = monitoring_alert_rules::Entity::find()
+            .select_only()
+            .column(monitoring_alert_rules::Column::Severity)
+            .filter(monitoring_alert_rules::Column::ServiceId.eq(service_id_val))
+            .filter(
+                monitoring_alert_rules::Column::MetricName
+                    .is_in([PG_ARCHIVING_FAILING_METRIC, PG_WAL_BACKLOG_METRIC]),
+            )
+            .filter(monitoring_alert_rules::Column::Enabled.eq(true))
+            .order_by_asc(monitoring_alert_rules::Column::Id)
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?;
+        let mut severities = Vec::new();
+        for severity in stored {
+            let severity = temps_alarms::AlarmSeverity::of_rule(&severity);
+            if !severities.contains(&severity) {
+                severities.push(severity);
+            }
+        }
+        Ok(severities)
+    }
+
     pub async fn list_service_projects_paginated(
         &self,
         service_id_val: i32,

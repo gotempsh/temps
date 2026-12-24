@@ -94,6 +94,25 @@ pub trait NotificationService: Send + Sync {
         Ok(None)
     }
 
+    /// [`destination_count`](Self::destination_count) for several
+    /// notifications at once, each a severity and what it is about, answered
+    /// in the order given. An implementation that reads routes answers them
+    /// all from one read, so the answers agree with each other and the cost
+    /// does not grow with the number of cases.
+    ///
+    /// Default impl asks [`destination_count`](Self::destination_count) once
+    /// per case.
+    async fn destination_counts(
+        &self,
+        cases: &[(String, NotificationScope)],
+    ) -> Result<Vec<Option<usize>>, NotificationError> {
+        let mut counts = Vec::with_capacity(cases.len());
+        for (severity, scope) in cases {
+            counts.push(self.destination_count(severity, scope).await?);
+        }
+        Ok(counts)
+    }
+
     /// Whether some notification about `scope`, at any severity, would reach
     /// a destination: [`is_configured`](Self::is_configured) narrowed by the
     /// routes' project and source filters.
