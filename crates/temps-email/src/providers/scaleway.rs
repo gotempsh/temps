@@ -365,18 +365,6 @@ fn parse_scaleway_mx_value(raw: &str) -> (Option<u16>, String) {
     (None, raw.to_string())
 }
 
-/// Extract the `include:<host>` token from a full SPF record value like
-/// `"v=spf1 include:_spf.tem.scaleway.com ~all"`, returning it with the
-/// `include:` prefix intact (e.g. `"include:_spf.tem.scaleway.com"`) so it
-/// can be matched as a substring of whatever TXT record the operator actually
-/// publishes. Returns `None` if the value has no `include:` token.
-fn extract_spf_include(value: &str) -> Option<&str> {
-    let start = value.find("include:")?;
-    let rest = &value[start..];
-    let end = rest.find(' ').unwrap_or(rest.len());
-    Some(&rest[..end])
-}
-
 /// Import requests and previously stored identities share this boundary.
 /// Build request paths only with the canonical UUID rendered by the parser.
 /// The raw value is left out of the error: it may be arbitrary stored input.
@@ -670,55 +658,29 @@ impl EmailProvider for ScalewayProvider {
         // Verify records via DNS lookup for accurate per-record status
         let dns_verifier = DnsVerifier::new();
 
-        // The include Scaleway actually expects, derived from the authoritative
-        // records.spf/spf_config values already in this response, with a
-        // hardcoded fallback only for the case where Scaleway returns neither.
-        // Verifying against a value parsed from what we just told the user to
-        // publish means this can't silently go stale the way a bare constant
-        // already has once (previously `_spf.scw-tem.cloud`, since corrected).
-        let expected_spf_include: String = domain_response
-            .records
-            .as_ref()
-            .and_then(|r| r.spf.as_ref())
-            .and_then(|r| extract_spf_include(&r.value))
-            .or(domain_response.spf_config.as_deref())
-            .unwrap_or("include:_spf.tem.scaleway.com")
-            .to_string();
-
         // Build SPF record — prefer records.spf (full publishable record) over the
-        // raw spf_config snippet, which is only the include:… fragment.
-        let spf_record = if let Some(records_spf) = domain_response
+        // raw spf_config snippet, which is only the include:… fragment, wrapped
+        // here in a minimal valid policy. The live policy is checked against the
+        // value the user is told to publish, never against a constant.
+        let spf = match domain_response
             .records
             .as_ref()
             .and_then(|r| r.spf.as_ref())
         {
-            let spf_status = dns_verifier
-                .verify_spf_record(domain, &expected_spf_include)
-                .await;
-            Some(DnsRecord {
+            Some(record) => Some((record.name.clone(), record.value.clone())),
+            None => domain_response
+                .spf_config
+                .map(|snippet| (domain.to_string(), format!("v=spf1 {snippet} ~all"))),
+        };
+        let spf_record = match spf {
+            Some((name, value)) => Some(DnsRecord {
+                status: dns_verifier.verify_spf_record(domain, &value).await,
                 record_type: "TXT".to_string(),
-                name: records_spf.name.clone(),
-                value: records_spf.value.clone(),
+                name,
+                value,
                 priority: None,
-                status: spf_status,
-            })
-        } else {
-            // Fallback: wrap the snippet in a minimal valid SPF record.
-            match domain_response.spf_config {
-                Some(spf_snippet) => {
-                    let spf_status = dns_verifier
-                        .verify_spf_record(domain, &expected_spf_include)
-                        .await;
-                    Some(DnsRecord {
-                        record_type: "TXT".to_string(),
-                        name: domain.to_string(),
-                        value: format!("v=spf1 {} ~all", spf_snippet),
-                        priority: None,
-                        status: spf_status,
-                    })
-                }
-                None => None,
-            }
+            }),
+            None => None,
         };
 
         // Build DKIM record with DNS-verified status
@@ -1100,25 +1062,6 @@ mod tests {
         let (priority, host) = parse_scaleway_mx_value("0 mx.example.com");
         assert_eq!(priority, Some(0));
         assert_eq!(host, "mx.example.com");
-    }
-
-    // ── extract_spf_include ──────────────────────────────────────────────────
-
-    #[test]
-    fn extract_spf_include_from_full_record_value() {
-        let include = extract_spf_include("v=spf1 include:_spf.tem.scaleway.com ~all");
-        assert_eq!(include, Some("include:_spf.tem.scaleway.com"));
-    }
-
-    #[test]
-    fn extract_spf_include_at_end_of_value() {
-        let include = extract_spf_include("v=spf1 include:_spf.tem.scaleway.com");
-        assert_eq!(include, Some("include:_spf.tem.scaleway.com"));
-    }
-
-    #[test]
-    fn extract_spf_include_returns_none_without_include_token() {
-        assert_eq!(extract_spf_include("v=spf1 ~all"), None);
     }
 
     // ── check_identity_domain_matches ────────────────────────────────────────

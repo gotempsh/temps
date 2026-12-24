@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, info, warn};
 
+use super::addition::{conflict, plan_addition, RecordAddition};
 use super::credentials::AzureCredentials;
 use super::traits::{
     dns_names_equal, truncate_error_body, DnsProvider, DnsProviderCapabilities, DnsProviderType,
@@ -75,6 +76,16 @@ fn azure_error_code(body: &str) -> Option<String> {
         .or(envelope.code)
 }
 
+/// What must hold for Azure to apply a write.
+#[derive(Clone, Copy)]
+enum Precondition<'a> {
+    None,
+    /// The record set does not exist (`If-None-Match: *`).
+    Absent,
+    /// The record set is still the one read with this etag (`If-Match`).
+    Unchanged(&'a str),
+}
+
 /// Status and body of one authenticated Azure call.
 struct AzureResponse {
     status: StatusCode,
@@ -103,6 +114,21 @@ struct AzureRecordSet {
     #[serde(rename = "type")]
     #[serde(skip_serializing_if = "Option::is_none")]
     record_type: Option<String>,
+    properties: RecordSetProperties,
+}
+
+/// A record set with the version it was read at.
+#[derive(Debug, Deserialize)]
+struct VersionedRecordSet {
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(flatten)]
+    record_set: AzureRecordSet,
+}
+
+/// Body of a record set PATCH: only the properties it names change.
+#[derive(Debug, Serialize)]
+struct RecordSetPatch {
     properties: RecordSetProperties,
 }
 
@@ -366,14 +392,13 @@ impl AzureProvider {
     /// Send one authenticated request and return its status and body,
     /// whatever the status.
     ///
-    /// `create_only` adds `If-None-Match: *`, which makes Azure refuse
-    /// (HTTP 412) to replace a record set that already exists.
+    /// Azure refuses (HTTP 412) a write whose `precondition` does not hold.
     async fn send<B: Serialize + ?Sized>(
         &self,
         method: Method,
         url: &str,
         body: Option<&B>,
-        create_only: bool,
+        precondition: Precondition<'_>,
     ) -> Result<AzureResponse, DnsError> {
         let token = self.get_access_token().await?;
         let path = url.split('?').next().unwrap_or(url);
@@ -384,34 +409,48 @@ impl AzureProvider {
             .client
             .request(method.clone(), url)
             .header("Authorization", format!("Bearer {}", token));
-        if create_only {
-            request = request.header("If-None-Match", "*");
+        match precondition {
+            Precondition::None => {}
+            Precondition::Absent => request = request.header("If-None-Match", "*"),
+            Precondition::Unchanged(etag) => request = request.header("If-Match", etag),
         }
         if let Some(body) = body {
             request = request.json(body);
         }
 
         let response = request.send().await.map_err(|e| {
-            DnsError::ApiError(format!("Azure DNS API {method} {path} failed: {e}"))
+            DnsError::send_failed(
+                method != Method::GET,
+                &e,
+                format!("Azure DNS API {method} {path} failed: {e}"),
+            )
         })?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read Azure DNS API response for {method} {path} (HTTP {status}): {e}"
-            ))
+        let body = response.text().await.or_else(|e| {
+            DnsError::unread_body(
+                method != Method::GET,
+                status,
+                format!(
+                    "Failed to read Azure DNS API response for {method} {path} (HTTP {status}): {e}"
+                ),
+            )
         })?;
         Ok(AzureResponse { status, body })
     }
 
     /// Error for a non-success response: status, operation, bounded body.
     fn status_error(method: &Method, path: &str, response: &AzureResponse) -> DnsError {
-        DnsError::ApiError(format!(
-            "Azure API returned status {} for {} {}: {}",
+        DnsError::failed_status(
+            *method != Method::GET,
             response.status,
-            method,
-            path,
-            truncate_error_body(&response.body)
-        ))
+            format!(
+                "Azure API returned status {} for {} {}: {}",
+                response.status,
+                method,
+                path,
+                truncate_error_body(&response.body)
+            ),
+        )
     }
 
     /// Parse a JSON response body (an empty body parses as `{}`).
@@ -422,13 +461,16 @@ impl AzureProvider {
     ) -> Result<T, DnsError> {
         let body = if body.is_empty() { "{}" } else { body };
         serde_json::from_str(body).map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to parse Azure DNS API response for {} {}: {} - Body: {}",
-                method,
-                path,
-                e,
-                truncate_error_body(body)
-            ))
+            DnsError::unanswered(
+                *method != Method::GET,
+                format!(
+                    "Failed to parse Azure DNS API response for {} {}: {} - Body: {}",
+                    method,
+                    path,
+                    e,
+                    truncate_error_body(body)
+                ),
+            )
         })
     }
 
@@ -440,7 +482,12 @@ impl AzureProvider {
         body: Option<&B>,
     ) -> Result<T, DnsError> {
         let response = self
-            .send(method.clone(), &self.api_url(path), body, false)
+            .send(
+                method.clone(),
+                &self.api_url(path),
+                body,
+                Precondition::None,
+            )
             .await?;
         if !response.status.is_success() {
             return Err(Self::status_error(&method, path, &response));
@@ -451,7 +498,12 @@ impl AzureProvider {
     /// Make a DELETE request (returns no body)
     async fn api_delete(&self, path: &str) -> Result<(), DnsError> {
         let response = self
-            .send(Method::DELETE, &self.api_url(path), None::<&()>, false)
+            .send(
+                Method::DELETE,
+                &self.api_url(path),
+                None::<&()>,
+                Precondition::None,
+            )
             .await?;
         if !response.status.is_success() {
             return Err(Self::status_error(&Method::DELETE, path, &response));
@@ -503,7 +555,7 @@ impl AzureProvider {
         let url = self.next_link_url(link, context)?;
         let path = url.path().to_string();
         let response = self
-            .send(Method::GET, url.as_str(), None::<&()>, false)
+            .send(Method::GET, url.as_str(), None::<&()>, Precondition::None)
             .await?;
         if !response.status.is_success() {
             return Err(Self::status_error(&Method::GET, &path, &response));
@@ -559,9 +611,14 @@ impl AzureProvider {
         &self,
         domain: &str,
         path: &str,
-    ) -> Result<Option<AzureRecordSet>, DnsError> {
+    ) -> Result<Option<VersionedRecordSet>, DnsError> {
         let response = self
-            .send(Method::GET, &self.api_url(path), None::<&()>, false)
+            .send(
+                Method::GET,
+                &self.api_url(path),
+                None::<&()>,
+                Precondition::None,
+            )
             .await?;
         if response.status == StatusCode::NOT_FOUND {
             return match azure_error_code(&response.body).as_deref() {
@@ -579,6 +636,48 @@ impl AzureProvider {
             return Err(Self::status_error(&Method::GET, path, &response));
         }
         Self::parse_body(&Method::GET, path, &response.body).map(Some)
+    }
+
+    /// Every value of the record set answered to a GET of (`relative_name`,
+    /// `record_type`), or a conflict when it has none temps can represent.
+    fn readable_values(
+        record_set: &mut AzureRecordSet,
+        domain: &str,
+        relative_name: &str,
+        record_type: DnsRecordType,
+    ) -> Result<Vec<DnsRecord>, DnsError> {
+        // The GET addressed exactly this (name, type); any other answer is an
+        // API anomaly that must not be interpreted as "absent". A missing
+        // `type` is the one addressed by the path.
+        let returned_type = record_set
+            .record_type
+            .as_deref()
+            .map(Self::parse_record_type);
+        let type_matches = match returned_type {
+            None => {
+                record_set.record_type = Some(Self::azure_record_type(record_type).to_string());
+                true
+            }
+            Some(parsed) => parsed == Some(record_type),
+        };
+        if !type_matches || !dns_names_equal(&record_set.name, relative_name) {
+            return Err(DnsError::ApiError(format!(
+                "Azure DNS returned record set '{}' (type {}) when asked for {record_type} '{relative_name}' in zone {domain}",
+                record_set.name,
+                record_set.record_type.as_deref().unwrap_or("missing")
+            )));
+        }
+
+        let records = Self::convert_record_set(record_set, domain);
+        if records.is_empty() {
+            return Err(DnsError::RecordConflict {
+                domain: domain.to_string(),
+                name: relative_name.to_string(),
+                record_type: record_type.to_string(),
+                reason: "Azure DNS has a record set at this name and type with no value temps can read (for example an alias record set pointing at an Azure resource), so temps will not manage it".to_string(),
+            });
+        }
+        Ok(records)
     }
 
     /// PUT one record set built from `request`.
@@ -603,7 +702,11 @@ impl AzureProvider {
                 Method::PUT,
                 &self.api_url(&path),
                 Some(&record_set),
-                create_only,
+                if create_only {
+                    Precondition::Absent
+                } else {
+                    Precondition::None
+                },
             )
             .await?;
         if create_only && response.status == StatusCode::PRECONDITION_FAILED {
@@ -623,7 +726,7 @@ impl AzureProvider {
             .into_iter()
             .next()
             .ok_or_else(|| {
-                DnsError::ApiError(format!(
+                DnsError::unanswered(true, format!(
                     "Azure DNS returned no {record_type} values for record set '{relative_name}' in zone {domain} after writing it"
                 ))
             })
@@ -1050,42 +1153,11 @@ impl DnsProvider for AzureProvider {
     ) -> Result<Vec<DnsRecord>, DnsError> {
         let relative_name = Self::relative_record_set_name(domain, name)?;
         let path = self.record_set_path(domain, record_type, &relative_name);
-        let Some(mut record_set) = self.get_record_set(domain, &path).await? else {
+        let Some(mut found) = self.get_record_set(domain, &path).await? else {
             return Ok(Vec::new());
         };
 
-        // The GET addressed exactly this (name, type); any other answer is an
-        // API anomaly that must not be interpreted as "absent". A missing
-        // `type` is the one addressed by the path.
-        let returned_type = record_set
-            .record_type
-            .as_deref()
-            .map(Self::parse_record_type);
-        let type_matches = match returned_type {
-            None => {
-                record_set.record_type = Some(Self::azure_record_type(record_type).to_string());
-                true
-            }
-            Some(parsed) => parsed == Some(record_type),
-        };
-        if !type_matches || !dns_names_equal(&record_set.name, &relative_name) {
-            return Err(DnsError::ApiError(format!(
-                "Azure DNS returned record set '{}' (type {}) when asked for {record_type} '{relative_name}' in zone {domain}",
-                record_set.name,
-                record_set.record_type.as_deref().unwrap_or("missing")
-            )));
-        }
-
-        let records = Self::convert_record_set(&record_set, domain);
-        if records.is_empty() {
-            return Err(DnsError::RecordConflict {
-                domain: domain.to_string(),
-                name: name.to_string(),
-                record_type: record_type.to_string(),
-                reason: "Azure DNS has a record set at this name and type with no value temps can read (for example an alias record set pointing at an Azure resource), so temps will not manage it".to_string(),
-            });
-        }
-        Ok(records)
+        Self::readable_values(&mut found.record_set, domain, &relative_name, record_type)
     }
 
     /// Create-only: fails with [`DnsError::RecordConflict`] when the record
@@ -1100,6 +1172,78 @@ impl DnsProvider for AzureProvider {
         info!("Created DNS record {} for domain {}", request.name, domain);
 
         Ok(record)
+    }
+
+    /// Azure stores the values of a (name, type) as one record set, so a
+    /// value is added by a PATCH of that set's values: every one that was
+    /// read, verbatim, plus the new one. `If-Match` makes Azure refuse it
+    /// when the set changed since the read, so no value written in between is
+    /// lost.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        let record_type = request.content.record_type();
+        let relative_name = Self::relative_record_set_name(domain, &request.name)?;
+        let path = self.record_set_path(domain, record_type, &relative_name);
+        let Some(mut found) = self.get_record_set(domain, &path).await? else {
+            return self
+                .create_record(domain, request)
+                .await
+                .map(RecordAddition::Added);
+        };
+        let existing =
+            Self::readable_values(&mut found.record_set, domain, &relative_name, record_type)?;
+        if let Some(record) = plan_addition(domain, &existing, &request)? {
+            return Ok(RecordAddition::AlreadyPresent(record));
+        }
+
+        let refused = |detail: &str| {
+            conflict(
+                domain,
+                &request.name,
+                record_type,
+                format!("Azure DNS already has values at this name and type, and {detail}, so nothing was changed. Retry, or add the value in Azure"),
+            )
+        };
+        // TXT is the only type whose values may be added next to others.
+        let mut patch = Self::build_record_set(&request).properties;
+        let (Some(first), Some(added), Some(mut values), Some(etag)) = (
+            existing.into_iter().next(),
+            patch.txt_records.take(),
+            found.record_set.properties.txt_records,
+            found.etag,
+        ) else {
+            return Err(refused("temps cannot add one next to them safely"));
+        };
+        values.extend(added);
+        patch.txt_records = Some(values);
+        patch.ttl = found.record_set.properties.ttl;
+
+        let response = self
+            .send(
+                Method::PATCH,
+                &self.api_url(&path),
+                Some(&RecordSetPatch { properties: patch }),
+                Precondition::Unchanged(&etag),
+            )
+            .await?;
+        if response.status == StatusCode::PRECONDITION_FAILED {
+            return Err(refused("they changed while the new one was being added"));
+        }
+        if !response.status.is_success() {
+            return Err(Self::status_error(&Method::PATCH, &path, &response));
+        }
+
+        info!(
+            "Added a {} value next to the existing ones at {} for domain {}",
+            record_type, request.name, domain
+        );
+        Ok(RecordAddition::Added(DnsRecord {
+            content: request.content,
+            ..first
+        }))
     }
 
     /// Create-or-replace of the whole (name, type) record set.
@@ -1567,6 +1711,8 @@ mod integration_tests {
     use serde_json::{json, Value};
     use wiremock::matchers::{any, header, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    mod addition;
 
     const ZONE_PATH: &str = "/subscriptions/test-subscription-id/resourceGroups/test-resource-group/providers/Microsoft.Network/dnsZones/example.com";
 
@@ -2069,6 +2215,97 @@ mod integration_tests {
                     && reason.contains("already exists")),
             "unexpected error: {error}"
         );
+    }
+
+    fn txt_request(name: &str, content: &str) -> DnsRecordRequest {
+        DnsRecordRequest {
+            name: name.to_string(),
+            content: DnsRecordContent::TXT {
+                content: content.to_string(),
+            },
+            ttl: Some(60),
+            proxied: false,
+        }
+    }
+
+    const SPF: &str = "v=spf1 include:mail.example.net ~all";
+
+    /// The apex TXT record set, with an etag when `etag` is set.
+    async fn apex_txt(values: Value, etag: Option<&str>) -> MockServer {
+        let server = MockServer::start().await;
+        let mut record_set = json!({
+            "name": "@",
+            "type": "Microsoft.Network/dnszones/TXT",
+            "properties": {"TTL": 3600, "metadata": {"owner": "ops"}, "TXTRecords": values}
+        });
+        if let Some(etag) = etag {
+            record_set["etag"] = json!(etag);
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("{ZONE_PATH}/TXT/@")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(record_set))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn adding_a_txt_value_keeps_every_value_of_the_set() {
+        let server = apex_txt(
+            json!([{"value": ["site-verification=abc123"]}, {"value": ["part one ", "part two"]}]),
+            Some("etag-1"),
+        )
+        .await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("{ZONE_PATH}/TXT/@")))
+            .and(header("If-Match", "etag-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let added = create_mock_provider(&server)
+            .await
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap();
+
+        assert!(matches!(added, RecordAddition::Added(record)
+            if record.content.to_value_string() == SPF));
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(
+            body,
+            json!({"properties": {"TTL": 3600, "TXTRecords": [
+                {"value": ["site-verification=abc123"]},
+                {"value": ["part one ", "part two"]},
+                {"value": [SPF]}
+            ]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_leaves_a_conflicting_changed_or_unversioned_set_alone() {
+        for (value, etag, patches, expected) in [
+            ("v=spf1 mx -all", Some("etag-1"), 0, "v=spf1 mx -all"),
+            ("site-verification=abc123", Some("etag-1"), 1, "changed"),
+            // Without a version, a change in between would be overwritten.
+            ("site-verification=abc123", None, 0, "safely"),
+        ] {
+            let server = apex_txt(json!([{"value": [value]}]), etag).await;
+            Mock::given(method("PATCH"))
+                .respond_with(ResponseTemplate::new(412))
+                .expect(patches)
+                .mount(&server)
+                .await;
+            let error = create_mock_provider(&server)
+                .await
+                .add_record_keeping_existing("example.com", txt_request("@", SPF))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, DnsError::RecordConflict { .. }), "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]

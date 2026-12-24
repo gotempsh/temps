@@ -13809,6 +13809,7 @@ dependencies = [
  "temps-monitoring",
  "temps-network-policy",
  "temps-nodes",
+ "temps-notifications",
  "temps-otel",
  "temps-plugin-protocol",
  "temps-presets",
@@ -16544,6 +16545,7 @@ dependencies = [
  "sea-orm 1.1.20",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "temps-authz",
  "temps-core",
@@ -16557,6 +16559,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
  "uuid",
 ]

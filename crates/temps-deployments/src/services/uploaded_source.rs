@@ -159,17 +159,68 @@ fn never_started_context(context_vars: Option<serde_json::Value>) -> serde_json:
 }
 
 /// The fallback when [`fail_kept_source_upload`] fails partway: in one
-/// transaction, close the job rows still `Pending` and record the deployment
-/// failed and never started, with `reason`. Returns the deployment as
-/// recorded; [`kept_as_failed`] announces the failure once it is committed.
+/// transaction, record the deployment failed and never started, with
+/// `reason`, if it is still `pending`, and close the job rows still
+/// `Pending`. Returns the deployment as recorded; [`kept_as_failed`]
+/// announces the failure once it is committed.
+///
+/// The state is checked in the same UPDATE. The settlement this stands in
+/// for can fail on a deployment that had already ended (an upload cancelled
+/// while it was being planned, then a read that failed): that one keeps its
+/// state and its reason, only the jobs planning left it are closed, and
+/// `None` is returned, so nothing is announced for it.
 async fn record_kept_source_upload_failed(
     db: &DatabaseConnection,
     deployment: &deployments::Model,
     reason: &str,
-) -> Result<deployments::Model, DbErr> {
+) -> Result<Option<deployments::Model>, DbErr> {
     let now = chrono::Utc::now();
     let context_vars = never_started_context(deployment.context_vars.clone());
     let transaction = db.begin().await?;
+    let settled = deployments::Entity::update_many()
+        .col_expr(deployments::Column::State, Expr::value("failed"))
+        .col_expr(
+            deployments::Column::CancelledReason,
+            Expr::value(reason.to_string()),
+        )
+        .col_expr(
+            deployments::Column::ContextVars,
+            Expr::value(context_vars.clone()),
+        )
+        .col_expr(deployments::Column::FinishedAt, Expr::value(now))
+        .col_expr(deployments::Column::UpdatedAt, Expr::value(now))
+        .filter(deployments::Column::Id.eq(deployment.id))
+        .filter(deployments::Column::State.eq("pending"))
+        .exec(&transaction)
+        .await?
+        .rows_affected
+        == 1;
+    if !settled {
+        // Nothing was written. From here on no error is returned: the
+        // caller removes a deployment it could not record, and this one is
+        // recorded, as what it ended as.
+        if let Err(error) = transaction.rollback().await {
+            warn!(
+                deployment_id = deployment.id,
+                %error,
+                "Could not roll back the unwritten settlement of a source deployment that had already ended"
+            );
+        }
+        if let Err(error) = super::job_tracker::close_pending_jobs_of_ended_deployment(
+            db,
+            deployment.id,
+            "The deployment ended while it was being planned",
+        )
+        .await
+        {
+            error!(
+                deployment_id = deployment.id,
+                %error,
+                "Could not close the planned jobs of a source deployment that ended while it was being planned"
+            );
+        }
+        return Ok(None);
+    }
     deployment_jobs::Entity::update_many()
         .col_expr(
             deployment_jobs::Column::Status,
@@ -184,30 +235,15 @@ async fn record_kept_source_upload_failed(
         .filter(deployment_jobs::Column::Status.eq(JobStatus::Pending))
         .exec(&transaction)
         .await?;
-    deployments::Entity::update_many()
-        .col_expr(deployments::Column::State, Expr::value("failed"))
-        .col_expr(
-            deployments::Column::CancelledReason,
-            Expr::value(reason.to_string()),
-        )
-        .col_expr(
-            deployments::Column::ContextVars,
-            Expr::value(context_vars.clone()),
-        )
-        .col_expr(deployments::Column::FinishedAt, Expr::value(now))
-        .col_expr(deployments::Column::UpdatedAt, Expr::value(now))
-        .filter(deployments::Column::Id.eq(deployment.id))
-        .exec(&transaction)
-        .await?;
     transaction.commit().await?;
-    Ok(deployments::Model {
+    Ok(Some(deployments::Model {
         state: "failed".to_string(),
         cancelled_reason: Some(reason.to_string()),
         context_vars: Some(context_vars),
         finished_at: Some(now),
         updated_at: now,
         ..deployment.clone()
-    })
+    }))
 }
 
 /// Settle a committed source upload that could not be admitted to run (its
@@ -276,9 +312,9 @@ pub(crate) async fn fail_unadmitted_source_upload(
 
 /// Publish `DeploymentFailed` for a kept upload the fallback recorded
 /// failed, as the full settlement would have. Every way the full settlement
-/// fails comes before it publishes, so this is the only announcement. When
-/// the environment's name cannot be read the failure stays recorded and only
-/// the announcement is lost, which is logged.
+/// fails comes before it publishes, so this is the only announcement: when
+/// the environment's name cannot be read, the failure is announced all the
+/// same, naming none.
 async fn announce_recorded_failure(
     db: &DatabaseConnection,
     workflow_executor: &WorkflowExecutionService,
@@ -294,18 +330,18 @@ async fn announce_recorded_failure(
             warn!(
                 deployment_id = recorded.id,
                 environment_id = recorded.environment_id,
-                "Environment of the kept source deployment not found; DeploymentFailed not published"
+                "Environment of the kept source deployment not found; DeploymentFailed published without its name"
             );
-            return;
+            String::new()
         }
         Err(error) => {
             warn!(
                 deployment_id = recorded.id,
                 environment_id = recorded.environment_id,
                 %error,
-                "Could not read the environment of the kept source deployment; DeploymentFailed not published"
+                "Could not read the environment of the kept source deployment; DeploymentFailed published without its name"
             );
-            return;
+            String::new()
         }
     };
     workflow_executor
@@ -341,8 +377,16 @@ async fn kept_as_failed(
         ),
     }
     match record_kept_source_upload_failed(db, deployment, &reason).await {
-        Ok(recorded) => {
+        Ok(Some(recorded)) => {
             announce_recorded_failure(db, workflow_executor, &recorded, reason).await;
+            true
+        }
+        Ok(None) => {
+            info!(
+                deployment_id = deployment.id,
+                upload_request_id = ?deployment.upload_request_id,
+                "The unplanned source deployment had already ended; it keeps its state and no failure is announced"
+            );
             true
         }
         Err(error) => {
@@ -911,6 +955,129 @@ mod tests {
                 .is_none(),
             "the failure of deployment {} was announced twice",
             fixture.deployment.id
+        );
+    }
+
+    /// An upload cancelled while it was being planned, whose planning then
+    /// failed, and whose settlement could not tell that it had ended (the
+    /// executor's database refuses everything). The fallback used to write
+    /// `failed` over it by ID alone and announce a failure after the
+    /// cancellation. It keeps its state and its reason, nothing is
+    /// announced, and the jobs planning left it are still closed.
+    #[tokio::test]
+    async fn a_cancelled_upload_whose_settlement_fails_stays_cancelled() {
+        let Some(mut fixture) = fixture().await else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let db = db.as_ref();
+        insert_job(db, fixture.deployment.id, "download_repo", 0).await;
+        deployments::Entity::update_many()
+            .col_expr(deployments::Column::State, Expr::value("cancelled"))
+            .col_expr(
+                deployments::Column::CancelledReason,
+                Expr::value("Cancelled by user"),
+            )
+            .filter(deployments::Column::Id.eq(fixture.deployment.id))
+            .exec(db)
+            .await
+            .expect("cancel the upload");
+        let refusing_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let refusing_executor =
+            crate::services::workflow_execution_service::tests::service_writing_to(
+                fixture.db.clone(),
+                refusing_db,
+                fixture.queue.clone(),
+            )
+            .await
+            .expect("workflow executor");
+
+        // Abandoned with the row read before the cancellation, as the
+        // request that committed it holds it.
+        abandon_uploaded_source(
+            &fixture.db,
+            &fixture.log_service,
+            &refusing_executor,
+            &fixture.deployment,
+            0,
+            &fixture.temp_dir.join("never-written.tar.gz"),
+            "Planning the deployment failed: connection reset".to_string(),
+        )
+        .await;
+
+        let kept = deployments::Entity::find_by_id(fixture.deployment.id)
+            .one(db)
+            .await
+            .expect("read the deployment")
+            .expect("the deployment is kept under its upload_request_id");
+        assert_eq!(kept.state, "cancelled");
+        assert_eq!(kept.cancelled_reason.as_deref(), Some("Cancelled by user"));
+        assert_eq!(kept.upload_request_id.as_deref(), Some("attempt-1"));
+        let pending = deployment_jobs::Entity::find()
+            .filter(deployment_jobs::Column::DeploymentId.eq(fixture.deployment.id))
+            .filter(deployment_jobs::Column::Status.eq(EntityJobStatus::Pending))
+            .count(db)
+            .await
+            .expect("count pending jobs");
+        assert_eq!(pending, 0, "a cancelled deployment keeps no pending job");
+        let neighbour = deployment_jobs::Entity::find_by_id(fixture.neighbour_job_id)
+            .one(db)
+            .await
+            .expect("read the neighbour job")
+            .expect("the neighbour job exists");
+        assert_eq!(neighbour.status, EntityJobStatus::Pending);
+        assert!(
+            next_deployment_failed(&mut fixture, std::time::Duration::from_millis(500))
+                .await
+                .is_none(),
+            "a cancelled deployment was announced as failed"
+        );
+    }
+
+    /// The fallback's failure is committed when its announcement reads the
+    /// environment for its name, and nothing announces it again. A read that
+    /// failed, or an environment deleted meanwhile, used to end there with
+    /// the failure never published. It is published without the name.
+    #[tokio::test]
+    async fn a_recorded_failure_is_announced_when_its_environment_cannot_be_read() {
+        let Some(mut fixture) = fixture().await else {
+            return;
+        };
+        let recorded = deployments::Model {
+            state: "failed".to_string(),
+            ..fixture.deployment.clone()
+        };
+        let unreadable =
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let gone = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<environments::Model>::new()])
+            .into_connection();
+
+        for (database, reason) in [(unreadable, "first reason"), (gone, "second reason")] {
+            announce_recorded_failure(
+                &database,
+                &fixture.workflow_executor,
+                &recorded,
+                reason.to_string(),
+            )
+            .await;
+
+            let failed = next_deployment_failed(&mut fixture, std::time::Duration::from_secs(5))
+                .await
+                .expect("DeploymentFailed within 5s");
+            assert_eq!(failed.deployment_id, recorded.id);
+            assert_eq!(failed.project_id, recorded.project_id);
+            assert_eq!(failed.environment_id, recorded.environment_id);
+            assert_eq!(failed.environment_name, "");
+            assert_eq!(failed.error_message.as_deref(), Some(reason));
+        }
+        assert!(
+            next_deployment_failed(&mut fixture, std::time::Duration::from_millis(300))
+                .await
+                .is_none(),
+            "each failure is announced once"
         );
     }
 
