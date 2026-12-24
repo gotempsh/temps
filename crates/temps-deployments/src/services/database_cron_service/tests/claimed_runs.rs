@@ -56,7 +56,7 @@ impl ImageCheck for Held {
 /// connection pool of `connections` connections, as they do in the server.
 /// A wait for a connection fails after a few seconds, so that a turn which
 /// needs more connections than there are fails instead of hanging.
-async fn a_server_with(
+pub(super) async fn a_server_with(
     test_db: &TestDatabase,
     connections: u32,
 ) -> (

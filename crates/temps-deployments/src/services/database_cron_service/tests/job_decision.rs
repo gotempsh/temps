@@ -4,6 +4,7 @@
 //! Whether a `job` run starts is decided, and the run submitted, by one
 //! scheduler at a time per cron, among every server sharing the database.
 
+use super::claimed_runs::a_server_with;
 use super::*;
 
 use sea_orm::ConnectionTrait;
@@ -223,6 +224,75 @@ async fn deciding_about_one_job_does_not_wait_for_the_turn_of_another() {
     turn.commit().await.expect("the turn ended");
     waiting.await.expect("dispatched");
     assert_eq!(active(&first).await, 1);
+}
+
+/// A turn is on one connection, reads and writes included. Whatever the size
+/// of the pool, runs that are due at the same moment all start: none keeps a
+/// connection while it waits for another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runs_due_together_start_with_a_pool_of_any_size() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let first = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let second = another_job(&db, &first).await;
+    let mut due = Utc::now();
+    for connections in [1, 2, 3] {
+        let (_db, server, plane) = a_server_with(&test_db, connections).await;
+        for round in 0..ROUNDS {
+            due += chrono::Duration::minutes(1);
+            let (one, other) = tokio::join!(
+                server.dispatch_job(&first, due, due),
+                server.dispatch_job(&second, due, due),
+            );
+            one.unwrap_or_else(|e| panic!("{connections} connections, round {round}: {e}"));
+            other.unwrap_or_else(|e| panic!("{connections} connections, round {round}: {e}"));
+            for cron in [&first, &second] {
+                let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+                let active = plane.list_active(&owner).await.expect("active");
+                assert_eq!(active.len(), 1, "{connections} connections, round {round}");
+                plane
+                    .delete(active[0].id, "Test", "the next round starts without a run")
+                    .await
+                    .expect("deleted");
+            }
+        }
+    }
+}
+
+/// With one connection the turn has it. The next turn on that server waits
+/// for the connection, has the lock other servers wait for all the same, and
+/// goes on once the first has ended.
+#[tokio::test]
+async fn a_pool_of_one_connection_gives_one_turn_at_a_time() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let (_db, server, _) = a_server_with(&test_db, 1).await;
+    let (_other_db, other_server, _) = a_server(&test_db).await;
+    let other_server = other_server.with_job_decision_lock_timeout(Duration::from_millis(100));
+    let due = Utc::now();
+    let turn = server.lock_job_decision(1, due).await.expect("a turn");
+    assert!(
+        matches!(
+            other_server.lock_job_decision(1, due).await.map(|_| ()),
+            Err(CronServiceError::JobDecisionLockTimeout { .. })
+        ),
+        "another server decided beside a server whose pool has one connection"
+    );
+
+    let next = server.lock_job_decision(1, due);
+    tokio::pin!(next);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut next)
+            .await
+            .is_err(),
+        "two turns at once on one connection"
+    );
+    turn.rollback().await.expect("the turn ended");
+    let next = next.await.expect("the next turn");
+    next.rollback().await.expect("ended");
 }
 
 /// The wait for a turn is bounded. A run that could not have its turn is an
