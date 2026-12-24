@@ -243,6 +243,8 @@ async fn the_assistant_cannot_change_the_settings_or_who_receives_them() {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["error_code"], "FORBIDDEN", "{problem}");
+        assert!(problem["timestamp"].is_string(), "{problem}");
         assert_eq!(
             problem["type"],
             "https://temps.sh/probs/security-notification-destination-protected"

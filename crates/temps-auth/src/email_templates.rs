@@ -158,7 +158,7 @@ impl AuthEmailService {
             body: format!(
                 "The email address of {account} was changed, and it is no longer \
                  this one. {who}\n\nIf you did not expect this, contact an administrator of the \
-                 instance now: whoever holds the new address can reset the account's password."
+                 instance now: whoever holds the new address may be able to take over the account."
             ),
             html_body: None,
             from: None,
@@ -297,6 +297,8 @@ mod tests {
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0].to, ["old@example.com"]);
             assert!(sent[0].body.contains(who), "{}", sent[0].body);
+            // It also goes out where passwords cannot be reset by email.
+            assert!(!sent[0].body.contains("reset"), "{}", sent[0].body);
         }
     }
 
