@@ -206,7 +206,11 @@ pub async fn update_ai_provider_harness(
         .await
         .ok();
     let status = ai_service
-        .update_workspace_harness(&provider_id, auth.user_id())
+        .update_workspace_harness(
+            &provider_id,
+            auth.user_id(),
+            temps_ai::HarnessUpdateTrigger::Requested,
+        )
         .await
         .map_err(|error| update_problem(&provider_id, &error))?;
     // New models appear only after the next discovery.
