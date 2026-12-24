@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type { PostgresWalHealth } from '@/api/client/types.gen'
 import { installBrowserWindow } from '@/test/dom'
@@ -35,6 +35,7 @@ test('the warning comes from the server answer for every linked project, not fro
         configured: false,
         uncertain: true,
         linked: true,
+        raised: true,
         reason:
           'No enabled notification route sends critical metric alerts to an enabled provider for some of the projects this database is linked to',
         setup_path: '/settings/notifications?tab=routes',
@@ -66,5 +67,52 @@ test('the warning comes from the server answer for every linked project, not fro
   expect(
     api.called('GET', '/external-services/7/wal-archive/alarm-coverage')
   ).toBe(true)
+  api.restore()
+})
+
+// A database page revisited after its coverage was read once: the cached
+// answer says someone is notified, and the new read fails. The panel must
+// say that it could not check, not stay silent on the earlier answer.
+test('a coverage read that fails after an earlier one succeeded shows the warning', async () => {
+  let fail = false
+  const api = mockApi({
+    'GET /external-services/7/wal-archive/alarm-coverage': () =>
+      fail
+        ? jsonResponse({ title: 'Failed to check alarm coverage' }, 500)
+        : jsonResponse({
+            configured: true,
+            uncertain: false,
+            linked: true,
+            raised: true,
+            reason: null,
+            setup_path: null,
+          }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/storage/7']}>
+        <WalArchivingStatus serviceId={7} snapshot={snapshot} />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  await waitFor(() =>
+    expect(
+      api.called('GET', '/external-services/7/wal-archive/alarm-coverage')
+    ).toBe(true)
+  )
+  await waitFor(() => expect(client.isFetching()).toBe(0))
+  expect(view.queryByText('Archiving alarms may not notify anyone')).toBeNull()
+
+  fail = true
+  await client.refetchQueries()
+  expect(
+    await view.findByText('Archiving alarms may not notify anyone')
+  ).not.toBeNull()
+  expect(
+    view.queryByText(/Could not check where archiving alarms are delivered/)
+  ).not.toBeNull()
   api.restore()
 })

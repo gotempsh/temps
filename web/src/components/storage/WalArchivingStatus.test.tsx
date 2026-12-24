@@ -223,9 +223,17 @@ describe('WalArchivingStatusView', () => {
     configured: false,
     uncertain: false,
     linked: true,
+    raised: true,
     reason:
       'No enabled notification route sends critical metric alerts to an enabled provider',
     setup_path: '/settings/notifications?tab=routes',
+  }
+
+  const covered: WalAlarmCoverageResponse = {
+    configured: true,
+    uncertain: false,
+    linked: true,
+    raised: true,
   }
 
   test('without a destination it says the alarms reach no one and how to fix it', () => {
@@ -263,12 +271,7 @@ describe('WalArchivingStatusView', () => {
   // "someone is notified".
   test('the notice is the server answer, and a failed read is a warning', () => {
     expect(walAlarmCoverageNotice(undefined, false)).toBeUndefined()
-    expect(
-      walAlarmCoverageNotice(
-        { configured: true, uncertain: false, linked: true },
-        false
-      )
-    ).toBeUndefined()
+    expect(walAlarmCoverageNotice(covered, false)).toBeUndefined()
     expect(walAlarmCoverageNotice(nobody, false)).toEqual(nobody)
     const unread = walAlarmCoverageNotice(undefined, true)
     expect(unread?.configured).toBe(false)
@@ -280,12 +283,42 @@ describe('WalArchivingStatusView', () => {
     )
   })
 
+  // An earlier read said someone is notified; the latest one failed. Routes
+  // and rules may have changed since, so that earlier answer is not shown.
+  test('a failed refresh is a warning even when an earlier read found a destination', () => {
+    const stale = walAlarmCoverageNotice(covered, true)
+    expect(stale?.configured).toBe(false)
+    expect(stale?.uncertain).toBe(true)
+    expect(render({ coverage: stale })).toContain(
+      'Could not check where archiving alarms are delivered'
+    )
+    // What an earlier read found missing is still what is shown.
+    expect(walAlarmCoverageNotice(nobody, true)).toEqual(nobody)
+  })
+
+  test('with both alert rules off it says no alarm is raised, and leads to the rules', () => {
+    const html = render({
+      coverage: {
+        configured: false,
+        uncertain: false,
+        linked: false,
+        raised: false,
+        reason:
+          'No WAL archiving alert rule of this database is on, so no alarm is raised',
+        setup_path: '/storage/7/monitoring',
+      },
+    })
+    expect(html).toContain('Archiving alarms are off')
+    expect(html).toContain('so no alarm is raised')
+    expect(html).toContain('Review the alert rules')
+    expect(html).toContain('/storage/7/monitoring')
+    expect(html).not.toContain('Check the notification routes')
+    expect(html).not.toContain('notify anyone')
+  })
+
   test('with notifications configured there is no onboarding notice', () => {
     const html = render({
-      coverage: walAlarmCoverageNotice(
-        { configured: true, uncertain: false, linked: true },
-        false
-      ),
+      coverage: walAlarmCoverageNotice(covered, false),
     })
     expect(html).not.toContain('won&#x27;t notify')
     expect(html).not.toContain('may not notify')

@@ -65,10 +65,10 @@ export function WalArchivingStatus(props: Props) {
 
 function WalArchivingStatusForService({ serviceId, snapshot }: Props) {
   const location = useLocation()
-  // A WAL archiving alarm is a critical metric alert raised for any one of
-  // the projects the database is linked to, including projects this user
-  // cannot list. The server answers for all of them; the page of links this
-  // user may read says nothing about the rest.
+  // A WAL archiving alarm is a metric alert, at the severity its alert rule
+  // has, raised for any one of the projects the database is linked to,
+  // including projects this user cannot list. The server answers for all of
+  // them; the page of links this user may read says nothing about the rest.
   const coverage = useQuery({
     ...getWalAlarmCoverageOptions({ path: { id: serviceId } }),
     retry: false,
@@ -129,20 +129,23 @@ function WaitingSegments({ snapshot }: { snapshot: PostgresWalHealth }) {
 
 /**
  * What the panel says about who the archiving alarms notify: nothing while
- * the answer loads or when every linked project has a destination, and a
- * warning otherwise. An answer that could not be read is a warning too: not
- * knowing is never shown as "someone is notified".
+ * the answer loads or when every alarm has a destination, and a warning
+ * otherwise. An answer that could not be read is a warning too: not knowing
+ * is never shown as "someone is notified". That holds when an earlier read
+ * said so and the latest one failed: routes and rules may have changed
+ * since, so the earlier "configured" is not shown as current.
  */
 export function walAlarmCoverageNotice(
   coverage: WalAlarmCoverageResponse | undefined,
   failed: boolean
 ): WalAlarmCoverageResponse | undefined {
-  if (coverage) return coverage.configured ? undefined : coverage
+  if (coverage && !coverage.configured) return coverage
   if (!failed) return undefined
   return {
     configured: false,
     uncertain: true,
     linked: true,
+    raised: true,
     reason: 'Could not check where archiving alarms are delivered',
     setup_path: '/settings/notifications?tab=routes',
   }
@@ -230,7 +233,17 @@ export function WalArchivingStatusView({
         </Callout>
       ) : null}
 
-      {coverage && !coverage.configured ? (
+      {coverage && !coverage.configured && coverage.raised === false ? (
+        <Callout tone="warning" title="Archiving alarms are off">
+          {coverage.reason ??
+            'No WAL archiving alert rule of this database is on'}
+          .{' '}
+          <Link to={coverage.setup_path ?? '/storage'} className={linkClass}>
+            Review the alert rules
+          </Link>{' '}
+          to be told when WAL stops reaching the archive.
+        </Callout>
+      ) : coverage && !coverage.configured ? (
         <Callout
           tone="warning"
           title={
