@@ -113,6 +113,7 @@ pub mod self_update;
 pub mod sensitive_action;
 pub mod serve_profile;
 pub mod server_public_address;
+pub mod settings_refusal;
 pub mod source_control;
 pub mod source_drop;
 pub mod static_files;
