@@ -63,7 +63,7 @@ curl -X PUT "https://your-temps-instance/api/projects/{project_id}/environments/
   -d '{"image": "ghcr.io/your-org/your-app", "policy": "tag", "tag": "latest", "interval_seconds": 300}'
 ```
 
-Reading the source needs the `deployments:read` permission; changing it, or asking for a scan, needs `deployments:create`. An API key limited to one project, or to one of its environments, can manage the image source of the environments it reaches. Every change is in the audit log, and so is every deployment a scan requests.
+Reading the source needs the `deployments:read` permission; changing it, or asking for a scan, needs `deployments:create`. An API key limited to one project, or to one of its environments, can manage the image source of the environments it reaches. Such a key cannot look names up, so give the CLI the project and the environment by their numeric IDs: `temps environments image-source show 7 --project 4`. Every change is in the audit log, and so is every deployment a scan requests.
 
 ### Changes made at the same time
 

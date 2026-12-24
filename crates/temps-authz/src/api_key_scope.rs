@@ -652,6 +652,11 @@ mod tests {
         };
         assert!(scope.allows_request(&Method::GET, "/api/projects/7/environments/9/variables"));
         assert!(scope.allows_request(&Method::GET, "/projects/7/trigger-pipeline"));
+        // Its own environment's image source, which is why the CLI takes that
+        // environment by ID: the list a name is looked up in is refused below,
+        // and so is the project lookup by slug.
+        assert!(scope.allows_request(&Method::GET, "/api/projects/7/environments/9/image-source"));
+        assert!(!scope.allows_request(&Method::GET, "/api/projects/by-slug/web"));
         for path in [
             "/projects/7",
             "/projects/7/deployments",

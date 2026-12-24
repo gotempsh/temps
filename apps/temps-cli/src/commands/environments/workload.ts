@@ -294,6 +294,22 @@ export interface Target {
   environmentSlug: string
 }
 
+/** A whole positive number given where an environment is named: its ID. */
+function environmentIdOf(environment: string): number | undefined {
+  if (!/^\d+$/.test(environment)) return undefined
+  const id = Number(environment)
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined
+}
+
+/**
+ * The environment a command was given, by slug, name or numeric ID.
+ *
+ * A slug or a name is looked up in the project's list of environments. A
+ * credential that may not read that list (an API key limited to one
+ * environment reaches that environment's own routes and nothing beside them)
+ * can still name its environment by ID: the ID is then used as given, and
+ * the route the command calls says whether the credential may use it.
+ */
 export async function resolveTarget(
   projectOption: string | undefined,
   environment: string
@@ -301,11 +317,25 @@ export async function resolveTarget(
   const resolved = await resolveProjectFlag(projectOption)
   return withSpinner('Resolving environment...', async () => {
     const envs = await getEnvironments({ client, path: { project_id: resolved.id } })
-    if (envs.error) throw new Error(getErrorMessage(envs.error))
+    const id = environmentIdOf(environment)
+    if (envs.error) {
+      if (envs.response?.status !== 403) throw new Error(getErrorMessage(envs.error))
+      if (id === undefined) {
+        throw new Error(
+          `Could not look up environment "${environment}" by name: this credential may not list the environments of project "${resolved.slug}" (${getErrorMessage(envs.error)}). Pass the environment's numeric ID instead of its name, and the project's with --project. An API key limited to one environment can only name it by ID.`
+        )
+      }
+      return {
+        projectSlug: resolved.slug,
+        projectId: resolved.id,
+        environmentId: id,
+        environmentSlug: environment,
+      }
+    }
     const list = envs.data ?? []
-    const target = list.find(
-      (e) => e.slug === environment || e.name.toLowerCase() === environment.toLowerCase()
-    )
+    const target =
+      list.find((e) => e.slug === environment || e.name.toLowerCase() === environment.toLowerCase()) ??
+      list.find((e) => e.id === id)
     if (!target) {
       throw new Error(
         `Environment "${environment}" not found in project "${resolved.slug}". Available: ${list.map((e) => e.slug).join(', ')}`

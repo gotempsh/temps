@@ -364,6 +364,94 @@ describe('temps environments image-source', () => {
     expect(run.stdout).toContain('no longer follows ghcr.io/org/app')
   })
 
+  // An API key limited to one environment reaches that environment's image
+  // source and may not list the project's environments, so a name cannot be
+  // looked up with it. The ID it was issued for needs no lookup.
+  const SCOPED = () =>
+    Response.json(
+      { title: 'API Key Scope Violation', status: 403, detail: 'This API key is limited to environment 7 of project 4' },
+      { status: 403 },
+    )
+
+  test.each([
+    ['show', ['show', '7', '-p', '4', '--json'], [`GET ${SOURCE}`]],
+    ['set', ['set', '7', '-p', '4', '--image', 'ghcr.io/org/app', '--tag', 'latest'], [`GET ${SOURCE}`, `PUT ${SOURCE}`]],
+    ['sync', ['sync', '7', '-p', '4'], [`GET ${SOURCE}`, `POST ${SOURCE}/sync`]],
+    ['pause', ['pause', '7', '-p', '4'], [`GET ${SOURCE}`, `PUT ${SOURCE}`]],
+    ['resume', ['resume', '7', '-p', '4'], [`GET ${SOURCE}`, `PUT ${SOURCE}`]],
+    ['remove', ['remove', '7', '-p', '4', '--yes'], [`GET ${SOURCE}`, `DELETE ${SOURCE}?version=1.0`]],
+  ])('%s works by environment ID with a key that may not list the environments', async (name, argv, expected) => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, ...argv], {
+      'GET /projects/4/environments': SCOPED,
+      [`GET ${SOURCE}`]: status(source({ paused: name === 'resume' })),
+      [`PUT ${SOURCE}`]: source(),
+      [`POST ${SOURCE}/sync`]: source(),
+      [`DELETE ${SOURCE}`]: new Response(null, { status: 204 }),
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    // Nothing but the list it was refused and the environment's own routes:
+    // no project lookup, no second attempt at the list.
+    expect(run.requests).toEqual(['GET /projects/4/environments', ...expected])
+  })
+
+  test('a name such a key cannot look up is answered with what to pass instead', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, 'show', 'production', '-p', '4'], {
+      'GET /projects/4/environments': SCOPED,
+    })
+    expect(run.error?.message).toContain('Could not look up environment "production" by name')
+    expect(run.error?.message).toContain('This API key is limited to environment 7 of project 4')
+    expect(run.error?.message).toContain("Pass the environment's numeric ID instead of its name")
+    expect(run.requests).toEqual(['GET /projects/4/environments'])
+  })
+
+  test('a project such a key cannot look up by name is answered with what to pass instead', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, 'show', '7', '-p', 'web'], {
+      'GET /projects/by-slug/web': SCOPED,
+    })
+    expect(run.error?.message).toContain('Could not look up project "web" by name')
+    expect(run.error?.message).toContain("Pass the project's numeric ID with --project instead")
+    expect(run.requests).toEqual(['GET /projects/by-slug/web'])
+  })
+
+  test('a list that fails for another reason is reported as it is, whatever was passed', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...base, 'show', '7', '-p', '4'], {
+      'GET /projects/4/environments': Response.json(
+        { title: 'Internal Server Error', status: 500, detail: 'Database error' },
+        { status: 500 },
+      ),
+    })
+    expect(run.error?.message).toContain('Database error')
+    expect(run.requests).toEqual(['GET /projects/4/environments'])
+  })
+
+  test('an ID names the environment when the list can be read, and a slug or a name wins over it', async () => {
+    const list = {
+      'GET /projects/4/environments': [
+        { id: 7, slug: 'production', name: 'Production', deployment_config: {} },
+        // An environment somebody named after a number: the name is what was meant.
+        { id: 9, slug: '7', name: '7', deployment_config: {} },
+        { id: 12, slug: 'staging', name: 'Staging', deployment_config: {} },
+      ],
+    }
+    const byId = await runWithApi(registerEnvironmentsCommands, [...base, 'show', '12', '-p', '4', '--json'], {
+      ...list,
+      'GET /projects/4/environments/12/image-source': status(null),
+    })
+    expect(byId.error).toBeUndefined()
+    expect(byId.requests).toContain('GET /projects/4/environments/12/image-source')
+
+    const bySlug = await runWithApi(registerEnvironmentsCommands, [...base, 'show', '7', '-p', '4', '--json'], {
+      ...list,
+      'GET /projects/4/environments/9/image-source': status(null),
+    })
+    expect(bySlug.error).toBeUndefined()
+    expect(bySlug.requests).toContain('GET /projects/4/environments/9/image-source')
+
+    const missing = await runWithApi(registerEnvironmentsCommands, [...base, 'show', '99', '-p', '4'], list)
+    expect(missing.error?.message).toContain('Environment "99" not found in project "4". Available: production, 7, staging')
+  })
+
   test('remove --json keeps its question off stdout', async () => {
     const asked: Array<boolean | undefined> = []
     const confirm = spyOn(prompts, 'promptConfirm').mockImplementation(async (options) => {
