@@ -2080,6 +2080,7 @@ async fn assign_role(
         (status = 201, description = "User created successfully", body = RouteUserWithRoles),
         (status = 400, description = "Invalid input"),
         (status = 403, description = "users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`); with a `password` it cannot wait and is refused (`APPROVAL_NOT_AVAILABLE`)"),
+        (status = 409, description = "An account already uses that email address, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2324,7 +2325,7 @@ async fn remove_role(
         (status = 200, description = "User updated successfully", body = RouteUserWithRoles),
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Invalid input, including an email that is not a valid address"),
-        (status = 409, description = "Another account already uses that email address"),
+        (status = 409, description = "Another account already uses that email address, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 500, description = "Internal server error")
     ),
     security(

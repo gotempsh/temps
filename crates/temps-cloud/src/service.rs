@@ -40,7 +40,7 @@ const MANAGED_BACKUP_SOURCE_NAME: &str = "Temps Cloud managed backups";
 #[derive(Debug, Error)]
 pub enum CloudServiceError {
     #[error("Could not read managed-control-plane settings: {0}")]
-    Configuration(#[from] ConfigServiceError),
+    Configuration(#[source] ConfigServiceError),
     #[error("Managed-control-plane URL is invalid: {reason}")]
     InvalidBackend { reason: String },
     #[error("Managed-control-plane operation failed: {0}")]
@@ -68,6 +68,15 @@ pub enum CloudServiceError {
     Clearance(#[from] temps_core::ClearanceRefused),
 }
 
+impl From<ConfigServiceError> for CloudServiceError {
+    fn from(error: ConfigServiceError) -> Self {
+        match error {
+            ConfigServiceError::Clearance(refused) => Self::Clearance(refused),
+            other => Self::Configuration(other),
+        }
+    }
+}
+
 /// End the transaction that kept approvals from being turned on while a change
 /// was written elsewhere. It wrote nothing itself.
 async fn release_confirmed(confirmed: Option<sea_orm::DatabaseTransaction>) {
@@ -76,6 +85,12 @@ async fn release_confirmed(confirmed: Option<sea_orm::DatabaseTransaction>) {
             tracing::warn!(%error, "Failed to release the approval settings after a Cloud change");
         }
     }
+}
+
+/// What an enrollment reads from the database before it changes the link.
+struct PreparedEnrollment {
+    settings: temps_config::AppSettings,
+    backend: BackendUrl,
 }
 
 /// Which Temps Cloud organization this installation is linked to. Its
@@ -1108,11 +1123,10 @@ impl CloudService {
             return Err(CloudServiceError::ManagedBackupAdminRequired);
         }
         let _update = self.feature_update_lock.lock().await;
-        let confirmed = if console_access == Some(true) && !self.feature_switches().console_access {
-            let clearance = console_clearance.ok_or(CloudServiceError::ConsoleAccessTurnedOff)?;
-            self.confirm_console_access(clearance).await?
+        let clearance = if console_access == Some(true) && !self.feature_switches().console_access {
+            console_clearance.ok_or(CloudServiceError::ConsoleAccessTurnedOff)?
         } else {
-            None
+            &Clearance::Settled
         };
         let backup_guard = if backups.is_some() {
             Some(self.managed_backup_reconcile_lock.lock().await)
@@ -1121,9 +1135,15 @@ impl CloudService {
         };
         let updated = self
             .config
-            .update_cloud_features(telemetry, backups, notifications, console_access)
+            .update_cloud_features_cleared(
+                telemetry,
+                backups,
+                notifications,
+                console_access,
+                clearance,
+                || temps_core::state_fingerprint(&self.linked_organization()),
+            )
             .await?;
-        release_confirmed(confirmed).await;
         let switches = self.publish_cloud_switches(&updated)?;
         if backups.is_some() {
             if switches.backups {
@@ -1147,10 +1167,14 @@ impl CloudService {
         self.status().await
     }
 
-    /// Confirm what the approval gate answered for letting the linked
+    /// Confirm what the approval gate answered for letting another
     /// organization in, and keep approvals from being turned on until the
-    /// returned transaction ends: the change itself is written through other
-    /// services, on other connections (ADR-136 D5).
+    /// returned transaction ends: the link is not written through this
+    /// database handle (ADR-136 D5).
+    ///
+    /// The caller uses the handle for nothing else until it calls
+    /// [`release_confirmed`]: with a pool of one connection, that would wait
+    /// for the connection this holds.
     async fn confirm_console_access(
         &self,
         clearance: &Clearance,
@@ -1411,14 +1435,21 @@ impl CloudService {
         console_access: Option<&Clearance>,
     ) -> Result<EnrollmentKind, CloudServiceError> {
         let _enrollment = self.enrollment_lock.lock().await;
-        let confirmed = if self.feature_switches().console_access {
+        let lets_in = self.feature_switches().console_access;
+        if lets_in && console_access.is_none() {
+            return Err(CloudServiceError::ConsoleAccessTurnedOn);
+        }
+        let _backup = self.managed_backup_reconcile_lock.lock().await;
+        // Every read of the database comes before the confirmation, which
+        // holds a connection until the code is redeemed.
+        let prepared = self.prepare_enrollment(authority).await?;
+        let confirmed = if lets_in || prepared.settings.cloud.console_access_enabled {
             let clearance = console_access.ok_or(CloudServiceError::ConsoleAccessTurnedOn)?;
             self.confirm_console_access(clearance).await?
         } else {
             None
         };
-        let _backup = self.managed_backup_reconcile_lock.lock().await;
-        self.configure_link_for_enrollment(authority).await?;
+        self.configure_link(prepared)?;
         let enrollment = self
             .link
             .enroll(code)
@@ -1436,7 +1467,7 @@ impl CloudService {
     /// this method exists to close.
     ///
     /// The cheap pre-check is still worth doing: it keeps a stale code from
-    /// re-running [`Self::configure_link_for_enrollment`] — which bumps the
+    /// re-running [`Self::configure_link`] — which bumps the
     /// link generation and would spuriously refuse an operator's enrollment
     /// that happens to be in flight — on an instance that is already linked.
     /// It is not what makes this safe.
@@ -1449,8 +1480,10 @@ impl CloudService {
             return Ok(FirstLinkEnrollment::AlreadyLinked);
         }
         let _backup = self.managed_backup_reconcile_lock.lock().await;
-        self.configure_link_for_enrollment(BackupScheduleAuthority::InstanceAdmin)
+        let prepared = self
+            .prepare_enrollment(BackupScheduleAuthority::InstanceAdmin)
             .await?;
+        self.configure_link(prepared)?;
         self.link
             .enroll_if_unlinked(code)
             .await
@@ -1461,7 +1494,7 @@ impl CloudService {
     /// `url` with the same rule [`Self::status`]/[`Self::capability`] apply to
     /// `cloud.backend_url`, then persist it via
     /// [`ConfigService::set_cloud_backend_url`] so the enrollment that follows
-    /// (`enroll_link_if_unlinked`, via [`Self::configure_link_for_enrollment`])
+    /// (`enroll_link_if_unlinked`, via [`Self::configure_link`])
     /// reads it back from settings and points the link at it.
     ///
     /// Deliberately does not itself decide whether enrollment should run --
@@ -1505,13 +1538,12 @@ impl CloudService {
         Ok(BootstrapBackendUrlOutcome::Applied)
     }
 
-    /// Point the link at the configured backend and apply the feature
-    /// switches from settings, so the enrollment that follows persists a
-    /// credential for the right origin with the right exports enabled.
-    async fn configure_link_for_enrollment(
+    /// Read what an enrollment needs from the database and refuse a caller who
+    /// may not link this instance, changing nothing.
+    async fn prepare_enrollment(
         &self,
         authority: BackupScheduleAuthority,
-    ) -> Result<(), CloudServiceError> {
+    ) -> Result<PreparedEnrollment, CloudServiceError> {
         let settings = self.config.get_settings().await?;
         // Rotation uses the persisted link without an operator present. Refuse
         // a scoped caller before that link can be redirected to another tenant.
@@ -1527,6 +1559,15 @@ impl CloudService {
         .map_err(|error| CloudServiceError::InvalidBackend {
             reason: error.to_string(),
         })?;
+        Ok(PreparedEnrollment { settings, backend })
+    }
+
+    /// Point the link at the backend [`Self::prepare_enrollment`] read and
+    /// apply the feature switches it read, so the enrollment that follows
+    /// persists a credential for the right origin with the right exports
+    /// enabled. Does not use the database.
+    fn configure_link(&self, prepared: PreparedEnrollment) -> Result<(), CloudServiceError> {
+        let PreparedEnrollment { settings, backend } = prepared;
         self.link
             .configure(backend)
             .map_err(CloudServiceError::State)?;
@@ -2636,7 +2677,9 @@ mod tests {
         };
         for clearance in [&asked_nobody, &approved_for_another] {
             let mock = || {
+                // The instance's settings are read first in both.
                 let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([Vec::<temps_entities::settings::Model>::new()])
                     .append_query_results([vec![approvals(true)]]);
                 linked_cloud_service(Arc::new(db.into_connection()))
             };
@@ -3748,6 +3791,65 @@ mod tests {
         let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
         path
+    }
+
+    /// Confirming what the approval gate answered holds a connection until the
+    /// change is made. Anything read on a second one meanwhile would wait for
+    /// the first when the pool has only one.
+    #[tokio::test]
+    async fn postgres_console_access_changes_need_only_one_pooled_connection() {
+        let Some(test_db) = postgres_or_skip("one-connection console access").await else {
+            return;
+        };
+        let mut options = sea_orm::ConnectOptions::new(test_db.database_url.clone());
+        options
+            .max_connections(1)
+            .min_connections(1)
+            .acquire_timeout(Duration::from_secs(5));
+        let single = Arc::new(
+            sea_orm::Database::connect(options)
+                .await
+                .expect("a one-connection pool"),
+        );
+        let (_dir, service) = linked_cloud_service(single.clone());
+        let asked_nobody = Clearance::NotAsked {
+            action: "enable_cloud_console_access",
+        };
+        let status = service
+            .patch_feature_switches(
+                None,
+                None,
+                None,
+                Some(true),
+                BackupScheduleAuthority::InstanceAdmin,
+                Some(&asked_nobody),
+            )
+            .await
+            .expect("console access was turned on over one connection");
+        assert!(status.console_access_enabled);
+        assert!(persisted_console_access(&single).await);
+
+        // Linking while it is on confirms the answer too. Nothing listens at
+        // the backend, so this gets as far as redeeming the code.
+        service
+            .config
+            .set_cloud_backend_url("http://127.0.0.1:9/")
+            .await
+            .expect("point the settings at a closed port");
+        let linked = service
+            .enroll_link(
+                "CODE",
+                BackupScheduleAuthority::InstanceAdmin,
+                Some(&asked_nobody),
+            )
+            .await;
+        assert!(
+            matches!(
+                linked,
+                Err(CloudServiceError::Client(CloudError::Unreachable { .. }))
+            ),
+            "{linked:?}"
+        );
     }
 
     /// End to end against real tables: the file creates an admin-gated,

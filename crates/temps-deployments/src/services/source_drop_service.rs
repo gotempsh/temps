@@ -1163,13 +1163,9 @@ mod tests {
                 queue.clone(),
             );
 
+            // Only the environment at first: the drop reads the approval
+            // settings before it copies the archive, and would wait there.
             let change = db.as_ref().begin().await?;
-            change
-                .execute_unprepared(
-                    "INSERT INTO approval_settings (id, enabled) VALUES (1, true) \
-                     ON CONFLICT (id) DO UPDATE SET enabled = true",
-                )
-                .await?;
             change
                 .execute(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
@@ -1193,7 +1189,7 @@ mod tests {
                         DatabaseBackend::Postgres,
                         "SELECT count(*) AS waiting FROM pg_stat_activity \
                          WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                         AND query LIKE '%environments%FOR UPDATE%'",
+                         AND query LIKE 'SELECT \"environments\"%'",
                     ))
                     .await?
                     .expect("one row")
@@ -1204,6 +1200,12 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             assert!(waiting > 0, "the drop never reached the environment's lock");
+            change
+                .execute_unprepared(
+                    "INSERT INTO approval_settings (id, enabled) VALUES (1, true) \
+                     ON CONFLICT (id) DO UPDATE SET enabled = true",
+                )
+                .await?;
             change.commit().await?;
 
             let error = drop.await?.expect_err("nobody approved it");

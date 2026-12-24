@@ -3231,6 +3231,31 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         notifications_enabled: Option<bool>,
         console_access_enabled: Option<bool>,
     ) -> Result<AppSettings, ConfigServiceError> {
+        self.update_cloud_features_cleared(
+            telemetry_enabled,
+            backups_enabled,
+            notifications_enabled,
+            console_access_enabled,
+            &temps_core::Clearance::Settled,
+            String::new,
+        )
+        .await
+    }
+
+    /// [`Self::update_cloud_features`] for a change the approval gate was asked
+    /// about: `clearance` is confirmed in the transaction that writes, so
+    /// approvals cannot be turned on between the two and no second connection
+    /// is needed. `state_now` is the fingerprint of what an approver read
+    /// about (ADR-136 D5).
+    pub async fn update_cloud_features_cleared(
+        &self,
+        telemetry_enabled: Option<bool>,
+        backups_enabled: Option<bool>,
+        notifications_enabled: Option<bool>,
+        console_access_enabled: Option<bool>,
+        clearance: &temps_core::Clearance,
+        state_now: impl FnOnce() -> String,
+    ) -> Result<AppSettings, ConfigServiceError> {
         let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
         let query = if self.is_postgres() {
@@ -3239,6 +3264,12 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(&transaction).await?;
+        temps_entities::approval_settings::confirm::<_, ConfigServiceError>(
+            clearance,
+            &transaction,
+            state_now,
+        )
+        .await?;
         let mut current = existing
             .as_ref()
             .map(|model| AppSettings::from_json(model.data.clone()))

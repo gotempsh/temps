@@ -84,7 +84,10 @@ impl ProjectService {
 
     /// [`Self::update_git_settings`], refused when the locked project no
     /// longer has the source `checked_source` (ADR-136).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the same request fields as `update_git_settings`, plus who saves them and what was checked"
+    )]
     pub async fn update_git_settings_checked(
         &self,
         project_id: i32,

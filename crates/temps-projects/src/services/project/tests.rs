@@ -10748,11 +10748,14 @@ async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved()
             &approved,
         )
     };
+    // A new project queues a first deployment of its own.
+    let from_creation = queue.get_jobs().await.len();
     let queued = || async {
         queue
             .get_jobs()
             .await
             .into_iter()
+            .skip(from_creation)
             .filter_map(|job| match job {
                 Job::GitPushEvent(job) => Some(job.clearance),
                 _ => None,
