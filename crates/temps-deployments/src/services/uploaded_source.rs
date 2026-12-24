@@ -312,9 +312,9 @@ pub(crate) async fn fail_unadmitted_source_upload(
 
 /// Publish `DeploymentFailed` for a kept upload the fallback recorded
 /// failed, as the full settlement would have. Every way the full settlement
-/// fails comes before it publishes, so this is the only announcement. When
-/// the environment's name cannot be read the failure stays recorded and only
-/// the announcement is lost, which is logged.
+/// fails comes before it publishes, so this is the only announcement: when
+/// the environment's name cannot be read, the failure is announced all the
+/// same, naming none.
 async fn announce_recorded_failure(
     db: &DatabaseConnection,
     workflow_executor: &WorkflowExecutionService,
@@ -330,18 +330,18 @@ async fn announce_recorded_failure(
             warn!(
                 deployment_id = recorded.id,
                 environment_id = recorded.environment_id,
-                "Environment of the kept source deployment not found; DeploymentFailed not published"
+                "Environment of the kept source deployment not found; DeploymentFailed published without its name"
             );
-            return;
+            String::new()
         }
         Err(error) => {
             warn!(
                 deployment_id = recorded.id,
                 environment_id = recorded.environment_id,
                 %error,
-                "Could not read the environment of the kept source deployment; DeploymentFailed not published"
+                "Could not read the environment of the kept source deployment; DeploymentFailed published without its name"
             );
-            return;
+            String::new()
         }
     };
     workflow_executor
@@ -1033,6 +1033,51 @@ mod tests {
                 .await
                 .is_none(),
             "a cancelled deployment was announced as failed"
+        );
+    }
+
+    /// The fallback's failure is committed when its announcement reads the
+    /// environment for its name, and nothing announces it again. A read that
+    /// failed, or an environment deleted meanwhile, used to end there with
+    /// the failure never published. It is published without the name.
+    #[tokio::test]
+    async fn a_recorded_failure_is_announced_when_its_environment_cannot_be_read() {
+        let Some(mut fixture) = fixture().await else {
+            return;
+        };
+        let recorded = deployments::Model {
+            state: "failed".to_string(),
+            ..fixture.deployment.clone()
+        };
+        let unreadable =
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let gone = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<environments::Model>::new()])
+            .into_connection();
+
+        for (database, reason) in [(unreadable, "first reason"), (gone, "second reason")] {
+            announce_recorded_failure(
+                &database,
+                &fixture.workflow_executor,
+                &recorded,
+                reason.to_string(),
+            )
+            .await;
+
+            let failed = next_deployment_failed(&mut fixture, std::time::Duration::from_secs(5))
+                .await
+                .expect("DeploymentFailed within 5s");
+            assert_eq!(failed.deployment_id, recorded.id);
+            assert_eq!(failed.project_id, recorded.project_id);
+            assert_eq!(failed.environment_id, recorded.environment_id);
+            assert_eq!(failed.environment_name, "");
+            assert_eq!(failed.error_message.as_deref(), Some(reason));
+        }
+        assert!(
+            next_deployment_failed(&mut fixture, std::time::Duration::from_millis(300))
+                .await
+                .is_none(),
+            "each failure is announced once"
         );
     }
 
