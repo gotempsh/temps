@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { useLocation, useNavigate } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Check } from 'lucide-react'
+import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
+import { z } from 'zod'
 import {
   type AvailablePermissions,
   type CreateApiKeyRequest,
@@ -41,6 +44,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Textarea } from '@/components/ui/textarea'
 import { useCurrentUserRole } from '@/hooks/useCurrentUserRole'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
@@ -64,6 +68,7 @@ import {
   type ApiKeyExpiryChoice,
 } from './api-key-expiry'
 import { dayCount, latestExpiryDate } from '@/lib/credential-limits'
+import { allowedNetworksField, parseAllowedNetworks } from './api-key-networks'
 import {
   API_KEY_EXPIRY_LABELS,
   API_KEY_EXPIRY_PRESETS,
@@ -177,6 +182,10 @@ function LinkHelp() {
             <code>permissions</code>: one comma-separated list, e.g.{' '}
             <code>projects:read,deployments:read</code>
           </li>
+          <li>
+            <code>networks</code>: allowed source networks, e.g.{' '}
+            <code>203.0.113.0/24,2001:db8::/32</code>
+          </li>
         </ul>
       </div>
     </HelpPopover>
@@ -231,6 +240,9 @@ function HighRiskBanner({
   )
 }
 
+const networksSchema = z.object({ networks: allowedNetworksField })
+type NetworksValues = z.infer<typeof networksSchema>
+
 interface ApiKeyCreateFormProps {
   catalog: AvailablePermissions
   ceiling: ReadonlySet<string> | undefined
@@ -265,6 +277,15 @@ function ApiKeyCreateForm({
   const { presets: allowedPresets, longestDays } = expiryChoices(limits)
   const expiry = effectiveExpiryChoice(chosenExpiry, limits)
   const latestDate = latestExpiryDate(limits)
+  const networksForm = useForm<NetworksValues>({
+    resolver: zodResolver(networksSchema),
+    defaultValues: { networks: prefill.networks.join('\n') },
+  })
+  const networksText = useWatch({
+    control: networksForm.control,
+    name: 'networks',
+  })
+  const networksErrorId = useId()
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
   )
@@ -347,10 +368,15 @@ function ApiKeyCreateForm({
       (latestDate === undefined || customDate <= latestDate))
   const accessReady =
     access?.kind === 'role' || (access?.kind === 'custom' && selected.size > 0)
+  // Read from the schema, not `formState.errors`, which is empty until the
+  // first edit: a link can fill the field with a list that is not valid.
+  const networksError =
+    allowedNetworksField.safeParse(networksText).error?.issues[0]?.message
   const canCreate =
     trimmedName !== '' &&
     accessReady &&
     customDateValid &&
+    networksError === undefined &&
     (!needsAcknowledgement || isAcknowledged) &&
     !createMutation.isPending
 
@@ -362,13 +388,16 @@ function ApiKeyCreateForm({
         ? latestDate === undefined
           ? 'Choose an expiration date after today'
           : `Choose an expiration date after today, up to ${latestDate}`
-        : needsAcknowledgement && !isAcknowledged
-          ? 'Confirm you have reviewed the high-risk access above'
-          : undefined
+        : networksError !== undefined
+          ? 'Fix the allowed networks'
+          : needsAcknowledgement && !isAcknowledged
+            ? 'Confirm you have reviewed the high-risk access above'
+            : undefined
 
-  const handleSubmit = () => {
+  const submit = (values: NetworksValues) => {
     if (!canCreate || isSubmittingRef.current || !access) return
     isSubmittingRef.current = true
+    const allowed = parseAllowedNetworks(values.networks).entries
     const body: CreateApiKeyRequest = {
       name: trimmedName,
       project_id: projectId,
@@ -382,6 +411,8 @@ function ApiKeyCreateForm({
             ? // Left to the server, which gives the longest it allows.
               undefined
             : expiryFromPreset(expiry),
+      // Left out for an empty field: the key works from any address.
+      allowed_cidrs: allowed.length > 0 ? allowed : undefined,
     }
     createMutation.mutate(
       { body },
@@ -404,6 +435,7 @@ function ApiKeyCreateForm({
         : { kind: 'project', projectId, environmentId },
     access,
     permissions,
+    networks: parseAllowedNetworks(networksText).entries,
   })
   const shareLink = `${window.location.origin}${API_KEY_CREATE_PATH}?${linkQuery}`
 
@@ -414,10 +446,7 @@ function ApiKeyCreateForm({
       {verificationDialog}
       <form
         className="space-y-6"
-        onSubmit={(event) => {
-          event.preventDefault()
-          handleSubmit()
-        }}
+        onSubmit={(event) => void networksForm.handleSubmit(submit)(event)}
       >
         <LinkNotice ignored={prefill.ignored} />
 
@@ -525,6 +554,29 @@ function ApiKeyCreateForm({
               )}
               <p className="text-xs text-muted-foreground">
                 Fixed once the key is created.
+              </p>
+            </div>
+            <div className="space-y-2 md:col-span-2">
+              <Label htmlFor="allowed-networks">Allowed networks</Label>
+              <Textarea
+                id="allowed-networks"
+                rows={2}
+                placeholder={'203.0.113.0/24\n2001:db8::/32'}
+                {...networksForm.register('networks')}
+                aria-invalid={networksError !== undefined}
+                aria-describedby={networksErrorId}
+                className="font-mono text-sm md:max-w-md"
+              />
+              <p
+                id={networksErrorId}
+                role={networksError ? 'alert' : undefined}
+                className={cn(
+                  'text-xs',
+                  networksError ? 'text-destructive' : 'text-muted-foreground'
+                )}
+              >
+                {networksError ??
+                  'IP addresses or CIDRs the key is accepted from, one per line. Empty: any address.'}
               </p>
             </div>
           </CardContent>
@@ -749,6 +801,14 @@ function CreatedKey({
             <>
               <dt className="text-muted-foreground">Expires</dt>
               <dd>{new Date(createdKey.expires_at).toLocaleDateString()}</dd>
+            </>
+          )}
+          {createdKey.allowed_cidrs && createdKey.allowed_cidrs.length > 0 && (
+            <>
+              <dt className="text-muted-foreground">Allowed from</dt>
+              <dd className="font-mono text-xs [overflow-wrap:anywhere]">
+                {createdKey.allowed_cidrs.join(', ')}
+              </dd>
             </>
           )}
         </dl>

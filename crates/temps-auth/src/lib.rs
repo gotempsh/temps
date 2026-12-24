@@ -22,6 +22,7 @@ pub mod cli_auth_handler;
 pub mod cli_device_handler;
 mod deployment_token_service;
 mod email_templates;
+mod handler_task;
 pub mod handlers;
 #[cfg(test)]
 mod http_test_support;
@@ -43,8 +44,15 @@ mod plugin;
 pub mod plugin_page;
 pub mod rate_limit;
 pub mod sensitive_action;
+mod session_handler;
+mod sso_audit;
+mod sso_link_handler;
+mod sso_mfa_enrollment;
+mod sso_role_elevation_handler;
 pub mod state;
 mod temps_middleware;
+#[cfg(test)]
+mod test_locks;
 mod types;
 mod user_read_handler;
 mod user_service;
@@ -70,7 +78,7 @@ pub use plugin::AuthPlugin;
 pub use apikey_service::{
     cap_api_key_grant, credential_limits_problem, current_owner_role, AgentKeyChangeListener,
     AgentKeyCutError, AgentKeyCutFuture, ApiKeyService, ApiKeyServiceError, CreateApiKeyRequest,
-    CreateApiKeyResponse, UpdateApiKeyRequest, AGENT_KEY_MAX_DAYS, AGENT_KEY_PREFIX,
+    CreateApiKeyResponse, KeyCaller, UpdateApiKeyRequest, AGENT_KEY_MAX_DAYS, AGENT_KEY_PREFIX,
 };
 pub use auth_service::{validate_password_complexity, AuthService, VerifiedSession};
 pub use deployment_token_service::{

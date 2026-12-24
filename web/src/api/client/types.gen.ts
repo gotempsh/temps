@@ -2274,6 +2274,26 @@ export type AllocEntry = {
     underlay_address: string;
 };
 
+/**
+ * Which provider may link an identity to the caller's account.
+ */
+export type AllowSsoLinkRequest = {
+    provider_id: number;
+};
+
+/**
+ * Returned when the caller allows their next sign-in through a provider to
+ * link an identity.
+ */
+export type AllowSsoLinkResponse = {
+    /**
+     * The sign-in must complete before this instant.
+     */
+    link_allowed_until: string;
+    provider_id: number;
+    provider_name: string;
+};
+
 export type AnalyticsCapability = {
     backend?: LineIndexBackend | null;
     /**
@@ -2969,6 +2989,11 @@ export type ApiKeyListResponse = {
 };
 
 export type ApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     created_at: string;
     /**
      * ID of the instance admin who issued this key for its owner, when applicable.
@@ -3520,21 +3545,30 @@ export type AppSettings = {
     request_timeouts?: RequestTimeoutSettings;
     /**
      * When `true`, any user holding the `Admin` role must have MFA enrolled
-     * (`users.mfa_enabled = true`) to complete a **password** login. Users
-     * without MFA enrolled are rejected with a typed error instructing them
-     * to enroll before retrying. This only gates the password-login path
-     * (`AuthService::login`) -- SSO/OIDC logins are handled by a separate
-     * code path (`OidcService::resolve_user` + `oidc_handler`) and are
-     * intentionally unaffected, since federating identity to a
-     * properly-hardened IdP is itself an acceptable alternative to local
-     * TOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so
-     * an operator can flip it at runtime via the Settings API without
+     * (`users.mfa_enabled = true`) to sign in. A **password** login without
+     * it is refused (enrolment there would let a stolen password claim the
+     * second factor). An **SSO/OIDC** login without it does not get a
+     * session: the callback opens a pending challenge from which the
+     * administrator enrols (`POST /auth/mfa-enrollment`) and confirms with a
+     * code (`POST /auth/verify-mfa`) before the session is issued, so the
+     * sign-in can be used for nothing else until then. Defaults to off.
+     * Modeled as a settings row (not an env var) per CLAUDE.md so an
+     * operator can flip it at runtime via the Settings API without
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
+    /**
+     * How long a console session lasts after sign-in, in hours. Applies to
+     * sessions issued after a change; existing sessions keep the expiry
+     * they were issued with. Defaults to 168 (7 days). Values outside
+     * [`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are
+     * refused by the settings API and clamped on read
+     * ([`AppSettings::effective_session_lifetime_hours`]).
+     */
+    session_lifetime_hours?: number;
     /**
      * Set to `true` by `temps setup` (all modes) once initial configuration
      * has been applied. The web onboarding wizard reads this from the server
@@ -3765,7 +3799,8 @@ export type AppSettingsResponse = {
     request_timeouts: RequestTimeoutSettings;
     /**
      * When enabled, Admin-role accounts without MFA enrolled are rejected
-     * at password login (bherila/temps#32). SSO/OIDC logins are unaffected.
+     * at password login (bherila/temps#32), and must enrol before an
+     * SSO/OIDC sign-in issues them a session.
      */
     require_mfa_for_admins: boolean;
     /**
@@ -3783,6 +3818,11 @@ export type AppSettingsResponse = {
      * `GET /settings/update` reports as the authoritative answer.
      */
     self_update: SelfUpdateSettings;
+    /**
+     * How long a console session lasts after sign-in, in hours (1 to 2160,
+     * default 168). Applies to sessions issued after a change.
+     */
+    session_lifetime_hours: number;
     /**
      * Whether `temps setup` has been run at least once. The web onboarding
      * wizard checks this field on load and skips itself when true.
@@ -9212,7 +9252,8 @@ export type ContainerSecurityResponse = {
      */
     can_edit: boolean;
     /**
-     * Whether the caller may change the read-only root filesystem.
+     * Whether the caller may change the read-only root filesystem and
+     * `refuse_root_images`.
      */
     can_edit_read_only_root: boolean;
     /**
@@ -9231,6 +9272,13 @@ export type ContainerSecurityResponse = {
      * next deployment, and to `job` crons from their next run.
      */
     read_only_root_paths?: Array<string> | null;
+    /**
+     * `false` (the default): an image that runs as root is deployed with a
+     * warning. `true`: its deployment fails before a container starts from
+     * it, and so does that of an image whose user cannot be told. Applies
+     * from the next deployment, and not to Compose services.
+     */
+    refuse_root_images: boolean;
 };
 
 /**
@@ -9853,10 +9901,19 @@ export type CreateAnalyticsIngestKeyRequest = {
 };
 
 export type CreateApiKeyRequest = {
+    /**
+     * Source networks the key may be used from: IP addresses or IPv4/IPv6
+     * CIDRs, at most 32. A request presenting the key from any other
+     * address is refused with 401. Left out or empty, the key works from
+     * any address. When an API key with such a list creates the key, a list
+     * left out is that key's own, and one given must lie within it.
+     */
+    allowed_cidrs?: Array<string> | null;
     environment_id?: number | null;
     /**
-     * When the key stops working. Must be in the future. Defaults to one
-     * year after creation when left out: API keys always expire.
+     * When the key stops working. Must be in the future. Defaults to 90
+     * days after creation when left out: API keys always expire. An API key
+     * cannot create one that outlives it.
      */
     expires_at?: string | null;
     /**
@@ -9890,6 +9947,11 @@ export type CreateApiKeyRequest = {
 };
 
 export type CreateApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     api_key: string;
     created_at: string;
     /**
@@ -9908,9 +9970,10 @@ export type CreateApiKeyResponse = {
     project_id?: number | null;
     role_type: string;
     /**
-     * Set only when rotating an agent key whose ended sessions the agent
-     * proxy has not confirmed are cut. The rotation stands (this response
-     * carries its new secret); this says when those sessions stop.
+     * Set only when rotating: the key took on the stricter networks or
+     * expiry of the API key that rotated it, or the agent proxy has not
+     * confirmed that an agent key's ended sessions are cut. The rotation
+     * stands (this response carries its new secret).
      */
     warning?: string | null;
 };
@@ -11054,6 +11117,16 @@ export type CreateNotificationRouteRequest = {
 export type CreateOidcProviderRequest = {
     client_id: string;
     client_secret: SecretString;
+    /**
+     * Defaults true. When on, a sign-in never gains privileged access by
+     * itself: a user whose claims resolve to a privileged role they do not
+     * already hold gets `default_role` (or `user`, if `default_role` is
+     * itself privileged) and the request waits for an administrator to
+     * confirm it; and a sign-in that matches, by email, an account holding
+     * a privileged role links to it only after the account's holder allows
+     * it or an administrator resets the account's link.
+     */
+    confirm_privileged_roles?: boolean;
     default_role?: string;
     enabled?: boolean;
     group_claim?: string;
@@ -12135,6 +12208,38 @@ export type CredentialDelivery = {
      */
     headers?: Array<RequestHeader>;
 };
+
+/**
+ * An environment's credential delivery, and whether `file` can be selected.
+ */
+export type CredentialDeliveryStatus = {
+    environment_id: number;
+    /**
+     * Whether `file` can be selected for this environment.
+     */
+    file_supported: boolean;
+    /**
+     * `env`: every variable is in the container's configured environment.
+     * `file`: variables that hold a credential are only files under
+     * `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
+    project_id: number;
+    /**
+     * Where the files are mounted in the container.
+     */
+    secrets_dir: string;
+    /**
+     * The same, as a sentence for the operator.
+     */
+    unsupported_reason?: string | null;
+    unsupported_reason_code?: CredentialDeliveryUnsupported | null;
+};
+
+/**
+ * Why `file` delivery cannot be selected for an environment.
+ */
+export type CredentialDeliveryUnsupported = 'compose_stack' | 'micro_vm';
 
 /**
  * The credential is one stored secret. Formats differ only in how it is sent.
@@ -17318,6 +17423,8 @@ export type EnvironmentConfiguration = {
      */
     subdomain: string;
 };
+
+export type EnvironmentCredentialDelivery = 'env' | 'file';
 
 export type EnvironmentDeliveryOverride = {
     environment_id: number;
@@ -29441,6 +29548,14 @@ export type OidcProviderResponse = {
      * Always masked — the secret is never returned after creation.
      */
     client_secret: string;
+    /**
+     * When true, a sign-in never gains privileged access by itself: a
+     * privileged role resolved from its claims waits for an administrator's
+     * confirmation, and it does not link into an account that holds a
+     * privileged role until that account allows it. Always false on the
+     * Cloud-managed provider, which only admits admins.
+     */
+    confirm_privileged_roles: boolean;
     default_role: string;
     enabled: boolean;
     group_claim: string;
@@ -29487,8 +29602,8 @@ export type OidcProviderSummary = {
 };
 
 /**
- * One page of the users who sign in through an OIDC provider, newest
- * first.
+ * One page of the users linked to an identity at an OIDC provider,
+ * newest first.
  */
 export type OidcProviderUserList = {
     /**
@@ -29510,7 +29625,7 @@ export type OidcProviderUserList = {
 };
 
 /**
- * A user that has logged in via a given OIDC provider. Used by the
+ * A user linked to an identity at a given OIDC provider. Used by the
  * admin "Users for provider" panel — the `oidc_subject` is the
  * IdP-side identifier we matched on, useful when diagnosing why a
  * user can or can't log in.
@@ -37761,7 +37876,8 @@ export type ResetUserMfaResponse = {
      * True when this instance requires MFA for admins
      * (`require_mfa_for_admins`) and the user is an admin: until they enroll
      * again they cannot sign in with a password, so they must sign in
-     * through SSO, or the setting must be turned off while they re-enroll.
+     * through SSO (which has them enrol before it issues a session), or the
+     * setting must be turned off while they re-enroll.
      */
     password_sign_in_blocked: boolean;
     /**
@@ -37781,6 +37897,36 @@ export type ResetUserPasswordResponse = {
      */
     must_change_password: boolean;
     temporary_password: string;
+};
+
+/**
+ * Returned when an administrator resets another user's single sign-on link
+ * at one provider.
+ */
+export type ResetUserSsoLinkResponse = {
+    /**
+     * How many identities were unlinked from the user: one, or none when
+     * they had no link at that provider.
+     */
+    identities_removed: number;
+    /**
+     * The user's next sign-in through the provider links an identity again
+     * if it completes before this instant (an hour after the reset). After it, a sign-in
+     * still links by email, except into an account with a privileged role
+     * through a provider that confirms admin access
+     * (`confirm_privileged_roles`, other than the Temps Cloud one): that one
+     * needs another reset, or the user allowing the link themselves.
+     */
+    link_allowed_until: string;
+    /**
+     * Whether a role the user was waiting to have confirmed was withdrawn.
+     * Their next sign-in asks for it again if the claims still name it.
+     */
+    role_request_withdrawn: boolean;
+    /**
+     * How many of the user's sessions were signed out by the reset.
+     */
+    sessions_revoked: number;
 };
 
 export type ResizeSandboxBody = {
@@ -42270,6 +42416,20 @@ export type SessionSummary = {
 };
 
 /**
+ * What a revocation ended.
+ */
+export type SessionsRevokedResponse = {
+    /**
+     * App sign-ins (Temps-login ingress grants) ended with them.
+     */
+    ingress_grants_revoked: number;
+    /**
+     * Console sessions signed out.
+     */
+    sessions_revoked: number;
+};
+
+/**
  * Opt a project in or out of accepting deployments from a source other than
  * its configured `source_type`.
  *
@@ -42310,6 +42470,15 @@ export type SetChatWorkspaceRequest = {
 
 export type SetConnectorNodesRequest = {
     node_ids: Array<number>;
+};
+
+export type SetCredentialDeliveryBody = {
+    /**
+     * `env`: every variable is part of the container's configured
+     * environment. `file`: variables that hold a credential are delivered
+     * only as files under `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
 };
 
 /**
@@ -44001,6 +44170,96 @@ export type SpoolStatus = {
     spool_max_bytes: number;
     torn_bytes: number;
     written_events: number;
+};
+
+/**
+ * The caller's single sign-on link.
+ */
+export type SsoLinkStatusResponse = {
+    /**
+     * The identities linked to the account, one per provider at most.
+     */
+    identities: Array<SsoLinkedIdentity>;
+    /**
+     * When the account holds a privileged role: the enabled providers that
+     * confirm admin access (`confirm_privileged_roles`) and have no identity
+     * linked to it. Signing in through one links an identity only after
+     * `POST /users/me/sso-link/allow` for that provider, or an
+     * administrator's reset of the link there.
+     */
+    withheld: Array<SsoWithheldLink>;
+};
+
+/**
+ * One identity the caller signs in with.
+ */
+export type SsoLinkedIdentity = {
+    /**
+     * When the identity was linked to the account.
+     */
+    linked_at: string;
+    provider_id: number;
+    provider_name: string;
+};
+
+export type SsoRoleElevationListResponse = {
+    items: Array<SsoRoleElevationResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * What confirming or dismissing a request did.
+ */
+export type SsoRoleElevationResolvedResponse = {
+    /**
+     * True when the role was granted, false when the request was dismissed.
+     */
+    granted: boolean;
+    requested_role: string;
+    user_id: number;
+};
+
+/**
+ * One privileged role waiting for an administrator.
+ */
+export type SsoRoleElevationResponse = {
+    /**
+     * The role the user holds until the request is confirmed.
+     */
+    granted_role: string;
+    /**
+     * The provider whose sign-in asked for the role, most recently.
+     */
+    provider_id: number;
+    provider_name: string;
+    /**
+     * Names this request when confirming or dismissing it. A later sign-in
+     * that asks for something else replaces the request under a new id, and
+     * a decision sent with the old one is refused with 409.
+     */
+    request_id: string;
+    requested_at: string;
+    /**
+     * The role the sign-in's claims resolved to.
+     */
+    requested_role: string;
+    user_email: string;
+    user_id: number;
+    user_name: string;
+};
+
+/**
+ * A provider whose sign-in does not link to the caller's account by itself.
+ */
+export type SsoWithheldLink = {
+    /**
+     * Set while the next sign-in through this provider may link an identity.
+     */
+    link_allowed_until?: string | null;
+    provider_id: number;
+    provider_name: string;
 };
 
 export type StaleSlot = {
@@ -47163,6 +47422,34 @@ export type UndrainNodeResponse = {
 };
 
 /**
+ * A rule whose plugin is not running. Nothing is refused because of it.
+ */
+export type UnenforcedRule = {
+    /**
+     * Stable name.
+     */
+    key: string;
+    /**
+     * What the rule is about.
+     */
+    label: string;
+    /**
+     * When the plugin noted it (ISO 8601).
+     */
+    since: string;
+};
+
+/**
+ * The rules that are set on this server and not enforced.
+ */
+export type UnenforcedRulesResponse = {
+    /**
+     * Empty when every rule is enforced, or none is set.
+     */
+    rules: Array<UnenforcedRule>;
+};
+
+/**
  * Merged cross-project trace result (Phase 2 unified waterfall).
  *
  * Spans are sorted by `start_time ASC`.  At most 20 projects and 10,000
@@ -47486,6 +47773,14 @@ export type UpdateAnalyticsIngestKeyRequest = {
 };
 
 export type UpdateApiKeyRequest = {
+    /**
+     * Replaces the source networks the key may be used from (IP addresses
+     * or CIDRs, at most 32). An empty list removes the restriction; leave
+     * the field out to keep the stored one. An API key can only narrow the
+     * list; widening or clearing it takes a person signed in to the console,
+     * who may be asked to verify themselves (428).
+     */
+    allowed_cidrs?: Array<string> | null;
     /**
      * A new expiry, which must be in the future. Leave it out, or send the
      * key's current expiry back unchanged (even one that has passed), to
@@ -48767,6 +49062,10 @@ export type UpdateNotificationRouteRequest = {
 export type UpdateOidcProviderRequest = {
     client_id?: string | null;
     client_secret?: SecretString | null;
+    /**
+     * See `CreateOidcProviderRequest::confirm_privileged_roles`.
+     */
+    confirm_privileged_roles?: boolean | null;
     default_role?: string | null;
     enabled?: boolean | null;
     group_claim?: string | null;
@@ -48777,6 +49076,16 @@ export type UpdateOidcProviderRequest = {
     scopes?: string | null;
     template?: string | null;
     trust_idp_email?: boolean | null;
+    /**
+     * Accept that this change unlinks every user of the provider: they are
+     * signed out and link again at their next sign-in. Without it, a change
+     * that would do that while users are linked is refused (409) with their
+     * number in `linked_users`, and nothing is saved. `held_admins` of them
+     * are administrators of a provider that confirms admin access, who link
+     * again only once they or another administrator allow it. A change after
+     * which no administrator could sign in is refused in any case.
+     */
+    unlink_users?: boolean | null;
 };
 
 export type UpdatePerformanceThresholdsRequest = {
@@ -49155,6 +49464,13 @@ export type UpdateReadOnlyRootRequest = {
      * starts empty and is gone when the container stops.
      */
     writable_paths: Array<string> | null;
+};
+
+export type UpdateRefuseRootImagesRequest = {
+    /**
+     * Whether a deployment of an image that runs as root fails.
+     */
+    refuse_root_images: boolean;
 };
 
 /**
@@ -50019,6 +50335,35 @@ export type UserResponse = {
      */
     role: string;
     username: string;
+};
+
+export type UserSessionListResponse = {
+    items: Array<UserSessionResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One of the caller's sessions. The token is never returned.
+ */
+export type UserSessionResponse = {
+    /**
+     * When the session was issued; absent for sessions issued before this
+     * was recorded.
+     */
+    created_at?: string | null;
+    /**
+     * True for the session making this request.
+     */
+    current: boolean;
+    expires_at: string;
+    id: number;
+    /**
+     * The single sign-on provider the session was opened through, if any.
+     */
+    sso_provider_id?: number | null;
+    sso_provider_name?: string | null;
 };
 
 /**
@@ -52431,21 +52776,30 @@ export type AppSettingsWritable = {
     request_timeouts?: RequestTimeoutSettings;
     /**
      * When `true`, any user holding the `Admin` role must have MFA enrolled
-     * (`users.mfa_enabled = true`) to complete a **password** login. Users
-     * without MFA enrolled are rejected with a typed error instructing them
-     * to enroll before retrying. This only gates the password-login path
-     * (`AuthService::login`) -- SSO/OIDC logins are handled by a separate
-     * code path (`OidcService::resolve_user` + `oidc_handler`) and are
-     * intentionally unaffected, since federating identity to a
-     * properly-hardened IdP is itself an acceptable alternative to local
-     * TOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so
-     * an operator can flip it at runtime via the Settings API without
+     * (`users.mfa_enabled = true`) to sign in. A **password** login without
+     * it is refused (enrolment there would let a stolen password claim the
+     * second factor). An **SSO/OIDC** login without it does not get a
+     * session: the callback opens a pending challenge from which the
+     * administrator enrols (`POST /auth/mfa-enrollment`) and confirms with a
+     * code (`POST /auth/verify-mfa`) before the session is issued, so the
+     * sign-in can be used for nothing else until then. Defaults to off.
+     * Modeled as a settings row (not an env var) per CLAUDE.md so an
+     * operator can flip it at runtime via the Settings API without
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
+    /**
+     * How long a console session lasts after sign-in, in hours. Applies to
+     * sessions issued after a change; existing sessions keep the expiry
+     * they were issued with. Defaults to 168 (7 days). Values outside
+     * [`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are
+     * refused by the settings API and clamped on read
+     * ([`AppSettings::effective_session_lifetime_hours`]).
+     */
+    session_lifetime_hours?: number;
     /**
      * Set to `true` by `temps setup` (all modes) once initial configuration
      * has been applied. The web onboarding wizard reads this from the server
@@ -54545,10 +54899,20 @@ export type CreateOidcProviderData = {
 
 export type CreateOidcProviderErrors = {
     /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write and users:manage required: a provider decides who can sign in and with what role
+     */
+    403: ProblemDetails;
+    /**
      * Another OIDC provider already uses that name
      */
     409: unknown;
 };
+
+export type CreateOidcProviderError = CreateOidcProviderErrors[keyof CreateOidcProviderErrors];
 
 export type CreateOidcProviderResponses = {
     /**
@@ -54628,6 +54992,27 @@ export type UpdateOidcProviderData = {
     url: '/admin/oidc/providers/{provider_id}';
 };
 
+export type UpdateOidcProviderErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write required, and users:manage for a change that decides who can sign in or with what role
+     */
+    403: ProblemDetails;
+    /**
+     * OIDC provider not found
+     */
+    404: ProblemDetails;
+    /**
+     * The change would unlink users and unlink_users is not set, or the provider or its new issuer is managed by Temps Cloud
+     */
+    409: ProblemDetails;
+};
+
+export type UpdateOidcProviderError = UpdateOidcProviderErrors[keyof UpdateOidcProviderErrors];
+
 export type UpdateOidcProviderResponses = {
     /**
      * OIDC provider updated
@@ -54663,6 +55048,19 @@ export type CreateOidcRoleMappingData = {
     query?: never;
     url: '/admin/oidc/providers/{provider_id}/role-mappings';
 };
+
+export type CreateOidcRoleMappingErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write and users:manage required
+     */
+    403: ProblemDetails;
+};
+
+export type CreateOidcRoleMappingError = CreateOidcRoleMappingErrors[keyof CreateOidcRoleMappingErrors];
 
 export type CreateOidcRoleMappingResponses = {
     /**
@@ -54729,7 +55127,7 @@ export type ListOidcProviderUsersErrors = {
 
 export type ListOidcProviderUsersResponses = {
     /**
-     * One page of the users who sign in through this OIDC provider, newest first
+     * One page of the users linked to an identity at this OIDC provider, newest first
      */
     200: OidcProviderUserList;
 };
@@ -54744,6 +55142,19 @@ export type DeleteOidcRoleMappingData = {
     query?: never;
     url: '/admin/oidc/role-mappings/{mapping_id}';
 };
+
+export type DeleteOidcRoleMappingErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write and users:manage required
+     */
+    403: ProblemDetails;
+};
+
+export type DeleteOidcRoleMappingError = DeleteOidcRoleMappingErrors[keyof DeleteOidcRoleMappingErrors];
 
 export type DeleteOidcRoleMappingResponses = {
     /**
@@ -61941,7 +62352,7 @@ export type CreateApiKeyData = {
 
 export type CreateApiKeyErrors = {
     /**
-     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner
+     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -61949,7 +62360,7 @@ export type CreateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner
+     * Forbidden: only instance admins can issue a key for another user, the permissions must be held by the caller and owner, and an API key cannot issue one with wider allowed networks or a later expiry than its own
      */
     403: unknown;
     /**
@@ -62166,7 +62577,7 @@ export type UpdateApiKeyData = {
 
 export type UpdateApiKeyErrors = {
     /**
-     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)
+     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -62174,7 +62585,7 @@ export type UpdateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden: also when an API key widens or clears a list of allowed networks, or moves an expiry past its own
      */
     403: unknown;
     /**
@@ -62185,6 +62596,10 @@ export type UpdateApiKeyErrors = {
      * Conflict - API key name already exists
      */
     409: unknown;
+    /**
+     * Recent MFA verification is required to widen or clear the allowed networks
+     */
+    428: unknown;
     /**
      * Internal server error
      */
@@ -62306,7 +62721,7 @@ export type RotateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden: also when the key shares no allowed network with the API key rotating it
      */
     403: unknown;
     /**
@@ -62689,6 +63104,41 @@ export type LoginResponses = {
 };
 
 export type LoginResponse = LoginResponses[keyof LoginResponses];
+
+export type StartSsoMfaEnrollmentData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/auth/mfa-enrollment';
+};
+
+export type StartSsoMfaEnrollmentErrors = {
+    /**
+     * No live pending single sign-on challenge
+     */
+    401: unknown;
+    /**
+     * The challenge was not opened by single sign-on, or the request came from another origin
+     */
+    403: unknown;
+    /**
+     * The user already has a second factor, or does not need one
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StartSsoMfaEnrollmentResponses = {
+    /**
+     * Enrolment material, shown once
+     */
+    200: MfaSetupResponse;
+};
+
+export type StartSsoMfaEnrollmentResponse = StartSsoMfaEnrollmentResponses[keyof StartSsoMfaEnrollmentResponses];
 
 export type OidcCallbackData = {
     body?: never;
@@ -77789,6 +78239,10 @@ export type AdminSetEnvironmentWorkloadIsolationErrors = {
      */
     404: ProblemDetails;
     /**
+     * The environment delivers its credentials as files, which a microVM cannot mount
+     */
+    409: ProblemDetails;
+    /**
      * Storage failed
      */
     500: ProblemDetails;
@@ -88407,6 +88861,43 @@ export type UpdateReadOnlyRootResponses = {
 };
 
 export type UpdateReadOnlyRootResponse = UpdateReadOnlyRootResponses[keyof UpdateReadOnlyRootResponses];
+
+export type UpdateRefuseRootImagesData = {
+    body: UpdateRefuseRootImagesRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/refuse-root-images';
+};
+
+export type UpdateRefuseRootImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to accept such images again without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRefuseRootImagesResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateRefuseRootImagesResponse = UpdateRefuseRootImagesResponses[keyof UpdateRefuseRootImagesResponses];
 
 export type GetProjectDeploymentsData = {
     body?: never;
@@ -99523,6 +100014,106 @@ export type StopContainerResponses = {
 };
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
+
+export type GetEnvironmentCredentialDeliveryData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type GetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetEnvironmentCredentialDeliveryError = GetEnvironmentCredentialDeliveryErrors[keyof GetEnvironmentCredentialDeliveryErrors];
+
+export type GetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type GetEnvironmentCredentialDeliveryResponse = GetEnvironmentCredentialDeliveryResponses[keyof GetEnvironmentCredentialDeliveryResponses];
+
+export type SetEnvironmentCredentialDeliveryData = {
+    body: SetCredentialDeliveryBody;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type SetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Invalid body
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * File delivery is not available for this environment
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type SetEnvironmentCredentialDeliveryError = SetEnvironmentCredentialDeliveryErrors[keyof SetEnvironmentCredentialDeliveryErrors];
+
+export type SetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery updated
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type SetEnvironmentCredentialDeliveryResponse = SetEnvironmentCredentialDeliveryResponses[keyof SetEnvironmentCredentialDeliveryResponses];
 
 export type DeployFromImageData = {
     body: DeployFromImageRequest;
@@ -119255,6 +119846,81 @@ export type UpdateTelemetrySettingsResponses = {
 
 export type UpdateTelemetrySettingsResponse = UpdateTelemetrySettingsResponses[keyof UpdateTelemetrySettingsResponses];
 
+export type GetUnenforcedRulesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/unenforced-rules';
+};
+
+export type GetUnenforcedRulesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The rules could not be read
+     */
+    500: unknown;
+};
+
+export type GetUnenforcedRulesResponses = {
+    /**
+     * The rules nothing enforces
+     */
+    200: UnenforcedRulesResponse;
+};
+
+export type GetUnenforcedRulesResponse = GetUnenforcedRulesResponses[keyof GetUnenforcedRulesResponses];
+
+export type DismissUnenforcedRuleData = {
+    body?: never;
+    path: {
+        /**
+         * The rule's stable name
+         */
+        key: string;
+    };
+    query?: never;
+    url: '/settings/unenforced-rules/{key}';
+};
+
+export type DismissUnenforcedRuleErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator
+     */
+    403: unknown;
+    /**
+     * No plugin noted this rule
+     */
+    404: unknown;
+    /**
+     * The rule is enforced; turn it off where it was set
+     */
+    409: unknown;
+    /**
+     * The notice could not be removed
+     */
+    500: unknown;
+};
+
+export type DismissUnenforcedRuleResponses = {
+    /**
+     * Dismissed
+     */
+    204: void;
+};
+
+export type DismissUnenforcedRuleResponse = DismissUnenforcedRuleResponses[keyof DismissUnenforcedRuleResponses];
+
 export type GetUpdateCapabilityData = {
     body?: never;
     path?: never;
@@ -122513,6 +123179,231 @@ export type ChangePasswordSelfResponses = {
 
 export type ChangePasswordSelfResponse = ChangePasswordSelfResponses[keyof ChangePasswordSelfResponses];
 
+export type ListOwnSessionsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number (1-indexed)
+         */
+        page?: number;
+        /**
+         * Number of items per page (max 100)
+         */
+        page_size?: number;
+    };
+    url: '/users/me/sessions';
+};
+
+export type ListOwnSessionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListOwnSessionsResponses = {
+    /**
+     * The caller's sessions
+     */
+    200: UserSessionListResponse;
+};
+
+export type ListOwnSessionsResponse = ListOwnSessionsResponses[keyof ListOwnSessionsResponses];
+
+export type RevokeOtherOwnSessionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/users/me/sessions/revoke-others';
+};
+
+export type RevokeOtherOwnSessionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RevokeOtherOwnSessionsResponses = {
+    /**
+     * The other sessions were signed out
+     */
+    200: SessionsRevokedResponse;
+};
+
+export type RevokeOtherOwnSessionsResponse = RevokeOtherOwnSessionsResponses[keyof RevokeOtherOwnSessionsResponses];
+
+export type RevokeOwnSessionData = {
+    body?: never;
+    path: {
+        /**
+         * Session ID
+         */
+        session_id: number;
+    };
+    query?: never;
+    url: '/users/me/sessions/{session_id}';
+};
+
+export type RevokeOwnSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * No such session of the caller's
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RevokeOwnSessionResponses = {
+    /**
+     * The session was signed out
+     */
+    200: SessionsRevokedResponse;
+};
+
+export type RevokeOwnSessionResponse = RevokeOwnSessionResponses[keyof RevokeOwnSessionResponses];
+
+export type GetOwnSsoLinkData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/users/me/sso-link';
+};
+
+export type GetOwnSsoLinkErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetOwnSsoLinkResponses = {
+    /**
+     * The identities linked to the caller's account
+     */
+    200: SsoLinkStatusResponse;
+};
+
+export type GetOwnSsoLinkResponse = GetOwnSsoLinkResponses[keyof GetOwnSsoLinkResponses];
+
+export type AllowOwnSsoLinkData = {
+    body: AllowSsoLinkRequest;
+    path?: never;
+    query?: never;
+    url: '/users/me/sso-link/allow';
+};
+
+export type AllowOwnSsoLinkErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Provider not found
+     */
+    404: unknown;
+    /**
+     * The body does not name a provider
+     */
+    422: unknown;
+    /**
+     * Recent identity verification (step-up) required
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type AllowOwnSsoLinkResponses = {
+    /**
+     * The next sign-in through the provider may link an identity
+     */
+    200: AllowSsoLinkResponse;
+};
+
+export type AllowOwnSsoLinkResponse = AllowOwnSsoLinkResponses[keyof AllowOwnSsoLinkResponses];
+
+export type ListSsoRoleElevationsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number (1-indexed)
+         */
+        page?: number;
+        /**
+         * Number of items per page (max 100)
+         */
+        page_size?: number;
+    };
+    url: '/users/sso-role-elevations';
+};
+
+export type ListSsoRoleElevationsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListSsoRoleElevationsResponses = {
+    /**
+     * Open requests
+     */
+    200: SsoRoleElevationListResponse;
+};
+
+export type ListSsoRoleElevationsResponse = ListSsoRoleElevationsResponses[keyof ListSsoRoleElevationsResponses];
+
 export type DeleteUserData = {
     body?: never;
     path: {
@@ -122876,6 +123767,198 @@ export type RemoveRoleResponses = {
 };
 
 export type RemoveRoleResponse = RemoveRoleResponses[keyof RemoveRoleResponses];
+
+export type RevokeUserSessionsData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+    };
+    query?: never;
+    url: '/users/{user_id}/sessions';
+};
+
+export type RevokeUserSessionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted on yourself
+     */
+    403: unknown;
+    /**
+     * User not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RevokeUserSessionsResponses = {
+    /**
+     * The user's sessions were signed out
+     */
+    200: SessionsRevokedResponse;
+};
+
+export type RevokeUserSessionsResponse = RevokeUserSessionsResponses[keyof RevokeUserSessionsResponses];
+
+export type ResetUserSsoLinkData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+        /**
+         * The provider whose link is reset
+         */
+        provider_id: number;
+    };
+    query?: never;
+    url: '/users/{user_id}/sso-link/{provider_id}';
+};
+
+export type ResetUserSsoLinkErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted to reset your own link
+     */
+    403: unknown;
+    /**
+     * User or provider not found
+     */
+    404: unknown;
+    /**
+     * User is deleted
+     */
+    409: unknown;
+    /**
+     * Recent identity verification (step-up) required
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ResetUserSsoLinkResponses = {
+    /**
+     * Identity unlinked and the user's sessions revoked
+     */
+    200: ResetUserSsoLinkResponse;
+};
+
+export type ResetUserSsoLinkResponse2 = ResetUserSsoLinkResponses[keyof ResetUserSsoLinkResponses];
+
+export type DismissSsoRoleElevationData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+        /**
+         * The `request_id` of the request being decided, from the list
+         */
+        request_id: string;
+    };
+    query?: never;
+    url: '/users/{user_id}/sso-role-elevation/{request_id}';
+};
+
+export type DismissSsoRoleElevationErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted on yourself
+     */
+    403: unknown;
+    /**
+     * User not found, or no request is waiting for them
+     */
+    404: unknown;
+    /**
+     * The request was replaced by a later sign-in
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DismissSsoRoleElevationResponses = {
+    /**
+     * The request was dismissed
+     */
+    200: SsoRoleElevationResolvedResponse;
+};
+
+export type DismissSsoRoleElevationResponse = DismissSsoRoleElevationResponses[keyof DismissSsoRoleElevationResponses];
+
+export type ConfirmSsoRoleElevationData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+        /**
+         * The `request_id` of the request being decided, from the list
+         */
+        request_id: string;
+    };
+    query?: never;
+    url: '/users/{user_id}/sso-role-elevation/{request_id}/confirm';
+};
+
+export type ConfirmSsoRoleElevationErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted on yourself
+     */
+    403: unknown;
+    /**
+     * User not found, or no request is waiting for them
+     */
+    404: unknown;
+    /**
+     * The request was replaced by a later sign-in, its provider is disabled, or the user is deleted
+     */
+    409: unknown;
+    /**
+     * Recent identity verification (step-up) required
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ConfirmSsoRoleElevationResponses = {
+    /**
+     * The role was granted
+     */
+    200: SsoRoleElevationResolvedResponse;
+};
+
+export type ConfirmSsoRoleElevationResponse = ConfirmSsoRoleElevationResponses[keyof ConfirmSsoRoleElevationResponses];
 
 export type GetFeatureMaturityData = {
     body?: never;

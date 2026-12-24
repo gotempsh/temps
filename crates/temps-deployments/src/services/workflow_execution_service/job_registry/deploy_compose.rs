@@ -192,6 +192,7 @@ impl FromJobRecord for DeployComposeJob {
             .log_id(Some(db_job.log_id.clone()))
             .log_service(service.log_service.clone())
             .workload_mode(environment.workload_mode)
+            .credential_delivery(environment.credential_delivery)
             .host(compose_host)
             .vacate_host(compose_vacate_host)
             .pin_home(!placement_plan.pinned)

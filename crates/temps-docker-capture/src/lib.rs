@@ -91,6 +91,8 @@ struct State {
     calls: Vec<Call>,
     creates: Vec<CapturedCreate>,
     rules: Vec<Rule>,
+    /// Tar archives by the query string that asks for them.
+    archives: Vec<(String, Vec<u8>)>,
     /// References pulled (`fromImage`) or tagged so far: an inspect finds
     /// them, as on a real daemon.
     images: Vec<String>,
@@ -217,6 +219,15 @@ impl FakeDocker {
             201,
             json!({ "Id": format!("fake-{name_part}"), "Warnings": [] }),
         );
+    }
+
+    /// Answer a copy out of any container (`GET /containers/{id}/archive`)
+    /// whose raw query string is `query` (`path=%2Fetc%2Fpasswd`) with the
+    /// tar archive `archive`. A later answer to the same query wins.
+    pub fn respond_archive(&self, query: &str, archive: Vec<u8>) {
+        lock(&self.state)
+            .archives
+            .push((query.to_string(), archive));
     }
 
     fn push_rule(
@@ -382,12 +393,29 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
 
     let (status, answer) = {
         let mut state = lock(&state);
+        let archive = (method == Method::GET && path.ends_with("/archive"))
+            .then(|| {
+                state
+                    .archives
+                    .iter()
+                    .rev()
+                    .find(|(asked, _)| *asked == query)
+            })
+            .flatten()
+            .map(|(_, archive)| archive.clone());
         state.calls.push(Call {
             method: method.to_string(),
             path: path.clone(),
             query: query.clone(),
             registry_config,
         });
+        if let Some(archive) = archive {
+            return (
+                [(axum::http::header::CONTENT_TYPE, "application/x-tar")],
+                archive,
+            )
+                .into_response();
+        }
         if method == Method::POST && path == "/containers/create" {
             let parsed = serde_json::from_slice(&body)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));

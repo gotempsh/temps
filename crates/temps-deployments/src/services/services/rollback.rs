@@ -682,6 +682,7 @@ impl DeploymentService {
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())
                     .read_only_root(project.read_only_root())
+                    .refuse_root_images(project.refuse_root_images)
                     // ADR 045: the same audit sink an ordinary deploy uses, so a
                     // rollback/promotion that mounts the socket is recorded rather
                     // than only logged.
@@ -725,23 +726,26 @@ impl DeploymentService {
                     .resolve(&project, &environment, &rollback_deployment)
                     .await?;
                 crate::services::env_resolver::apply_deployment_owned_variables(
-                    &mut resolved,
+                    &mut resolved.values,
                     project.preset,
                     &rollback_asset_origin.slug,
                     (project.preset != temps_entities::preset::Preset::DockerCompose)
                         .then_some(exposed_port),
                 );
-                resolved
+                crate::services::credential_delivery::RuntimeVariables {
+                    secret_names: resolved.secrets.names_in(&resolved.values),
+                    values: resolved.values,
+                }
             } else {
                 tracing::warn!(
                     "Rollback: env resolver not wired — rolled-back container starts with no resolved env vars"
                 );
-                std::collections::HashMap::new()
+                Default::default()
             };
             let deploy_job_model = self
-                .record_reuse_variables(deploy_job_model, &resolved_env)
+                .record_reuse_variables(deploy_job_model, &resolved_env.values)
                 .await?;
-            deploy_builder = deploy_builder.environment_variables(resolved_env.clone());
+            deploy_builder = deploy_builder.environment_variables(resolved_env.values.clone());
 
             deploy_builder = self
                 .configure_reuse_deploy_builder(
@@ -751,7 +755,7 @@ impl DeploymentService {
                     &image_name,
                     &resolved_env,
                 )
-                .await;
+                .await?;
 
             let provenance = match reused_image_provenance {
                 Some(provenance) => provenance,

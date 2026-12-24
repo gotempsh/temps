@@ -141,9 +141,12 @@ impl AuthMiddleware {
                         || token.starts_with("tkp_")
                         || token.starts_with(crate::apikey_service::AGENT_KEY_PREFIX)
                     {
-                        let lookup =
-                            bounded_lookup(self.api_key_service.validate_api_key_with_scope(token))
-                                .await;
+                        let source = request_source(&req);
+                        let lookup = bounded_lookup(
+                            self.api_key_service
+                                .validate_api_key_with_scope(token, source),
+                        )
+                        .await;
                         match classify_api_key_lookup(lookup) {
                             CredentialLookup::Valid(validated) => {
                                 user = Some(validated.user.clone());
@@ -466,6 +469,18 @@ fn timed_out_reason() -> String {
     )
 }
 
+/// The address a request came from, for a key that lists the networks it
+/// may be used from: the TCP peer, or the client a trusted proxy forwarded
+/// for. `None` when the listener recorded no peer, which such a key is
+/// refused for.
+fn request_source(req: &Request) -> Option<std::net::IpAddr> {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|connect| connect.0);
+    temps_core::client_ip::resolve_client_ip_addr(req.headers(), peer)
+}
+
 fn classify_api_key_lookup<T>(
     lookup: Result<Result<T, crate::apikey_service::ApiKeyServiceError>, LookupTimedOut>,
 ) -> CredentialLookup<T> {
@@ -487,6 +502,9 @@ fn classify_api_key_lookup<T>(
             | E::InvalidName { .. }
             | E::ExpiryInPast { .. }
             | E::LifetimeTooLong { .. }
+            | E::InvalidAllowedCidr { .. }
+            | E::TooManyAllowedCidrs { .. }
+            | E::SourceNotAllowed { .. }
             | E::PermissionsNeedCustomRole { .. }
             | E::PermissionsImmutable { .. }
             | E::ExpiryRequired { .. }
@@ -498,7 +516,11 @@ fn classify_api_key_lookup<T>(
             | E::AgentKeyExpiryTooLate { .. }
             | E::AgentKeyLifetimeTooLong { .. }
             | E::AgentKeyRevoked { .. }
-            | E::AgentKeyAdminOnly { .. },
+            | E::AgentKeyAdminOnly { .. }
+            | E::NetworksWidenedByMachine { .. }
+            | E::NetworksWideningUnconfirmed { .. }
+            | E::NetworksExceedCaller { .. }
+            | E::ExpiryExceedsCaller { .. },
         )) => CredentialLookup::Rejected,
         Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
     }
