@@ -84,6 +84,7 @@ import {
   withReturnTo,
 } from '@/lib/safe-return-to'
 import { toast } from 'sonner'
+import { scrollToElementId } from '@/lib/scroll-to-element'
 
 type RouteDraft = {
   name: string
@@ -426,7 +427,7 @@ export function NotificationRouteForm() {
     event.preventDefault()
     if (partial || held) return
     if (tooManyProjects) {
-      document.getElementById(ROUTE_PROJECT_LIMIT_ERROR_ID)?.scrollIntoView?.()
+      scrollToElementId(ROUTE_PROJECT_LIMIT_ERROR_ID)
       return
     }
     // Report every missing field at once, each next to its own control.
