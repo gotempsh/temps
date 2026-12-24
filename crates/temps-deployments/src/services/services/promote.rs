@@ -372,6 +372,7 @@ impl DeploymentService {
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())
                     .read_only_root(project.read_only_root())
+                    .refuse_root_images(project.refuse_root_images)
                     // ADR 045: the same audit sink an ordinary deploy uses, so a
                     // rollback/promotion that mounts the socket is recorded rather
                     // than only logged.
