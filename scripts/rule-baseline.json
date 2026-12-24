@@ -187,6 +187,9 @@
     "temps-git-credential": {
       "reqwest_client_own_tls": 1
     },
+    "temps-image-automation": {
+      "reqwest_client_own_tls": 1
+    },
     "temps-import": {
       "lazy_error_variants": 6,
       "reqwest_client_own_tls": 1

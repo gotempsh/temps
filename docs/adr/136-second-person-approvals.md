@@ -586,6 +586,17 @@ decide how it is built, and those are gated above. The `protected` flag keeps
 a push to a branch away from the environment, as it did before this ADR; what
 a push does is decided there and not by an approval.
 
+Refused: a deployment that a scan of an environment's image source asks for
+(ADR-140), while the environment is protected and approvals are on. It runs an
+image that is new to Temps, pushed by whoever can write to the registry, and
+nobody is behind the scan who could ask for an approval. An approval of the
+source itself would stand for images nobody has seen, so following an image is
+not gated and has no effect there: the scan is shown as failed with that
+reason, and the image can be deployed by hand, which is held. It is checked by
+the scan and again under the lock where the deployment is created. The first
+scan after approvals or the protection are turned off deploys the image; both
+wait for a second person themselves.
+
 Project creation also has a backstop in the service. `ProjectService`
 refuses to create a project while approvals are on unless the caller was
 cleared by the gate. Paths that create projects without a person's request

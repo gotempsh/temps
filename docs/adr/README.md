@@ -155,6 +155,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [136](./136-second-person-approvals.md) | A second person approves the changes that decide what runs | Accepted |  |
 | [137](./137-workload-credential-delivery.md) | How a workload receives its credentials: delivery modes per environment, brokered credentials, and bounded API keys | Proposed |  |
 | [138](./138-sso-identity-binding-and-session-control.md) | Bind single sign-on to an identity, confirm privileged roles, and let people end their sessions | Accepted |  |
+| [140](./140-pull-based-image-deployments.md) | An environment can follow an image in a registry | Proposed |  |
 
 ## Supporting documents
 

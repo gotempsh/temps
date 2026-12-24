@@ -128,6 +128,7 @@ pub mod env_var_environments;
 pub mod env_vars;
 pub mod environment_delivery_settings;
 pub mod environment_domains;
+pub mod environment_image_sources;
 pub mod environments;
 pub mod experiment_exposures;
 pub mod experiment_safety_settings;

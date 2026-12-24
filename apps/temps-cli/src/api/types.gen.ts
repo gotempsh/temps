@@ -23325,6 +23325,85 @@ export type ImageRuntimeConfig = {
     imageRef: string;
 };
 
+/**
+ * An environment's image source and the state of its last scan.
+ */
+export type ImageSourceResponse = {
+    /**
+     * The user who last changed the configuration.
+     */
+    configured_by?: number | null;
+    consecutive_failures: number;
+    created_at: string;
+    environment_id: number;
+    id: number;
+    /**
+     * `registry_host/repository`.
+     */
+    image: string;
+    interval_seconds: number;
+    last_attempted_at?: string | null;
+    last_attempted_digest?: string | null;
+    /**
+     * The tag and digest a deployment was last queued for. A scan deploys
+     * only when the registry resolves to a different digest.
+     */
+    last_attempted_tag?: string | null;
+    last_scan_at?: string | null;
+    /**
+     * Why the last scan failed.
+     */
+    last_scan_error?: string | null;
+    /**
+     * `ok`, `no_match` (the registry was read and no tag qualifies) or
+     * `failed`. Absent before the first scan.
+     */
+    last_scan_status?: string | null;
+    last_seen_digest?: string | null;
+    /**
+     * The tag the policy selected in the last successful scan.
+     */
+    last_seen_tag?: string | null;
+    next_scan_at: string;
+    paused: boolean;
+    policy: PolicyKind;
+    project_id: number;
+    registry_host: string;
+    repository: string;
+    semver_range?: string | null;
+    tag?: string | null;
+    tag_pattern?: string | null;
+    updated_at: string;
+    /**
+     * Names this configuration of this source. It changes whenever the
+     * configuration is saved, and a source removed and created again never
+     * has an earlier one. Send it back with a change, a removal or a scan
+     * request so that it applies to what was read. Opaque: compare it, do
+     * not parse it.
+     */
+    version: string;
+};
+
+/**
+ * Whether the environment follows an image, and the source if it does.
+ * Always `200`: "not configured" is a state the console onboards from, not
+ * an error.
+ */
+export type ImageSourceStatusResponse = {
+    /**
+     * Whether a source can be saved for this environment.
+     */
+    available: boolean;
+    configured: boolean;
+    source?: ImageSourceResponse | null;
+    /**
+     * Why not, when `available` is false: the project does not deploy
+     * images, runs elsewhere, or holds host Docker access, or this is a
+     * preview environment.
+     */
+    unavailable_reason?: string | null;
+};
+
 export type ImpactComparison = {
     absolute_change?: number | null;
     after: ImpactWindow;
@@ -32671,6 +32750,11 @@ export type PluginAiToolsResponse = {
 };
 
 /**
+ * How a source chooses its tag.
+ */
+export type PolicyKind = 'tag' | 'semver' | 'alphabetical' | 'numerical';
+
+/**
  * Which policy decided a test.
  */
 export type PolicySource = 'draft' | 'environment' | 'project' | 'none';
@@ -35924,6 +36008,47 @@ export type PushedExternalImageResponse = {
     image_ref: string;
     pushed_at: string;
     size?: number | null;
+};
+
+/**
+ * What an environment should follow.
+ */
+export type PutImageSourceRequest = {
+    /**
+     * Repository to follow, without a tag or digest.
+     */
+    image: string;
+    /**
+     * Seconds between scans, 60 to 86400. Defaults to 300.
+     */
+    interval_seconds?: number | null;
+    /**
+     * Keep the configuration but stop scanning.
+     */
+    paused?: boolean;
+    policy: PolicyKind;
+    /**
+     * Version requirement. Required for policy `semver`, refused otherwise.
+     */
+    semver_range?: string | null;
+    /**
+     * The tag to follow. Required for policy `tag`, refused otherwise.
+     */
+    tag?: string | null;
+    /**
+     * Regular expression a whole tag must match (policies `semver`,
+     * `alphabetical` and `numerical`). Its first capture group, if any, is
+     * the text that is compared.
+     */
+    tag_pattern?: string | null;
+    /**
+     * The `version` of the source this change was made from, or `none`
+     * when the environment followed nothing. When sent, the change is saved
+     * only if that is still so, and refused with `409` if somebody created,
+     * changed, replaced or removed the source meanwhile. Leave it out to
+     * replace whatever is there.
+     */
+    version?: string | null;
 };
 
 export type QueryDataRequest = {
@@ -45029,6 +45154,24 @@ export type SwitchoverStatus = {
      */
     target: string;
     updated_at: string;
+};
+
+export type SyncImageSourceRequest = {
+    /**
+     * Also forget the digest that was last attempted, so the scan deploys
+     * what the registry serves even if it was deployed before. Use after a
+     * failed deployment, or to return to the registry's image after a
+     * rollback. Nothing is deployed when the environment already runs
+     * exactly that image and no other deployment is on its way there.
+     */
+    redeploy?: boolean;
+    /**
+     * The `version` the source had when it was read. The scan is asked for
+     * only if the source is still that one, so an image somebody else
+     * pointed the environment at meanwhile is not deployed on the strength
+     * of what was shown before.
+     */
+    version: string;
 };
 
 export type SyncedRepositoryListQuery = {
@@ -100754,6 +100897,212 @@ export type ListEnvironmentEgressRecordsResponses = {
 };
 
 export type ListEnvironmentEgressRecordsResponse = ListEnvironmentEgressRecordsResponses[keyof ListEnvironmentEgressRecordsResponses];
+
+export type DeleteImageSourceData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query: {
+        /**
+         * The `version` the source had when it was read. The source is removed
+         * only if it is still that one.
+         */
+        version: string;
+    };
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type DeleteImageSourceErrors = {
+    /**
+     * No `version` was sent
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found, or it follows no image
+     */
+    404: unknown;
+    /**
+     * The source is not the `version` the request names any more; nothing was removed
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteImageSourceResponses = {
+    /**
+     * Image source removed
+     */
+    204: void;
+};
+
+export type DeleteImageSourceResponse = DeleteImageSourceResponses[keyof DeleteImageSourceResponses];
+
+export type GetImageSourceData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type GetImageSourceErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project or environment not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetImageSourceResponses = {
+    /**
+     * The environment's image source, if it has one
+     */
+    200: ImageSourceStatusResponse;
+};
+
+export type GetImageSourceResponse = GetImageSourceResponses[keyof GetImageSourceResponses];
+
+export type PutImageSourceData = {
+    body: PutImageSourceRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type PutImageSourceErrors = {
+    /**
+     * Invalid image, policy or interval
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project or environment not found
+     */
+    404: unknown;
+    /**
+     * The project cannot follow an image, or the source is not the `version` the request names any more
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PutImageSourceResponses = {
+    /**
+     * Image source saved
+     */
+    200: ImageSourceResponse;
+};
+
+export type PutImageSourceResponse = PutImageSourceResponses[keyof PutImageSourceResponses];
+
+export type SyncImageSourceData = {
+    body: SyncImageSourceRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source/sync';
+};
+
+export type SyncImageSourceErrors = {
+    /**
+     * No `version` was sent
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found, or it follows no image
+     */
+    404: unknown;
+    /**
+     * The image source is paused, or it is not the `version` the request names any more
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SyncImageSourceResponses = {
+    /**
+     * Scan scheduled
+     */
+    202: ImageSourceResponse;
+};
+
+export type SyncImageSourceResponse = SyncImageSourceResponses[keyof SyncImageSourceResponses];
 
 export type DeleteEnvironmentIpAccessData = {
     body?: never;
