@@ -234,6 +234,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
+        | E::SettingsRefused(_)
         | E::Engine { .. } => None,
     }
 }
@@ -312,6 +313,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
+        | E::SettingsRefused(_)
         | E::Engine { .. }
         | E::NoSandboxAccessEngine { .. }
         | E::SandboxAccessUnsupported { .. }
@@ -350,6 +352,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ClusterClaimUnconfirmed { .. } => "Cluster Claim Unconfirmed",
         E::LockTimeout { .. } => "Service Busy",
         E::HealthcheckSettingsBusy { .. } => "Healthcheck Settings Busy",
+        E::SettingsRefused(refusal) => return Some(refusal.to_problem()),
         // The service's container cannot resolve the overlay address its
         // backup would use: the operator recreates it, nothing failed.
         E::ClusterDnsUnavailable { .. } => "Service Container Lacks Cluster DNS",

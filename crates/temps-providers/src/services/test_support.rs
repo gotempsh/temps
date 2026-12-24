@@ -398,6 +398,7 @@ pub(crate) fn environment_preview_project(id: i32) -> projects::Model {
         instantiation_token: None,
         allowed_capabilities: Vec::new(),
         read_only_root_paths: None,
+        refuse_root_images: false,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }
@@ -435,6 +436,7 @@ pub(super) fn environment_model(
         last_activity_at: None,
         ingress_mode: Default::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }

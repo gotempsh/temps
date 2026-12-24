@@ -3,7 +3,9 @@
 
 mod handler;
 pub mod onboarding;
+pub mod outbound;
 pub mod plugin;
+pub mod plugin_rules;
 pub mod private_ingress;
 
 pub use handler::{configure_routes, SettingsApiDoc, SettingsState};

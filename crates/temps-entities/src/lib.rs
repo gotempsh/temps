@@ -219,6 +219,7 @@ pub mod shield_snapshots;
 pub mod shield_sources;
 pub mod source_bundles;
 pub mod source_type;
+pub mod sso_role_elevations;
 pub mod stateless_control_plane;
 pub mod static_asset_cache;
 pub mod static_bundles;
@@ -234,7 +235,9 @@ pub mod types;
 pub mod upstream_config;
 pub mod user_login_guards;
 pub mod user_mfa_guards;
+pub mod user_oidc_identities;
 pub mod user_roles;
+pub mod user_sso_link_permits;
 pub mod users;
 
 // Teams + project-scoped RBAC entities
@@ -393,6 +396,8 @@ pub mod workload_volumes;
 pub mod functions;
 // ADR-055 Phase 10: Firecracker for deployments
 pub mod environment_workload_isolation;
+// ADR-137: how an environment's deployments receive credentials
+pub mod environment_credential_delivery;
 
 pub mod access_bundle_revision_services;
 pub mod access_bundle_revisions;
@@ -409,6 +414,7 @@ pub mod access_vault_services;
 pub mod access_vaults;
 pub mod external_plugin_actors;
 pub mod plugin_chat_watches;
+pub mod plugin_rules;
 pub mod plugin_service_reservations;
 pub mod plugin_watch_deliveries;
 pub mod plugin_watch_events;

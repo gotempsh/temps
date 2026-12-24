@@ -1107,6 +1107,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_feature_maturity",
     "get_geo_database_status",
     "get_telemetry_settings",
+    // Every address Temps contacts itself, why, and what stops it: a
+    // declared list, no credential.
+    "get_outbound_connections",
+    // Names of rules nothing enforces; what they say is not in it.
+    "get_unenforced_rules",
     "get_cloud_ai_capability",
     "get_cloud_capability",
     "get_cloud_status",
@@ -1154,6 +1159,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // How an environment's containers receive credential-like variables
+    // (ADR-137): the mode, whether files can be selected and why not. A
+    // setting, never a variable's name or value. Changing it is withheld
+    // (see `EXCLUDED`).
+    "get_environment_credential_delivery",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",
@@ -1260,6 +1270,8 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "update_container_security",
     // Loosening it needs the owner's confirmation, as above.
     "update_read_only_root",
+    // Accepting images that run as root again needs it too.
+    "update_refuse_root_images",
     // ── Identical builds (reversible: `parallel` is today's behaviour) ──
     "update_identical_builds",
     // ── Container runtime control (reversible) ──

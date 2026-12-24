@@ -184,7 +184,8 @@ pub struct ResetUserMfaResponse {
     /// True when this instance requires MFA for admins
     /// (`require_mfa_for_admins`) and the user is an admin: until they enroll
     /// again they cannot sign in with a password, so they must sign in
-    /// through SSO, or the setting must be turned off while they re-enroll.
+    /// through SSO (which has them enrol before it issues a session), or the
+    /// setting must be turned off while they re-enroll.
     pub password_sign_in_blocked: bool,
 }
 
@@ -313,5 +314,58 @@ impl From<crate::user_service::UserWithRoles> for RouteUserWithRoles {
             user: service_user.user.into(),
             roles: service_user.roles.into_iter().map(|r| r.into()).collect(),
         }
+    }
+}
+
+/// A page of a list whose order is fixed, newest first. Unlike
+/// `temps_core::PaginationParams` it has no sort parameters, so the API does
+/// not advertise a sort the list ignores.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct PageParams {
+    /// Page number (1-indexed)
+    #[param(example = 1)]
+    pub page: Option<u64>,
+    /// Number of items per page (max 100)
+    #[param(example = 20)]
+    pub page_size: Option<u64>,
+}
+
+impl PageParams {
+    /// The page and page size, defaulted and clamped as every list is.
+    pub fn normalize(self) -> (u64, u64) {
+        temps_core::PaginationParams {
+            page: self.page,
+            page_size: self.page_size,
+            sort_by: None,
+            sort_order: None,
+        }
+        .normalize()
+    }
+}
+
+#[cfg(test)]
+mod page_params_tests {
+    use super::PageParams;
+    use utoipa::IntoParams;
+
+    #[test]
+    fn page_params_default_and_clamp_like_every_list() {
+        assert_eq!(PageParams::default().normalize(), (1, 20));
+        let params = PageParams {
+            page: Some(0),
+            page_size: Some(1_000),
+        };
+        assert_eq!(params.normalize(), (1, 100));
+    }
+
+    /// The fixed-order lists must not advertise a sort they ignore.
+    #[test]
+    fn page_params_document_only_page_and_page_size() {
+        let names: Vec<String> = PageParams::into_params(|| None)
+            .into_iter()
+            .map(|parameter| parameter.name)
+            .collect();
+        assert_eq!(names, ["page", "page_size"]);
     }
 }

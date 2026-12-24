@@ -321,7 +321,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `git` - Update git repository settings
 - `source` - Show or change how a service is deployed (primary source, and whether it also accepts `drop` uploads)
 - `hosting` - Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, labelled External and never deployed)
-- `container-security` - Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected) and a read-only root filesystem (Compose services are not affected)
+- `container-security` - Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
 - `identical-builds` - Show or change what the project's builds do when an identical build (same repository, commit, build path and build-time values) is already running: build in parallel, queue, or build once and share the image
 - `config` - Update deployment configuration (resources, replicas)
 - `delete` (`rm`) - Delete a service
@@ -656,7 +656,7 @@ Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, 
 
 ### `projects container-security`
 
-Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected) and a read-only root filesystem (Compose services are not affected)
+Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
 
 **Options:**
 
@@ -668,6 +668,8 @@ Show or change what the project's deployment containers may do: the Linux capabi
 | `--read-only-root` | Make the root filesystem read-only, except /tmp and volumes (a deployment that runs in a microVM is refused while this is on) | - | No |
 | `--no-read-only-root` | Make the root filesystem writable again | - | No |
 | `--writable-path <paths...>` | Read-only root filesystem with these folders writable too, e.g. /run (replaces the saved ones) | - | No |
+| `--refuse-root-images` | Fail a deployment whose image runs as root, or whose user cannot be told | - | No |
+| `--no-refuse-root-images` | Deploy images that run as root again, with a warning | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip the confirmation (for automation) | - | No |
 
@@ -2235,6 +2237,7 @@ Manage environments and environment variables
 - `ingress` - Whether visitors must sign in to Temps to open an environment
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
+- `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
 - `create-ingress-login-grant` - Create ingress login grant
@@ -2757,6 +2760,20 @@ List the outbound connections a recording environment's deployments made, newest
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments credential-delivery`
+
+Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
+
+**Usage:** `environments credential-delivery <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | env or file | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`
@@ -6792,6 +6809,8 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `outbound` - List every address this server contacts and what stops it, or make the server private
+- `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 - `onboarding` - Onboarding commands
 - `oidc` - Oidc commands
 
@@ -7002,6 +7021,32 @@ Generate and send the weekly digest now
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
+### `settings outbound`
+
+List every address this server contacts and what stops it, or make the server private
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--allowlist` | Print only host and ports, for a firewall | - | No |
+| `--private` | Stop the calls Temps makes on its own (updates, usage data, downloaded lists, address lookups) | - | No |
+| `--public` | Allow them again | - | No |
+| `--public-address <ip>` | Address DNS records should point at, instead of asking a third party | - | No |
+| `--clear-public-address` | Forget the address | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `settings unenforced-rules`
+
+List rules that are set on this server while the plugin that enforces them is not running
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--dismiss <key>` | Stop the warning about one of them, for every administrator | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ### `settings onboarding`
 
 Onboarding commands
@@ -7048,7 +7093,7 @@ Oidc commands
 - `create-provider` - Create oidc provider
 - `get-provider` - Show one oidc provider
 - `delete-provider` - Delete oidc provider
-- `update-provider` - Update oidc provider
+- `update-provider` - Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client ID) signs in other people: its linked users are unlinked and signed out, so that change is refused, with their number, until you add --unlink-users
 - `list-role-mappings` - List oidc role mappings
 - `create-role-mapping` - Create oidc role mapping
 - `test-provider` - Test oidc provider
@@ -7087,6 +7132,8 @@ Create oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | A sign-in never gains admin access by itself: a privileged role from its claims waits for an administrator, and it links to an existing admin account only once that account allows it (defaults true) | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Defaults false | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -7122,7 +7169,9 @@ Delete oidc provider
 
 #### `settings oidc update-provider`
 
-Update oidc provider
+Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client ID) signs in other people: its linked users are unlinked and signed out, so that change is refused, with their number, until you add --unlink-users
+
+**With `--unlink-users`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Usage:** `settings oidc update-provider <provider-id> [options]`
 
@@ -7144,8 +7193,12 @@ Update oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | Body field confirm_privileged_roles | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Body field trust_idp_email | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
+| `--unlink-users` | Accept that this change unlinks and signs out every linked user, who link again at their next sign-in. Administrators of a provider that confirms admin access link again only once they or another administrator allow it | - | No |
+| `--no-unlink-users` | Set unlink_users to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -7241,6 +7294,9 @@ Manage platform users
 - `verify-and-enable-mfa` - Verify and enable mfa
 - `change-password-self` - Change password self
 - `update` - Update user information (admin only)
+- `sessions` - Sessions commands
+- `sso-link` - Sso link commands
+- `role-requests` - Role requests commands
 
 ### `users get`
 
@@ -7447,6 +7503,101 @@ Update user information (admin only)
 | `--username <value>` | The new username, as in 'CreateUserRequest' | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users sessions`
+
+Sessions commands
+
+**Subcommands:**
+
+- `revoke` - Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
+
+#### `users sessions revoke`
+
+Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users sessions revoke <user-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users sso-link`
+
+Sso link commands
+
+**Subcommands:**
+
+- `reset` - Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+
+#### `users sso-link reset`
+
+Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users sso-link reset <user-id> <provider-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users role-requests`
+
+Role requests commands
+
+**Subcommands:**
+
+- `list` - List privileged roles single sign-on asked for and is holding for an administrator to confirm
+- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+- `dismiss` - Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+#### `users role-requests list`
+
+List privileged roles single sign-on asked for and is holding for an administrator to confirm
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `users role-requests confirm`
+
+Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users role-requests confirm <user-id> <request-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `users role-requests dismiss`
+
+Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+**Usage:** `users role-requests dismiss <user-id> <request-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
 ## `teams`
@@ -8162,6 +8313,7 @@ Manage API keys for programmatic access
 - `remove` (`rm`) - Delete an API key
 - `activate` - Activate a deactivated API key
 - `deactivate` - Deactivate an API key
+- `networks` - Narrow the source networks an API key is accepted from (widen or clear them in the console)
 - `permissions` - List available API key permissions
 - `get-ai-harness-status` - Whether the caller's external AI harness has connected
 - `update-api-key` - Update api key
@@ -8191,7 +8343,8 @@ Create a new API key
 |------|-------------|---------|----------|
 | `-n, --name <name>` | API key name | - | No |
 | `-r, --role <role>` | Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest) | - | No |
-| `-e, --expires-in <days>` | Expires in N days (7, 30, 90, 365) | - | No |
+| `-e, --expires-in <days>` | Expires in N days (default: 90, or when this login expires if that is sooner) | - | No |
+| `--allowed-cidrs <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from (default: those of the key you sign in with, or any address) | - | No |
 | `-p, --permissions <permissions>` | Comma-separated list of the key's exact permissions (the key uses the custom role) | - | No |
 | `--owner-user-id <id>` | Issue for another active user (instance admin and explicit permissions required) | - | No |
 | `--project-id <id>` | Confine to one project’s deployment and environment APIs | - | No |
@@ -8243,6 +8396,18 @@ Deactivate an API key
 |------|-------------|---------|----------|
 | `--id <id>` | API key ID | - | Yes |
 
+### `apikeys networks`
+
+Narrow the source networks an API key is accepted from (widen or clear them in the console)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | API key ID | - | Yes |
+| `--set <cidrs>` | Comma-separated IP addresses or CIDRs, all within the ones it has now | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
 ### `apikeys permissions`
 
 List available API key permissions
@@ -8273,6 +8438,7 @@ Update api key
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--allowed-cidrs <value>` | Body field allowed_cidrs (repeatable) | - | No |
 | `--expires-at <value>` | Body field expires_at | - | No |
 | `--is-active` | Body field is_active | - | No |
 | `--no-is-active` | Set is_active to false | - | No |

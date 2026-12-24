@@ -181,6 +181,69 @@ pub enum DeploymentError {
         image: String,
     },
 
+    /// A container created outside a fresh plan (a job cron run, a
+    /// promotion, a rollback) in an environment that delivers credentials
+    /// as files (ADR-137) needs the environment's declared secrets, and they
+    /// could not be read. The container is refused rather than created with
+    /// a secret's value possibly left in its configured environment.
+    #[error(
+        "Cannot read the declared secrets for {what} (project {project_id}, environment \
+         {environment_id}), whose environment delivers credentials as files: {source}"
+    )]
+    DeclaredSecretsUnreadable {
+        project_id: i32,
+        environment_id: i32,
+        what: String,
+        #[source]
+        source: crate::services::credential_delivery::GatherSecretsError,
+    },
+
+    /// The same read, refused because the workflow planner that gathers
+    /// declared secrets was never wired into the deployment service: a
+    /// startup wiring fault, not something the request can fix.
+    #[error(
+        "Cannot read the declared secrets for {what} (project {project_id}, environment \
+         {environment_id}), whose environment delivers credentials as files: the workflow \
+         planner is not wired into the deployment service"
+    )]
+    DeclaredSecretsPlannerMissing {
+        project_id: i32,
+        environment_id: i32,
+        what: String,
+    },
+
+    /// The container a job run starts beside could not be inspected, so how
+    /// it got its credentials, and its variables, are unknown.
+    #[error(
+        "Cannot read container {container_id} (project {project_id}, environment \
+         {environment_id}) for the job run beside it: {source}"
+    )]
+    JobContainerUnreadable {
+        project_id: i32,
+        environment_id: i32,
+        container_id: String,
+        #[source]
+        source: temps_deployer::DeployerError,
+    },
+
+    /// The variables recomputed for a job run beside a container cannot be
+    /// delivered as files (ADR-137), e.g. a credential's name cannot be a file
+    /// name. The run is refused rather than started with the credential left
+    /// in its environment. `source` names the variable, never its value.
+    #[error(
+        "The variables of container {container_id} (deployment {deployment_id}, project \
+         {project_id}, environment {environment_id}) cannot be delivered as files to a job run: \
+         {source}"
+    )]
+    JobVariablesUndeliverable {
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+        container_id: String,
+        #[source]
+        source: temps_workload_env::EnvError,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 }

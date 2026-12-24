@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { nextCapabilities, normalizeCapability, requestedReadOnlyRoot } from './container-security.js'
+import { assertOneChange, nextCapabilities, normalizeCapability, requestedReadOnlyRoot } from './container-security.js'
 import { registerProjectsCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -40,6 +40,14 @@ test('the read-only root flags', () => {
   expect(() => requestedReadOnlyRoot({ readOnlyRoot: false, writablePath: ['/run'] })).toThrow(/--writable-path/)
 })
 
+test('one command changes one setting', () => {
+  expect(() => assertOneChange({})).not.toThrow()
+  expect(() => assertOneChange({ readOnlyRoot: true, writablePath: ['/run'] })).not.toThrow()
+  expect(() => assertOneChange({ allow: [], refuseRootImages: true })).toThrow(/separate commands/)
+  expect(() => assertOneChange({ remove: [], readOnlyRoot: false })).toThrow(/separate commands/)
+  expect(() => assertOneChange({ writablePath: ['/run'], refuseRootImages: false })).toThrow(/separate commands/)
+})
+
 describe('projects container-security --project', () => {
   const security = {
     allowed_capabilities: [],
@@ -50,6 +58,7 @@ describe('projects container-security --project', () => {
     read_only_root_paths: null,
     always_writable: ['/tmp'],
     can_edit_read_only_root: true,
+    refuse_root_images: false,
   }
 
   test('reads a numeric value as the project ID, never as a slug', async () => {
@@ -116,5 +125,24 @@ describe('projects container-security --project', () => {
       'PUT /projects/12/container-security/read-only-root',
     ])
     expect(JSON.parse(run.stdout).read_only_root_paths).toEqual(['/run'])
+  })
+
+  test.each([
+    ['--refuse-root-images', true],
+    ['--no-refuse-root-images', false],
+  ])('%s saves whether root images are refused', async (flag, refuse) => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'container-security', '--project', '12', flag, '--json'],
+      {
+        'GET /projects/12': { id: 12, slug: 'web', name: 'web' },
+        'GET /projects/12/container-security': security,
+        'PUT /projects/12/container-security/refuse-root-images': { ...security, refuse_root_images: refuse },
+      }
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests.at(-1)).toBe('PUT /projects/12/container-security/refuse-root-images')
+    expect(run.bodies.at(-1)?.body).toEqual({ refuse_root_images: refuse })
+    expect(JSON.parse(run.stdout).refuse_root_images).toBe(refuse)
   })
 })
