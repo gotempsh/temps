@@ -18,22 +18,33 @@ pub fn same(left: &str, right: &str) -> bool {
 }
 
 /// The tags of `text`: the first one, which must be the version where there is
-/// one, then the others in a fixed order. `None` when it is not a tag list. A
-/// repeated tag is kept, so an invalid list never equals a valid one.
+/// one, then the others in a fixed order. `None` when it is not a tag list,
+/// which one with an empty tag before the final `;` is not. A repeated tag is
+/// kept, so an invalid list never equals a valid one.
 fn parse(text: &str) -> Option<Vec<(&str, String)>> {
+    let text = text.trim();
     let mut tags = text
+        .strip_suffix(';')
+        .unwrap_or(text)
         .split(';')
-        .filter(|tag| !tag.trim().is_empty())
         .map(|tag| {
             let (name, value) = tag.split_once('=')?;
-            // Values may be folded, which a long key often is.
-            let value = value.split_whitespace().collect();
-            Some((name.trim(), value))
+            Some((name.trim(), value.trim().to_string()))
         })
         .collect::<Option<Vec<_>>>()?;
+    let dmarc = tags
+        .first()
+        .is_some_and(|(name, value)| *name == "v" && value.eq_ignore_ascii_case("DMARC1"));
+    if !dmarc {
+        // A public key may be folded anywhere (RFC 6376 §3.6.1); a space
+        // inside any other value changes it.
+        for (_, key) in tags.iter_mut().filter(|(name, _)| *name == "p") {
+            key.retain(|c| !c.is_ascii_whitespace());
+        }
+    }
     let version_first = tags.first().is_some_and(|(name, _)| *name == "v");
     tags.get_mut(usize::from(version_first)..)?.sort();
-    (!tags.is_empty()).then_some(tags)
+    Some(tags)
 }
 
 #[cfg(test)]
@@ -70,9 +81,17 @@ mod tests {
             "k=rsa; v=DKIM1; p=AbC123+/xyz==",
             "v=DKIM1; k=rsa; p=AbC123+/xyz==; p=AbC123+/xyz==",
             "v=DKIM1; k=rsa; p=AbC123+/xyz==; stray",
+            // Invalid: an empty tag, or a space inside a value.
+            "v=DKIM1;; k=rsa; p=AbC123+/xyz==",
+            "v=DKIM1; k=rsa; p=AbC123+/xyz==;;",
+            "v=DK IM1; k=rsa; p=AbC123+/xyz==",
+            "v=DKIM1; k=r sa; p=AbC123+/xyz==",
         ] {
             assert!(!same(KEY, other), "{other}");
         }
         assert!(!same("", ""));
+        // `p` is a policy in DMARC, not a key that may be folded.
+        assert!(same("v=DMARC1;p=reject;", "v=DMARC1; p=reject"));
+        assert!(!same("v=DMARC1; p=re ject", "v=DMARC1; p=reject"));
     }
 }

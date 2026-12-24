@@ -317,11 +317,15 @@ impl DigitalOceanProvider {
         }
 
         if response_text.is_empty() {
-            // For DELETE requests that return no content
+            // A caller that expects nothing back takes an empty answer; to
+            // one that does, it says nothing about what a write did.
             return serde_json::from_str("{}").map_err(|e| {
-                DnsError::ApiError(format!(
-                    "Failed to parse the empty DigitalOcean API response for {method} {path}: {e}"
-                ))
+                DnsError::unanswered(
+                    method != "GET",
+                    format!(
+                        "The DigitalOcean API answered {method} {path} (HTTP {status}) without a body: {e}"
+                    ),
+                )
             });
         }
 
@@ -1196,6 +1200,34 @@ mod integration_tests {
         };
 
         DigitalOceanProvider::with_base_url(creds, mock_server.uri()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_created_record_answered_without_a_body_is_unconfirmed() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&mock_server)
+            .await;
+        let provider = create_mock_provider(&mock_server).await;
+        let error = provider
+            .create_record(
+                "example.com",
+                DnsRecordRequest {
+                    name: "send".to_string(),
+                    content: DnsRecordContent::TXT {
+                        content: "site-verification=abc123".to_string(),
+                    },
+                    ttl: Some(300),
+                    proxied: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, DnsError::WriteUnconfirmed { reason } if reason.contains("without a body")),
+            "{error:?}"
+        );
     }
 
     /// A server that answers one request with `status` and drops the

@@ -76,7 +76,10 @@ fn is_mechanism(term: &str) -> bool {
         "include" | "exists" => has_domain,
         "ptr" => argument.is_empty() || has_domain,
         "a" | "mx" => {
-            let (host, prefixes) = argument.split_at(argument.find('/').unwrap_or(argument.len()));
+            // A `/` inside a macro (`%{l1r/}`) is a delimiter (§7.1).
+            let macros = argument.rfind('}').map_or(0, |end| end + 1);
+            let at = argument[macros..].find('/').map(|at| macros + at);
+            let (host, prefixes) = argument.split_at(at.unwrap_or(argument.len()));
             (host.is_empty() || host.len() > 1) && has_valid_prefixes(prefixes)
         }
         "ip4" => domain.is_some_and(|net| network::<std::net::Ipv4Addr>(net, 32).is_some()),
@@ -266,6 +269,7 @@ mod tests {
             ("a/33", 1),
             ("mx//129", 1),
             ("mx/", 1),
+            ("a:%{l/}.example.net/33", 1),
             ("ip4", 1),
             ("ip4:192.0.2.300", 1),
             ("ip4:192.0.2.0/33", 1),
@@ -295,6 +299,7 @@ mod tests {
             "v=spf1",
             "V=SPF1  A  ?MX  -ALL",
             "v=spf1 a:example.net mx:example.net/24 a/24//64 mx//64 a:example.net//64 ~all",
+            "v=spf1 a:%{l1r/}._spf.example.net mx:%{l/}.example.net/24//64 -all",
             "v=spf1 ptr ptr:example.net exists:%{i}._spf.example.net ~all",
             "v=spf1 ip4:192.0.2.1 ip4:192.0.2.0/24 ip6:2001:db8::/32 ip6:2001:db8::1 -all",
             "v=spf1 include:%{d}.example.net exp=why.example.net redirect=_spf.example.net",
