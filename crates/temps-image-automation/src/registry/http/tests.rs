@@ -1029,6 +1029,9 @@ async fn a_next_link_among_other_relations_is_followed() {
         r#"</v2/org/app/tags/list?last=1.2.0&n=2>; rel="last next""#,
         r#"</v2/org/app/tags/list?last=1.2.0&n=2>; type="application/json"; rel = next"#,
         r#"</v2/org/app/tags/list?last=1.2.0&n=2>; REL="Next""#,
+        // A comma or a semicolon inside a quoted parameter separates nothing.
+        r#"</v2/org/app/tags/list?last=1.2.0&n=2>; title="next, page"; rel="next""#,
+        r#"</v2/org/app/tags/list?last=0&n=2>; title="a; b, c"; rel="prev", </v2/org/app/tags/list?last=1.2.0&n=2>; title="say \"next\", then"; rel="next""#,
     ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1067,34 +1070,40 @@ async fn a_next_link_among_other_relations_is_followed() {
     }
 }
 
-/// A relation that only contains the word is not the next page.
+/// A relation that only contains the word is not the next page, and neither
+/// is a link whose quoted title happens to read like one.
 #[tokio::test]
 async fn a_link_that_is_not_the_next_page_ends_the_list() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/v2/org/app/tags/list"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header(
-                    "link",
-                    r#"</v2/org/app/tags/list?last=0&n=2>; rel="prev", </v2/other>; rel="next-archive"; title="rel=next""#,
-                )
-                .set_body_json(serde_json::json!({"tags": ["1.2.0"]})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("HEAD"))
-        .and(path("/v2/org/app/manifests/1.2.0"))
-        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
-        .mount(&server)
-        .await;
+    for link in [
+        r#"</v2/org/app/tags/list?last=0&n=2>; rel="prev", </v2/other>; rel="next-archive"; title="rel=next""#,
+        r#"</v2/other>; rel="prev"; title="more; rel=next""#,
+        r#"</v2/other>; rel="prev"; title="more, </v2/other>; rel=next""#,
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/org/app/tags/list"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", link)
+                    .set_body_json(serde_json::json!({"tags": ["1.2.0"]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/v2/org/app/manifests/1.2.0"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B),
+            )
+            .mount(&server)
+            .await;
 
-    let resolved = resolve(&server, &RegistryAccess::default(), &semver("*"))
-        .await
-        .expect("one page")
-        .expect("a tag");
-    assert_eq!(resolved.tag, "1.2.0");
+        let resolved = resolve(&server, &RegistryAccess::default(), &semver("*"))
+            .await
+            .unwrap_or_else(|error| panic!("{link}: {error}"))
+            .expect("a tag");
+        assert_eq!(resolved.tag, "1.2.0", "{link}");
+    }
 }
 
 /// A next link may be relative to the page that carries it.

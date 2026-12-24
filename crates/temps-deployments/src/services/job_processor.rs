@@ -1413,13 +1413,13 @@ WHERE d.id = a.deployment_id
             } else {
                 temps_core::docker_socket_grant::DeployCaller::ProjectWriter
             };
-            let planned = workflow_planner
-                .create_deployment_jobs(deployment.id, deploy_caller)
-                .await;
             let attempt_key = super::image_attempt::duplicate_key(&job, durable_job_id);
-            super::image_attempt::settle(db.as_ref(), &attempt_key, deployment.id).await;
-            match planned {
+            match workflow_planner
+                .create_deployment_jobs(deployment.id, deploy_caller)
+                .await
+            {
                 Ok(created_jobs) => {
+                    super::image_attempt::settle(db.as_ref(), &attempt_key, deployment.id).await;
                     info!(
                         "Created {} jobs for deployment {} from DeployImageRequested",
                         created_jobs.len(),
@@ -1456,6 +1456,7 @@ WHERE d.id = a.deployment_id
                         );
                         return Err(e2);
                     }
+                    super::image_attempt::settle(db.as_ref(), &attempt_key, deployment.id).await;
                 }
             }
         }

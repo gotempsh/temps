@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{rejection::JsonRejection, Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -439,7 +439,7 @@ pub async fn sync_image_source(
     State(state): State<Arc<ImageAutomationAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
-    Json(request): Json<SyncImageSourceRequest>,
+    body: Result<Json<SyncImageSourceRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     project_scope_guard!(auth, project_id);
     // A deployment token is the credential a running workload holds. It must
@@ -451,6 +451,17 @@ pub async fn sync_image_source(
         project_id,
         &state.project_access_checker
     );
+    // After the guards, so a caller who may not ask for a scan is told that
+    // and not what its body lacks. A body without `version` is the documented
+    // `400`, in the shape every other refusal here has.
+    let Json(request) = body.map_err(|rejection| {
+        problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title("Invalid Scan Request")
+            .with_detail(format!(
+                "A scan of environment {environment_id} in project {project_id} is asked for with a JSON body that names the `version` of the image source that was read: {}",
+                rejection.body_text()
+            ))
+    })?;
 
     let context = audit_context(&auth, &metadata);
     let source = run_to_completion("scan request for an image source", async move {

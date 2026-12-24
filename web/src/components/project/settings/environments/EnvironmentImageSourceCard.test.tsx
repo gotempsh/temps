@@ -632,6 +632,54 @@ test('stop following names the image, and removes the source only when confirmed
   api.restore()
 })
 
+test('a removal names the source its dialog was opened for, whatever a later read brings', async () => {
+  let saved: ImageSourceResponse = source()
+  const removals: string[] = []
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse({ ...configured(), source: saved }),
+    [`DELETE ${SOURCE}`]: (request) => {
+      removals.push(new URL(request.url).search)
+      return jsonResponse(CHANGED, 409)
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const view = renderCard(client)
+  await view.findByRole('button', { name: 'Stop following' })
+  await click(view, 'Stop following')
+  await view.findByText('Stop following image ghcr.io/org/app?')
+
+  // Somebody else points the same image at another tag while the dialog is
+  // open, and a refetch brings it.
+  saved = source({ version: '1.1', tag: 'stable' })
+  await act(async () => {
+    await client.refetchQueries()
+  })
+  // The page behind the dialog shows the newer configuration by now.
+  await waitFor(() =>
+    expect(
+      (view.getByLabelText('Tag', { selector: 'input' }) as HTMLInputElement)
+        .value
+    ).toBe('stable')
+  )
+
+  const buttons = view.getAllByRole('button', { name: 'Stop following' })
+  await act(async () => {
+    fireEvent.click(buttons[buttons.length - 1])
+  })
+
+  // Asked for the configuration the dialog was opened for, so the server
+  // refuses it and the newer one stays.
+  await waitFor(() => expect(removals).toEqual(['?version=1.0']))
+  expect(
+    await view.findByText(
+      'It was not removed. The page now shows what is saved.'
+    )
+  ).toBeTruthy()
+  api.restore()
+})
+
 test('a read that started before the source was removed does not bring it back', async () => {
   let reads = 0
   let removed = false

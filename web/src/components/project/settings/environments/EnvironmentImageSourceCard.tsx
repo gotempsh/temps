@@ -143,7 +143,13 @@ function ImageSourceForm({
   const path = { project_id: projectId, environment_id: environmentId }
   const source = status.source ?? null
   const queryClient = useQueryClient()
-  const [confirmRemove, setConfirmRemove] = useState(false)
+  // The source the removal dialog was opened for. A refetch while it is open
+  // may bring another configuration of the same image; confirming then
+  // removes what the dialog was opened for, or nothing.
+  const [removing, setRemoving] = useState<{
+    image: string
+    version: string
+  } | null>(null)
 
   // The saved source the form holds. It follows what the server saved while
   // nothing is being edited. While something is, the edits stay whatever a
@@ -174,7 +180,7 @@ function ImageSourceForm({
     await queryClient.invalidateQueries({ queryKey })
     const fresh = queryClient.getQueryData<ImageSourceStatusResponse>(queryKey)
     setLoaded(fresh?.source ?? null)
-    setConfirmRemove(false)
+    setRemoving(null)
     toast.error('The image source was changed elsewhere', {
       description: `${what} The page now shows what is saved.`,
     })
@@ -237,7 +243,7 @@ function ImageSourceForm({
     mutationFn: async () => {
       await deleteImageSource({
         path,
-        query: { version: source?.version ?? '' },
+        query: { version: removing?.version ?? '' },
         throwOnError: true,
       })
     },
@@ -250,7 +256,7 @@ function ImageSourceForm({
       void queryClient.invalidateQueries({
         queryKey: getImageSourceQueryKey({ path }),
       })
-      setConfirmRemove(false)
+      setRemoving(null)
       toast.success('The environment no longer follows an image')
     },
     onError: (error) =>
@@ -558,7 +564,13 @@ function ImageSourceForm({
                   size="sm"
                   className="text-destructive sm:ml-auto"
                   disabled={busy}
-                  onClick={() => setConfirmRemove(true)}
+                  onClick={() =>
+                    source &&
+                    setRemoving({
+                      image: source.image,
+                      version: source.version,
+                    })
+                  }
                 >
                   Stop following
                 </Button>
@@ -578,12 +590,14 @@ function ImageSourceForm({
       </Form>
 
       <ConfirmDeleteDialog
-        open={confirmRemove}
-        onOpenChange={setConfirmRemove}
+        open={removing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoving(null)
+        }}
         verb="Stop following"
         confirmLabel="Stop following"
         resourceType="image"
-        resourceName={source?.image ?? ''}
+        resourceName={removing?.image ?? ''}
         consequences="The environment keeps running its current deployment. It is no longer redeployed when the registry changes."
         irreversible={false}
         isPending={remove.isPending}

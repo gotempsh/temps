@@ -13,18 +13,20 @@
 //! attempt with an update of that row, so it waits for this transaction and
 //! then sees the deployment it created.
 //!
-//! An attempt is settled (never sent again) once its deployment has its jobs,
-//! not when the row is created: a control plane that stops between the two
-//! leaves a `pending` deployment nothing will ever run, and the request that
-//! comes again must be able to replace it.
+//! An attempt is settled (never sent again) once its deployment is planned,
+//! not when the row is created: a control plane that stops in between, before
+//! the first job is written or after only some are, leaves a `pending`
+//! deployment nothing will ever run, and the request that comes again must be
+//! able to replace it. Settled is therefore also the record that planning
+//! finished.
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
 use temps_core::ImageAutomationTrigger;
-use temps_entities::{deployment_jobs, deployments, environment_image_sources as sources};
+use temps_entities::{deployments, environment_image_sources as sources};
 use tracing::warn;
 
 use super::job_processor::{
@@ -44,10 +46,10 @@ const SUPERSEDING_STATES: [&str; 8] = [
     "paused",
 ];
 
-/// How long a new deployment may stay without jobs before it counts as left
+/// How long a new deployment may stay unplanned before it counts as left
 /// behind. Planning writes a handful of rows right after the deployment's own,
-/// so a `pending` deployment this old that has none was cut off in between,
-/// and is not one that another delivery is still planning.
+/// so a `pending` deployment this old whose attempt is still not settled was
+/// cut off in between, and is not one that another delivery is still planning.
 const PLANNING_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 
 /// What makes two deliveries of a queued image job the same request.
@@ -157,12 +159,11 @@ async fn superseded_reason(
     else {
         return Ok(None);
     };
-    // A restart cut that deployment short, while it ran or before it had
-    // anything to run: the request stands, unless something newer took effect
+    // A restart cut that deployment short, while it ran or while it was
+    // being planned: the request stands, unless something newer took effect
     // on the environment since. Creating the new deployment cancels the one
     // left behind, like any other deployment still on its way.
-    if !is_restart_interrupted_durable_deployment(&existing)
-        && !left_before_planning(transaction, &existing).await?
+    if !is_restart_interrupted_durable_deployment(&existing) && !left_unplanned(&existing, &source)
     {
         return Ok(Some(format!(
             "deployment {} ({}) was already created for it",
@@ -195,27 +196,25 @@ async fn superseded_reason(
     }))
 }
 
-/// Whether `deployment` was created and then abandoned before it was given
-/// any job: still `pending`, older than [`PLANNING_GRACE`], nothing to run.
-/// A deployment that waits at a gate has its jobs and is not one of these.
-async fn left_before_planning(
-    transaction: &DatabaseTransaction,
-    deployment: &deployments::Model,
-) -> Result<bool, DbErr> {
-    if deployment.state != "pending" || deployment.created_at > chrono::Utc::now() - PLANNING_GRACE
-    {
-        return Ok(false);
-    }
-    let jobs = deployment_jobs::Entity::find()
-        .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
-        .count(transaction)
-        .await?;
-    Ok(jobs == 0)
+/// Whether `deployment`, the one of `source`'s latest attempt, was created
+/// and then abandoned before its jobs were all planned: still `pending`,
+/// older than [`PLANNING_GRACE`], and its attempt never settled. Whether a
+/// job was written says nothing: planning writes them one by one and can stop
+/// after any of them. A deployment that is planned and waits at a gate has a
+/// settled attempt and is not one of these.
+fn left_unplanned(deployment: &deployments::Model, source: &sources::Model) -> bool {
+    deployment.state == "pending"
+        && source.last_attempt_settled_at.is_none()
+        && deployment.created_at <= chrono::Utc::now() - PLANNING_GRACE
 }
 
-/// The deployment of a scan's request was planned (or failed in planning, and
-/// says so): nothing sends the request again. A request keyed by anything
+/// The deployment of a scan's request was planned, or failed in planning and
+/// says so: nothing sends the request again. A request keyed by anything
 /// else changes nothing.
+///
+/// The statement settles nothing while the deployment is still `pending`
+/// without a job, whoever calls it and when: that is the deployment a request
+/// that comes again replaces, so the request must still be sent.
 ///
 /// Not being able to record it is logged and no more: the request may then be
 /// sent once more, and is refused because its deployment exists.
@@ -231,6 +230,12 @@ pub(super) async fn settle<C: ConnectionTrait>(
         .col_expr(sources::Column::LastAttemptSettledAt, Expr::cust("now()"))
         .filter(sources::Column::Id.eq(trigger.source_id))
         .filter(sources::Column::LastAttemptSeq.eq(trigger.attempt))
+        .filter(Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM deployments deployment WHERE deployment.id = $1 \
+               AND (deployment.state <> 'pending' OR EXISTS (SELECT 1 FROM deployment_jobs job \
+                   WHERE job.deployment_id = deployment.id)))",
+            [deployment_id],
+        ))
         .exec(db)
         .await;
     if let Err(error) = settled {
@@ -582,6 +587,37 @@ mod tests {
         let deployment = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
 
         assert_eq!(deployment.state, "pending");
+        db.execute_unprepared(&job_of(deployment.id)).await.unwrap();
+        planned(&db, &trigger(5, 'b'), deployment.id).await;
+        assert!(source(&db).await.last_attempt_settled_at.is_some());
+    }
+
+    /// Planning failed and the control plane stopped before it could say so
+    /// on the deployment, which is still `pending` with nothing to run. The
+    /// attempt is not settled for it, so the scanner sends the request again
+    /// and that request replaces it. Once the deployment is closed as failed,
+    /// the attempt is settled: a failed deployment is the operator's to look
+    /// at.
+    #[tokio::test]
+    async fn an_attempt_is_not_settled_for_a_deployment_that_has_nothing_to_run() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let deployment = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+        planned(&db, &trigger(5, 'b'), deployment.id).await;
+        assert_eq!(
+            source(&db).await.last_attempt_settled_at,
+            None,
+            "pending without jobs: the request must still be sent again"
+        );
+
+        db.execute_unprepared(&format!(
+            "UPDATE deployments SET state = 'failed' WHERE id = {}",
+            deployment.id
+        ))
+        .await
+        .unwrap();
         planned(&db, &trigger(5, 'b'), deployment.id).await;
         assert!(source(&db).await.last_attempt_settled_at.is_some());
     }
@@ -624,10 +660,10 @@ mod tests {
     }
 
     /// A deployment is only given up when it is plainly abandoned: one that
-    /// another delivery may still be planning, and one that has its jobs and
+    /// another delivery may still be planning, and one that is planned and
     /// waits (at a gate, for a runner), both keep the attempt.
     #[tokio::test]
-    async fn a_pending_deployment_that_is_young_or_has_jobs_keeps_its_attempt() {
+    async fn a_pending_deployment_that_is_young_or_planned_keeps_its_attempt() {
         let Some((_test, db)) = following(Some(5)).await else {
             return;
         };
@@ -638,6 +674,7 @@ mod tests {
         assert!(reason.contains("already created"), "{reason}");
 
         db.execute_unprepared(&job_of(deployment.id)).await.unwrap();
+        planned(&db, &trigger(5, 'b'), deployment.id).await;
         created_ago(&db, deployment.id, "3 hours").await;
         let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
         assert!(reason.contains("already created"), "{reason}");
@@ -645,6 +682,31 @@ mod tests {
         let rows = all(&db).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "pending");
+    }
+
+    /// Planning writes a deployment's jobs one by one. The control plane
+    /// stopped after the first: the deployment is `pending` with part of its
+    /// jobs, nothing will ever run it, and its attempt was never settled.
+    /// That a job exists does not make it planned; the request that comes
+    /// again replaces it.
+    #[tokio::test]
+    async fn a_deployment_left_with_part_of_its_jobs_is_replaced_when_its_request_comes_again() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let left = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        db.execute_unprepared(&job_of(left.id)).await.unwrap();
+        // Planning never returned, so nothing recorded that it finished.
+        assert_eq!(source(&db).await.last_attempt_settled_at, None);
+        created_ago(&db, left.id, "10 minutes").await;
+
+        let replacement = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+        assert_ne!(replacement.id, left.id);
+        let rows = all(&db).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, "cancelled", "the one left behind is closed");
+        assert_eq!(rows[1].state, "pending");
     }
 
     /// An operator deployed something else after the deployment was left

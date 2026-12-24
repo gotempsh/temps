@@ -333,7 +333,9 @@ impl<'a> Session<'a> {
             let Ok(value) = value.to_str() else {
                 continue;
             };
-            for link in value.split(',') {
+            // A comma or a semicolon inside a quoted parameter
+            // (`title="next, page"`) or inside the target separates nothing.
+            for link in split_outside_quotes(value, ',') {
                 let Some((target, parameters)) = link.split_once('>') else {
                     continue;
                 };
@@ -342,7 +344,7 @@ impl<'a> Session<'a> {
                 // surround the `=`. Missing one of these would end the list
                 // early, and the highest version of a partial list can be an
                 // older one.
-                let is_next = parameters.split(';').any(|parameter| {
+                let is_next = split_outside_quotes(parameters, ';').any(|parameter| {
                     parameter.split_once('=').is_some_and(|(name, value)| {
                         name.trim().eq_ignore_ascii_case("rel")
                             && value
@@ -649,6 +651,28 @@ fn transport_reason(error: &reqwest::Error) -> &'static str {
     } else {
         "the request failed"
     }
+}
+
+/// The parts of `value` between each `separator` that is outside a quoted
+/// string (`"…"`, where a backslash escapes the next character) and outside
+/// an `<…>` target: how the links of a `Link` header, and the parameters of
+/// one link, are told apart (RFC 8288).
+fn split_outside_quotes(value: &str, separator: char) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped, mut target) = (false, false, false);
+    value.split(move |character: char| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' if !target => quoted = !quoted,
+            '<' if !quoted => target = true,
+            '>' if !quoted => target = false,
+            _ => return character == separator && !quoted && !target,
+        }
+        false
+    })
 }
 
 /// `Retry-After` in seconds. The HTTP-date form is ignored; the caller's own

@@ -1538,6 +1538,66 @@ async fn of_two_first_saves_at_once_one_applies() {
     }
 }
 
+/// What an environment runs and whether something else is on its way there
+/// are read as of one moment. A deployment keeps taking over from the current
+/// one and handing back; every read is one of the two states that existed,
+/// never the image of one with the "nothing on its way" of the other, which
+/// is what would record the registry's image as running while it is not.
+#[tokio::test]
+async fn what_runs_and_what_is_on_its_way_are_read_as_of_one_moment() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    let (old, new) = (
+        format!("ghcr.io/org/app@{}", digest('a')),
+        format!("ghcr.io/org/app@{}", digest('b')),
+    );
+    db.execute_unprepared(&format!(
+        "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+             image_name, created_at, updated_at) \
+         VALUES (7301, {PROJECT}, {ENVIRONMENT}, 'shop-1', 'completed', '{{}}'::jsonb, \
+                 '{old}', now(), now()), \
+                (7302, {PROJECT}, {ENVIRONMENT}, 'shop-2', 'running', '{{}}'::jsonb, \
+                 '{new}', now(), now()); \
+         UPDATE environments SET current_deployment_id = 7301 WHERE id = {ENVIRONMENT}"
+    ))
+    .await
+    .unwrap();
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let switching = tokio::spawn({
+        let (db, stop) = (db.clone(), stop.clone());
+        async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // Each is one statement batch, so one transaction: 7302
+                // finishes and becomes the current one, then it all starts
+                // over.
+                for (state, current) in [("completed", 7302), ("running", 7301)] {
+                    db.execute_unprepared(&format!(
+                        "UPDATE deployments SET state = '{state}' WHERE id = 7302; \
+                         UPDATE environments SET current_deployment_id = {current} \
+                         WHERE id = {ENVIRONMENT}"
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    });
+
+    for read in 0..600 {
+        let state = service.rollout_state(&source).await.unwrap();
+        let seen = (state.current_image.as_deref(), state.outstanding);
+        assert!(
+            seen == (Some(old.as_str()), true) || seen == (Some(new.as_str()), false),
+            "read {read} saw a state that never existed: {seen:?}"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    switching.await.unwrap();
+}
+
 /// Two people act on the same page at once. Each write locks the row and
 /// compares the version under the lock, so exactly one of them applies.
 #[tokio::test]

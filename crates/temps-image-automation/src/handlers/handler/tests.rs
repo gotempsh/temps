@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::Query;
 use axum::http::{HeaderMap, Method, Request};
 use sea_orm::{ConnectionTrait, DatabaseBackend, MockDatabase};
@@ -89,11 +90,14 @@ fn version_query(version: &str) -> Query<DeleteImageSourceQuery> {
     })
 }
 
-fn sync_request(version: &str, redeploy: bool) -> Json<SyncImageSourceRequest> {
-    Json(SyncImageSourceRequest {
+fn sync_request(
+    version: &str,
+    redeploy: bool,
+) -> Result<Json<SyncImageSourceRequest>, JsonRejection> {
+    Ok(Json(SyncImageSourceRequest {
         version: version.to_string(),
         redeploy,
-    })
+    }))
 }
 
 async fn get_rejection(auth: AuthContext, project_id: i32) -> Option<StatusCode> {
@@ -184,6 +188,46 @@ async fn every_route_requires_authentication() {
             response.status(),
             StatusCode::UNAUTHORIZED,
             "{method} {uri} answered without an authenticated caller"
+        );
+    }
+}
+
+/// A scan asked for without the version of the source that was read is the
+/// documented `400` and a problem document, whatever is wrong with the body,
+/// and nothing is asked of the service.
+#[tokio::test]
+async fn a_scan_request_without_a_version_is_a_400_problem() {
+    for body in [r#"{"redeploy":true}"#, "{}", "", "not json"] {
+        let response = configure_routes()
+            .with_state(guarded_state())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(SYNC_PATH)
+                    .header("content-type", "application/json")
+                    .extension(admin())
+                    .extension(test_metadata())
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json",
+            "{body:?}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let problem: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(problem["title"], "Invalid Scan Request", "{body:?}");
+        let detail = problem["detail"].as_str().expect("detail");
+        assert!(
+            detail.contains("environment 2 in project 1") && detail.contains("`version`"),
+            "{body:?}: {detail}"
         );
     }
 }

@@ -237,8 +237,8 @@ latest-attempt check already refuses.
 The attempt is marked settled (`last_attempt_settled_at`) once the deployment's
 jobs are planned, or planning failed and the deployment says so. It is not
 settled when the deployment row is created: the control plane can stop between
-the two, and the row it leaves is `pending` with nothing to run, which no
-startup recovery picks up.
+the two, before the first job is written or after only some are, and the row
+it leaves is `pending` and never run, which no startup recovery picks up.
 
 An attempt that is still not settled ten minutes later lost its request on the
 way: the queue is in memory by default, and a restart between recording the
@@ -250,11 +250,13 @@ the "already has a deployment" check and one deployment is created.
 A request that finds its attempt's deployment cut short by a restart creates
 another, unless something newer took effect on the environment since. Cut
 short means cancelled or failed with the restart as the reason, or still
-`pending` with no jobs two minutes after it was created. Two minutes is far
-longer than planning takes, so a second delivery does not take a deployment
-away from the delivery that is still planning it; a deployment that has its
-jobs and waits, for an approval for instance, is never replaced. Creating the
-new deployment cancels the one left behind.
+`pending` two minutes after it was created while its attempt is not settled.
+Settled is the record that planning finished; that a job exists is not,
+because the jobs are written one by one and planning can stop after any of
+them. Two minutes is far longer than planning takes, so a second delivery does
+not take a deployment away from the delivery that is still planning it; a
+deployment that is planned and waits, for an approval for instance, is never
+replaced. Creating the new deployment cancels the one left behind.
 
 ### D11. A write names the configuration it was made for
 
@@ -273,7 +275,9 @@ console also keeps **Scan now** and **Deploy again** disabled while the form
 has unsaved changes, and names the saved image they act on.
 
 Each write and its audit entry run to completion when the client disconnects,
-so a saved source always has its entry.
+so a client that goes away does not leave a saved source without its entry.
+Writing the entry can still fail on its own: that is logged and the write
+stands, as everywhere else.
 
 ### D12. A deleted environment follows nothing
 

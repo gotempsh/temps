@@ -815,6 +815,12 @@ impl EnvironmentService {
                 .ok_or_else(|| EnvironmentError::NotFound(format!(
                     "Environment {deleted_env_id} for branch '{branch}' not found in project {project_id} during restoration"
                 )))?;
+            // Another caller restored it while this one waited for the
+            // project. It is in use again, and what was configured on it
+            // since (an image source, for one) is not this call's to remove.
+            if deleted_env.deleted_at.is_none() {
+                return Ok(deleted_env);
+            }
             let subdomain = deleted_env.subdomain.clone();
             self.claim_environment_subdomain(&txn, &subdomain, Some(deleted_env_id))
                 .await?;
@@ -4014,6 +4020,53 @@ mod tests {
         assert!(
             !log.contains("UPDATE ") && !log.contains("environment_domains"),
             "collision cannot restore the environment or its domain: {log}"
+        );
+    }
+
+    /// Two callers find the same deleted environment of a branch. The first
+    /// restores it, and something is configured on it (an image source);
+    /// the second, which read it deleted before waiting for the project,
+    /// must return it as it is now and remove nothing.
+    #[tokio::test]
+    async fn a_branch_environment_restored_by_another_caller_is_returned_untouched() {
+        use temps_entities::source_type::SourceType;
+        let stale = environments::Model {
+            deleted_at: Some(chrono::Utc::now()),
+            ..make_env_model(false, false)
+        };
+        let restored_meanwhile = environments::Model {
+            deleted_at: None,
+            ..stale.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![hosting_project(SourceType::External)]])
+                .append_query_results(vec![Vec::<environments::Model>::new()])
+                .append_query_results(vec![vec![stale]])
+                .append_query_results(vec![vec![hosting_project(SourceType::External)]])
+                .append_query_results(vec![vec![restored_meanwhile.clone()]])
+                .into_connection(),
+        );
+        let mut service =
+            make_service(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        service.db = db.clone();
+
+        let environment = service
+            .get_or_create_environment_for_branch(10, "develop")
+            .await
+            .expect("the environment the other caller restored");
+
+        assert_eq!(environment, restored_meanwhile);
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("only test owns db")
+                .into_transaction_log()
+        );
+        assert!(
+            !log.contains("DELETE FROM") && !log.contains("UPDATE "),
+            "an environment already in use again is not written to: {log}"
         );
     }
 
