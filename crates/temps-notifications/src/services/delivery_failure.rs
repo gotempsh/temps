@@ -94,9 +94,18 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
 
         // The mail server took the message for nobody: it may be briefly
         // down, or over a limit that passes.
-        NotificationError::EmailDelivery(EmailDeliveryError::AllRecipientsFailed { .. })
+        NotificationError::EmailDelivery(EmailDeliveryError::AllRecipientsFailed {
+            may_pass: true,
+            ..
+        })
         | NotificationError::SmtpSend { .. }
         | NotificationError::TransactionalUndelivered => TRY_AGAIN,
+        // Or it refused every recipient for good, or none of them is an
+        // address: the same message is refused the same way next time.
+        NotificationError::EmailDelivery(EmailDeliveryError::AllRecipientsFailed {
+            may_pass: false,
+            ..
+        }) => DeliveryOutcome::GaveUp,
         NotificationError::EmailDelivery(EmailDeliveryError::PartialDelivery { .. }) => {
             DeliveryOutcome::Partly
         }

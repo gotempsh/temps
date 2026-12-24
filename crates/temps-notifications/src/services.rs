@@ -621,6 +621,11 @@ pub enum EmailDeliveryError {
         tls_mode: String,
         attempted: usize,
         failures: String,
+        /// Whether the same message may be accepted later: false when every
+        /// failure was an address that is not one or a refusal the server
+        /// called permanent (no such mailbox, a rejected sign-in, a refused
+        /// sender), which sending again does not change.
+        may_pass: bool,
     },
 
     #[error(
@@ -643,6 +648,8 @@ struct EmailDeliveryReport {
     accepted: usize,
     invalid: usize,
     refused: usize,
+    /// How many of `refused` the server refused for good (a 5xx reply).
+    refused_for_good: usize,
 }
 
 impl EmailDeliveryReport {
@@ -1747,7 +1754,12 @@ impl EmailProvider {
 
                     match mailer.send(email_msg).await {
                         Ok(_) => report.accepted += 1,
-                        Err(_) => report.refused += 1,
+                        Err(error) => {
+                            report.refused += 1;
+                            if error.is_permanent() {
+                                report.refused_for_good += 1;
+                            }
+                        }
                     }
                 }
                 Err(_) => report.invalid += 1,
@@ -1778,6 +1790,7 @@ impl EmailProvider {
                 tls_mode: self.tls_mode.to_string(),
                 attempted: report.attempted(),
                 failures: report.describe_failures(),
+                may_pass: report.refused > report.refused_for_good,
             });
         }
         if report.accepted < report.attempted() {

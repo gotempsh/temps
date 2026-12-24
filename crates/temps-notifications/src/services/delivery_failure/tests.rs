@@ -282,17 +282,23 @@ fn a_telegram_request_that_may_have_arrived_is_not_known_to_have_failed() {
 
 #[test]
 fn senders_without_attempts_of_their_own_leave_the_next_one_to_the_dispatcher() {
-    let all_refused = NotificationError::EmailDelivery(EmailDeliveryError::AllRecipientsFailed {
-        smtp_host: "smtp.example.test".to_string(),
-        smtp_port: 587,
-        tls_mode: "Starttls".to_string(),
-        attempted: 1,
-        failures: "1 SMTP delivery failure(s)".to_string(),
-    });
+    let all_refused = |may_pass| {
+        NotificationError::EmailDelivery(EmailDeliveryError::AllRecipientsFailed {
+            smtp_host: "smtp.example.test".to_string(),
+            smtp_port: 587,
+            tls_mode: "Starttls".to_string(),
+            attempted: 1,
+            failures: "1 SMTP delivery failure(s)".to_string(),
+            may_pass,
+        })
+    };
     assert_eq!(
-        outcome_of(&all_refused),
+        outcome_of(&all_refused(true)),
         DeliveryOutcome::TryAgain { after: None }
     );
+    // Refused for good, as an unknown mailbox or a rejected sign-in is: the
+    // dispatcher does not send the same message again.
+    assert_eq!(outcome_of(&all_refused(false)), DeliveryOutcome::GaveUp);
     // The Temps Cloud client makes its own attempts, and a security
     // notification's copy is sent again by `cloud_retry`, not from an error.
     for failure in [

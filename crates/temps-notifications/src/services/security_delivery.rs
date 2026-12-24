@@ -931,6 +931,7 @@ mod tests {
     }
 
     mod cloud_outage;
+    mod refused_for_good;
     mod same_mailbox;
     mod second_try;
 
@@ -1025,8 +1026,8 @@ mod tests {
         }
     }
 
-    /// A recipient the server refuses for good is tried twice and no more,
-    /// and the others are told once.
+    /// A recipient the server refuses for good is asked for once
+    /// (`tests/refused_for_good.rs`), and the others are told once.
     #[tokio::test]
     async fn a_recipient_refused_for_good_does_not_keep_the_others_from_theirs() {
         let (attempt, told) = told_through_one_provider(
