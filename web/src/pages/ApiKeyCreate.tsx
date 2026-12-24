@@ -66,6 +66,7 @@ import {
   expiryFromDateInput,
   linkExpiryPreset,
   longestAllowedExpiry,
+  presetExpiry,
   type ApiKeyExpiryChoice,
 } from './api-key-expiry'
 import { dayCount, latestExpiryDate } from '@/lib/credential-limits'
@@ -80,7 +81,6 @@ import {
   hasIgnored,
   highRiskGrants,
   parseApiKeyLink,
-  expiryFromPreset,
   type ApiKeyLinkAccess,
   type ApiKeyLinkIgnored,
   type ApiKeyLinkPrefill,
@@ -271,7 +271,9 @@ function ApiKeyCreateForm({
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
-  const { data: limits } = useQuery(getCredentialLimitsOptions())
+  const { data: limits, isPending: limitsPending } = useQuery(
+    getCredentialLimitsOptions()
+  )
   // The server's limit may be lower than the preset the form (or a link)
   // starts with: that stands for the longest lifetime allowed, which stays
   // a choice of its own whatever is selected.
@@ -378,6 +380,8 @@ function ApiKeyCreateForm({
     accessReady &&
     customDateValid &&
     networksError === undefined &&
+    // Until the limits are read, a lifetime the server refuses looks allowed.
+    !limitsPending &&
     (!needsAcknowledgement || isAcknowledged) &&
     !createMutation.isPending
 
@@ -393,7 +397,9 @@ function ApiKeyCreateForm({
           ? 'Fix the allowed networks'
           : needsAcknowledgement && !isAcknowledged
             ? 'Confirm you have reviewed the high-risk access above'
-            : undefined
+            : limitsPending
+              ? 'Checking the longest lifetime this server allows'
+              : undefined
 
   const submit = (values: NetworksValues) => {
     if (!canCreate || isSubmittingRef.current || !access) return
@@ -412,7 +418,7 @@ function ApiKeyCreateForm({
             ? // Left to the server while its default lifetime reaches the
               // limit, and named when the limit is longer than that.
               longestAllowedExpiry(longestDays)
-            : expiryFromPreset(expiry),
+            : presetExpiry(expiry, limits),
       // Left out for an empty field: the key works from any address.
       allowed_cidrs: allowed.length > 0 ? allowed : undefined,
     }

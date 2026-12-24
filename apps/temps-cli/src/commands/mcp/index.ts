@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
-import { createApiKey, deleteApiKey, getApiKey, getSettings, updateSettings } from '../../api/sdk.gen.js'
+import { createApiKey, deleteApiKey, getApiKey, getCredentialLimits, getSettings, updateSettings } from '../../api/sdk.gen.js'
 import type { AppSettings } from '../../api/types.gen.js'
 import { loginWithDevice } from '../auth/login.js'
 import { getActiveContext, getContext, listContexts } from '../../config/contexts.js'
@@ -694,11 +694,13 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   } else {
     success(`${adapter.label} configured.`)
     // Only now is the minted key the one the app sends.
-    const expiry = mintedKey
+    const expiry = mintedKey && mintedKeyExpiresAt
       ? mintedKeyExpiryNotice(
           { clientId: adapter.id, plugin, url: target.url, deployFolders, groups, write },
           mintedKeyExpiresAt,
           target.url ?? getApiUrl(),
+          new Date(),
+          await serverMaxKeyDays(),
         )
       : null
     if (expiry) info(expiry)
@@ -842,29 +844,50 @@ export function mcpAddLine({ clientId, plugin, url, deployFolders = [], groups =
 
 /** The server's lifetime for a key created without an expiry. */
 const DEFAULT_KEY_DAYS = 90
+const DAY_MS = 24 * 60 * 60 * 1000
 
 /**
  * What to say about a minted key's expiry once the app is configured with
  * it: when it stops working, and how to renew it before then. Running
  * `mcp add` again keeps a key the server still accepts, so renewing is a
- * remove and an add of this same install. A key never outlives the login that
- * created it, so one that got less than the default life renews only after a
- * new login. That line names the instance: `temps login` alone does nothing
- * while a login is saved.
+ * remove and an add of this same install. A key that got less than the
+ * default life was cut short by the server's longest lifetime
+ * (`serverMaxDays`) when it lives that long, and is then renewed like any
+ * other. Else the login that created it, which it never outlives, cut it
+ * short: it renews only after a new login. That line names the instance:
+ * `temps login` alone does nothing while a login is saved.
  */
 export function mintedKeyExpiryNotice(
   install: McpInstall,
   expiresAt: string | null,
   instanceUrl: string,
   now: Date = new Date(),
+  serverMaxDays: number | null = null,
 ): string | null {
   if (!expiresAt) return null
   const day = new Date(expiresAt)
   if (Number.isNaN(day.getTime())) return null
-  const cutShort = day.getTime() - now.getTime() < (DEFAULT_KEY_DAYS - 1) * 24 * 60 * 60 * 1000
-  const login = cutShort ? `temps login ${shellQuote(instanceUrl)}, then ` : ''
-  const why = cutShort ? ', with this login' : ''
+  const life = day.getTime() - now.getTime()
+  const cutShort = life < (DEFAULT_KEY_DAYS - 1) * DAY_MS
+  // An hour covers the request and a clock that differs from the server's.
+  const byServer = cutShort && serverMaxDays !== null && life >= serverMaxDays * DAY_MS - 60 * 60 * 1000
+  const login = cutShort && !byServer ? `temps login ${shellQuote(instanceUrl)}, then ` : ''
+  const why = byServer
+    ? `, the longest this server allows (${serverMaxDays} ${serverMaxDays === 1 ? 'day' : 'days'})`
+    : cutShort
+      ? ', with this login'
+      : ''
   return `Its API key expires on ${day.toLocaleDateString()}${why}. To renew it, run ${login}${mcpRemoveLine(install)}, then ${mcpAddLine(install)}`
+}
+
+/** The server's longest key lifetime; `null` without one, or when it cannot be read. */
+async function serverMaxKeyDays(): Promise<number | null> {
+  try {
+    const { data } = await getCredentialLimits({ client })
+    return data?.max_lifetime_days ?? null
+  } catch {
+    return null
+  }
 }
 
 async function replaceRejectedKey(

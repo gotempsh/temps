@@ -733,20 +733,26 @@ pub fn credential_limits_problem(error: &CredentialLimitsError) -> Problem {
         .build()
 }
 
-/// Check the expiry a key is about to get against the limits in force.
+/// Check the expiry a key is about to get against the server's limit, counted
+/// from `created_at`, and the expiry of the key that asks for it, at once.
+/// Past both, the refusal is about the one that ends first: a client that
+/// asks again for the date it names gets the key.
 fn require_allowed_expiry(
     limits: &CredentialLimits,
+    caller: Option<&CallerBounds>,
     name: &str,
     created_at: UtcDateTime,
     expires_at: UtcDateTime,
 ) -> Result<(), ApiKeyServiceError> {
     match limits.exceeded_by(created_at, expires_at) {
-        Some(latest) => Err(ApiKeyServiceError::LifetimeTooLong {
-            name: name.to_string(),
-            max_days: limits.max_lifetime_days.unwrap_or_default(),
-            latest,
-        }),
-        None => Ok(()),
+        Some(latest) if caller.is_none_or(|caller| caller.outlives(latest)) => {
+            Err(ApiKeyServiceError::LifetimeTooLong {
+                name: name.to_string(),
+                max_days: limits.max_lifetime_days.unwrap_or_default(),
+                latest,
+            })
+        }
+        Some(_) | None => caller.map_or(Ok(()), |caller| caller.check_expiry(expires_at)),
     }
 }
 
@@ -1023,8 +1029,9 @@ impl ApiKeyService {
             Some(caller) => caller.networks_for_issued(requested_cidrs)?,
             None => requested_cidrs.flatten(),
         };
-        if let (Some(caller), Some(expires_at)) = (&caller, request.expires_at) {
-            caller.check_expiry(expires_at)?;
+        let now = Utc::now();
+        if let Some(expires_at) = request.expires_at {
+            require_allowed_expiry(&limits, caller.as_ref(), &request.name, now, expires_at)?;
         }
         // Check if name is unique for this user
         let existing_key = ApiKeyEntity::find()
@@ -1044,16 +1051,11 @@ impl ApiKeyService {
         let key_hash = self.hash_api_key(&api_key);
         let key_prefix = api_key.chars().take(8).collect::<String>();
 
-        let now = Utc::now();
-        // An asked-for expiry was checked against the calling key above and
-        // has to fit the server's limits too. The default one is brought
-        // forward to the server's limit and then to the calling key's own
-        // expiry: of the three, the shortest life wins.
+        // An asked-for expiry was checked against both limits above. The
+        // default one is brought forward to the server's limit and then to
+        // the calling key's own expiry: of the three, the shortest life wins.
         let expires_at = match request.expires_at {
-            Some(expires_at) => {
-                require_allowed_expiry(&limits, &request.name, now, expires_at)?;
-                Some(expires_at)
-            }
+            Some(expires_at) => Some(expires_at),
             None => {
                 let default = Some(limits.clamp(
                     now,
@@ -1298,15 +1300,17 @@ impl ApiKeyService {
                 // that is over a limit is always allowed.
                 if api_key.expires_at.is_some_and(|stored| expires_at > stored) {
                     // An API key extends nothing past its own expiry, and so
-                    // never itself.
-                    if let Some(bounds) = &bounds {
-                        bounds.check_expiry(expires_at)?;
-                    }
-                    // The server's limit is counted from the key's creation,
-                    // so that extending it again and again does not get past
-                    // it.
+                    // never itself. The server's limit is counted from the
+                    // key's creation, so that extending it again and again
+                    // does not get past it.
                     let limits = limits.transpose()?.unwrap_or_default();
-                    require_allowed_expiry(&limits, name, api_key.created_at, expires_at)?;
+                    require_allowed_expiry(
+                        &limits,
+                        bounds.as_ref(),
+                        name,
+                        api_key.created_at,
+                        expires_at,
+                    )?;
                 }
             }
             // Removing an expiry would make the key never expire, which
@@ -1980,12 +1984,10 @@ impl ApiKeyService {
         if expires_at > latest {
             return Err(ApiKeyServiceError::AgentKeyLifetimeTooLong { name, latest });
         }
-        require_allowed_expiry(limits, &name, now, expires_at)?;
-        let allowed_cidrs = match CallerBounds::lock(db, caller_key_id).await? {
-            Some(caller) => {
-                caller.check_expiry(expires_at)?;
-                caller.networks_for_issued(None)?
-            }
+        let caller = CallerBounds::lock(db, caller_key_id).await?;
+        require_allowed_expiry(limits, caller.as_ref(), &name, now, expires_at)?;
+        let allowed_cidrs = match &caller {
+            Some(caller) => caller.networks_for_issued(None)?,
             None => None,
         };
         let taken = ApiKeyEntity::find()

@@ -97,9 +97,17 @@ function renderPage(role: string | undefined, entry: string) {
   )
 }
 
+/** What a server without a longest lifetime answers. */
+const NO_LIMITS = {
+  max_lifetime_days: null,
+  require_expiry: false,
+  unused_warning_days: 90,
+}
+
 function mockCatalogue(onCreate?: (body: Record<string, unknown>) => void) {
   return mockApi({
     'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /api-keys/limits': () => jsonResponse(NO_LIMITS),
     'GET /projects': () =>
       jsonResponse({
         projects: [{ id: 7, name: 'App', slug: 'app' }],
@@ -125,6 +133,14 @@ type View = ReturnType<typeof renderPage>
 
 const createButton = (view: View) =>
   view.getByRole('button', { name: 'Create key' })
+
+/** Create, once the server's limits are read and nothing else blocks it. */
+async function readyToCreate(view: View) {
+  await waitFor(() =>
+    expect(createButton(view).getAttribute('aria-disabled')).toBe('false')
+  )
+  return createButton(view)
+}
 
 /** The permission checkbox labelled `name` (its label holds the description too). */
 function permissionBox(view: View, name: string): HTMLElement | null {
@@ -230,7 +246,7 @@ test('creating clears the link from history and shows the key only on the page',
   )
   await view.findByLabelText('Name')
   expect(view.getByTestId('location').textContent).toContain('?name=')
-  fireEvent.click(createButton(view))
+  fireEvent.click(await readyToCreate(view))
 
   const secret = (await view.findByLabelText(
     'Your API key'
@@ -263,7 +279,7 @@ test('a new key defaults to the 90-day expiry the server applies', async () => {
     view.getByRole('combobox', { name: 'Expires in' }).textContent
   ).toContain('90 days')
   const before = Date.now()
-  fireEvent.click(createButton(view))
+  fireEvent.click(await readyToCreate(view))
   await view.findByLabelText('Your API key')
 
   const days =
@@ -489,6 +505,7 @@ test('the result shows what the server created, not later form edits', async () 
   let respond: (() => void) | undefined
   const api = mockApi({
     'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /api-keys/limits': () => jsonResponse(NO_LIMITS),
     'GET /projects': () =>
       jsonResponse({
         projects: [{ id: 7, name: 'App', slug: 'app' }],
@@ -509,7 +526,7 @@ test('the result shows what the server created, not later form edits', async () 
   try {
     const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
     await view.findByLabelText('Name')
-    fireEvent.click(createButton(view))
+    fireEvent.click(await readyToCreate(view))
     await waitFor(() => expect(respond).toBeDefined())
     fireEvent.change(view.getByLabelText('Name'), {
       target: { value: 'renamed-while-pending' },
@@ -528,6 +545,7 @@ test('verifying a sensitive action retries the create once, without a second sub
   let creates = 0
   const api = mockApi({
     'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /api-keys/limits': () => jsonResponse(NO_LIMITS),
     'POST /api-keys': async (request) => {
       creates += 1
       if (creates === 1) {
@@ -558,7 +576,7 @@ test('verifying a sensitive action retries the create once, without a second sub
   )
   await view.findByLabelText('Name')
   await act(async () => {
-    fireEvent.click(createButton(view))
+    fireEvent.click(await readyToCreate(view))
   })
   const code = await view.findByLabelText('TOTP or recovery code')
   fireEvent.change(code, { target: { value: '123456' } })
@@ -636,4 +654,74 @@ test('the longest lifetime allowed stays a choice after picking a shorter one', 
   // The server picks the longest expiry it allows.
   expect(submitted?.expires_at).toBeUndefined()
   api.restore()
+})
+
+test('Create waits for the limits of the server', async () => {
+  let answer: (() => void) | undefined
+  let creates = 0
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+    'GET /api-keys/limits': async () => {
+      await new Promise<void>((resolve) => (answer = resolve))
+      return jsonResponse({ ...NO_LIMITS, max_lifetime_days: 45 })
+    },
+    'POST /api-keys': () => {
+      creates += 1
+      return jsonResponse({}, 500)
+    },
+  })
+  try {
+    const view = renderPage(
+      'admin',
+      '/settings/keys/new?name=ci-runner-1&access=reader'
+    )
+    await view.findByLabelText('Name')
+    // Unread limits look like none: 90 days would be sent and refused.
+    expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+    expect(
+      view.getByText('Checking the longest lifetime this server allows')
+    ).toBeTruthy()
+    fireEvent.click(createButton(view))
+    await settle()
+    expect(creates).toBe(0)
+
+    await waitFor(() => expect(answer).toBeDefined())
+    await act(async () => answer!())
+    await readyToCreate(view)
+    expect(
+      view.getByRole('combobox', { name: 'Expires in' }).textContent
+    ).toContain('45 days (longest allowed)')
+  } finally {
+    api.restore()
+  }
+})
+
+test('the default lifetime is left to the server when its limits cannot be read', async () => {
+  let created: Record<string, unknown> | undefined
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+    'GET /api-keys/limits': () => jsonResponse({ title: 'Failed' }, 500),
+    'POST /api-keys': async (request) => {
+      created = (await request.json()) as Record<string, unknown>
+      return jsonResponse({
+        ...created,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+  })
+  try {
+    const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+    await view.findByLabelText('Name')
+    fireEvent.click(await readyToCreate(view))
+    await view.findByLabelText('Your API key')
+    expect(created).toBeDefined()
+    expect(created).not.toHaveProperty('expires_at')
+  } finally {
+    api.restore()
+  }
 })

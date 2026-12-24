@@ -2958,6 +2958,39 @@ async fn the_server_s_limit_and_the_calling_key_s_expiry_both_hold() {
         ),
         "{error}"
     );
+    // Past both: refused for the one that ends first, so that asking again
+    // for the date in the refusal works.
+    let past_both = service
+        .create_api_key_as(
+            user.id,
+            key_expiring("outlives both", Some(days_from_now(90))),
+            by_key(long.id),
+        )
+        .await
+        .unwrap_err();
+    let ApiKeyServiceError::LifetimeTooLong { latest, .. } = past_both else {
+        panic!("the limit ends before the calling key: {past_both}");
+    };
+    service
+        .create_api_key_as(
+            user.id,
+            key_expiring("outlives both", Some(latest)),
+            by_key(long.id),
+        )
+        .await
+        .expect("the date the refusal named");
+    let error = service
+        .create_api_key_as(
+            user.id,
+            key_expiring("outlives both, short caller", Some(days_from_now(90))),
+            by_key(short.id),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::ExpiryExceedsCaller { latest, .. } if Some(latest) == short.expires_at),
+        "{error}"
+    );
     // Without an expiry the key gets the shortest of the default lifetime,
     // the limit and the calling key's expiry.
     let before = Utc::now();
@@ -3008,13 +3041,23 @@ async fn the_server_s_limit_and_the_calling_key_s_expiry_both_hold() {
         ),
         "{error}"
     );
+    let error = service
+        .update_api_key(user.id, extended.id, extend(75), by_key(long.id))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::LifetimeTooLong { .. }),
+        "past both, the limit ends first: {error}"
+    );
     // Within both, each calling key may extend it.
     for (caller, days) in [(short.id, 15), (long.id, 25)] {
+        let request = extend(days);
+        let asked = request.expires_at.flatten();
         let updated = service
-            .update_api_key(user.id, extended.id, extend(days), by_key(caller))
+            .update_api_key(user.id, extended.id, request, by_key(caller))
             .await
             .unwrap();
-        assert_eq!(updated.expires_at, Some(days_from_now(days)));
+        assert_eq!(updated.expires_at, asked);
     }
 
     // Rotation, of keys that had 80 days left. The limit brings the new

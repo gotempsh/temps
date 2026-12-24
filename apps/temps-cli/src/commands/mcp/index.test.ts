@@ -79,6 +79,18 @@ describe('mintedKeyExpiryNotice', () => {
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW)).not.toContain('temps login')
   })
 
+  test("a key cut short by the server's longest lifetime is renewed without a new login", () => {
+    const thirtyDays = '2027-01-19T12:00:00Z'
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, thirtyDays, INSTANCE, NOW, 30)
+    expect(notice).toContain('the longest this server allows (30 days)')
+    expect(notice).toContain('run temps mcp remove cursor, then temps mcp add cursor')
+    expect(notice).not.toContain('login')
+    // The login ends before the server's limit: only a new login helps.
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, thirtyDays, INSTANCE, NOW, 45)).toContain('with this login')
+    // A limit past the default life cuts nothing short.
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW, 365)).not.toContain('longest')
+  })
+
   test('a key with no expiry, or an unreadable one, has no notice', () => {
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, null, INSTANCE)).toBeNull()
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, 'not a date', INSTANCE)).toBeNull()

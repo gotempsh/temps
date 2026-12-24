@@ -16,6 +16,7 @@ import {
   API_KEY_EXPIRY_DAYS,
   API_KEY_EXPIRY_PRESETS,
   DEFAULT_API_KEY_EXPIRY,
+  expiryFromPreset,
   type ApiKeyExpiryPreset,
 } from './api-key-link'
 
@@ -101,6 +102,21 @@ export function longestAllowedExpiry(
   )
     return undefined
   return new Date(now.getTime() + longestDays * DAY_MS).toISOString()
+}
+
+/**
+ * The expiry to send for a preset. When the limits could not be read, the
+ * form's default is left to the server, whose own default is the same
+ * lifetime brought forward to its limit; naming it could be refused.
+ */
+export function presetExpiry(
+  preset: ApiKeyExpiryPreset,
+  limits: LifetimeLimit,
+  now: Date = new Date()
+): string | undefined {
+  if (limits === undefined && preset === DEFAULT_API_KEY_EXPIRY)
+    return undefined
+  return expiryFromPreset(preset, now)
 }
 
 /** The UTC calendar date of `date`, as a date input's value. */
