@@ -8,6 +8,7 @@ use super::project_postgres_login::{can_adopt_database, project_login_applies_to
 use super::restored_databases::LinkedDatabase;
 use crate::services::*;
 use futures::{stream, StreamExt};
+use sea_orm::QuerySelect;
 use std::collections::{BTreeMap, BTreeSet};
 use temps_entities::{
     environment_postgres_login_settings, environment_postgres_logins, environments,
@@ -75,6 +76,9 @@ struct ProjectRoles {
     in_use: Vec<String>,
     /// A database of one of these is handed over like the administrator's.
     movable: Vec<String>,
+    /// The logins of other environments that still exist, with the
+    /// environment's name. The deployment does not take their databases.
+    held: BTreeMap<String, String>,
 }
 
 impl ProjectRoles {
@@ -116,6 +120,15 @@ fn outcome_from_owner(
     roles: &ProjectRoles,
     may_adopt: bool,
 ) -> Option<(LoginPreviewOutcome, Vec<String>)> {
+    if let Some(environment) = owner.and_then(|owner| roles.held.get(owner)) {
+        return Some((
+            LoginPreviewOutcome::Blocked,
+            vec![format!(
+                "The database belongs to the login of environment '{environment}'. Turn that \
+                 environment's own login off and deploy it first"
+            )],
+        ));
+    }
     match owner {
         None => Some((LoginPreviewOutcome::New, Vec::new())),
         // The deployment looks inside a database it may adopt even when the
@@ -360,12 +373,25 @@ impl ExternalServiceManager {
             .await?
             .into_iter()
             .map(|login| (login.service_id, login.id, Some(login.environment_id)));
+        let live: HashMap<i32, String> = environments::Entity::find()
+            .select_only()
+            .column(environments::Column::Id)
+            .column(environments::Column::Name)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::DeletedAt.is_null())
+            .into_tuple::<(i32, String)>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .collect();
         let mut roles: BTreeMap<i32, ProjectRoles> = BTreeMap::new();
         for (service_id, login, login_environment) in project.chain(environments) {
             let roles = roles.entry(service_id).or_default();
             let role = ProjectLoginAccess::role_name(login);
             if environment_id.is_none() || login_environment == environment_id {
                 roles.in_use.push(role);
+            } else if let Some(name) = login_environment.and_then(|id| live.get(&id)) {
+                roles.held.insert(role, name.clone());
             } else {
                 roles.movable.push(role);
             }
@@ -493,6 +519,19 @@ mod tests {
         ProjectRoles {
             in_use: owned(in_use),
             movable: owned(movable),
+            held: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_database_of_another_live_environment_blocks_the_switch() {
+        let mut roles = roles(&[], &[]);
+        roles.held.insert(ROLE.into(), "production".into());
+        for may_adopt in [false, true] {
+            let (outcome, reasons) =
+                outcome_from_owner(Some(ROLE), "postgres", &roles, may_adopt).unwrap();
+            assert_eq!(outcome, LoginPreviewOutcome::Blocked);
+            assert!(reasons[0].contains("'production'"), "{reasons:?}");
         }
     }
 

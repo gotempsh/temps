@@ -36,13 +36,18 @@ use temps_providers_postgres::postgres::project_login_preview::{
 use uuid::Uuid;
 
 const SETTLE_INTERVAL: Duration = Duration::from_secs(60);
-/// The most switches one pass settles. The rest wait for the next one.
-const SETTLE_BATCH: u64 = 50;
+/// The most switches held in memory at once. A pass goes through all of them,
+/// so those of a server that is down do not keep the others waiting.
+const SETTLE_BATCH: usize = 50;
 
 /// Switches no running container depends on any more: the environment serves
 /// a deployment created after the switch (or serves nothing), and every
 /// container of an earlier one is gone. A deployment reads its credentials
 /// after it is created, so a later one cannot hold the previous login.
+///
+/// The project's other environments count too when the service was linked
+/// differently after they were deployed: their containers still use the
+/// database they were given then, which may be this one.
 const SETTLED_HANDOVERS: &str = "
     SELECT h.* FROM postgres_login_handovers h
     LEFT JOIN environments e ON e.id = h.environment_id
@@ -56,9 +61,17 @@ const SETTLED_HANDOVERS: &str = "
         JOIN deployments d ON d.id = c.deployment_id
         WHERE d.environment_id = h.environment_id AND c.deleted_at IS NULL
           AND d.created_at <= h.switched_at
-    )
-    ORDER BY h.switched_at
-    LIMIT $1";
+    ) AND NOT EXISTS (
+        SELECT 1 FROM environment_postgres_logins l
+        JOIN project_services s ON s.project_id = l.project_id AND s.service_id = h.service_id
+        JOIN deployments d ON d.project_id = l.project_id
+        JOIN deployment_containers c ON c.deployment_id = d.id
+        WHERE l.id IN (h.previous_login, h.current_login)
+          AND d.environment_id <> h.environment_id AND c.deleted_at IS NULL
+          AND d.created_at <= s.updated_at
+    ) AND (h.service_id, h.environment_id) > ($1, $2)
+    ORDER BY h.service_id, h.environment_id
+    LIMIT $3";
 
 /// Whose login an environment's next deployment uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,13 +101,24 @@ pub(super) struct ScopedPostgresLogin {
     pub switched_at: DateTime<Utc>,
 }
 
+/// A login Temps recorded for a project, and the environment it belongs to:
+/// `None` for the project's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RecordedPostgresLogin {
+    pub id: Uuid,
+    pub environment_id: Option<i32>,
+}
+
 /// Another login of the same project that owns `owner`'s database.
-fn previous_login(owner: Option<&str>, siblings: &[Uuid]) -> Option<Uuid> {
+fn previous_login(
+    owner: Option<&str>,
+    siblings: &[RecordedPostgresLogin],
+) -> Option<RecordedPostgresLogin> {
     let owner = owner?;
     siblings
         .iter()
         .copied()
-        .find(|login| ProjectLoginAccess::role_name(*login) == owner)
+        .find(|login| ProjectLoginAccess::role_name(login.id) == owner)
 }
 
 /// The databases environment `environment_id` alone reads, by service, or
@@ -390,8 +414,8 @@ impl ExternalServiceManager {
         &self,
         project_id: i32,
         service_id: i32,
-    ) -> Result<Vec<Uuid>, ExternalServiceError> {
-        let mut ids: Vec<Uuid> = project_postgres_logins::Entity::find()
+    ) -> Result<Vec<RecordedPostgresLogin>, ExternalServiceError> {
+        let projects: Vec<Uuid> = project_postgres_logins::Entity::find()
             .select_only()
             .column(project_postgres_logins::Column::Id)
             .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
@@ -399,17 +423,55 @@ impl ExternalServiceManager {
             .into_tuple()
             .all(self.db.as_ref())
             .await?;
-        ids.extend(
-            logins::Entity::find()
-                .select_only()
-                .column(logins::Column::Id)
-                .filter(logins::Column::ProjectId.eq(project_id))
-                .filter(logins::Column::ServiceId.eq(service_id))
-                .into_tuple::<Uuid>()
-                .all(self.db.as_ref())
-                .await?,
-        );
-        Ok(ids)
+        let environments: Vec<(Uuid, i32)> = logins::Entity::find()
+            .select_only()
+            .column(logins::Column::Id)
+            .column(logins::Column::EnvironmentId)
+            .filter(logins::Column::ProjectId.eq(project_id))
+            .filter(logins::Column::ServiceId.eq(service_id))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await?;
+        let own = projects.into_iter().map(|id| (id, None));
+        let theirs = environments
+            .into_iter()
+            .map(|(id, environment)| (id, Some(environment)));
+        Ok(own
+            .chain(theirs)
+            .map(|(id, environment_id)| RecordedPostgresLogin { id, environment_id })
+            .collect())
+    }
+
+    /// Refuse to take a database from the login of another environment that
+    /// still exists: its containers depend on it, and only its own next
+    /// deployment knows when they are gone.
+    async fn check_previous_login(
+        &self,
+        previous: RecordedPostgresLogin,
+        service_id: i32,
+        database: &str,
+        (project_id, environment_id): (i32, i32),
+    ) -> Result<(), ExternalServiceError> {
+        let Some(holder) = previous.environment_id.filter(|id| *id != environment_id) else {
+            return Ok(());
+        };
+        let holder = environments::Entity::find_by_id(holder)
+            .filter(environments::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?;
+        match holder {
+            None => Ok(()),
+            Some(holder) => Err(ExternalServiceError::InvalidDatabaseProvisioning {
+                service_id,
+                project_id,
+                reason: format!(
+                    "Database '{database}' belongs to the PostgreSQL login of environment '{}'. \
+                     Turn that environment's own login off and deploy it, then deploy again, or \
+                     link another database",
+                    holder.name
+                ),
+            }),
+        }
     }
 
     /// Before a deployment provisions `login`, move the database to it when
@@ -428,7 +490,7 @@ impl ExternalServiceManager {
             .postgres_logins_of_project(project_id, service.id)
             .await?
             .into_iter()
-            .filter(|sibling| *sibling != login)
+            .filter(|sibling| sibling.id != login)
             .collect();
         if siblings.is_empty() {
             return Ok(());
@@ -446,6 +508,9 @@ impl ExternalServiceManager {
         let Some(previous) = previous_login(owner, &siblings) else {
             return Ok(());
         };
+        self.check_previous_login(previous, service.id, database, (project_id, environment_id))
+            .await?;
+        let previous = previous.id;
         let statements = handover_sql(database, previous, login).map_err(|error| {
             ExternalServiceError::from_engine(service.id, error, handover_failed)
         })?;
@@ -492,22 +557,43 @@ impl ExternalServiceManager {
     pub async fn settle_postgres_logins(
         &self,
     ) -> Result<(usize, Vec<PostgresLoginNotSettled>), ExternalServiceError> {
-        let ready = handovers::Model::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            SETTLED_HANDOVERS,
-            [(SETTLE_BATCH as i64).into()],
-        ))
-        .all(self.db.as_ref())
-        .await?;
         let mut settled = 0;
         let mut failures = Vec::new();
-        for handover in ready {
-            match self.settle_postgres_login(&handover).await {
-                Ok(()) => settled += 1,
-                Err(error) => failures.push(PostgresLoginNotSettled { handover, error }),
+        let mut after = (i32::MIN, i32::MIN);
+        loop {
+            let ready = self.settled_handovers(after).await?;
+            let last = ready.len() < SETTLE_BATCH;
+            for handover in ready {
+                after = (handover.service_id, handover.environment_id);
+                match self.settle_postgres_login(&handover).await {
+                    Ok(()) => settled += 1,
+                    Err(error) => failures.push(PostgresLoginNotSettled { handover, error }),
+                }
+            }
+            if last {
+                return Ok((settled, failures));
             }
         }
-        Ok((settled, failures))
+    }
+
+    /// The next switches after `(service, environment)` nothing depends on.
+    async fn settled_handovers(
+        &self,
+        (service_id, environment_id): (i32, i32),
+    ) -> Result<Vec<handovers::Model>, ExternalServiceError> {
+        Ok(
+            handovers::Model::find_by_statement(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                SETTLED_HANDOVERS,
+                [
+                    service_id.into(),
+                    environment_id.into(),
+                    (SETTLE_BATCH as i64).into(),
+                ],
+            ))
+            .all(self.db.as_ref())
+            .await?,
+        )
     }
 
     async fn settle_postgres_login(

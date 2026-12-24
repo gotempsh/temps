@@ -77,10 +77,14 @@ fn a_shared_database_refuses_a_login_of_its_own() {
 fn only_a_login_recorded_for_the_project_hands_its_database_over() {
     let (project, neighbour) = (Uuid::from_u128(1), Uuid::from_u128(2));
     let owned_by = |login| Some(ProjectLoginAccess::role_name(login));
-    let siblings = [project];
+    let recorded = RecordedPostgresLogin {
+        id: project,
+        environment_id: None,
+    };
+    let siblings = [recorded];
     assert_eq!(
         previous_login(owned_by(project).as_deref(), &siblings),
-        Some(project)
+        Some(recorded)
     );
     assert_eq!(
         previous_login(owned_by(neighbour).as_deref(), &siblings),
@@ -147,15 +151,11 @@ impl Fixture {
     }
 
     async fn settled(&self) -> usize {
-        handovers::Model::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            SETTLED_HANDOVERS,
-            [50_i64.into()],
-        ))
-        .all(self.db.as_ref())
-        .await
-        .unwrap()
-        .len()
+        self.manager
+            .settled_handovers((i32::MIN, i32::MIN))
+            .await
+            .unwrap()
+            .len()
     }
 }
 
@@ -263,8 +263,13 @@ async fn each_environment_gets_one_stable_login_of_its_own() {
     // It is still the project's after the environment is gone, and never
     // another project's.
     fixture.sql("DELETE FROM environments WHERE id = 20").await;
-    let ids = manager.postgres_logins_of_project(10, 4).await.unwrap();
-    assert!(ids.contains(&first.id) && ids.contains(&other.id));
+    let recorded = manager.postgres_logins_of_project(10, 4).await.unwrap();
+    for (id, environment_id) in [(first.id, 20), (other.id, 21)] {
+        assert!(recorded.contains(&RecordedPostgresLogin {
+            id,
+            environment_id: Some(environment_id),
+        }));
+    }
     assert!(manager
         .postgres_logins_of_project(11, 4)
         .await
@@ -344,4 +349,100 @@ async fn a_switch_that_cannot_be_settled_is_kept_and_reported() {
         .await
         .unwrap();
     assert_eq!(login.handing_over, [4]);
+}
+
+/// A link changed to one shared database sends another environment's
+/// deployment to a database that an environment has for itself.
+#[tokio::test]
+async fn a_deployment_never_takes_the_database_of_another_live_environment() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let manager = &fixture.manager;
+    let held_by = |environment_id| RecordedPostgresLogin {
+        id: Uuid::from_u128(1),
+        environment_id,
+    };
+    let check = |previous, environment_id| {
+        manager.check_previous_login(previous, 4, "shop", (10, environment_id))
+    };
+    let error = check(held_by(Some(20)), 21).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ExternalServiceError::InvalidDatabaseProvisioning { service_id: 4, .. }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("'production'"), "{error}");
+    // Its own login, or the project's, is what a switch is for.
+    check(held_by(Some(20)), 20).await.unwrap();
+    check(held_by(None), 21).await.unwrap();
+    // Nothing runs for a deleted environment.
+    fixture
+        .sql("UPDATE environments SET deleted_at = now() WHERE id = 20")
+        .await;
+    check(held_by(Some(20)), 21).await.unwrap();
+    fixture.sql("DELETE FROM environments WHERE id = 20").await;
+    check(held_by(Some(20)), 21).await.unwrap();
+}
+
+/// Environment 21 was deployed while the project shared one database, which
+/// is now environment 20's own: 21's container still uses it.
+#[tokio::test]
+async fn a_switch_waits_for_containers_deployed_before_the_link_changed() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture
+        .sql(
+            "INSERT INTO environment_postgres_logins
+                (id, project_id, environment_id, service_id, password_encrypted)
+             VALUES ('00000000-0000-0000-0000-000000000002', 10, 20, 4, 'encrypted-test-value');
+             INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+             VALUES (4, 20, 'shop', '00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000002', now());
+             INSERT INTO deployments
+                (id, project_id, environment_id, slug, state, metadata, created_at, updated_at)
+             VALUES (100, 10, 21, 'other', 'completed', '{}', now() - interval '1 hour', now());
+             INSERT INTO deployment_containers
+                (id, deployment_id, container_id, container_name, health_state, created_at, deployed_at)
+             VALUES (1, 100, 'other', 'other', 'healthy', now(), now());
+             UPDATE project_services SET updated_at = now() - interval '1 minute';",
+        )
+        .await;
+    assert_eq!(fixture.settled().await, 0);
+    // Deployed after the link changed, it has a database of its own.
+    fixture
+        .sql("UPDATE deployments SET created_at = now() WHERE id = 100")
+        .await;
+    assert_eq!(fixture.settled().await, 1);
+    fixture
+        .sql(
+            "UPDATE deployments SET created_at = now() - interval '1 hour' WHERE id = 100;
+             UPDATE deployment_containers SET deleted_at = now() WHERE id = 1;",
+        )
+        .await;
+    assert_eq!(fixture.settled().await, 1);
+}
+
+#[tokio::test]
+async fn one_pass_goes_through_every_switch_whatever_fails() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    // More than are read at once, on a server this control plane cannot
+    // reach.
+    fixture
+        .sql(
+            "INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+             SELECT 4, 100 + n, 'shop', '00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000002', now()
+             FROM generate_series(1, 120) n",
+        )
+        .await;
+    let (settled, failures) = fixture.manager.settle_postgres_logins().await.unwrap();
+    assert_eq!((settled, failures.len()), (0, 120));
 }
