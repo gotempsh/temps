@@ -64,6 +64,10 @@ enum ProviderSource {
 /// `screenshots.provider` values that select the no-op provider.
 const DISABLED_PROVIDER_VALUES: [&str; 3] = ["noop", "disabled", "none"];
 
+/// `screenshots.provider` values that select the remote provider: `external` is
+/// what the console stores for "External screenshot API".
+const REMOTE_PROVIDER_VALUES: [&str; 2] = ["remote", "external"];
+
 /// Deprecated environment variable replaced by `screenshots.provider`.
 const SCREENSHOT_PROVIDER_ENV: &str = "TEMPS_SCREENSHOT_PROVIDER";
 const SCREENSHOT_PROVIDER_SETTING: &str = "screenshots.provider";
@@ -113,7 +117,7 @@ impl ProviderSource {
         if DISABLED_PROVIDER_VALUES.contains(&provider.as_str()) {
             return Self::Disabled;
         }
-        if !screenshots.url.is_empty() && screenshots.provider == "remote" {
+        if !screenshots.url.is_empty() && REMOTE_PROVIDER_VALUES.contains(&provider.as_str()) {
             Self::Remote {
                 url: screenshots.url.clone(),
             }
@@ -142,8 +146,8 @@ impl ProviderSource {
             }
             Self::LocalRefused => {
                 warn!(
-                    "Local screenshots are refused under --profile control-plane; select the \
-                     remote provider in Settings > Screenshots"
+                    "Local screenshots are refused under --profile control-plane; select \
+                     \"External screenshot API\" and set its URL in Settings > Screenshots"
                 );
                 Ok(Arc::new(RefusedLocalScreenshotProvider))
             }
@@ -171,7 +175,7 @@ impl ScreenshotService {
     /// Create a new screenshot service.
     ///
     /// The provider follows `screenshots.provider` (`local` — headless Chrome,
-    /// the default; `remote` with `screenshots.url`; or `noop`), and is
+    /// the default; `remote` or `external` with `screenshots.url`; or `noop`), and is
     /// rebuilt whenever that setting changes. A value left in the deprecated
     /// `TEMPS_SCREENSHOT_PROVIDER` is persisted into the setting once at
     /// startup (see [`Self::migrate_provider_env`]).
@@ -997,19 +1001,28 @@ mod provider_selection_tests {
     #[test]
     fn remote_needs_both_the_provider_and_a_url() {
         let mut settings = temps_config::AppSettings::default();
-        settings.screenshots.provider = "remote".to_string();
-        assert_eq!(
-            ProviderSource::from_settings(&settings, true),
-            ProviderSource::Local
-        );
+        for provider in ["remote", "external"] {
+            settings.screenshots.provider = provider.to_string();
+            settings.screenshots.url = String::new();
+            assert_eq!(
+                ProviderSource::from_settings(&settings, true),
+                ProviderSource::Local
+            );
+            assert_eq!(
+                ProviderSource::from_settings(&settings, false),
+                ProviderSource::LocalRefused
+            );
 
-        settings.screenshots.url = "http://shots.internal:9000".to_string();
-        assert_eq!(
-            ProviderSource::from_settings(&settings, true),
-            ProviderSource::Remote {
-                url: "http://shots.internal:9000".to_string()
+            settings.screenshots.url = "http://shots.internal:9000".to_string();
+            for local_workloads in [true, false] {
+                assert_eq!(
+                    ProviderSource::from_settings(&settings, local_workloads),
+                    ProviderSource::Remote {
+                        url: "http://shots.internal:9000".to_string()
+                    }
+                );
             }
-        );
+        }
 
         settings.screenshots.provider = "local".to_string();
         assert_eq!(
@@ -1025,7 +1038,8 @@ mod provider_selection_tests {
     async fn a_control_plane_without_workloads_refuses_the_local_browser() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![settings_row("local", "")]])
-            .append_query_results(vec![vec![settings_row("remote", "http://127.0.0.1:9")]]);
+            // What the console saves for the provider the refusal names.
+            .append_query_results(vec![vec![settings_row("external", "http://127.0.0.1:9")]]);
         let config = config_service(db);
         let local = temps_config::AppSettings::default();
         let service = ScreenshotService {
@@ -1045,7 +1059,9 @@ mod provider_selection_tests {
             matches!(&error, ScreenshotError::LocalBrowserRefused { url } if url == "https://app.example.com"),
             "{error}"
         );
-        assert!(error.to_string().contains("Settings > Screenshots"));
+        assert!(error
+            .to_string()
+            .contains("\"External screenshot API\" and set its URL in Settings > Screenshots"));
         assert!(provider.check_availability().await.is_err());
 
         config.invalidate_settings_cache().await;

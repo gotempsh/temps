@@ -42,8 +42,8 @@ pub enum ScreenshotError {
 
     #[error(
         "Screenshot of {url} was not taken: this control plane runs with --profile control-plane, \
-         and the local provider would run the page in a browser on this machine. Select the \
-         remote provider in Settings > Screenshots."
+         and the local provider would run the page in a browser on this machine. Select \
+         \"External screenshot API\" and set its URL in Settings > Screenshots."
     )]
     LocalBrowserRefused { url: String },
 
