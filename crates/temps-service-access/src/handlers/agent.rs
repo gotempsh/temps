@@ -95,6 +95,10 @@ impl From<AgentAccessError> for Problem {
                 (StatusCode::SERVICE_UNAVAILABLE, "Agent proxy is off", true)
             }
             AgentAccessError::IssueKey { source, .. } => return source.to_problem(),
+            AgentAccessError::Settings {
+                source: temps_config::ConfigServiceError::ChangeRefused(refusal),
+                ..
+            } => return refusal.to_problem(),
             AgentAccessError::Database { .. } | AgentAccessError::Settings { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Agent access storage failed",
