@@ -231,6 +231,14 @@ async fn refresh_tool_authorization(
                     key.expires_at
                         .is_none_or(|expires_at| expires_at > Utc::now())
                 })
+                // The networks it may be used from now, against where this
+                // turn's request came from.
+                .filter(|key| {
+                    temps_core::source_networks::source_allowed(
+                        key.allowed_cidrs.as_deref(),
+                        captured.api_key_source(),
+                    )
+                })
                 .ok_or(ToolAuthorizationRefreshError::PrincipalInactive)?;
             let user = active_user(db, key.user_id).await?;
             let (role, permissions) = if key.role_type == "custom" {
@@ -268,7 +276,8 @@ async fn refresh_tool_authorization(
                             key.environment_id,
                         )
                         .map_err(|_| ToolAuthorizationRefreshError::InvalidPermissions)?,
-                    ),
+                    )
+                    .with_api_key_source(captured.api_key_source()),
             )
         }
         AuthSource::CliToken { user } => {

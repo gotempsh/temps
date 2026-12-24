@@ -771,6 +771,7 @@ mod tests {
             log_ingest_kib_per_sec: None,
             allowed_capabilities: Vec::new(),
             read_only_root_paths: None,
+            refuse_root_images: false,
             identical_build_mode: Default::default(),
             identical_build_scope: Default::default(),
         }

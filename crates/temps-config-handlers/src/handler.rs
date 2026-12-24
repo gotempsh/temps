@@ -692,8 +692,13 @@ pub struct AppSettingsResponse {
     pub setup_complete: bool,
 
     /// When enabled, Admin-role accounts without MFA enrolled are rejected
-    /// at password login (bherila/temps#32). SSO/OIDC logins are unaffected.
+    /// at password login (bherila/temps#32), and must enrol before an
+    /// SSO/OIDC sign-in issues them a session.
     pub require_mfa_for_admins: bool,
+
+    /// How long a console session lasts after sign-in, in hours (1 to 2160,
+    /// default 168). Applies to sessions issued after a change.
+    pub session_lifetime_hours: u32,
 
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
     /// passed through as-is so operators can see whether on-demand
@@ -829,7 +834,9 @@ pub struct GeoSettingsMasked {
     pub source: Option<String>,
     /// When a refresh was last attempted, successful or not (ISO 8601, UTC).
     pub last_check_at: Option<String>,
-    /// `ok` or `error` for the most recent refresh attempt.
+    /// The most recent refresh attempt: `ok`, `error`, or why it downloaded
+    /// nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+    /// when none has run yet
     pub last_check_status: Option<String>,
     /// Redacted reason the last refresh failed. Never contains the key.
     pub last_error: Option<String>,
@@ -1403,6 +1410,7 @@ impl From<AppSettings> for AppSettingsResponse {
             trusted_private_networks: settings.trusted_private_networks,
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            session_lifetime_hours: settings.session_lifetime_hours,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
             build_limits: settings.build_limits,
@@ -1800,6 +1808,9 @@ async fn rotate_cluster_ca(
                     .detail("The active cluster CA state is incomplete or invalid. Check the server logs and restore the control-plane settings backup before retrying.")
                     .build()
             }
+            ClusterCaError::Settings(ConfigServiceError::ChangeRefused(refusal)) => {
+                refusal.to_problem()
+            }
             error => {
                 error!(%error, "Failed to rotate cluster CA");
                 ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1902,6 +1913,23 @@ fn enrollment_error_to_problem(e: temps_config::enrollment_tokens::EnrollmentErr
     }
 }
 
+/// Why `token` was not created: the CA it depends on could not be made.
+fn cluster_ca_problem(error: temps_config::cluster_ca::ClusterCaError, token: &str) -> Problem {
+    if let temps_config::cluster_ca::ClusterCaError::Settings(error) = &error {
+        if let Some(refused) = error.refusal_problem() {
+            return refused;
+        }
+    }
+    error!(%error, "Failed to initialize the cluster CA before creating the {token}");
+    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .title("Cluster CA Initialization Failed")
+        .detail(format!(
+            "The {token} was not created because the cluster trust root could not be \
+             initialized. Check the server logs for details."
+        ))
+        .build()
+}
+
 /// Mint a short-lived, single-use node enrollment token.
 #[utoipa::path(
     tag = "Settings",
@@ -1931,13 +1959,7 @@ async fn mint_enrollment_token(
         &app_state.encryption_service,
     )
     .await
-    .map_err(|error| {
-        error!(%error, "Failed to initialize cluster CA before enrollment-token minting");
-        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .title("Cluster CA Initialization Failed")
-            .detail("The enrollment token was not created because the cluster trust root could not be initialized. Check the server logs for details.")
-            .build()
-    })?;
+    .map_err(|error| cluster_ca_problem(error, "enrollment token"))?;
     let ca_fingerprint = Some(
         temps_core::node_pki::ca_fingerprint_sha256(&cluster_ca.cert_pem).map_err(|error| {
             error!(%error, "Failed to fingerprint initialized cluster CA");
@@ -4094,6 +4116,13 @@ async fn save_settings(
             ))
             .build()
     })?;
+    settings.validate_session_lifetime().map_err(|message| {
+        ErrorBuilder::new(StatusCode::BAD_REQUEST)
+            .title("Invalid Settings Payload")
+            .detail(format!("{message}. Nothing was saved."))
+            .value("field", "session_lifetime_hours")
+            .build()
+    })?;
 
     // Merge the `cloud` block *before* the guard comparison below, not after:
     // a save that never mentioned `cloud` is not a request to widen the spend
@@ -4149,6 +4178,8 @@ async fn save_settings(
     // Anonymous product telemetry consent is owned by the SystemAdmin-only
     // `PATCH /settings/telemetry` endpoint (audit-logged there).
     settings.anonymous_telemetry_enabled = stored_settings.anonymous_telemetry_enabled;
+    // Written only by PATCH /settings/private-server.
+    settings.private_server = stored_settings.private_server.clone();
     // The `cloud` block was already merged, further up: the ADR-042
     // guard authorization depends on the merged value, so it cannot
     // wait until here.
@@ -4621,6 +4652,9 @@ async fn save_settings(
                 .build()
                 .into())
         }
+        Err(temps_config::ConfigServiceError::ChangeRefused(refusal)) => {
+            Err(refusal.to_problem().into())
+        }
         Err(e) => {
             tracing::error!("Failed to update settings: {}", e);
             Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -4712,13 +4746,7 @@ async fn generate_join_token(
         &app_state.encryption_service,
     )
     .await
-    .map_err(|error| {
-        error!(%error, "Failed to initialize cluster CA before join-token generation");
-        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .title("Cluster CA Initialization Failed")
-            .detail("The join token was not created because the cluster trust root could not be initialized. Check the server logs for details.")
-            .build()
-    })?;
+    .map_err(|error| cluster_ca_problem(error, "join token"))?;
 
     // Generate a random 32-byte token as hex
     let plaintext_token = {
@@ -4734,6 +4762,9 @@ async fn generate_join_token(
         .set_join_token_hash(Some(token_hash))
         .await
         .map_err(|e| {
+            if let Some(refused) = e.refusal_problem() {
+                return refused;
+            }
             error!("Failed to store join token hash: {}", e);
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Settings Error")
@@ -4788,6 +4819,9 @@ async fn revoke_join_token(
         .set_join_token_hash(None)
         .await
         .map_err(|e| {
+            if let Some(refused) = e.refusal_problem() {
+                return refused;
+            }
             error!("Failed to revoke join token: {}", e);
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Settings Error")
@@ -5693,6 +5727,24 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_cluster_ca_keeps_its_reason_and_other_failures_stay_internal() {
+        use temps_config::{cluster_ca::ClusterCaError, ConfigServiceError};
+        let refused = ClusterCaError::Settings(ConfigServiceError::ChangeRefused(
+            temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+                reason: "Not on this instance.".to_string(),
+            },
+        ));
+        let problem = cluster_ca_problem(refused, "join token");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+
+        let failed = ClusterCaError::Pki("10.0.0.1 is unreachable".to_string());
+        let problem = cluster_ca_problem(failed, "join token");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!problem.body["detail"].to_string().contains("10.0.0.1"));
+    }
+
+    #[test]
     fn loopback_ja4_header_is_normalized_or_refused() {
         assert_eq!(
             validate_loopback_ja4_header(Some(" X-JA4 "))
@@ -5837,6 +5889,7 @@ mod tests {
         preserve_omitted_security_fields(&mut merged, stored);
         merged.plugin_installation_reporting_enabled = stored.plugin_installation_reporting_enabled;
         merged.anonymous_telemetry_enabled = stored.anonymous_telemetry_enabled;
+        merged.private_server = stored.private_server.clone();
         preserve_provider_credential_proof(&mut merged, stored);
         merged.geo.preserve_recorded_state(&stored.geo);
         preserve_masked_secrets(&mut merged, stored, node_failover_sent);
@@ -8386,13 +8439,15 @@ mod tests {
         // Written by their own endpoints or by the system; the generic save
         // keeps the stored values (`update_settings_checked`,
         // `preserve_self_recorded_fields`).
-        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 8] = [
+        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 9] = [
             "anonymous_telemetry_enabled",
             "blob",
             "console_version",
             "kv",
             "managed_service_healthchecks",
             "serve_profile",
+            // Written only by PATCH /settings/private-server.
+            "private_server",
             "shield",
             // Written only by PATCH /vault-agent/proxy.
             "vault_agent_proxy",
@@ -8715,6 +8770,83 @@ mod tests {
             stored.external_url, snapshot.external_url,
             "nothing of the late save landed"
         );
+    }
+
+    /// The session lifetime is saved within its range and refused outside
+    /// it, with nothing written.
+    #[tokio::test]
+    async fn the_session_lifetime_is_saved_in_range_and_refused_outside_it() {
+        use tower::ServiceExt;
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping session lifetime settings test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let call = |method: &str, body: Option<serde_json::Value>| {
+            let state = state.clone();
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(guard_principal(temps_auth::Role::Admin))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(match body {
+                    Some(body) => axum::body::Body::from(body.to_string()),
+                    None => axum::body::Body::empty(),
+                })
+                .unwrap();
+            async move {
+                let response = configure_routes()
+                    .with_state(state)
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, body)
+            }
+        };
+
+        let (status, initial) = call("GET", None).await;
+        assert_eq!(status, StatusCode::OK, "{initial}");
+        assert_eq!(initial["session_lifetime_hours"], 168, "{initial}");
+
+        let (status, refused) = call(
+            "PUT",
+            Some(serde_json::json!({ "session_lifetime_hours": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["field"], "session_lifetime_hours", "{refused}");
+        let (_, after_refusal) = call("GET", None).await;
+        assert_eq!(after_refusal["session_lifetime_hours"], 168);
+
+        let (status, saved) = call(
+            "PUT",
+            Some(serde_json::json!({ "session_lifetime_hours": 12 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (_, after_save) = call("GET", None).await;
+        assert_eq!(after_save["session_lifetime_hours"], 12);
     }
 
     /// Two operators each flip one hardening switch at the same moment, each

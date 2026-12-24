@@ -12,6 +12,7 @@
 use async_trait::async_trait;
 use reqwest::Client;
 use std::collections::HashMap;
+use temps_core::outbound::OutboundCall;
 use tracing::{debug, info, warn};
 
 use super::credentials::NamecheapCredentials;
@@ -75,6 +76,19 @@ impl NamecheapProvider {
         if let Some(ip) = &self.credentials.client_ip {
             return Ok(ip.clone());
         }
+
+        // Namecheap takes an IPv4 address only.
+        if let Some(address) =
+            temps_core::outbound::public_address().filter(std::net::IpAddr::is_ipv4)
+        {
+            return Ok(address.to_string());
+        }
+        temps_core::outbound::permit(OutboundCall::PublicIpLookup).map_err(|blocked| {
+            DnsError::ApiError(format!(
+                "Namecheap needs this server's public IPv4 address: {blocked}. Enter it there, \
+                 or a client IP on the provider"
+            ))
+        })?;
 
         // Try to get public IP from a service
         let response = self
@@ -1536,5 +1550,28 @@ mod integration_tests {
         let zone = provider.get_zone("notfound.com").await.unwrap();
 
         assert!(zone.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_client_ip_on_a_private_server_is_the_entered_address_or_an_error() {
+        let provider = NamecheapProvider::new(NamecheapCredentials {
+            api_user: "user".to_string(),
+            api_key: "key".to_string(),
+            client_ip: None,
+            sandbox: true,
+        })
+        .unwrap();
+        let _private = temps_core::outbound::testing::private_server(true);
+        let error = provider.get_client_ip().await.unwrap_err().to_string();
+        assert!(error.contains("Outgoing connections"), "{error}");
+        let _address =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(provider.get_client_ip().await.unwrap(), "203.0.113.7");
+
+        // Namecheap refuses an IPv6 client address, so it is not sent one.
+        let _address =
+            temps_core::outbound::testing::public_address("2001:db8::7".parse().unwrap());
+        let error = provider.get_client_ip().await.unwrap_err().to_string();
+        assert!(error.contains("IPv4"), "{error}");
     }
 }

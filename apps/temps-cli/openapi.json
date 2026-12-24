@@ -5095,6 +5095,46 @@
         ],
         "type": "object"
       },
+      "AllowSsoLinkRequest": {
+        "additionalProperties": false,
+        "description": "Which provider may link an identity to the caller's account.",
+        "properties": {
+          "provider_id": {
+            "example": 3,
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "provider_id"
+        ],
+        "type": "object"
+      },
+      "AllowSsoLinkResponse": {
+        "description": "Returned when the caller allows their next sign-in through a provider to\nlink an identity.",
+        "properties": {
+          "link_allowed_until": {
+            "description": "The sign-in must complete before this instant.",
+            "example": "2026-01-15T11:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_name": {
+            "example": "Contractor directory",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_id",
+          "provider_name",
+          "link_allowed_until"
+        ],
+        "type": "object"
+      },
       "AnalyticsCapability": {
         "properties": {
           "backend": {
@@ -6344,6 +6384,20 @@
       },
       "ApiKeyResponse": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "The source networks a request presenting this key must come from, as\ncanonical CIDRs. `null`: the key works from any address.",
+            "example": [
+              "203.0.113.0/24",
+              "2001:db8::/32"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "created_at": {
             "example": "2024-01-01T00:00:00Z",
             "format": "date-time",
@@ -7161,6 +7215,14 @@
             },
             "description": "Workspace preview gateway settings (single shared container per node).\nOwned by `PATCH /preview-gateway/settings` and\n`POST /preview-gateway/upgrade`, which change the gateway's containers\nto match; the generic settings update preserves the stored value."
           },
+          "private_server": {
+            "$ref": "#/components/schemas/PrivateServerSettings",
+            "default": {
+              "enabled": false,
+              "public_address": null
+            },
+            "description": "Whether this server stops the calls it makes on its own, and its public\naddress. Owned by `PUT /settings/private-server`, which validates and\naudits it; the generic settings update preserves the stored value."
+          },
           "production_hostname_template": {
             "default": null,
             "description": "Label for an environment named `production`, when it should differ\n(e.g. `{project}` for `app.example.com`). `None` uses\n`environment_hostname_template`.",
@@ -7207,7 +7269,7 @@
           },
           "require_mfa_for_admins": {
             "default": false,
-            "description": "When `true`, any user holding the `Admin` role must have MFA enrolled\n(`users.mfa_enabled = true`) to complete a **password** login. Users\nwithout MFA enrolled are rejected with a typed error instructing them\nto enroll before retrying. This only gates the password-login path\n(`AuthService::login`) -- SSO/OIDC logins are handled by a separate\ncode path (`OidcService::resolve_user` + `oidc_handler`) and are\nintentionally unaffected, since federating identity to a\nproperly-hardened IdP is itself an acceptable alternative to local\nTOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so\nan operator can flip it at runtime via the Settings API without\nrestarting the binary.",
+            "description": "When `true`, any user holding the `Admin` role must have MFA enrolled\n(`users.mfa_enabled = true`) to sign in. A **password** login without\nit is refused (enrolment there would let a stolen password claim the\nsecond factor). An **SSO/OIDC** login without it does not get a\nsession: the callback opens a pending challenge from which the\nadministrator enrols (`POST /auth/mfa-enrollment`) and confirms with a\ncode (`POST /auth/verify-mfa`) before the session is issued, so the\nsign-in can be used for nothing else until then. Defaults to off.\nModeled as a settings row (not an env var) per CLAUDE.md so an\noperator can flip it at runtime via the Settings API without\nrestarting the binary.",
             "type": "boolean"
           },
           "screenshots": {
@@ -7246,11 +7308,18 @@
           },
           "serve_profile": {
             "default": null,
-            "description": "Serve profile (`full` or `control-plane`) of the console process that\nlast started. Written on console startup; a standalone `temps proxy`\nreads it before it starts or stops a local container, so a control\nplane that takes no workloads does not get them back through a wake.\n`None` until a console carrying this field has started; the proxy then\nbehaves as it did before the field existed.\n\nSelf-recorded like `console_version`: absent from\n`AppSettingsResponse` and never writable through the API.",
+            "description": "Serve profile (`full` or `control-plane`) the console last started\nwith. A standalone `temps proxy` reads it before it starts or stops a\nlocal container; `None` (never recorded) restricts nothing.\nSelf-recorded like `console_version`: never in or through the API.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "session_lifetime_hours": {
+            "default": 168,
+            "description": "How long a console session lasts after sign-in, in hours. Applies to\nsessions issued after a change; existing sessions keep the expiry\nthey were issued with. Defaults to 168 (7 days). Values outside\n[`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are\nrefused by the settings API and clamped on read\n([`AppSettings::effective_session_lifetime_hours`]).",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "setup_complete": {
             "default": false,
@@ -7519,7 +7588,7 @@
             "description": "Upstream request/connection timeouts (hard ceiling + defaults) applied\nby the proxy to customer app traffic. No sensitive content."
           },
           "require_mfa_for_admins": {
-            "description": "When enabled, Admin-role accounts without MFA enrolled are rejected\nat password login (bherila/temps#32). SSO/OIDC logins are unaffected.",
+            "description": "When enabled, Admin-role accounts without MFA enrolled are rejected\nat password login (bherila/temps#32), and must enrol before an\nSSO/OIDC sign-in issues them a session.",
             "type": "boolean"
           },
           "revision": {
@@ -7535,6 +7604,12 @@
           "self_update": {
             "$ref": "#/components/schemas/SelfUpdateSettings",
             "description": "Whether admins may apply a release from the console. This is the\ndatabase-backed toggle only — a server started with\n`--disable-self-update` refuses regardless of what this says, which\n`GET /settings/update` reports as the authoritative answer."
+          },
+          "session_lifetime_hours": {
+            "description": "How long a console session lasts after sign-in, in hours (1 to 2160,\ndefault 168). Applies to sessions issued after a change.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "setup_complete": {
             "description": "Whether `temps setup` has been run at least once. The web onboarding\nwizard checks this field on load and skips itself when true.",
@@ -7605,6 +7680,7 @@
           "trusted_private_networks",
           "setup_complete",
           "require_mfa_for_admins",
+          "session_lifetime_hours",
           "on_demand_tls",
           "cluster_dns",
           "build_limits",
@@ -18674,7 +18750,7 @@
             "type": "boolean"
           },
           "can_edit_read_only_root": {
-            "description": "Whether the caller may change the read-only root filesystem.",
+            "description": "Whether the caller may change the read-only root filesystem and\n`refuse_root_images`.",
             "type": "boolean"
           },
           "edit_requirement": {
@@ -18697,6 +18773,10 @@
               "array",
               "null"
             ]
+          },
+          "refuse_root_images": {
+            "description": "`false` (the default): an image that runs as root is deployed with a\nwarning. `true`: its deployment fails before a container starts from\nit, and so does that of an image whose user cannot be told. Applies\nfrom the next deployment, and not to Compose services.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -18706,7 +18786,8 @@
           "can_edit",
           "edit_requirement",
           "always_writable",
-          "can_edit_read_only_root"
+          "can_edit_read_only_root",
+          "refuse_root_images"
         ],
         "type": "object"
       },
@@ -20101,6 +20182,20 @@
       },
       "CreateApiKeyRequest": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "Source networks the key may be used from: IP addresses or IPv4/IPv6\nCIDRs, at most 32. A request presenting the key from any other\naddress is refused with 401. Left out or empty, the key works from\nany address. When an API key with such a list creates the key, a list\nleft out is that key's own, and one given must lie within it.",
+            "example": [
+              "203.0.113.0/24",
+              "2001:db8::/32"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "environment_id": {
             "format": "int32",
             "type": [
@@ -20109,7 +20204,7 @@
             ]
           },
           "expires_at": {
-            "description": "When the key stops working. Must be in the future. Defaults to one\nyear after creation when left out: API keys always expire.",
+            "description": "When the key stops working. Must be in the future. Defaults to 90\ndays after creation when left out: API keys always expire. An API key\ncannot create one that outlives it.",
             "example": "2030-12-31T23:59:59Z",
             "format": "date-time",
             "type": [
@@ -20165,6 +20260,19 @@
       },
       "CreateApiKeyResponse": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "The source networks a request presenting this key must come from, as\ncanonical CIDRs. `null`: the key works from any address.",
+            "example": [
+              "203.0.113.0/24"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "api_key": {
             "type": "string"
           },
@@ -20227,7 +20335,7 @@
             "type": "string"
           },
           "warning": {
-            "description": "Set only when rotating an agent key whose ended sessions the agent\nproxy has not confirmed are cut. The rotation stands (this response\ncarries its new secret); this says when those sessions stop.",
+            "description": "Set only when rotating: the key took on the stricter networks or\nexpiry of the API key that rotated it, or the agent proxy has not\nconfirmed that an agent key's ended sessions are cut. The rotation\nstands (this response carries its new secret).",
             "type": [
               "string",
               "null"
@@ -22402,6 +22510,10 @@
           "client_secret": {
             "$ref": "#/components/schemas/SecretString"
           },
+          "confirm_privileged_roles": {
+            "description": "Defaults true. When on, a sign-in never gains privileged access by\nitself: a user whose claims resolve to a privileged role they do not\nalready hold gets `default_role` (or `user`, if `default_role` is\nitself privileged) and the request waits for an administrator to\nconfirm it; and a sign-in that matches, by email, an account holding\na privileged role links to it only after the account's holder allows\nit or an administrator resets the account's link.",
+            "type": "boolean"
+          },
           "default_role": {
             "type": "string"
           },
@@ -24368,6 +24480,66 @@
           }
         },
         "type": "object"
+      },
+      "CredentialDeliveryStatus": {
+        "description": "An environment's credential delivery, and whether `file` can be selected.",
+        "properties": {
+          "environment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "file_supported": {
+            "description": "Whether `file` can be selected for this environment.",
+            "type": "boolean"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
+            "description": "`env`: every variable is in the container's configured environment.\n`file`: variables that hold a credential are only files under\n`/run/secrets`."
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "secrets_dir": {
+            "description": "Where the files are mounted in the container.",
+            "example": "/run/secrets",
+            "type": "string"
+          },
+          "unsupported_reason": {
+            "description": "The same, as a sentence for the operator.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unsupported_reason_code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CredentialDeliveryUnsupported",
+                "description": "Why `file` cannot be selected, when it cannot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "environment_id",
+          "mode",
+          "file_supported",
+          "secrets_dir"
+        ],
+        "type": "object"
+      },
+      "CredentialDeliveryUnsupported": {
+        "description": "Why `file` delivery cannot be selected for an environment.",
+        "enum": [
+          "compose_stack",
+          "micro_vm"
+        ],
+        "type": "string"
       },
       "CredentialFormat": {
         "description": "The credential is one stored secret. Formats differ only in how it is sent.",
@@ -35628,6 +35800,13 @@
         ],
         "type": "object"
       },
+      "EnvironmentCredentialDelivery": {
+        "enum": [
+          "env",
+          "file"
+        ],
+        "type": "string"
+      },
       "EnvironmentDeliveryOverride": {
         "properties": {
           "environment_id": {
@@ -43238,7 +43417,7 @@
             ]
           },
           "last_check_status": {
-            "description": "`ok` or `error` for the most recent refresh attempt; `null` when none\nhas run yet",
+            "description": "The most recent refresh attempt: `ok`, `error`, or why it downloaded\nnothing (`skipped_no_license_key`, `skipped_private_server`). `null`\nwhen none has run yet",
             "example": "ok",
             "type": [
               "string",
@@ -43508,7 +43687,7 @@
             ]
           },
           "last_check_status": {
-            "description": "`ok` or `error` for the most recent refresh attempt.",
+            "description": "The most recent refresh attempt: `ok`, `error`, or why it downloaded\nnothing (`skipped_no_license_key`, `skipped_private_server`). `null`\nwhen none has run yet",
             "type": [
               "string",
               "null"
@@ -46864,6 +47043,10 @@
           "message": {
             "type": "string"
           },
+          "private_server": {
+            "description": "The private server setting: the node stops the calls Temps makes on\nits own. Absent from older servers, which have no such setting.",
+            "type": "boolean"
+          },
           "status": {
             "type": "string"
           }
@@ -46872,7 +47055,8 @@
           "status",
           "message",
           "instances_accepted",
-          "labels_pending"
+          "labels_pending",
+          "private_server"
         ],
         "type": "object"
       },
@@ -62220,6 +62404,10 @@
             "description": "Always masked — the secret is never returned after creation.",
             "type": "string"
           },
+          "confirm_privileged_roles": {
+            "description": "When true, a sign-in never gains privileged access by itself: a\nprivileged role resolved from its claims waits for an administrator's\nconfirmation, and it does not link into an account that holds a\nprivileged role until that account allows it. Always false on the\nCloud-managed provider, which only admits admins.",
+            "type": "boolean"
+          },
           "default_role": {
             "type": "string"
           },
@@ -62274,7 +62462,8 @@
           "role_claim",
           "default_role",
           "trust_idp_email",
-          "managed_by_cloud"
+          "managed_by_cloud",
+          "confirm_privileged_roles"
         ],
         "type": "object"
       },
@@ -62300,7 +62489,7 @@
         "type": "object"
       },
       "OidcProviderUserList": {
-        "description": "One page of the users who sign in through an OIDC provider, newest\nfirst.",
+        "description": "One page of the users linked to an identity at an OIDC provider,\nnewest first.",
         "properties": {
           "items": {
             "description": "The items on this page.",
@@ -62337,7 +62526,7 @@
         "type": "object"
       },
       "OidcProviderUserResponse": {
-        "description": "A user that has logged in via a given OIDC provider. Used by the\nadmin \"Users for provider\" panel — the `oidc_subject` is the\nIdP-side identifier we matched on, useful when diagnosing why a\nuser can or can't log in.",
+        "description": "A user linked to an identity at a given OIDC provider. Used by the\nadmin \"Users for provider\" panel — the `oidc_subject` is the\nIdP-side identifier we matched on, useful when diagnosing why a\nuser can or can't log in.",
         "properties": {
           "created_at": {
             "example": "2024-01-15T14:30:00Z",
@@ -63929,6 +64118,106 @@
           "configured"
         ],
         "type": "object"
+      },
+      "OutboundConnection": {
+        "description": "One declared destination and whether it can be contacted now.",
+        "properties": {
+          "hosts": {
+            "description": "Hostnames contacted. A `*` stands for any one label.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Stable name.",
+            "type": "string"
+          },
+          "ports": {
+            "description": "Ports and protocol, e.g. `443/tcp`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "purpose": {
+            "description": "Why, and what is lost without it.",
+            "type": "string"
+          },
+          "stopped": {
+            "description": "The private server setting is on and stops this one.",
+            "type": "boolean"
+          },
+          "stopped_by": {
+            "description": "What stops it.",
+            "type": "string"
+          },
+          "stopped_by_private_server": {
+            "description": "Whether the private server setting stops it.",
+            "type": "boolean"
+          },
+          "title": {
+            "description": "What Temps does there.",
+            "type": "string"
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/OutboundTrigger"
+          },
+          "when": {
+            "description": "When it happens.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "trigger",
+          "hosts",
+          "ports",
+          "purpose",
+          "when",
+          "stopped_by",
+          "stopped_by_private_server",
+          "stopped"
+        ],
+        "type": "object"
+      },
+      "OutboundConnectionsResponse": {
+        "description": "Every address Temps contacts, and whether this server is private.",
+        "properties": {
+          "destinations": {
+            "description": "What Temps contacts, most automatic first.",
+            "items": {
+              "$ref": "#/components/schemas/OutboundConnection"
+            },
+            "type": "array"
+          },
+          "private_server": {
+            "description": "Temps stops the calls marked `stopped_by_private_server`.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "description": "The address entered for this server, when one is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "private_server",
+          "destinations"
+        ],
+        "type": "object"
+      },
+      "OutboundTrigger": {
+        "description": "What makes Temps contact an address.",
+        "enum": [
+          "automatic",
+          "configured",
+          "on_request"
+        ],
+        "type": "string"
       },
       "OutlierAlgorithm": {
         "description": "Outlier detection algorithm.",
@@ -69553,6 +69842,25 @@
           "tailscale",
           "admit"
         ],
+        "type": "object"
+      },
+      "PrivateServerSettings": {
+        "description": "Whether this server stops the calls it makes on its own, and the address\nit would otherwise have asked a third party for.",
+        "properties": {
+          "enabled": {
+            "default": false,
+            "description": "Stop update checks, usage statistics, list downloads and address\nlookups. What an operator connected (a Git provider, certificates,\ncontainer images) keeps working.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "default": null,
+            "description": "The address DNS records should point at. When it is set, no third\nparty is asked for it, private or not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ProbeLocationView": {
@@ -78061,7 +78369,7 @@
             "type": "boolean"
           },
           "password_sign_in_blocked": {
-            "description": "True when this instance requires MFA for admins\n(`require_mfa_for_admins`) and the user is an admin: until they enroll\nagain they cannot sign in with a password, so they must sign in\nthrough SSO, or the setting must be turned off while they re-enroll.",
+            "description": "True when this instance requires MFA for admins\n(`require_mfa_for_admins`) and the user is an admin: until they enroll\nagain they cannot sign in with a password, so they must sign in\nthrough SSO (which has them enrol before it issues a session), or the\nsetting must be turned off while they re-enroll.",
             "type": "boolean"
           },
           "sessions_revoked": {
@@ -78094,6 +78402,43 @@
         "required": [
           "temporary_password",
           "must_change_password"
+        ],
+        "type": "object"
+      },
+      "ResetUserSsoLinkResponse": {
+        "description": "Returned when an administrator resets another user's single sign-on link\nat one provider.",
+        "properties": {
+          "identities_removed": {
+            "description": "How many identities were unlinked from the user: one, or none when\nthey had no link at that provider.",
+            "example": 1,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "link_allowed_until": {
+            "description": "The user's next sign-in through the provider links an identity again\nif it completes before this instant (an hour after the reset). After it, a sign-in\nstill links by email, except into an account with a privileged role\nthrough a provider that confirms admin access\n(`confirm_privileged_roles`, other than the Temps Cloud one): that one\nneeds another reset, or the user allowing the link themselves.",
+            "example": "2026-01-15T11:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "role_request_withdrawn": {
+            "description": "Whether a role the user was waiting to have confirmed was withdrawn.\nTheir next sign-in asks for it again if the claims still name it.",
+            "example": false,
+            "type": "boolean"
+          },
+          "sessions_revoked": {
+            "description": "How many of the user's sessions were signed out by the reset.",
+            "example": 2,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "identities_removed",
+          "sessions_revoked",
+          "role_request_withdrawn",
+          "link_allowed_until"
         ],
         "type": "object"
       },
@@ -88010,6 +88355,30 @@
         ],
         "type": "object"
       },
+      "SessionsRevokedResponse": {
+        "description": "What a revocation ended.",
+        "properties": {
+          "ingress_grants_revoked": {
+            "description": "App sign-ins (Temps-login ingress grants) ended with them.",
+            "example": 1,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions_revoked": {
+            "description": "Console sessions signed out.",
+            "example": 2,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sessions_revoked",
+          "ingress_grants_revoked"
+        ],
+        "type": "object"
+      },
       "SetAlternateSourcesRequest": {
         "description": "Opt a project in or out of accepting deployments from a source other than\nits configured `source_type`.\n\nUnlike `ChangeProjectSourceRequest` this leaves `source_type` alone, so a\nGit project keeps its repository, branch, webhook auto-deploy and\nrollback-rebuild behaviour and merely gains the ability to also be deployed\nfrom an uploaded source archive.",
         "properties": {
@@ -88074,6 +88443,19 @@
         },
         "required": [
           "node_ids"
+        ],
+        "type": "object"
+      },
+      "SetCredentialDeliveryBody": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
+            "description": "`env`: every variable is part of the container's configured\nenvironment. `file`: variables that hold a credential are delivered\nonly as files under `/run/secrets`."
+          }
+        },
+        "required": [
+          "mode"
         ],
         "type": "object"
       },
@@ -91457,6 +91839,193 @@
         ],
         "type": "object"
       },
+      "SsoLinkStatusResponse": {
+        "description": "The caller's single sign-on link.",
+        "properties": {
+          "identities": {
+            "description": "The identities linked to the account, one per provider at most.",
+            "items": {
+              "$ref": "#/components/schemas/SsoLinkedIdentity"
+            },
+            "type": "array"
+          },
+          "withheld": {
+            "description": "When the account holds a privileged role: the enabled providers that\nconfirm admin access (`confirm_privileged_roles`) and have no identity\nlinked to it. Signing in through one links an identity only after\n`POST /users/me/sso-link/allow` for that provider, or an\nadministrator's reset of the link there.",
+            "items": {
+              "$ref": "#/components/schemas/SsoWithheldLink"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "identities",
+          "withheld"
+        ],
+        "type": "object"
+      },
+      "SsoLinkedIdentity": {
+        "description": "One identity the caller signs in with.",
+        "properties": {
+          "linked_at": {
+            "description": "When the identity was linked to the account.",
+            "example": "2026-01-15T10:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_name": {
+            "example": "Company directory",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_id",
+          "provider_name",
+          "linked_at"
+        ],
+        "type": "object"
+      },
+      "SsoRoleElevationListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SsoRoleElevationResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "SsoRoleElevationResolvedResponse": {
+        "description": "What confirming or dismissing a request did.",
+        "properties": {
+          "granted": {
+            "description": "True when the role was granted, false when the request was dismissed.",
+            "type": "boolean"
+          },
+          "requested_role": {
+            "example": "admin",
+            "type": "string"
+          },
+          "user_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "user_id",
+          "requested_role",
+          "granted"
+        ],
+        "type": "object"
+      },
+      "SsoRoleElevationResponse": {
+        "description": "One privileged role waiting for an administrator.",
+        "properties": {
+          "granted_role": {
+            "description": "The role the user holds until the request is confirmed.",
+            "example": "user",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "The provider whose sign-in asked for the role, most recently.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_name": {
+            "type": "string"
+          },
+          "request_id": {
+            "description": "Names this request when confirming or dismissing it. A later sign-in\nthat asks for something else replaces the request under a new id, and\na decision sent with the old one is refused with 409.",
+            "example": "3f0c2f6e-5a0b-4c57-9d53-0d6b1f1d7a11",
+            "format": "uuid",
+            "type": "string"
+          },
+          "requested_at": {
+            "example": "2026-01-15T10:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "requested_role": {
+            "description": "The role the sign-in's claims resolved to.",
+            "example": "admin",
+            "type": "string"
+          },
+          "user_email": {
+            "type": "string"
+          },
+          "user_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "user_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "request_id",
+          "user_name",
+          "user_email",
+          "provider_id",
+          "provider_name",
+          "requested_role",
+          "granted_role",
+          "requested_at"
+        ],
+        "type": "object"
+      },
+      "SsoWithheldLink": {
+        "description": "A provider whose sign-in does not link to the caller's account by itself.",
+        "properties": {
+          "link_allowed_until": {
+            "description": "Set while the next sign-in through this provider may link an identity.",
+            "example": "2026-01-15T11:30:00Z",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "provider_name": {
+            "example": "Contractor directory",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_id",
+          "provider_name"
+        ],
+        "type": "object"
+      },
       "StaleSlot": {
         "properties": {
           "active": {
@@ -94772,6 +95341,7 @@
         "description": "What decided the current telemetry state.",
         "enum": [
           "environment",
+          "private_server",
           "admin_setting",
           "default",
           "unavailable"
@@ -98327,6 +98897,46 @@
         ],
         "type": "object"
       },
+      "UnenforcedRule": {
+        "description": "A rule whose plugin is not running. Nothing is refused because of it.",
+        "properties": {
+          "key": {
+            "description": "Stable name.",
+            "type": "string"
+          },
+          "label": {
+            "description": "What the rule is about.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the plugin noted it (ISO 8601).",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "since"
+        ],
+        "type": "object"
+      },
+      "UnenforcedRulesResponse": {
+        "description": "The rules that are set on this server and not enforced.",
+        "properties": {
+          "rules": {
+            "description": "Empty when every rule is enforced, or none is set.",
+            "items": {
+              "$ref": "#/components/schemas/UnenforcedRule"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
       "UnifiedTrace": {
         "description": "Merged cross-project trace result (Phase 2 unified waterfall).\n\nSpans are sorted by `start_time ASC`.  At most 20 projects and 10,000\nspans total are included; `truncated` / `truncated_projects` signal when\nthe caps were hit.",
         "properties": {
@@ -98954,6 +99564,19 @@
       },
       "UpdateApiKeyRequest": {
         "properties": {
+          "allowed_cidrs": {
+            "description": "Replaces the source networks the key may be used from (IP addresses\nor CIDRs, at most 32). An empty list removes the restriction; leave\nthe field out to keep the stored one. An API key can only narrow the\nlist; widening or clearing it takes a person signed in to the console,\nwho may be asked to verify themselves (428).",
+            "example": [
+              "203.0.113.0/24"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "expires_at": {
             "description": "A new expiry, which must be in the future. Leave it out, or send the\nkey's current expiry back unchanged (even one that has passed), to\nkeep it: an expired key can be renamed or deactivated without\nextending it. API keys always expire, so `null` is refused for a key\nthat has an expiry.",
             "example": "2030-12-31T23:59:59Z",
@@ -101439,6 +102062,13 @@
               }
             ]
           },
+          "confirm_privileged_roles": {
+            "description": "See `CreateOidcProviderRequest::confirm_privileged_roles`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "default_role": {
             "type": [
               "string",
@@ -101494,6 +102124,13 @@
             ]
           },
           "trust_idp_email": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "unlink_users": {
+            "description": "Accept that this change unlinks every user of the provider: they are\nsigned out and link again at their next sign-in. Without it, a change\nthat would do that while users are linked is refused (409) with their\nnumber in `linked_users`, and nothing is saved. `held_admins` of them\nare administrators of a provider that confirms admin access, who link\nagain only once they or another administrator allow it. A change after\nwhich no administrator could sign in is refused in any case.",
             "type": [
               "boolean",
               "null"
@@ -101585,6 +102222,27 @@
           "access",
           "allowed_cidrs"
         ],
+        "type": "object"
+      },
+      "UpdatePrivateServerRequest": {
+        "additionalProperties": false,
+        "description": "What to change. A field left out stays as it is stored.",
+        "properties": {
+          "enabled": {
+            "description": "Stop the calls Temps makes on its own.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "public_address": {
+            "description": "The IPv4 or IPv6 address DNS records should point at. `null` forgets\nthe stored one: a private server then has to be told it wherever it is\nneeded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UpdateProjectAccessRequest": {
@@ -102251,6 +102909,19 @@
         "required": [
           "writable_paths",
           "expected_writable_paths"
+        ],
+        "type": "object"
+      },
+      "UpdateRefuseRootImagesRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "refuse_root_images": {
+            "description": "Whether a deployment of an image that runs as root fails.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "refuse_root_images"
         ],
         "type": "object"
       },
@@ -104176,6 +104847,85 @@
           "avatar_url",
           "mfa_enabled",
           "role"
+        ],
+        "type": "object"
+      },
+      "UserSessionListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserSessionResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "UserSessionResponse": {
+        "description": "One of the caller's sessions. The token is never returned.",
+        "properties": {
+          "created_at": {
+            "description": "When the session was issued; absent for sessions issued before this\nwas recorded.",
+            "example": "2026-01-15T10:30:00Z",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current": {
+            "description": "True for the session making this request.",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "example": "2026-01-22T10:30:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sso_provider_id": {
+            "description": "The single sign-on provider the session was opened through, if any.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sso_provider_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "expires_at",
+          "current"
         ],
         "type": "object"
       },
@@ -112628,6 +113378,26 @@
             },
             "description": "OIDC provider created"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "settings:write and users:manage required: a provider decides who can sign in and with what role"
+          },
           "409": {
             "description": "Another OIDC provider already uses that name"
           }
@@ -112747,6 +113517,7 @@
         ]
       },
       "patch": {
+        "description": "`settings:write` changes the name and template and can turn the provider\noff. Every other field, and turning it on, decides who can sign in or with\nwhat role and also takes `users:manage`.\n\nTurning the provider off ends the sessions and role requests it is\nresponsible for. Changing `issuer_url` to another issuer (or, for Microsoft\nEntra ID, `client_id`) does the same and unlinks every user, who then\nlinks again at their next sign-in: the new issuer's subjects are not the\nold one's. While users are linked, such a change is refused until it is\nsent with `unlink_users: true`.",
         "operationId": "update_oidc_provider",
         "parameters": [
           {
@@ -112779,6 +113550,46 @@
               }
             },
             "description": "OIDC provider updated"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "settings:write required, and users:manage for a change that decides who can sign in or with what role"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "OIDC provider not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The change would unlink users and unlink_users is not set, or the provider or its new issuer is managed by Temps Cloud"
           }
         },
         "security": [
@@ -112786,6 +113597,7 @@
             "bearer_auth": []
           }
         ],
+        "summary": "Change an OIDC provider.",
         "tags": [
           "Authentication"
         ]
@@ -112862,6 +113674,26 @@
               }
             },
             "description": "Role mapping created"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "settings:write and users:manage required"
           }
         },
         "security": [
@@ -112959,7 +113791,7 @@
                 }
               }
             },
-            "description": "One page of the users who sign in through this OIDC provider, newest first"
+            "description": "One page of the users linked to an identity at this OIDC provider, newest first"
           },
           "401": {
             "description": "Unauthorized"
@@ -112998,6 +113830,26 @@
         "responses": {
           "204": {
             "description": "Role mapping deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "settings:write and users:manage required"
           }
         },
         "security": [
@@ -127003,13 +127855,13 @@
             "description": "API key created successfully"
           },
           "400": {
-            "description": "Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner"
+            "description": "Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner"
+            "description": "Forbidden: only instance admins can issue a key for another user, the permissions must be held by the caller and owner, and an API key cannot issue one with wider allowed networks or a later expiry than its own"
           },
           "404": {
             "description": "API key owner does not exist"
@@ -127228,19 +128080,22 @@
             "description": "API key updated successfully"
           },
           "400": {
-            "description": "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)"
+            "description": "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden: also when an API key widens or clears a list of allowed networks, or moves an expiry past its own"
           },
           "404": {
             "description": "Not found"
           },
           "409": {
             "description": "Conflict - API key name already exists"
+          },
+          "428": {
+            "description": "Recent MFA verification is required to widen or clear the allowed networks"
           },
           "500": {
             "description": "Internal server error"
@@ -127390,7 +128245,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden: also when the key shares no allowed network with the API key rotating it"
           },
           "404": {
             "description": "Not found"
@@ -127882,6 +128737,40 @@
             "description": "Internal server error"
           }
         },
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
+    "/auth/mfa-enrollment": {
+      "post": {
+        "description": "Authenticated by the pending challenge cookie the SSO callback set, not by\na session: an administrator who must enrol has none yet. Returns the new\nsecret and recovery codes once; confirm with `POST /auth/verify-mfa`.",
+        "operationId": "start_sso_mfa_enrollment",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfaSetupResponse"
+                }
+              }
+            },
+            "description": "Enrolment material, shown once"
+          },
+          "401": {
+            "description": "No live pending single sign-on challenge"
+          },
+          "403": {
+            "description": "The challenge was not opened by single sign-on, or the request came from another origin"
+          },
+          "409": {
+            "description": "The user already has a second factor, or does not need one"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Start the second-factor enrolment a single sign-on is waiting for.",
         "tags": [
           "Authentication"
         ]
@@ -151676,6 +152565,16 @@
             },
             "description": "Environment not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The environment delivers its credentials as files, which a microVM cannot mount"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -169657,6 +170556,64 @@
           },
           "409": {
             "description": "The setting changed since it was loaded; refresh before retrying"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/projects/{id}/container-security/refuse-root-images": {
+      "put": {
+        "operationId": "update_refuse_root_images",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRefuseRootImagesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerSecurityResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden, or the assistant tried to accept such images again without the owner's confirmation"
+          },
+          "404": {
+            "description": "Project not found"
           },
           "500": {
             "description": "Internal server error"
@@ -187738,6 +188695,212 @@
         "summary": "Stop a specific container",
         "tags": [
           "Containers"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/credential-delivery": {
+      "get": {
+        "description": "`file_supported: false` says `file` cannot be selected for this\nenvironment, with `unsupported_reason_code` and `unsupported_reason`.",
+        "operationId": "get_environment_credential_delivery",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialDeliveryStatus"
+                }
+              }
+            },
+            "description": "Credential delivery"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Environment not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "How the environment's deployments receive credentials.",
+        "tags": [
+          "Environments"
+        ]
+      },
+      "put": {
+        "description": "With `env` (the default) every variable is part of the container's\nconfigured environment, where anything able to read the container's\nconfiguration sees it.\n\nWith `file`, a variable that holds a credential is delivered only as the\nfile `/run/secrets/<NAME>` (read-only, mode 0400, owned by the image's\nuser), the way secrets already are, and is absent from the configured\nenvironment. A variable holds a credential when its name says so\n(`PASSWORD`, `SECRET`, `TOKEN`, `KEY` or `URL` in the name, except\n`*_FILE` paths and browser-bundle prefixes such as `NEXT_PUBLIC_`), when\nits value is a URL with a password or a private key, or when its value\ncontains another credential. That includes the variables Temps sets\nitself: the deployment's `TEMPS_API_TOKEN`, `CRON_SECRET` and the OTLP\nexporter headers. For each one `<NAME>_FILE` is set to the file's path.\n\nThe application has to read those files: one that only reads its\nenvironment stops finding them. It applies to containers created after\nthe change, so redeploy the environment; the deployment log names every\nvariable delivered as a file. Selecting `file` fails with 422 for a\nDocker Compose environment, whose compose file decides which variable\nreaches which service.",
+        "operationId": "set_environment_credential_delivery",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCredentialDeliveryBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialDeliveryStatus"
+                }
+              }
+            },
+            "description": "Credential delivery updated"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Environment not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "File delivery is not available for this environment"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Choose how the environment's deployments receive credentials.",
+        "tags": [
+          "Environments"
         ]
       }
     },
@@ -217716,6 +218879,42 @@
         ]
       }
     },
+    "/settings/outbound-connections": {
+      "get": {
+        "description": "The starting point of a firewall allow-list: add the addresses you entered\nyourself (a self-hosted Git server, an S3 endpoint, an SMTP server,\nwebhooks), which are not listed.",
+        "operationId": "get_outbound_connections",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundConnectionsResponse"
+                }
+              }
+            },
+            "description": "The declared destinations"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The setting could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Every address Temps contacts by itself or for something connected to it:\nwhat for, when, and what stops it.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
     "/settings/preview-domain/status": {
       "get": {
         "description": "`local_only` (`localhost`, `localho.st`), `unresolved` (a name under it\ndoes not resolve), `no_way_in` (it resolves, but to nothing this install\nserves publicly) or `usable`. Recomputed when the setting, the tunnels or\nthe nodes' public ingress change, and every 30 minutes.",
@@ -217857,6 +219056,55 @@
           }
         ],
         "summary": "Serve private addresses from this machine.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/private-server": {
+      "patch": {
+        "description": "While it is on, Temps does not check for updates, send usage statistics,\ndownload lists and databases, or ask a third party for its own address.\nIt applies at once in the process that answers. Other control-plane\nprocesses apply it when they hear of the change, normally within a second,\nand a worker with its next heartbeat. No new check or download starts\nafter that; one already under way may finish, within its own time limit.\nWhat an operator connected keeps working.",
+        "operationId": "update_private_server",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePrivateServerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundConnectionsResponse"
+                }
+              }
+            },
+            "description": "The stored setting and what it stops"
+          },
+          "400": {
+            "description": "The address is not one this server can be reached at"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The setting could not be written"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the private server setting or the address entered for this server.",
         "tags": [
           "Settings"
         ]
@@ -219359,6 +220607,88 @@
         "summary": "Turn anonymous telemetry on or off",
         "tags": [
           "Telemetry"
+        ]
+      }
+    },
+    "/settings/unenforced-rules": {
+      "get": {
+        "description": "A plugin that restricts something notes it. When that plugin is not\nrunning, what it restricted is allowed, and the rule is listed here and in\nthe log at every start.",
+        "operationId": "get_unenforced_rules",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnenforcedRulesResponse"
+                }
+              }
+            },
+            "description": "The rules nothing enforces"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The rules could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Rules that are set on this server and that nothing enforces.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/unenforced-rules/{key}": {
+      "delete": {
+        "description": "For a plugin that is not coming back. Only the notice goes: the plugin's\nown data stays, and the rule applies again if the plugin runs again.",
+        "operationId": "dismiss_unenforced_rule",
+        "parameters": [
+          {
+            "description": "The rule's stable name",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Dismissed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an instance administrator"
+          },
+          "404": {
+            "description": "No plugin noted this rule"
+          },
+          "409": {
+            "description": "The rule is enforced; turn it off where it was set"
+          },
+          "500": {
+            "description": "The notice could not be removed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Dismiss the notice about a rule nothing enforces.",
+        "tags": [
+          "Settings"
         ]
       }
     },
@@ -223984,6 +225314,303 @@
         ]
       }
     },
+    "/users/me/sessions": {
+      "get": {
+        "operationId": "list_own_sessions",
+        "parameters": [
+          {
+            "description": "Page number (1-indexed)",
+            "example": 1,
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of items per page (max 100)",
+            "example": 20,
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserSessionListResponse"
+                }
+              }
+            },
+            "description": "The caller's sessions"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The caller's live sessions, newest first.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sessions/revoke-others": {
+      "post": {
+        "operationId": "revoke_other_own_sessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsRevokedResponse"
+                }
+              }
+            },
+            "description": "The other sessions were signed out"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Sign out every session of the caller's except the one making this\nrequest.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sessions/{session_id}": {
+      "delete": {
+        "operationId": "revoke_own_session",
+        "parameters": [
+          {
+            "description": "Session ID",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsRevokedResponse"
+                }
+              }
+            },
+            "description": "The session was signed out"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "404": {
+            "description": "No such session of the caller's"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Sign out one of the caller's sessions.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sso-link": {
+      "get": {
+        "operationId": "get_own_sso_link",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoLinkStatusResponse"
+                }
+              }
+            },
+            "description": "The identities linked to the caller's account"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The caller's own single sign-on link.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me/sso-link/allow": {
+      "post": {
+        "description": "Signing in through a provider links an identity to an account that has the\nsame email. The exception is an account that holds a privileged role,\nsigning in through a provider that confirms admin access\n(`confirm_privileged_roles`; the Temps Cloud provider is exempt): then the\naccount holder decides first, here, from a session they are already signed\nin to. The decision is for the provider it names and no other, stays open for an\nhour and is spent by the first link there. It removes nothing and ends no session.",
+        "operationId": "allow_own_sso_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AllowSsoLinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowSsoLinkResponse"
+                }
+              }
+            },
+            "description": "The next sign-in through the provider may link an identity"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Caller is not a signed-in user session"
+          },
+          "404": {
+            "description": "Provider not found"
+          },
+          "422": {
+            "description": "The body does not name a provider"
+          },
+          "428": {
+            "description": "Recent identity verification (step-up) required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Allow the caller's next single sign-on through one provider to link an\nidentity to their account.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/sso-role-elevations": {
+      "get": {
+        "operationId": "list_sso_role_elevations",
+        "parameters": [
+          {
+            "description": "Page number (1-indexed)",
+            "example": 1,
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of items per page (max 100)",
+            "example": 20,
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoRoleElevationListResponse"
+                }
+              }
+            },
+            "description": "Open requests"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Privileged roles single sign-on asked for and is waiting to have\nconfirmed, newest first.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
     "/users/{user_id}": {
       "delete": {
         "operationId": "delete_user",
@@ -224419,6 +226046,253 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sessions": {
+      "delete": {
+        "operationId": "revoke_user_sessions",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsRevokedResponse"
+                }
+              }
+            },
+            "description": "The user's sessions were signed out"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted on yourself"
+          },
+          "404": {
+            "description": "User not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Sign out every session of another user (admin only). Their password,\nsecond factor, roles and API keys are left alone.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sso-link/{provider_id}": {
+      "delete": {
+        "description": "For a user whose identity at the provider was replaced: the identity\nlinked to their account there is removed, every session they have is\nrevoked, a pending first-login password change and a role request are\ncancelled, and their next sign-in through that provider links an identity\nagain if it completes within the hour. Their links at other providers,\npassword, second factor, roles and API keys are left alone.\n\nGated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on\nyourself, and a recent step-up for an MFA-enrolled administrator.",
+        "operationId": "reset_user_sso_link",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The provider whose link is reset",
+            "in": "path",
+            "name": "provider_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetUserSsoLinkResponse"
+                }
+              }
+            },
+            "description": "Identity unlinked and the user's sessions revoked"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted to reset your own link"
+          },
+          "404": {
+            "description": "User or provider not found"
+          },
+          "409": {
+            "description": "User is deleted"
+          },
+          "428": {
+            "description": "Recent identity verification (step-up) required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reset another user's single sign-on link at one provider (admin only).",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sso-role-elevation/{request_id}": {
+      "delete": {
+        "operationId": "dismiss_sso_role_elevation",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `request_id` of the request being decided, from the list",
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoRoleElevationResolvedResponse"
+                }
+              }
+            },
+            "description": "The request was dismissed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted on yourself"
+          },
+          "404": {
+            "description": "User not found, or no request is waiting for them"
+          },
+          "409": {
+            "description": "The request was replaced by a later sign-in"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Dismiss the privileged role a user's single sign-on asked for (admin\nonly). The user keeps their current role; a later sign-in whose claims\nstill ask for the role opens a new request.",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/{user_id}/sso-role-elevation/{request_id}/confirm": {
+      "post": {
+        "description": "Gated like `POST /users/{user_id}/roles`: `users:manage`, not on yourself,\nand a recent step-up for an MFA-enrolled administrator. The decision is\nfor the request named by `request_id`; if a later sign-in replaced it,\nnothing is granted and the call answers 409.",
+        "operationId": "confirm_sso_role_elevation",
+        "parameters": [
+          {
+            "description": "User ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `request_id` of the request being decided, from the list",
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoRoleElevationResolvedResponse"
+                }
+              }
+            },
+            "description": "The role was granted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "users:manage required, or attempted on yourself"
+          },
+          "404": {
+            "description": "User not found, or no request is waiting for them"
+          },
+          "409": {
+            "description": "The request was replaced by a later sign-in, its provider is disabled, or the user is deleted"
+          },
+          "428": {
+            "description": "Recent identity verification (step-up) required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Grant the privileged role a user's single sign-on asked for (admin only).",
         "tags": [
           "Users"
         ]

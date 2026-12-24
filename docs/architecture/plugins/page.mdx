@@ -316,6 +316,12 @@ graph TB
 
 ---
 
+### Rules a Plugin Enforces
+
+A plugin that restricts what the server does can note each rule it has in force with `temps_config::plugin_rules::note`, and remove the note with `forget`, in the same transaction as its own data. In `register_services` it reports the rules it enforces to `EnforcedPluginRules`.
+
+When a rule is noted and no running plugin reports it, for example because the server was started without that plugin, Temps does not refuse anything. It writes an error to the log at every start and shows a warning to instance administrators in the console. They can read the list and dismiss a warning with `bunx @temps-sdk/cli settings unenforced-rules`.
+
 ## Route Configuration {{ anchor: true, id: 'route-configuration' }}
 
 ### Route Naming Convention

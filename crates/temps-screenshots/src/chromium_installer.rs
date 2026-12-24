@@ -21,6 +21,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 
 use tracing::info;
 
@@ -308,6 +309,7 @@ impl ChromiumInstaller {
 
 /// Stream `url` into `dest`, refusing responses larger than `max_bytes`.
 fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<u64, String> {
+    temps_core::outbound::permit(OutboundCall::ScreenshotBrowser).map_err(|e| e.to_string())?;
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TIMEOUT)
@@ -842,6 +844,21 @@ mod tests {
             "left {:?}",
             leftovers(root.path())
         );
+    }
+
+    #[test]
+    fn a_private_server_downloads_no_browser() {
+        let mut server = mockito::Server::new();
+        let asked = server.mock("GET", mockito::Matcher::Any).expect(0).create();
+        let root = tempfile::tempdir().expect("tempdir");
+        let _private = temps_core::outbound::testing::private_server(true);
+
+        let message = installer(&server.url(), root.path())
+            .ensure_installed()
+            .expect_err("nothing may be downloaded")
+            .to_string();
+        assert!(message.contains("Outgoing connections"), "{message}");
+        asked.assert();
     }
 
     #[test]

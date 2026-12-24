@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-23
+> Generated on: 2026-12-24
 
 ## Installation
 
@@ -241,7 +241,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `git` - Update git repository settings
 - `source` - Show or change how a service is deployed (primary source, and whether it also accepts `drop` uploads)
 - `hosting` - Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, labelled External and never deployed)
-- `container-security` - Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected) and a read-only root filesystem (Compose services are not affected)
+- `container-security` - Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
 - `identical-builds` - Show or change what the project's builds do when an identical build (same repository, commit, build path and build-time values) is already running: build in parallel, queue, or build once and share the image
 - `config` - Update deployment configuration (resources, replicas)
 - `delete` (`rm`) - Delete a service
@@ -544,7 +544,7 @@ Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, 
 
 ### `projects container-security`
 
-Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected) and a read-only root filesystem (Compose services are not affected)
+Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
 
 **Options:**
 
@@ -556,6 +556,8 @@ Show or change what the project's deployment containers may do: the Linux capabi
 | `--read-only-root` | Make the root filesystem read-only, except /tmp and volumes (a deployment that runs in a microVM is refused while this is on) | - | No |
 | `--no-read-only-root` | Make the root filesystem writable again | - | No |
 | `--writable-path <paths...>` | Read-only root filesystem with these folders writable too, e.g. /run (replaces the saved ones) | - | No |
+| `--refuse-root-images` | Fail a deployment whose image runs as root, or whose user cannot be told | - | No |
+| `--no-refuse-root-images` | Deploy images that run as root again, with a warning | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip the confirmation (for automation) | - | No |
 
@@ -1107,6 +1109,7 @@ Manage environments and environment variables
 - `ingress` - Whether visitors must sign in to Temps to open an environment
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
+- `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 
 ### `environments list` (alias: `ls`)
@@ -1516,6 +1519,18 @@ List the outbound connections a recording environment's deployments made, newest
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments credential-delivery <environment>`
+
+Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | env or file | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`
@@ -3305,6 +3320,8 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `outbound` - List every address this server contacts and what stops it, or make the server private
+- `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 
 ### `settings show` (alias: `get`)
 
@@ -3505,6 +3522,32 @@ Generate and send the weekly digest now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings outbound`
+
+List every address this server contacts and what stops it, or make the server private
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--allowlist` | Print only host and ports, for a firewall | - | No |
+| `--private` | Stop the calls Temps makes on its own (updates, usage data, downloaded lists, address lookups) | - | No |
+| `--public` | Allow them again | - | No |
+| `--public-address <ip>` | Address DNS records should point at, instead of asking a third party | - | No |
+| `--clear-public-address` | Forget the address | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `settings unenforced-rules`
+
+List rules that are set on this server while the plugin that enforces them is not running
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--dismiss <key>` | Stop the warning about one of them, for every administrator | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `platform` (alias: `plat`)
@@ -3888,6 +3931,7 @@ Manage API keys for programmatic access
 - `remove` (`rm`) - Delete an API key
 - `activate` - Activate a deactivated API key
 - `deactivate` - Deactivate an API key
+- `networks` - Narrow the source networks an API key is accepted from (widen or clear them in the console)
 - `permissions` - List available API key permissions
 
 ### `apikeys list` (alias: `ls`)
@@ -3912,7 +3956,8 @@ Create a new API key
 |------|-------------|---------|----------|
 | `-n, --name <name>` | API key name | - | No |
 | `-r, --role <role>` | Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest) | - | No |
-| `-e, --expires-in <days>` | Expires in N days (7, 30, 90, 365) | - | No |
+| `-e, --expires-in <days>` | Expires in N days (default: 90, or when this login expires if that is sooner) | - | No |
+| `--allowed-cidrs <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from (default: those of the key you sign in with, or any address) | - | No |
 | `-p, --permissions <permissions>` | Comma-separated list of the key's exact permissions (the key uses the custom role) | - | No |
 | `--owner-user-id <id>` | Issue for another active user (instance admin and explicit permissions required) | - | No |
 | `--project-id <id>` | Confine to one project’s deployment and environment APIs | - | No |
@@ -3961,6 +4006,18 @@ Deactivate an API key
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | API key ID | - | Yes |
+
+### `apikeys networks`
+
+Narrow the source networks an API key is accepted from (widen or clear them in the console)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | API key ID | - | Yes |
+| `--set <cidrs>` | Comma-separated IP addresses or CIDRs, all within the ones it has now | - | Yes |
+| `--json` | Output in JSON format | - | No |
 
 ### `apikeys permissions`
 

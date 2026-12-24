@@ -1167,7 +1167,7 @@ use temps_deployer::{
 use std::sync::Mutex as StdMutex;
 
 pub(super) struct TrackingMockContainerDeployer {
-    deployed_containers: Arc<StdMutex<Vec<String>>>,
+    pub(super) deployed_containers: Arc<StdMutex<Vec<String>>>,
     stopped_containers: Arc<StdMutex<Vec<String>>>,
     removed_containers: Arc<StdMutex<Vec<String>>>,
     /// Containers whose removal the test wants to fail.
@@ -1667,6 +1667,7 @@ async fn a_gated_replica_whose_host_did_not_mount_the_socket_fails_the_deploymen
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: true,
+                image_store: None,
             },
         )
         .await
@@ -2185,6 +2186,7 @@ async fn deployed_container_port_env_matches_image_expose_port() {
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: false,
+                image_store: None,
             },
         )
         .await;
@@ -2252,6 +2254,7 @@ async fn dockerfile_runtime_overrides_reach_each_container_request() {
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: false,
+                image_store: None,
             },
         )
         .await
@@ -3283,7 +3286,7 @@ fn job_with_target(container_deployer: Arc<dyn ContainerDeployer>) -> DeployImag
 /// request line/headers. `route_body` receives the raw request text and
 /// returns `(status_line, json_body)`; panicking inside it (e.g. on an
 /// unexpected path) fails the test with a clear message instead of hanging.
-async fn spawn_sequenced_agent(
+pub(super) async fn spawn_sequenced_agent(
     expected_requests: usize,
     route_body: impl Fn(&str) -> (&'static str, String) + Send + 'static,
 ) -> String {

@@ -433,6 +433,33 @@ fn a_failed_refresh_waits_before_trying_again() {
     assert!(refresh_due(&row, now));
 }
 
+/// The server became private between the recorded attempt and the request:
+/// the earlier failure waits from when the source was last asked, not from now.
+#[test]
+fn a_request_stopped_at_the_last_moment_does_not_postpone_the_retry() {
+    let now = Utc::now();
+    let mut row = default_settings_row();
+    row.last_error = Some("the source timed out".into());
+    row.last_attempt_at = Some(now);
+    let previous = at(-2, now);
+
+    let blocked = ModelCatalogError::PrivateServer(temps_core::outbound::OutboundBlocked {
+        call: OutboundCall::ModelCatalog,
+    });
+    let stored = after_failed_attempt(row.clone(), &blocked, previous).expect("restored");
+    assert_eq!(stored.last_attempt_at, Set(previous));
+    assert!(!stored.last_error.is_set(), "the earlier error is kept");
+
+    // Any other failure keeps the new time and says what went wrong.
+    let failed = ModelCatalogError::Empty {
+        url: "https://example.com/api.json".into(),
+        skipped: 0,
+    };
+    let stored = after_failed_attempt(row, &failed, previous).expect("recorded");
+    assert!(!stored.last_attempt_at.is_set());
+    assert!(stored.last_error.is_set());
+}
+
 #[test]
 fn provider_discovery_follows_the_interval_from_boot() {
     let now = Utc::now();
@@ -476,16 +503,27 @@ async fn a_fetch_is_bounded_by_size_and_reports_http_failures() {
     let client = ProviderHttpClient::unrestricted_for_tests();
     let url = |path: &str| url::Url::parse(&format!("{}{path}", server.uri())).unwrap();
 
-    let body = source::fetch_catalog(&client, &url("/ok.json"))
+    let body = source::fetch_catalog(&client, &url("/ok.json"), false)
         .await
         .unwrap();
     assert_eq!(body, SAMPLE.as_bytes());
+    {
+        // The setting can change after the refresh started.
+        let _private = temps_core::outbound::testing::private_server(true);
+        assert!(matches!(
+            source::fetch_catalog(&client, &url("/ok.json"), true).await,
+            Err(ModelCatalogError::PrivateServer(_))
+        ));
+        assert!(source::fetch_catalog(&client, &url("/ok.json"), false)
+            .await
+            .is_ok());
+    }
     assert!(matches!(
-        source::fetch_catalog(&client, &url("/big.json")).await,
+        source::fetch_catalog(&client, &url("/big.json"), false).await,
         Err(ModelCatalogError::TooLarge { limit_bytes, .. }) if limit_bytes == MAX_CATALOG_BYTES
     ));
     assert!(matches!(
-        source::fetch_catalog(&client, &url("/missing.json")).await,
+        source::fetch_catalog(&client, &url("/missing.json"), false).await,
         Err(ModelCatalogError::HttpStatus { status: 404, .. })
     ));
 }
@@ -589,6 +627,41 @@ async fn settings_default_until_changed_and_changes_report_their_fields() {
         .unwrap();
     assert_eq!(changed, vec!["source_url"]);
     assert_eq!(reset.effective_source_url, DEFAULT_CATALOG_URL);
+}
+
+/// The public catalog is stopped without a recorded failure; an operator's
+/// own source is still asked (and refused here for its scheme).
+#[tokio::test]
+async fn a_private_server_refreshes_only_from_the_operators_own_source() {
+    let Some(test_db) = test_database().await else {
+        return;
+    };
+    let service = service_on(test_db.connection_arc());
+    let _private = temps_core::outbound::testing::private_server(true);
+
+    let stopped = service
+        .refresh(RefreshTrigger::Scheduled)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stopped, ModelCatalogError::PrivateServer(_)),
+        "{stopped}"
+    );
+    let status = service.status().await.unwrap();
+    assert_eq!(status.last_error, None);
+
+    service
+        .update_settings(ModelCatalogSettingsUpdate {
+            source_url: Some("https://catalog.invalid/api.json".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let asked = service.refresh(RefreshTrigger::Manual).await.unwrap_err();
+    assert!(
+        !matches!(asked, ModelCatalogError::PrivateServer(_)),
+        "{asked}"
+    );
 }
 
 #[tokio::test]

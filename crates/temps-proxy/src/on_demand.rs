@@ -2040,6 +2040,7 @@ mod tests {
                 last_activity_at: None,
                 ingress_mode: Default::default(),
                 egress_recording: false,
+                credential_delivery: Default::default(),
                 workload_mode: Default::default(),
             }]])
             // containers query
@@ -2128,6 +2129,7 @@ mod tests {
                 last_activity_at: None,
                 ingress_mode: Default::default(),
                 egress_recording: false,
+                credential_delivery: Default::default(),
                 workload_mode: Default::default(),
             }]])
             // containers query
@@ -2307,6 +2309,7 @@ mod tests {
                 last_activity_at: None,
                 ingress_mode: Default::default(),
                 egress_recording: false,
+                credential_delivery: Default::default(),
                 workload_mode: Default::default(),
             }]])
             // containers
@@ -2389,6 +2392,7 @@ mod tests {
                 last_activity_at: None,
                 ingress_mode: Default::default(),
                 egress_recording: false,
+                credential_delivery: Default::default(),
                 workload_mode: Default::default(),
             }]])
             .into_connection();
@@ -2471,6 +2475,7 @@ mod tests {
                 last_activity_at: None,
                 ingress_mode: Default::default(),
                 egress_recording: false,
+                credential_delivery: Default::default(),
                 workload_mode: Default::default(),
             }]])
             // containers (3 replicas)
@@ -2871,6 +2876,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
 
@@ -2986,6 +2992,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
 
@@ -3117,6 +3124,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         };
 
@@ -3227,6 +3235,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }
