@@ -16,6 +16,7 @@ mod shutdown;
 pub(crate) mod startup_failure;
 pub(crate) mod stateless;
 mod static_files;
+mod topology;
 mod tunnel_connectors;
 pub(crate) mod upgrade_telemetry;
 
@@ -965,22 +966,49 @@ impl ServeCommand {
         // upgrade. This runs for BOTH ServeRole::All and ServeRole::Console —
         // the role branches happen later, so this single write covers both.
         // Best-effort: skew detection is advisory and must never fail startup.
+        //
+        // The serve profile is recorded first, on its own: that proxy reads it
+        // before it wakes or sleeps a local container (ADR-134). Under
+        // `control-plane` a stale `full` left in the row would let it start
+        // workloads here, so there a failed write stops the start.
         {
             let db_for_version = db.clone();
             let serve_config_for_version = serve_config.clone();
             let console_version = crate::commands::upgrade::current_version_tag();
+            let profile = self.profile;
             rt.block_on(async move {
                 let config_service =
                     temps_config::ConfigService::new(serve_config_for_version, db_for_version);
+                if let Err(e) = config_service.record_serve_profile(profile.as_str()).await {
+                    if !profile.local_workloads_enabled() {
+                        return Err(anyhow::anyhow!(
+                            "Failed to record the serve profile '{}': {}. A separate `temps proxy` \
+                             could still start application containers on this machine. Check the \
+                             database and start again.",
+                            profile.as_str(),
+                            e
+                        ));
+                    }
+                    tracing::warn!(
+                        "Failed to record the serve profile: {}. A separate `temps proxy` keeps \
+                         following the last recorded profile",
+                        e
+                    );
+                }
                 if let Err(e) = config_service
                     .update_setting_field(|settings| {
                         settings.console_version = Some(console_version);
                     })
                     .await
                 {
-                    tracing::warn!("Failed to record console version for skew detection: {}", e);
+                    tracing::warn!(
+                        "Failed to record the console version: {}. A separate `temps proxy` \
+                         cannot warn about a version difference",
+                        e
+                    );
                 }
-            });
+                Ok(())
+            })?;
         }
 
         info!(
@@ -1818,6 +1846,10 @@ impl ServeCommand {
             traefik_discovery: traefik_discovery_handle,
             external_plugin_registry,
             profile: self.profile,
+            control_plane_process: Arc::new(topology::control_plane_process(
+                self.role,
+                &serve_config,
+            )),
             startup_state: console_startup_state.clone(),
             control_plane_tunnels,
             control_plane_private_ingress: private_ingress.clone(),

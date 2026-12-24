@@ -103,6 +103,15 @@ describe('settings apply helpers', () => {
     expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
   })
 
+  test('a whole setting the server records cannot be set, from a file or by assignment', () => {
+    for (const field of ['serve_profile', 'console_version']) {
+      const refusal = `"${field}" is recorded by Temps itself and cannot be set`
+      // Beside a setting that can be saved, too: nothing in the file is.
+      expect(() => mergeSettings(current, { [field]: 'full', preview_domain: 'x.example.com' }, [])).toThrow(refusal)
+      expect(() => mergeSettings(current, undefined, settingsAssignments([`${field}=full`], undefined))).toThrow(refusal)
+    }
+  })
+
   test('the private server setting is refused with its own command, not silently kept', () => {
     for (const field of ['enabled=true', 'public_address=203.0.113.7']) {
       expect(() => mergeSettings(current, undefined, settingsAssignments([`private_server.${field}`], undefined))).toThrow(

@@ -17,5 +17,6 @@ pub mod node_state;
 pub mod node_transport;
 pub mod nodes;
 pub mod primary_endpoints;
+pub mod topology;
 pub mod types;
 pub mod wireguard_mesh;

@@ -65,6 +65,7 @@ export const SETTING_FIELDS = {
   screenshots: 'Deployment screenshots',
   security_headers: 'Security headers added by the proxy',
   self_update: 'The console one-click update action',
+  serve_profile: 'Serve profile the console last started with (recorded by the server)',
   session_lifetime_hours: 'How long a console session lasts, in hours (1 to 2160); applies to new sessions',
   setup_complete: 'Whether initial setup has been applied',
   shield: 'Platform-wide Shield (bot and attack protection) settings',
