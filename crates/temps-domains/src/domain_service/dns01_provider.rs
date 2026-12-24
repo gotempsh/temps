@@ -56,6 +56,25 @@ fn is_transient(attempt: &Attempt, idempotent: bool) -> bool {
     }
 }
 
+/// Whether a failed deSEC TXT create wrote nothing, for two failures that
+/// cannot be vouched for across providers: deSEC throttled it, or the
+/// connection to deSEC was never made.
+///
+/// It holds for the deSEC client because every request it makes before the
+/// write is a read, deSEC applies nothing of a write it throttles, and a
+/// request whose connection was never made was not sent. These are the two
+/// failures after which [`is_transient`] lets a create be repeated, so the
+/// last attempt failing this way means no attempt wrote. A timeout or a lost
+/// response is neither, and keeps its cleanup receipt entry.
+pub(crate) fn desec_create_wrote_nothing(provider_type: DnsProviderType, error: &DnsError) -> bool {
+    provider_type == DnsProviderType::DeSec
+        && match error {
+            DnsError::RateLimited(_) => true,
+            DnsError::Request(source) => source.is_connect(),
+            _ => false,
+        }
+}
+
 /// A provider client whose calls are bounded and retried; see the module docs.
 pub(crate) struct BoundedDnsProvider {
     inner: Box<dyn DnsProvider>,
@@ -359,6 +378,51 @@ mod tests {
             },
             ttl: Some(120),
             proxied: false,
+        }
+    }
+
+    /// The deSEC client answers "rate limited" or "never connected" only
+    /// while nothing of the create was written: every request before its
+    /// write is a read, and deSEC applies nothing of a write it throttles.
+    /// That holds for deSEC's client, so other providers keep the entry.
+    #[tokio::test]
+    async fn a_desec_create_that_never_reached_the_zone_wrote_nothing() {
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        // No proxy from the environment: through one, the request would reach
+        // the proxy and come back as an answer, not as a refused connection.
+        let never_connected = DnsError::Request(
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("a plain HTTP client builds")
+                .get(format!("http://127.0.0.1:{closed_port}/"))
+                .send()
+                .await
+                .expect_err("nothing listens there"),
+        );
+        let throttled = DnsError::RateLimited("retry after 60 seconds".to_string());
+
+        for error in [never_connected, throttled] {
+            assert!(desec_create_wrote_nothing(DnsProviderType::DeSec, &error));
+            assert!(!desec_create_wrote_nothing(
+                DnsProviderType::Cloudflare,
+                &error
+            ));
+            // A create is repeated after these failures, and only these.
+            assert!(is_transient(&Attempt::Failed(error), false));
+        }
+        for uncertain in [
+            DnsError::ApiError("gateway timeout".to_string()),
+            DnsError::ConnectionFailed("no answer in time".to_string()),
+        ] {
+            assert!(!desec_create_wrote_nothing(
+                DnsProviderType::DeSec,
+                &uncertain
+            ));
         }
     }
 

@@ -1211,51 +1211,10 @@ fn only_refusals_before_any_write_are_left_out_of_the_receipt() {
     assert!(!create_refused_before_writing(&DnsError::ConnectionFailed(
         "reset by peer".to_string()
     )));
-}
-
-/// The deSEC client answers "rate limited" or "never connected" only while
-/// nothing of the create was written: every request before its write is a
-/// read, and deSEC applies nothing of a write it throttles. That holds for
-/// deSEC's client, so other providers keep the entry.
-#[tokio::test]
-async fn a_desec_create_that_never_reached_the_zone_is_not_a_manual_cleanup_entry() {
-    use temps_dns::errors::DnsError;
-    let closed_port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    // No proxy from the environment: through one, the request would reach
-    // the proxy and come back as an answer, not as a refused connection.
-    let never_connected = DnsError::Request(
-        reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .expect("a plain HTTP client builds")
-            .get(format!("http://127.0.0.1:{closed_port}/"))
-            .send()
-            .await
-            .expect_err("nothing listens there"),
-    );
-    let throttled = DnsError::RateLimited("retry after 60 seconds".to_string());
-
-    for error in [&never_connected, &throttled] {
-        assert!(desec_create_wrote_nothing(DnsProviderType::DeSec, error));
-        assert!(!desec_create_wrote_nothing(
-            DnsProviderType::Cloudflare,
-            error
-        ));
-        assert!(!create_refused_before_writing(error));
-    }
-    for uncertain in [
-        DnsError::ApiError("gateway timeout".to_string()),
-        DnsError::ConnectionFailed("no answer in time".to_string()),
-    ] {
-        assert!(!desec_create_wrote_nothing(
-            DnsProviderType::DeSec,
-            &uncertain
-        ));
-    }
+    // Not across providers: only the deSEC client vouches for it.
+    assert!(!create_refused_before_writing(&DnsError::RateLimited(
+        "retry after 60 seconds".to_string()
+    )));
 }
 
 #[tokio::test]

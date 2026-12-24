@@ -10,8 +10,8 @@ use super::types::{
     RenewalAttemptResponse, SetupDnsChallengeRequest, SetupDnsChallengeResponse, TxtRecord,
 };
 use crate::domain_service::{
-    normalize_domain_name, CertificateRenewalMode, DomainCertificateSettings,
-    DomainCertificateSettingsResponse, DomainSort, DomainSortDirection,
+    desec_create_wrote_nothing, normalize_domain_name, CertificateRenewalMode,
+    DomainCertificateSettings, DomainCertificateSettingsResponse, DomainSort, DomainSortDirection,
 };
 use crate::tls::models::DNS_CLEANUP_PLAN_KEY;
 use crate::tls::repository::ConditionalOrderWrite;
@@ -4316,29 +4316,6 @@ fn create_refused_before_writing(error: &temps_dns::errors::DnsError) -> bool {
             | DnsError::Validation(_)
             | DnsError::NotSupported(_)
     )
-}
-
-/// Whether a failed deSEC TXT create wrote nothing, for two failures the
-/// list above cannot vouch for across providers: deSEC throttled it, or the
-/// connection to deSEC was never made.
-///
-/// It holds for the deSEC client because every request it makes before the
-/// write is a read, deSEC applies nothing of a write it throttles, and a
-/// request whose connection was never made was not sent. The DNS-01 client
-/// repeats a create only after one of these two failures, so the last
-/// attempt failing this way means no attempt wrote. A timeout or a lost
-/// response is neither, and keeps its entry.
-fn desec_create_wrote_nothing(
-    provider_type: temps_dns::providers::DnsProviderType,
-    error: &temps_dns::errors::DnsError,
-) -> bool {
-    use temps_dns::errors::DnsError;
-    provider_type == temps_dns::providers::DnsProviderType::DeSec
-        && match error {
-            DnsError::RateLimited(_) => true,
-            DnsError::Request(source) => source.is_connect(),
-            _ => false,
-        }
 }
 
 /// Query parameters for listing on-demand cert attempts.
