@@ -11,7 +11,7 @@ use temps_entities::users;
 use temps_test_utils::TestDatabase;
 
 /// An admin issuer and a vault bundle the key can be scoped to.
-async fn setup() -> (TestDatabase, ApiKeyService, users::Model, String) {
+pub(super) async fn setup() -> (TestDatabase, ApiKeyService, users::Model, String) {
     let db = TestDatabase::with_migrations().await.unwrap();
     let issuer = users::ActiveModel {
         email: Set(format!("agent_{}@example.com", uuid::Uuid::new_v4())),
@@ -59,6 +59,7 @@ async fn an_agent_key_authenticates_only_as_its_bundle_launcher() {
         "laptop agent",
         &bundle_id,
         Utc::now() + Duration::days(30),
+        None,
     )
     .await
     .unwrap();
@@ -67,7 +68,7 @@ async fn an_agent_key_authenticates_only_as_its_bundle_launcher() {
     assert_eq!(row.role_type, "vault_launcher");
 
     let validated = service
-        .validate_api_key_with_scope(secret.expose())
+        .validate_api_key_with_scope(secret.expose(), None)
         .await
         .unwrap();
     assert_eq!(validated.bundle_id.as_deref(), Some(bundle_id.as_str()));
@@ -110,7 +111,7 @@ async fn an_agent_key_authenticates_only_as_its_bundle_launcher() {
     // A secret whose prefix disagrees with the row is refused.
     let as_plain = secret.expose().replacen(AGENT_KEY_PREFIX, "tk_", 1);
     assert!(service
-        .validate_api_key_with_scope(&as_plain)
+        .validate_api_key_with_scope(&as_plain, None)
         .await
         .is_err());
 }
@@ -122,6 +123,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
         .create_api_key(
             issuer.id,
             CreateApiKeyRequest {
+                allowed_cidrs: None,
                 name: "sneaky launcher".into(),
                 role_type: "vault_launcher".into(),
                 permissions: None,
@@ -143,6 +145,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
         "too long",
         &bundle_id,
         Utc::now() + Duration::days(AGENT_KEY_MAX_DAYS + 1),
+        None,
     )
     .await
     .unwrap_err();
@@ -156,6 +159,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
         "already expired",
         &bundle_id,
         Utc::now() - Duration::minutes(1),
+        None,
     )
     .await
     .unwrap_err();
@@ -171,6 +175,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
         "bounded",
         &bundle_id,
         Utc::now() + Duration::days(10),
+        None,
     )
     .await
     .unwrap();
@@ -179,6 +184,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
             issuer.id,
             row.id,
             UpdateApiKeyRequest {
+                allowed_cidrs: None,
                 name: None,
                 is_active: None,
                 permissions: None,
@@ -186,7 +192,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
                     row.created_at + Duration::days(AGENT_KEY_MAX_DAYS + 1),
                 )),
             },
-            true,
+            crate::KeyCaller::confirmed_session(true),
         )
         .await
         .unwrap_err();
@@ -200,12 +206,13 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
             issuer.id,
             row.id,
             UpdateApiKeyRequest {
+                allowed_cidrs: None,
                 name: None,
                 is_active: None,
                 permissions: None,
                 expires_at: Some(None),
             },
-            true,
+            crate::KeyCaller::confirmed_session(true),
         )
         .await
         .unwrap_err();
@@ -228,12 +235,14 @@ async fn a_stale_expiry_from_a_non_administrator_cannot_undo_a_shortening() {
         "stale expiry",
         &bundle_id,
         Utc::now() + Duration::days(30),
+        None,
     )
     .await
     .unwrap();
     let read_before = row.expires_at;
     let shortened = Utc::now() + Duration::days(1);
     let expiry = |at| UpdateApiKeyRequest {
+        allowed_cidrs: None,
         name: None,
         is_active: None,
         permissions: None,
@@ -241,11 +250,21 @@ async fn a_stale_expiry_from_a_non_administrator_cannot_undo_a_shortening() {
     };
 
     service
-        .update_api_key(issuer.id, row.id, expiry(Some(shortened)), true)
+        .update_api_key(
+            issuer.id,
+            row.id,
+            expiry(Some(shortened)),
+            crate::KeyCaller::confirmed_session(true),
+        )
         .await
         .unwrap();
     let error = service
-        .update_api_key(issuer.id, row.id, expiry(read_before), false)
+        .update_api_key(
+            issuer.id,
+            row.id,
+            expiry(read_before),
+            crate::KeyCaller::confirmed_session(false),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -270,7 +289,7 @@ async fn a_stale_expiry_from_a_non_administrator_cannot_undo_a_shortening() {
                 name: Some("renamed".into()),
                 ..expiry(stored.expires_at)
             },
-            false,
+            crate::KeyCaller::confirmed_session(false),
         )
         .await
         .unwrap();
@@ -287,6 +306,7 @@ async fn rotating_an_agent_key_keeps_its_bundle_and_retires_the_old_secret() {
         "rotating",
         &bundle_id,
         Utc::now() + Duration::days(30),
+        None,
     )
     .await
     .unwrap();
@@ -300,13 +320,13 @@ async fn rotating_an_agent_key_keeps_its_bundle_and_retires_the_old_secret() {
     assert_eq!(rotated.role_type, "vault_launcher");
     assert_eq!(rotated.expires_at, row.expires_at);
     let validated = service
-        .validate_api_key_with_scope(&rotated.api_key)
+        .validate_api_key_with_scope(&rotated.api_key, None)
         .await
         .unwrap();
     assert_eq!(validated.id, row.id);
     assert_eq!(validated.bundle_id.as_deref(), Some(bundle_id.as_str()));
     assert!(service
-        .validate_api_key_with_scope(old_secret.expose())
+        .validate_api_key_with_scope(old_secret.expose(), None)
         .await
         .is_err());
 }
@@ -320,6 +340,7 @@ async fn a_revoked_agent_key_stays_revoked() {
         "revoked",
         &bundle_id,
         Utc::now() + Duration::days(30),
+        None,
     )
     .await
     .unwrap();
@@ -344,11 +365,12 @@ async fn an_agent_key_stops_working_when_its_issuer_is_no_longer_an_admin() {
         "demoted",
         &bundle_id,
         Utc::now() + Duration::days(30),
+        None,
     )
     .await
     .unwrap();
     assert!(service
-        .validate_api_key_with_scope(secret.expose())
+        .validate_api_key_with_scope(secret.expose(), None)
         .await
         .is_ok());
     db.db
@@ -358,7 +380,10 @@ async fn an_agent_key_stops_working_when_its_issuer_is_no_longer_an_admin() {
         ))
         .await
         .unwrap();
-    let Err(error) = service.validate_api_key_with_scope(secret.expose()).await else {
+    let Err(error) = service
+        .validate_api_key_with_scope(secret.expose(), None)
+        .await
+    else {
         panic!("a demoted issuer's agent key must be refused");
     };
     assert!(error.to_string().contains("no longer an admin"), "{error}");
@@ -377,6 +402,7 @@ async fn an_agent_key_is_refused_before_the_handler_on_routes_any_caller_reaches
         "laptop agent",
         &bundle_id,
         Utc::now() + Duration::days(30),
+        None,
     )
     .await
     .unwrap();
@@ -384,6 +410,7 @@ async fn an_agent_key_is_refused_before_the_handler_on_routes_any_caller_reaches
         .create_api_key(
             issuer.id,
             CreateApiKeyRequest {
+                allowed_cidrs: None,
                 project_id: None,
                 environment_id: None,
                 name: "cli".to_string(),
@@ -414,4 +441,186 @@ async fn an_agent_key_is_refused_before_the_handler_on_routes_any_caller_reaches
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// An agent key is held to its allowed networks like any other key, and
+/// rotating it keeps them.
+#[tokio::test]
+async fn an_agent_key_is_refused_from_outside_its_allowed_networks() {
+    let (db, service, issuer, bundle_id) = setup().await;
+    let (row, secret) = ApiKeyService::insert_agent_key(
+        db.db.as_ref(),
+        issuer.id,
+        "restricted",
+        &bundle_id,
+        Utc::now() + Duration::days(30),
+        None,
+    )
+    .await
+    .unwrap();
+    let networks = |list: &[&str]| UpdateApiKeyRequest {
+        name: None,
+        is_active: None,
+        permissions: None,
+        expires_at: None,
+        allowed_cidrs: Some(list.iter().map(|cidr| cidr.to_string()).collect()),
+    };
+    service
+        .update_api_key(
+            issuer.id,
+            row.id,
+            networks(&["203.0.113.0/24"]),
+            crate::KeyCaller::confirmed_session(true),
+        )
+        .await
+        .unwrap();
+
+    let inside = Some("203.0.113.9".parse().unwrap());
+    let outside = Some("198.51.100.7".parse().unwrap());
+    let rotated = {
+        assert!(service
+            .validate_api_key_with_scope(secret.expose(), inside)
+            .await
+            .is_ok());
+        for source in [outside, None] {
+            assert!(
+                service
+                    .validate_api_key_with_scope(secret.expose(), source)
+                    .await
+                    .is_err(),
+                "{source:?}"
+            );
+        }
+        service.rotate_api_key(issuer.id, row.id).await.unwrap()
+    };
+    assert!(service
+        .validate_api_key_with_scope(&rotated.api_key, inside)
+        .await
+        .is_ok());
+    assert!(service
+        .validate_api_key_with_scope(&rotated.api_key, outside)
+        .await
+        .is_err());
+}
+
+/// Where an agent key may be used from is an administrator's decision, like
+/// its expiry: its owner can neither widen nor clear the list once demoted.
+#[tokio::test]
+async fn only_an_administrator_changes_an_agent_key_s_allowed_networks() {
+    let (db, service, issuer, bundle_id) = setup().await;
+    let (row, _) = ApiKeyService::insert_agent_key(
+        db.db.as_ref(),
+        issuer.id,
+        "restricted",
+        &bundle_id,
+        Utc::now() + Duration::days(30),
+        None,
+    )
+    .await
+    .unwrap();
+    let networks = |list: &[&str]| UpdateApiKeyRequest {
+        name: None,
+        is_active: None,
+        permissions: None,
+        expires_at: None,
+        allowed_cidrs: Some(list.iter().map(|cidr| cidr.to_string()).collect()),
+    };
+    service
+        .update_api_key(
+            issuer.id,
+            row.id,
+            networks(&["203.0.113.0/24"]),
+            crate::KeyCaller::confirmed_session(true),
+        )
+        .await
+        .unwrap();
+
+    for list in [&["0.0.0.0/0"][..], &[]] {
+        let error = service
+            .update_api_key(
+                issuer.id,
+                row.id,
+                networks(list),
+                crate::KeyCaller::confirmed_session(false),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ApiKeyServiceError::AgentKeyAdminOnly { api_key_id, .. } if api_key_id == row.id
+            ),
+            "{list:?}: {error}"
+        );
+    }
+    // Sending the stored list back with a rename changes nothing about it.
+    let renamed = service
+        .update_api_key(
+            issuer.id,
+            row.id,
+            UpdateApiKeyRequest {
+                name: Some("renamed".into()),
+                ..networks(&["203.0.113.0/24"])
+            },
+            crate::KeyCaller::confirmed_session(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "renamed");
+    assert_eq!(
+        renamed.allowed_cidrs,
+        Some(vec!["203.0.113.0/24".to_string()])
+    );
+}
+
+/// An agent key an API key issues is held to that key's networks, and does
+/// not outlive it.
+#[tokio::test]
+async fn an_agent_key_issued_by_a_restricted_key_is_held_to_its_limits() {
+    let (db, service, issuer, bundle_id) = setup().await;
+    let caller = service
+        .create_api_key(
+            issuer.id,
+            CreateApiKeyRequest {
+                allowed_cidrs: Some(vec!["203.0.113.0/24".into()]),
+                name: "automation".into(),
+                role_type: "admin".into(),
+                permissions: None,
+                expires_at: Some(Utc::now() + Duration::days(10)),
+                project_id: None,
+                environment_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (row, secret) = ApiKeyService::insert_agent_key(
+        db.db.as_ref(),
+        issuer.id,
+        "issued by a key",
+        &bundle_id,
+        Utc::now() + Duration::days(5),
+        Some(caller.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(row.allowed_cidrs, caller.allowed_cidrs);
+    assert!(service
+        .validate_api_key_with_scope(secret.expose(), Some("198.51.100.7".parse().unwrap()))
+        .await
+        .is_err());
+
+    let error = ApiKeyService::insert_agent_key(
+        db.db.as_ref(),
+        issuer.id,
+        "outlives it",
+        &bundle_id,
+        Utc::now() + Duration::days(20),
+        Some(caller.id),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::ExpiryExceedsCaller { caller_key_id, .. } if caller_key_id == caller.id),
+        "{error}"
+    );
 }

@@ -22,6 +22,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`environments recording`](#environments-recording)
 - [`environments outbound`](#environments-outbound)
 - [`environments image-source`](#environments-image-source)
+- [`environments credential-delivery`](#environments-credential-delivery)
 - [`environments crons`](#environments-crons)
 - [`environments reachability`](#environments-reachability)
 - [`environments create-ingress-login-grant`](#environments-create-ingress-login-grant)
@@ -52,6 +53,7 @@ Manage environments and environment variables
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
 - `image-source` - The image an environment follows in a registry and redeploys when it changes
+- `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
 - `create-ingress-login-grant` - Create ingress login grant
@@ -676,6 +678,20 @@ Stop following the image; the environment keeps its current deployment
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments credential-delivery`
+
+Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
+
+**Usage:** `environments credential-delivery <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | env or file | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`

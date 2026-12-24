@@ -742,6 +742,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: IngressMode::Enforce,
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }

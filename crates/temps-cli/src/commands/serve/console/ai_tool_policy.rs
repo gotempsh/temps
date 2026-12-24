@@ -504,6 +504,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["put_image_source", "delete_image_source", "sync_image_source"],
     ),
     (
+        "decides whether an environment's credentials are container environment variables or files only; a prompt injection must not be able to move them back into the environment",
+        &["set_environment_credential_delivery"],
+    ),
+    (
         "answers whether an email or name belongs to an account; an exact-match lookup for a person sharing a project, which a prompt injection could turn into account enumeration",
         &["lookup_project_user"],
     ),
