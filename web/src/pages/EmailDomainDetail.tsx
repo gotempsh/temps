@@ -911,7 +911,7 @@ export function EmailDomainDetail() {
                     <CardHeader>
                       <CardTitle>Manual DNS configuration</CardTitle>
                       <CardDescription>
-                        Prefer to do it yourself? Add the records above in your DNS
+                        Prefer to do it yourself? Set up the records above in your DNS
                         provider, then click <span className="font-medium">Verify DNS</span>.
                       </CardDescription>
                     </CardHeader>
@@ -922,7 +922,21 @@ export function EmailDomainDetail() {
                           Route53, GoDaddy, etc.)
                         </li>
                         <li>Navigate to the DNS management section</li>
-                        <li>Add each record shown above with the exact values</li>
+                        <li>
+                          Add each record shown above that is missing, with the exact values
+                        </li>
+                        <li>
+                          If a name already has an SPF record (it starts with{' '}
+                          <code className="font-mono text-xs">v=spf1</code>), don&apos;t add
+                          a second one, which makes both invalid. Merge the value above into
+                          the existing record instead
+                        </li>
+                        {dnsSetupResult?.results.some((r) => !r.success) && (
+                          <li>
+                            For a record automatic setup could not add, follow its message
+                            above instead of adding it as shown
+                          </li>
+                        )}
                         <li>
                           Wait for DNS propagation (usually a few minutes, up to 48 hours)
                         </li>

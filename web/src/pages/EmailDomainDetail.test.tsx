@@ -271,4 +271,13 @@ test('a refused required record is not followed by a verification that cannot pa
   })
   await view.findByText(REFUSED_MX)
   expect(verifications()).toBe(0)
+  // The manual steps must not send the reader into the conflict just avoided.
+  view.getByText(/follow its message above instead of adding it as shown/)
+})
+
+test('the manual steps say to merge an existing SPF record, not to add a second one', async () => {
+  const view = renderDomain({ domain: { ...DOMAIN, status: 'pending' } })
+  const step = await view.findByText(/If a name already has an SPF record/)
+  expect(step.textContent).toContain('Merge the value above into the existing record')
+  expect(view.queryByText(/automatic setup could not add/)).toBeNull()
 })
