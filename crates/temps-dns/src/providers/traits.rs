@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use utoipa::ToSchema;
 
 use super::addition::{plan_addition, RecordAddition};
+use super::METADATA_DISABLED;
 use crate::errors::DnsError;
 
 /// Supported DNS provider types
@@ -507,6 +508,16 @@ pub struct DnsRecord {
     pub metadata: HashMap<String, String>,
 }
 
+impl DnsRecord {
+    /// Whether the provider stores this record without serving it. A provider
+    /// with such a state sets [`METADATA_DISABLED`] on the record.
+    pub fn is_disabled(&self) -> bool {
+        self.metadata
+            .get(METADATA_DISABLED)
+            .is_some_and(|disabled| disabled == "true")
+    }
+}
+
 /// Request to create or update a DNS record
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DnsRecordRequest {
@@ -699,12 +710,14 @@ pub trait DnsProvider: Send + Sync {
     /// there. This is the write for a caller that has not proved it owns the
     /// name's existing values.
     ///
-    /// - The value is already there: [`RecordAddition::AlreadyPresent`],
-    ///   nothing is written.
+    /// - The value is already there, is served, and nothing next to it changes
+    ///   what the name answers: [`RecordAddition::AlreadyPresent`], nothing is
+    ///   written.
     /// - The name is free, or holds only TXT values that are independent of
     ///   this one: the value is added, and the others stay as they are.
     /// - The name holds values that a second one would invalidate or change
-    ///   the meaning of (another SPF policy, MX set or CNAME target):
+    ///   the meaning of (another SPF policy, MX set or CNAME target), or the
+    ///   value without its effect (a disabled or proxied record):
     ///   [`DnsError::RecordConflict`], which says what is there and what to
     ///   do. Nothing is written.
     ///

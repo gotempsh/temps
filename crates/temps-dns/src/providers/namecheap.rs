@@ -20,6 +20,7 @@ use super::traits::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
     DnsRecordRequest, DnsRecordType, DnsZone,
 };
+use super::METADATA_DISABLED;
 use crate::errors::DnsError;
 
 const NAMECHEAP_API_URL: &str = "https://api.namecheap.com/xml.response";
@@ -210,6 +211,14 @@ impl NamecheapProvider {
                     .parse()
                     .unwrap_or(10);
 
+                // An inactive host is kept in the list but not served.
+                let mut metadata = HashMap::new();
+                if Self::extract_xml_attr(line, "IsActive")
+                    .is_some_and(|active| active.eq_ignore_ascii_case("false"))
+                {
+                    metadata.insert(METADATA_DISABLED.to_string(), "true".to_string());
+                }
+
                 let content = match record_type_str.to_uppercase().as_str() {
                     "A" => address
                         .parse()
@@ -246,7 +255,7 @@ impl NamecheapProvider {
                         content,
                         ttl,
                         proxied: false,
-                        metadata: HashMap::new(),
+                        metadata,
                     });
                 }
             }
@@ -995,6 +1004,8 @@ mod integration_tests {
     use crate::providers::RecordAddition;
     use wiremock::matchers::{method, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    mod addition;
 
     async fn create_mock_provider(mock_server: &MockServer) -> NamecheapProvider {
         let creds = NamecheapCredentials {

@@ -58,6 +58,7 @@ use super::traits::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
     DnsRecordRequest, DnsRecordType, DnsZone,
 };
+use super::METADATA_DISABLED;
 use crate::errors::DnsError;
 
 /// PowerDNS's built-in server ID; the only one a stock install exposes.
@@ -68,9 +69,6 @@ const DEFAULT_TTL: u32 = 300;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Metadata key carrying a zone's PowerDNS kind (Native, Master, Slave, ...).
 pub const METADATA_ZONE_KIND: &str = "kind";
-/// Metadata key set to `"true"` on a value PowerDNS has disabled (stored but
-/// not served).
-pub const METADATA_DISABLED: &str = "disabled";
 /// Separator between the parts of a record ID: `fqdn::TYPE::value`. A DNS
 /// name or type never contains it; the value may (IPv6), so the value is
 /// always the last part.

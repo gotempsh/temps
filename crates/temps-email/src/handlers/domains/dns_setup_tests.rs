@@ -52,6 +52,20 @@ impl InMemoryZone {
         record
     }
 
+    /// Change how the record holding `value` is served.
+    fn edit(self, value: &str, change: impl FnOnce(&mut DnsRecord)) -> Self {
+        {
+            let mut records = self.records.lock().unwrap();
+            change(
+                records
+                    .iter_mut()
+                    .find(|record| record.content.to_value_string() == value)
+                    .expect("the zone holds the value"),
+            );
+        }
+        self
+    }
+
     /// Every value at `name`, as text, in insertion order.
     fn values(&self, name: &str) -> Vec<String> {
         self.records
@@ -109,7 +123,8 @@ impl DnsProvider for InMemoryZone {
             .lock()
             .unwrap()
             .push(format!("create {}", request.name));
-        Ok(self.store(&request.name, request.content))
+        let record = self.store(&request.name, request.content);
+        Ok(record)
     }
     async fn update_record(
         &self,
@@ -292,6 +307,82 @@ async fn another_mx_is_kept_and_reported() {
     let message = &response.results[0].message;
     assert!(message.contains("5 mx.example.org"), "{message}");
     assert!(message.contains("10 feedback.example.net"), "{message}");
+}
+
+/// The provider needs exactly one MX at this name to accept it, so the right
+/// one next to another is not in place.
+#[tokio::test]
+async fn the_needed_mx_next_to_another_is_not_in_place() {
+    let zone = InMemoryZone::with(&[
+        ("send", mx(5, "mx.example.org")),
+        ("send", mx(10, "feedback.example.net")),
+    ]);
+
+    let response = setup(&zone, &[mx_record()]).await;
+
+    assert!(!response.success, "{}", response.message);
+    let message = &response.results[0].message;
+    assert!(message.contains("5 mx.example.org"), "{message}");
+    assert!(zone.writes().is_empty(), "{:?}", zone.writes());
+    assert_eq!(
+        zone.values("send"),
+        ["5 mx.example.org", "10 feedback.example.net"]
+    );
+}
+
+/// A proxied or disabled record holds the value without publishing it.
+#[tokio::test]
+async fn a_matching_record_without_its_effect_is_not_in_place() {
+    let target = "sel1.dkim.example.net";
+    let zone = || InMemoryZone::with(&[("sel1._domainkey", cname(target))]);
+    let disable = |record: &mut DnsRecord| {
+        record.metadata.insert("disabled".into(), "true".into());
+    };
+    for (zone, setting) in [
+        (
+            zone().edit(target, |record| record.proxied = true),
+            "Turn off proxying",
+        ),
+        (zone().edit(target, disable), "Enable that record"),
+    ] {
+        let response = setup(&zone, &[dkim_record()]).await;
+
+        assert!(!response.success, "{}", response.message);
+        assert_eq!(response.records_created, 0);
+        let message = &response.results[0].message;
+        assert!(message.contains(setting), "{message}");
+        assert!(zone.writes().is_empty(), "{:?}", zone.writes());
+    }
+}
+
+/// Setup says "in place" exactly when the live check would verify the same
+/// zone, so a domain never waits on a policy nobody will accept.
+#[tokio::test]
+async fn setup_and_the_live_check_agree_on_spf() {
+    for (published, in_place) in [
+        (vec![SPF], true),
+        (vec!["site-verification=abc123", SPF], true),
+        (vec!["V=SPF1 mx +include:MAIL.Example.net -all"], true),
+        // Two policies: a receiver uses neither.
+        (vec![SPF, "v=spf1 mx -all"], false),
+        // Nothing after `all` is applied.
+        (vec!["v=spf1 mx -all include:mail.example.net"], false),
+        (vec!["v=spf1 -include:mail.example.net ~all"], false),
+        (
+            vec!["v=spf1 include:mail.example.net.example.org ~all"],
+            false,
+        ),
+    ] {
+        let values: Vec<_> = published.iter().map(|value| ("@", txt(value))).collect();
+        let zone = InMemoryZone::with(&values);
+
+        let response = setup(&zone, &[spf_record()]).await;
+
+        assert_eq!(response.success, in_place, "{published:?}");
+        assert!(zone.writes().is_empty(), "{:?}", zone.writes());
+        let live = crate::dns::spf_status(published.iter().copied(), SPF);
+        assert_eq!(live == DnsRecordStatus::Verified, in_place, "{published:?}");
+    }
 }
 
 #[tokio::test]

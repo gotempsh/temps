@@ -16,8 +16,8 @@ use tracing::{debug, info, warn};
 
 use super::credentials::CloudflareCredentials;
 use super::traits::{
-    DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
-    DnsRecordRequest, DnsRecordType, DnsZone,
+    decode_txt_presentation, DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord,
+    DnsRecordContent, DnsRecordRequest, DnsRecordType, DnsZone,
 };
 use crate::errors::DnsError;
 use cloudflare::framework::endpoint::{serialize_query, spec::EndpointSpec, Method};
@@ -312,8 +312,15 @@ impl CloudflareProvider {
             dns::dns::DnsContent::CNAME { content } => Some(DnsRecordContent::CNAME {
                 target: content.clone(),
             }),
+            // Cloudflare returns TXT content as it was entered: bare, or as
+            // quoted character-strings.
             dns::dns::DnsContent::TXT { content } => Some(DnsRecordContent::TXT {
-                content: content.clone(),
+                content: if content.len() >= 2 && content.starts_with('"') && content.ends_with('"')
+                {
+                    decode_txt_presentation(content)
+                } else {
+                    content.clone()
+                },
             }),
             dns::dns::DnsContent::MX { content, priority } => Some(DnsRecordContent::MX {
                 priority: *priority,
@@ -738,6 +745,8 @@ mod tests {
     use super::*;
     use crate::providers::RecordAddition;
     use cloudflare::framework::response::ApiErrors;
+
+    mod addition;
 
     #[test]
     fn delete_not_found_is_typed_for_idempotent_callers() {

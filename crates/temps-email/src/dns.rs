@@ -10,6 +10,7 @@ use hickory_resolver::Resolver;
 use tracing::{debug, error, warn};
 
 use crate::providers::DnsRecordStatus;
+use temps_dns::spf;
 
 /// DNS verification service for checking email-related DNS records
 pub struct DnsVerifier {
@@ -213,38 +214,32 @@ impl DnsVerifier {
         }
     }
 
-    /// Verify SPF record (checks for TXT record containing SPF data)
-    pub async fn verify_spf_record(&self, domain: &str, expected_include: &str) -> DnsRecordStatus {
-        debug!(
-            "Verifying SPF record for {} contains {}",
-            domain, expected_include
-        );
+    /// Verify that the SPF policy live at `domain` authorizes what the policy
+    /// `expected` does, by the rules DNS setup uses to decide that it is
+    /// already in place ([`temps_dns::spf`]).
+    pub async fn verify_spf_record(&self, domain: &str, expected: &str) -> DnsRecordStatus {
+        debug!("Verifying SPF record for {} covers {}", domain, expected);
 
         let Some(resolver) = self.available_resolver(domain) else {
             return DnsRecordStatus::Unknown;
         };
         match resolver.txt_lookup(domain).await {
             Ok(lookup) => {
-                for record in lookup.answers() {
-                    let RData::TXT(txt) = &record.data else {
-                        continue;
-                    };
-                    let txt_data: String = txt
-                        .txt_data
-                        .iter()
-                        .map(|data| String::from_utf8_lossy(data).to_string())
-                        .collect();
-
-                    debug!("Found TXT record: {}", txt_data);
-
-                    // SPF records start with "v=spf1"
-                    if txt_data.starts_with("v=spf1") && txt_data.contains(expected_include) {
-                        return DnsRecordStatus::Verified;
-                    }
-                }
-
-                debug!("No matching SPF record found for {}", domain);
-                DnsRecordStatus::Pending
+                let values: Vec<String> = lookup
+                    .answers()
+                    .iter()
+                    .filter_map(|record| match &record.data {
+                        RData::TXT(txt) => Some(
+                            txt.txt_data
+                                .iter()
+                                .map(|data| String::from_utf8_lossy(data))
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .collect();
+                debug!("Found TXT records for {}: {:?}", domain, values);
+                spf_status(values.iter().map(String::as_str), expected)
             }
             Err(e) => {
                 debug!("SPF lookup failed for {}: {}", domain, e);
@@ -295,6 +290,19 @@ impl DnsVerifier {
     }
 }
 
+/// The status of the SPF policy `expected` at a name whose TXT values are
+/// `values`.
+pub(crate) fn spf_status<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    expected: &str,
+) -> DnsRecordStatus {
+    if spf::authorizes(values, expected) {
+        DnsRecordStatus::Verified
+    } else {
+        DnsRecordStatus::Pending
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,7 +322,7 @@ mod tests {
         let verifier = DnsVerifier::new();
         // Test with a known TXT record (Google's SPF)
         let status = verifier
-            .verify_spf_record("google.com", "_spf.google.com")
+            .verify_spf_record("google.com", "v=spf1 include:_spf.google.com ~all")
             .await;
         assert_eq!(status, DnsRecordStatus::Verified);
     }

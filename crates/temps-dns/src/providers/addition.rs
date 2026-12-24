@@ -11,10 +11,10 @@
 //! [`DnsProvider::add_record_keeping_existing`]: super::traits::DnsProvider::add_record_keeping_existing
 
 use super::traits::{
-    decode_txt_presentation, truncate_error_body, DnsRecord, DnsRecordContent, DnsRecordRequest,
-    DnsRecordType,
+    truncate_error_body, DnsRecord, DnsRecordContent, DnsRecordRequest, DnsRecordType,
 };
 use crate::errors::DnsError;
+use crate::spf;
 
 /// Result of [`DnsProvider::add_record_keeping_existing`].
 ///
@@ -31,84 +31,156 @@ pub enum RecordAddition {
 /// Decide what adding `request` to a name that holds `existing` (every value
 /// of the request's name and type) may do:
 ///
-/// - `Ok(Some(record))`: `record` already says it, so there is nothing to do;
+/// - `Ok(Some(record))`: the name, as a whole and as it is served, already
+///   answers what was asked for. `record` is the one that says it;
 /// - `Ok(None)`: the value can be added next to `existing`;
-/// - [`DnsError::RecordConflict`]: adding it would change what the existing
-///   values mean. The reason names them and says what to do.
+/// - [`DnsError::RecordConflict`]: the value is there without having its
+///   effect, or adding it would change what the others mean. The reason
+///   names them and says what to do.
 ///
 /// TXT values are independent of each other, except the policies a name may
 /// hold only once (SPF, DKIM, DMARC). The values of every other type answer
-/// together, so a second one changes where the name's traffic or mail goes.
+/// together, so a second one changes where the name's traffic or mail goes,
+/// also when one of them is the value asked for.
+///
+/// A disabled record is stored but not served: it neither answers nor stands
+/// in the way.
 pub(crate) fn plan_addition(
     domain: &str,
     existing: &[DnsRecord],
     request: &DnsRecordRequest,
 ) -> Result<Option<DnsRecord>, DnsError> {
-    let wanted = comparable(&request.content);
-    if let Some(record) = existing
-        .iter()
-        .find(|record| comparable(&record.content) == wanted)
-    {
-        return Ok(Some(record.clone()));
-    }
-
-    let record_type = request.content.record_type();
+    let refuse = |reason: String| {
+        Err(conflict(
+            domain,
+            &request.name,
+            request.content.record_type(),
+            reason,
+        ))
+    };
     let value = request.content.to_value_string();
-    let reason = match &wanted {
-        DnsRecordContent::TXT { content } => {
-            let Some(policy) = TxtPolicy::of(content) else {
-                return Ok(None);
-            };
-            let same_policy: Vec<&DnsRecord> = existing
+    let (disabled, served): (Vec<&DnsRecord>, Vec<&DnsRecord>) =
+        existing.iter().partition(|record| record.is_disabled());
+
+    match find_in_place(&served, &request.content) {
+        Ok(Some(record)) if record.proxied == request.proxied => Ok(Some(record.clone())),
+        Ok(Some(_)) if request.proxied => refuse(format!(
+            "{value} is already there, but it is not proxied, so nothing was changed. Turn on proxying for that record at the DNS provider"
+        )),
+        Ok(Some(_)) => refuse(format!(
+            "{value} is already there, but the record is proxied, so the DNS provider answers with its own addresses instead of it, and nothing was changed. Turn off proxying for that record at the DNS provider (\"DNS only\" in Cloudflare, CDN acceleration in Bunny)"
+        )),
+        Ok(None)
+            if disabled
                 .iter()
-                .filter(|record| match comparable(&record.content) {
-                    DnsRecordContent::TXT { content } => TxtPolicy::of(&content) == Some(policy),
-                    _ => false,
-                })
-                .collect();
-            if same_policy.is_empty() {
-                return Ok(None);
-            }
-            let found = describe(&same_policy);
-            let remedy = match (policy, same_policy.as_slice()) {
-                (TxtPolicy::Spf, [only]) => {
-                    let missing = missing_spf_terms(content, &only.content);
-                    if missing.is_empty() {
-                        return Ok(Some((*only).clone()));
-                    }
-                    format!(
-                        "Merge them at the DNS provider: add {} to the existing record, before its 'all' or 'redirect' term",
-                        missing.join(" ")
-                    )
-                }
-                (TxtPolicy::Spf, _) => {
-                    format!("Merge them at the DNS provider into one record that also covers {value}")
-                }
-                (TxtPolicy::Dkim | TxtPolicy::Dmarc, _) => format!(
-                    "If the existing one is no longer used, replace it at the DNS provider with {value}"
-                ),
-            };
-            format!(
-                "a different {policy} policy is already there ({found}), and two at one name make both invalid, so nothing was changed. {remedy}"
-            )
+                .any(|record| same_value(&record.content, &request.content)) =>
+        {
+            refuse(format!(
+                "{value} is already there, but the record is disabled, so the DNS provider does not publish it, and nothing was changed. Enable that record at the DNS provider"
+            ))
         }
-        _ if existing.is_empty() => return Ok(None),
-        DnsRecordContent::CNAME { .. } => format!(
+        Ok(None) => Ok(None),
+        Err(reason) => refuse(reason),
+    }
+}
+
+/// The record of `served` that already gives `wanted` its effect, `None` when
+/// `wanted` can go next to all of them, or why it cannot.
+fn find_in_place<'a>(
+    served: &[&'a DnsRecord],
+    wanted: &DnsRecordContent,
+) -> Result<Option<&'a DnsRecord>, String> {
+    let value = wanted.to_value_string();
+    let (matching, others): (Vec<&DnsRecord>, Vec<&DnsRecord>) = served
+        .iter()
+        .partition(|record| same_value(&record.content, wanted));
+    let matching = matching.first().copied();
+    match wanted {
+        DnsRecordContent::TXT { content } => match TxtPolicy::of(content) {
+            Some(policy) => find_policy(served, content, policy),
+            None => Ok(matching),
+        },
+        _ if others.is_empty() => Ok(matching),
+        _ if matching.is_some() => Err(format!(
+            "{value} is already there, but so are other {} values ({}), and they answer together, so nothing was changed. If nothing uses the others any more, remove them at the DNS provider",
+            wanted.record_type(),
+            describe(&others)
+        )),
+        DnsRecordContent::CNAME { .. } => Err(format!(
             "the name already points to {}, and a name has only one CNAME target, so nothing was changed. If that target is no longer used, change it at the DNS provider to {value}",
-            describe(&existing.iter().collect::<Vec<_>>())
-        ),
+            describe(&others)
+        )),
         DnsRecordContent::A { .. }
         | DnsRecordContent::AAAA { .. }
         | DnsRecordContent::MX { .. }
         | DnsRecordContent::NS { .. }
         | DnsRecordContent::SRV { .. }
         | DnsRecordContent::CAA { .. }
-        | DnsRecordContent::PTR { .. } => format!(
-            "the name already has other {record_type} values ({}), and adding one would change how it is answered, so nothing was changed. Decide at the DNS provider whether {value} goes next to them or replaces them",
-            describe(&existing.iter().collect::<Vec<_>>())
-        ),
+        | DnsRecordContent::PTR { .. } => Err(format!(
+            "the name already has other {} values ({}), and adding one would change how it is answered, so nothing was changed. Decide at the DNS provider whether {value} goes next to them or replaces them",
+            wanted.record_type(),
+            describe(&others)
+        )),
+    }
+}
+
+/// [`find_in_place`] for the TXT `wanted`, a `policy` a name holds only once.
+fn find_policy<'a>(
+    served: &[&'a DnsRecord],
+    wanted: &str,
+    policy: TxtPolicy,
+) -> Result<Option<&'a DnsRecord>, String> {
+    let policies: Vec<(&DnsRecord, &str)> = served
+        .iter()
+        .filter_map(|record| match &record.content {
+            DnsRecordContent::TXT { content } => {
+                (TxtPolicy::of(content) == Some(policy)).then_some((*record, content.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let found = describe(
+        &policies
+            .iter()
+            .map(|(record, _)| *record)
+            .collect::<Vec<_>>(),
+    );
+    let (record, present) = match policies.as_slice() {
+        [] => return Ok(None),
+        [only] => *only,
+        _ => {
+            let remedy = match policy {
+                TxtPolicy::Spf => "Merge them at the DNS provider into one record that also covers",
+                TxtPolicy::Dkim | TxtPolicy::Dmarc => "At the DNS provider, keep only",
+            };
+            return Err(format!(
+                "more than one {policy} policy is already there ({found}), which makes all of them invalid, so nothing was changed. {remedy} {wanted}"
+            ));
+        }
     };
-    Err(conflict(domain, &request.name, record_type, reason))
+    let remedy = match policy {
+        TxtPolicy::Spf => {
+            let missing = spf::missing_terms(wanted, present);
+            if missing.is_empty() {
+                return Ok(Some(record));
+            }
+            format!(
+                "Merge them at the DNS provider: add {} to the existing record, before its 'all' or 'redirect' term",
+                missing.join(" ")
+            )
+        }
+        TxtPolicy::Dkim | TxtPolicy::Dmarc => {
+            if present.trim() == wanted.trim() {
+                return Ok(Some(record));
+            }
+            format!(
+                "If the existing one is no longer used, replace it at the DNS provider with {wanted}"
+            )
+        }
+    };
+    Err(format!(
+        "a different {policy} policy is already there ({found}), and two at one name make both invalid, so nothing was changed. {remedy}"
+    ))
 }
 
 pub(crate) fn conflict(
@@ -125,22 +197,15 @@ pub(crate) fn conflict(
     }
 }
 
-/// `content` in the one spelling to compare it by: canonical, and TXT without
-/// the quotes some providers return around it.
-fn comparable(content: &DnsRecordContent) -> DnsRecordContent {
-    match content.canonical() {
-        DnsRecordContent::TXT { content } => {
-            let trimmed = content.trim();
-            let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
-            DnsRecordContent::TXT {
-                content: if quoted {
-                    decode_txt_presentation(trimmed)
-                } else {
-                    trimmed.to_string()
-                },
-            }
+/// Whether two contents hold the same data. TXT content is compared as the
+/// text it is: a provider that returns it quoted decodes it when reading, so
+/// a quote found here is part of the value.
+fn same_value(left: &DnsRecordContent, right: &DnsRecordContent) -> bool {
+    match (left, right) {
+        (DnsRecordContent::TXT { content: left }, DnsRecordContent::TXT { content: right }) => {
+            left.trim() == right.trim()
         }
-        other => other,
+        _ => left.canonical() == right.canonical(),
     }
 }
 
@@ -174,11 +239,7 @@ impl std::fmt::Display for TxtPolicy {
 
 impl TxtPolicy {
     fn of(text: &str) -> Option<Self> {
-        if text
-            .split_whitespace()
-            .next()
-            .is_some_and(|term| term.eq_ignore_ascii_case("v=spf1"))
-        {
+        if spf::is_policy(text) {
             return Some(Self::Spf);
         }
         let mut tags = text.split(';').filter_map(|tag| tag.split_once('='));
@@ -194,201 +255,5 @@ impl TxtPolicy {
     }
 }
 
-/// The terms of the SPF policy `wanted`, other than its `all`, that the
-/// policy `present` does not have.
-fn missing_spf_terms(wanted: &str, present: &DnsRecordContent) -> Vec<String> {
-    let DnsRecordContent::TXT { content: present } = comparable(present) else {
-        return Vec::new();
-    };
-    wanted
-        .split_whitespace()
-        .skip(1)
-        .filter(|term| {
-            !term
-                .trim_start_matches(['+', '-', '~', '?'])
-                .eq_ignore_ascii_case("all")
-        })
-        .filter(|term| {
-            !present
-                .split_whitespace()
-                .any(|other| other.eq_ignore_ascii_case(term))
-        })
-        .map(str::to_string)
-        .collect()
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SPF: &str = "v=spf1 include:mail.example.net ~all";
-
-    fn txt(content: &str) -> DnsRecordContent {
-        DnsRecordContent::TXT {
-            content: content.to_string(),
-        }
-    }
-
-    fn mx(priority: u16, target: &str) -> DnsRecordContent {
-        DnsRecordContent::MX {
-            priority,
-            target: target.to_string(),
-        }
-    }
-
-    fn cname(target: &str) -> DnsRecordContent {
-        DnsRecordContent::CNAME {
-            target: target.to_string(),
-        }
-    }
-
-    fn plan(
-        existing: &[DnsRecordContent],
-        wanted: DnsRecordContent,
-    ) -> Result<Option<DnsRecord>, DnsError> {
-        let existing: Vec<DnsRecord> = existing
-            .iter()
-            .map(|content| DnsRecord {
-                id: None,
-                zone: "example.com".into(),
-                name: "send".into(),
-                fqdn: "send.example.com".into(),
-                content: content.clone(),
-                ttl: 300,
-                proxied: false,
-                metadata: Default::default(),
-            })
-            .collect();
-        plan_addition(
-            "example.com",
-            &existing,
-            &DnsRecordRequest {
-                name: "send".into(),
-                content: wanted,
-                ttl: Some(300),
-                proxied: false,
-            },
-        )
-    }
-
-    fn refusal(existing: &[DnsRecordContent], wanted: DnsRecordContent) -> String {
-        match plan(existing, wanted) {
-            Err(error @ DnsError::RecordConflict { .. }) => error.to_string(),
-            other => panic!("expected a conflict, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unrelated_txt_values_do_not_stop_an_addition() {
-        for existing in [
-            vec![],
-            vec![txt("site-verification=abc123")],
-            vec![txt("v=DMARC1; p=none"), txt("site-verification=abc123")],
-        ] {
-            assert!(plan(&existing, txt(SPF)).unwrap().is_none(), "{existing:?}");
-        }
-        assert!(plan(&[txt(SPF)], txt("site-verification=abc123"))
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn the_same_value_in_another_spelling_is_present() {
-        for (existing, wanted) in [
-            (txt(SPF), txt(SPF)),
-            (txt(&format!("\"{SPF}\"")), txt(SPF)),
-            (
-                mx(10, "Feedback.Example.NET."),
-                mx(10, "feedback.example.net"),
-            ),
-            (cname("dkim.example.net."), cname("dkim.example.net")),
-        ] {
-            assert!(
-                plan(std::slice::from_ref(&existing), wanted)
-                    .unwrap()
-                    .is_some(),
-                "{existing:?}"
-            );
-        }
-        // Found among others too.
-        assert!(plan(
-            &[mx(5, "mx.example.org"), mx(10, "feedback.example.net")],
-            mx(10, "feedback.example.net")
-        )
-        .unwrap()
-        .is_some());
-    }
-
-    #[test]
-    fn a_different_spf_is_refused_with_what_to_merge() {
-        for existing in [
-            "v=spf1 include:_spf.example.org -all",
-            "V=SPF1 include:_spf.example.org -all",
-            "\"v=spf1 include:_spf.example.org -all\"",
-        ] {
-            let message = refusal(&[txt("other"), txt(existing)], txt(SPF));
-            assert!(message.contains(existing), "{message}");
-            assert!(
-                message.contains("add include:mail.example.net to the existing record"),
-                "{message}"
-            );
-        }
-        // Two policies are already broken; a third would not help.
-        let message = refusal(&[txt("v=spf1 mx -all"), txt("v=spf1 a -all")], txt(SPF));
-        assert!(message.contains("into one record"), "{message}");
-    }
-
-    /// What the operator has after following the advice above.
-    #[test]
-    fn a_merged_spf_needs_nothing_more() {
-        assert!(plan(
-            &[txt(
-                "v=spf1 include:_spf.example.org include:mail.example.net -all"
-            )],
-            txt(SPF)
-        )
-        .unwrap()
-        .is_some());
-        // The same host with another qualifier does not allow the sender.
-        refusal(&[txt("v=spf1 -include:mail.example.net ~all")], txt(SPF));
-    }
-
-    #[test]
-    fn a_second_dkim_key_or_dmarc_policy_is_refused() {
-        let message = refusal(&[txt("k=rsa; p=OLDKEY")], txt("v=DKIM1; k=rsa; p=NEWKEY"));
-        assert!(
-            message.contains("DKIM") && message.contains("OLDKEY"),
-            "{message}"
-        );
-        let message = refusal(&[txt("v=DMARC1; p=reject")], txt("v=DMARC1; p=none"));
-        assert!(message.contains("DMARC"), "{message}");
-    }
-
-    #[test]
-    fn other_values_of_a_type_that_answers_together_are_refused() {
-        let message = refusal(&[mx(5, "mx.example.org")], mx(10, "feedback.example.net"));
-        assert!(message.contains("5 mx.example.org"), "{message}");
-        assert!(message.contains("10 feedback.example.net"), "{message}");
-
-        // Same host, another priority: still a different answer.
-        refusal(&[mx(5, "mx.example.org")], mx(10, "mx.example.org"));
-
-        let message = refusal(&[cname("old.example.net")], cname("new.example.net"));
-        assert!(message.contains("old.example.net"), "{message}");
-        assert!(message.contains("new.example.net"), "{message}");
-
-        let a = |address: &str| DnsRecordContent::A {
-            address: address.to_string(),
-        };
-        refusal(&[a("203.0.113.1")], a("203.0.113.2"));
-    }
-
-    #[test]
-    fn a_long_existing_value_is_cut_in_the_message() {
-        let message = refusal(
-            &[txt(&format!("v=DKIM1; p={}", "A".repeat(5_000)))],
-            txt("v=DKIM1; p=NEW"),
-        );
-        assert!(message.len() < 1_200, "{} bytes", message.len());
-    }
-}
+mod tests;

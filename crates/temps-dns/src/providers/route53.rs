@@ -272,6 +272,10 @@ struct ResourceRecordSet {
     name: String,
     #[serde(rename = "Type")]
     record_type: String,
+    /// Set on the record sets of a routing policy (weighted, latency,
+    /// geolocation, failover, ...).
+    #[serde(rename = "SetIdentifier")]
+    set_identifier: Option<String>,
     #[serde(rename = "TTL")]
     ttl: Option<u32>,
     #[serde(rename = "ResourceRecords")]
@@ -1186,6 +1190,19 @@ impl DnsProvider for Route53Provider {
         let zone = self.resolve_zone(domain).await?;
         let fqdn = Self::build_fqdn(request.name.trim_end_matches('.'), &zone.name);
         let mut record_sets = self.exact_record_sets(&zone, &fqdn, record_type).await?;
+        // Which of these answers depends on who asks, so a value in one of
+        // them is not in place, and none can be added to for every resolver.
+        if record_sets.len() > 1 || record_sets.iter().any(|set| set.set_identifier.is_some()) {
+            return Err(conflict(
+                domain,
+                &request.name,
+                record_type,
+                format!(
+                    "Route 53 answers this name and type through a routing policy, which gives different resolvers different values, so nothing was changed. Replace it in Route 53 with one simple record that also holds {}",
+                    request.content.to_value_string()
+                ),
+            ));
+        }
 
         let mut existing = Vec::new();
         for record_set in &record_sets {
@@ -1214,11 +1231,6 @@ impl DnsProvider for Route53Provider {
                 format!("Route 53 already has values at this name and type, and {detail}, so nothing was changed. Retry, or add the value in Route 53"),
             )
         };
-        if !record_sets.is_empty() {
-            return Err(refused(
-                "a routing policy splits them over several record sets",
-            ));
-        }
 
         let old_values: Vec<String> = current
             .resource_records
@@ -1747,6 +1759,8 @@ mod integration_tests {
         any, body_string_contains, header_exists, method, path, query_param, query_param_is_missing,
     };
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    mod addition;
 
     const RRSET_PATH: &str = "/2013-04-01/hostedzone/ZEXAMPLE/rrset";
 
@@ -2719,6 +2733,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "www.example.com.".to_string(),
             record_type: "A".to_string(),
             ttl: Some(300),
@@ -2746,6 +2761,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record_apex() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "example.com.".to_string(),
             record_type: "A".to_string(),
             ttl: Some(300),
@@ -2767,6 +2783,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record_txt() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "_acme-challenge.example.com.".to_string(),
             record_type: "TXT".to_string(),
             ttl: Some(60),
@@ -2792,6 +2809,7 @@ mod integration_tests {
     #[tokio::test]
     async fn test_convert_record_mx() {
         let record_set = ResourceRecordSet {
+            set_identifier: None,
             name: "example.com.".to_string(),
             record_type: "MX".to_string(),
             ttl: Some(3600),

@@ -24,6 +24,10 @@ pub mod traits;
 /// Metadata key a provider fills with when a record last changed (RFC 3339),
 /// where it reports one (Cloudflare does).
 pub const METADATA_MODIFIED_ON: &str = "modified_on";
+/// Metadata key a provider sets to `"true"` on a record it stores but does
+/// not serve (Bunny, PowerDNS and Namecheap can disable one). Read it with
+/// [`DnsRecord::is_disabled`].
+pub const METADATA_DISABLED: &str = "disabled";
 
 pub use addition::RecordAddition;
 pub use azure::AzureProvider;

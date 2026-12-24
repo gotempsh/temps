@@ -1697,6 +1697,8 @@ mod integration_tests {
     use wiremock::matchers::{any, header, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    mod addition;
+
     const ZONE_PATH: &str = "/subscriptions/test-subscription-id/resourceGroups/test-resource-group/providers/Microsoft.Network/dnsZones/example.com";
 
     fn recordsets_path() -> String {

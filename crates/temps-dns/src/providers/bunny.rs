@@ -4,7 +4,7 @@
 //! Bunny DNS API adapter. Account credentials never leave the fixed API origin.
 use super::{
     BunnyCredentials, DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord,
-    DnsRecordContent, DnsRecordRequest, DnsRecordType, DnsZone,
+    DnsRecordContent, DnsRecordRequest, DnsRecordType, DnsZone, METADATA_DISABLED,
 };
 use crate::errors::DnsError;
 use async_trait::async_trait;
@@ -482,7 +482,7 @@ impl BunnyProvider {
         if let Some(comment) = record.comment {
             metadata.insert("comment".into(), comment);
         }
-        metadata.insert("disabled".into(), record.disabled.to_string());
+        metadata.insert(METADATA_DISABLED.into(), record.disabled.to_string());
         metadata.insert("accelerated".into(), record.accelerated.to_string());
         Ok(DnsRecord {
             id: Some(record.id.to_string()),
@@ -784,6 +784,8 @@ mod tests {
         matchers::{body_partial_json, header, method, path, query_param, query_param_is_missing},
         Mock, MockServer, ResponseTemplate,
     };
+
+    mod addition;
     fn fixture_record(id: u64, kind: u8) -> serde_json::Value {
         json!({"Id":id,"Type":kind,"Ttl":300,"Name":"www","Value":"192.0.2.1","Comment":"foreign owner","Priority":0,"Weight":0,"Port":0,"Flags":0,"Tag":""})
     }
