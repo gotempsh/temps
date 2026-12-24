@@ -50872,16 +50872,18 @@ export type VxlanEntry = {
 /**
  * Whether a database's WAL archiving alarms would notify anyone.
  *
- * The alarm is a critical metric alert raised for one of the projects the
- * database is linked to, any of them, with no environment; linked to none,
- * it carries no project. A route filtered to other projects or other kinds
- * of notification does not deliver it, so the answer holds only when every
- * project it can be raised for has a destination.
+ * Each enabled "WAL archiving failing" or "WAL backlog" rule of the service
+ * raises a metric alert at the severity that rule stores, for one of the
+ * projects the database is linked to, any of them, with no environment;
+ * linked to none, it carries no project. A route for another severity,
+ * filtered to other projects or to other kinds of notification does not
+ * deliver it, so the answer holds only when every alarm that can be raised
+ * has a destination, for every project it can be raised for.
  */
 export type WalAlarmCoverageResponse = {
     /**
-     * Whether the alarms reach a destination whichever linked project they
-     * are raised for.
+     * Whether the alarms reach a destination whichever rule raises them and
+     * whichever linked project they are raised for.
      */
     configured: boolean;
     /**
@@ -50890,6 +50892,13 @@ export type WalAlarmCoverageResponse = {
      * delivers them.
      */
     linked: boolean;
+    /**
+     * Whether a WAL archiving alarm is raised at all: false when neither
+     * alert rule of the service is on. No route delivers an alarm that is
+     * never raised, so `configured` is false too, and `setup_path` leads to
+     * the service's alert rules instead of the notification routes.
+     */
+    raised: boolean;
     /**
      * Why the alarms may not be delivered, when `configured` is false.
      */
@@ -50900,7 +50909,7 @@ export type WalAlarmCoverageResponse = {
     setup_path?: string | null;
     /**
      * When `configured` is false: true when the alarms may still reach a
-     * destination (some linked project has one, or not every case could be
+     * destination (some of them have one, or not every case could be
      * checked), false when they reach nobody.
      */
     uncertain: boolean;

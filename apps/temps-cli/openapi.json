@@ -106416,14 +106416,18 @@
         "type": "object"
       },
       "WalAlarmCoverageResponse": {
-        "description": "Whether a database's WAL archiving alarms would notify anyone.\n\nThe alarm is a critical metric alert raised for one of the projects the\ndatabase is linked to, any of them, with no environment; linked to none,\nit carries no project. A route filtered to other projects or other kinds\nof notification does not deliver it, so the answer holds only when every\nproject it can be raised for has a destination.",
+        "description": "Whether a database's WAL archiving alarms would notify anyone.\n\nEach enabled \"WAL archiving failing\" or \"WAL backlog\" rule of the service\nraises a metric alert at the severity that rule stores, for one of the\nprojects the database is linked to, any of them, with no environment;\nlinked to none, it carries no project. A route for another severity,\nfiltered to other projects or to other kinds of notification does not\ndeliver it, so the answer holds only when every alarm that can be raised\nhas a destination, for every project it can be raised for.",
         "properties": {
           "configured": {
-            "description": "Whether the alarms reach a destination whichever linked project they\nare raised for.",
+            "description": "Whether the alarms reach a destination whichever rule raises them and\nwhichever linked project they are raised for.",
             "type": "boolean"
           },
           "linked": {
             "description": "Whether the database is linked to a project. Linked to none, its\nalarms carry no project, and only a route without a project filter\ndelivers them.",
+            "type": "boolean"
+          },
+          "raised": {
+            "description": "Whether a WAL archiving alarm is raised at all: false when neither\nalert rule of the service is on. No route delivers an alarm that is\nnever raised, so `configured` is false too, and `setup_path` leads to\nthe service's alert rules instead of the notification routes.",
             "type": "boolean"
           },
           "reason": {
@@ -106441,14 +106445,15 @@
             ]
           },
           "uncertain": {
-            "description": "When `configured` is false: true when the alarms may still reach a\ndestination (some linked project has one, or not every case could be\nchecked), false when they reach nobody.",
+            "description": "When `configured` is false: true when the alarms may still reach a\ndestination (some of them have one, or not every case could be\nchecked), false when they reach nobody.",
             "type": "boolean"
           }
         },
         "required": [
           "configured",
           "uncertain",
-          "linked"
+          "linked",
+          "raised"
         ],
         "type": "object"
       },
