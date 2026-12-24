@@ -1187,6 +1187,17 @@ impl DeSecProvider {
         (!kind.is_empty()).then(|| kind.to_ascii_lowercase())
     }
 
+    /// Whether `subname` is a DKIM selector (`<selector>._domainkey`, also
+    /// under further labels). A selector publishes one key: verifiers that
+    /// find two TXT records there fail the signature. The key record's `v=`
+    /// tag is optional, so its kind cannot be read off its content.
+    fn is_dkim_selector(subname: &str) -> bool {
+        subname
+            .split('.')
+            .skip(1)
+            .any(|label| label.eq_ignore_ascii_case("_domainkey"))
+    }
+
     /// Sets a value by name and type, with no record ID to say which value
     /// it replaces. It therefore never drops a value it was not told to
     /// replace: see [`DnsProvider::set_record`] below for the rules.
@@ -1270,6 +1281,12 @@ impl DeSecProvider {
                         return Err(conflict(
                             "another ownership marker is already at this name; a marker is rewritten only by its record ID and never joined by a second one".to_string(),
                         ));
+                    }
+                    if Self::is_dkim_selector(&subname) {
+                        return Err(conflict(format!(
+                            "the DKIM selector already has a different TXT record ({}) and can hold only one key, whatever version tag either carries; it is replaced only by its record ID, so change or remove it at deSEC first",
+                            Self::describe_values(&rrset.records)
+                        )));
                     }
                     let same_kind = policy_kind.as_ref().and_then(|kind| {
                         rrset.records.iter().find(|record| {
@@ -1571,8 +1588,9 @@ impl DnsProvider for DeSecProvider {
     ///
     /// - the exact value is already there: success, nothing is written;
     /// - TXT: the value is added next to the ones there, unless one of them
-    ///   is a different policy of the same kind (a second `v=spf1`), which
-    ///   is a conflict;
+    ///   is a different policy of the same kind (a second `v=spf1`), or the
+    ///   name holds one record by its nature (a DKIM selector, an ownership
+    ///   registry name) and has a different one, which is a conflict;
     /// - A, AAAA, CNAME: a single existing value is replaced, several are a
     ///   conflict;
     /// - any other type with other values there: a conflict naming them.

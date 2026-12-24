@@ -1828,6 +1828,48 @@ async fn set_record_never_replaces_or_doubles_a_different_policy_of_the_same_kin
     }
 }
 
+/// A DKIM key record need not start with `v=DKIM1`, so two different keys
+/// at one selector do not always look like the same kind of policy. A
+/// selector holds one key all the same: a second TXT record there fails
+/// every signature made with either.
+#[tokio::test]
+async fn set_record_never_adds_a_second_txt_record_at_a_dkim_selector() {
+    for (existing, requested) in [
+        // The key that is there carries no version tag.
+        ("k=rsa; p=OLDKEY", "v=DKIM1; k=rsa; p=NEWKEY"),
+        // Neither does the new one.
+        ("v=DKIM1; k=rsa; p=OLDKEY", "k=rsa; p=NEWKEY"),
+    ] {
+        let server = MockServer::start().await;
+        mount_zone_lookup(&server).await;
+        let held = encode_txt_presentation(existing);
+        Mock::given(method("GET"))
+            .and(path("/domains/example.com/rrsets/temps._domainkey/TXT/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(rrset_json("temps._domainkey", &[held.as_str()])),
+            )
+            .mount(&server)
+            .await;
+        refuse_writes(&server).await;
+
+        let error = provider(&server)
+            .set_record("example.com", stateful_txt("temps._domainkey", requested))
+            .await
+            .expect_err("the selector already has a key");
+
+        assert!(
+            matches!(&error, DnsError::RecordConflict { reason, .. }
+                if reason.contains("DKIM selector") && reason.contains("OLDKEY")),
+            "{error:?}"
+        );
+    }
+    assert!(DeSecProvider::is_dkim_selector("s1._domainkey.mail"));
+    assert!(DeSecProvider::is_dkim_selector("a.b._DomainKey"));
+    assert!(!DeSecProvider::is_dkim_selector("_domainkey"));
+    assert!(!DeSecProvider::is_dkim_selector("_acme-challenge"));
+}
+
 #[tokio::test]
 async fn set_record_of_an_mx_next_to_other_mx_values_is_a_conflict_that_names_them() {
     let server = MockServer::start().await;
