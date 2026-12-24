@@ -48,7 +48,7 @@ pub fn invalid_term(policy: &str) -> Option<&str> {
                 _ => return false,
             };
             *seen += 1;
-            *seen > 1 || value.is_empty()
+            *seen > 1 || !is_domain(value)
         })
 }
 
@@ -64,13 +64,12 @@ fn modifier(term: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether `term`, without its qualifier, is one of the mechanisms of §5 with
-/// an argument of the right kind. A domain is only checked to be there: it may
-/// hold macros.
+/// an argument of the right kind.
 fn is_mechanism(term: &str) -> bool {
     let end = term.find([':', '/']).unwrap_or(term.len());
     let (name, argument) = term.split_at(end);
     let domain = argument.strip_prefix(':');
-    let has_domain = domain.is_some_and(|domain| !domain.is_empty());
+    let has_domain = domain.is_some_and(is_domain);
     match name.to_ascii_lowercase().as_str() {
         "all" => argument.is_empty(),
         "include" | "exists" => has_domain,
@@ -80,12 +79,46 @@ fn is_mechanism(term: &str) -> bool {
             let macros = argument.rfind('}').map_or(0, |end| end + 1);
             let at = argument[macros..].find('/').map(|at| macros + at);
             let (host, prefixes) = argument.split_at(at.unwrap_or(argument.len()));
-            (host.is_empty() || host.len() > 1) && has_valid_prefixes(prefixes)
+            (host.is_empty() || host.strip_prefix(':').is_some_and(is_domain))
+                && has_valid_prefixes(prefixes)
         }
         "ip4" => domain.is_some_and(|net| network::<std::net::Ipv4Addr>(net, 32).is_some()),
         "ip6" => domain.is_some_and(|net| network::<std::net::Ipv6Addr>(net, 128).is_some()),
         _ => false,
     }
+}
+
+/// Whether `text` can be the domain of a term: there, and every `%` in it
+/// starting a macro (§7.1), whose expansion is not known here.
+fn is_domain(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        let escape = &rest[at + 1..];
+        if let Some(after) = escape.strip_prefix(['%', '_', '-']) {
+            rest = after;
+            continue;
+        }
+        match escape.strip_prefix('{').and_then(|m| m.split_once('}')) {
+            Some((expansion, after)) if is_macro(expansion) => rest = after,
+            _ => return false,
+        }
+    }
+    !text.is_empty()
+}
+
+/// Whether `text` is what a macro holds between its braces: a letter, how many
+/// labels to keep, `r` to reverse them, and the delimiters. The letters `c`,
+/// `r` and `t` are for the text of an explanation, never for a domain.
+fn is_macro(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(|c: char| "slodiphv".contains(c.to_ascii_lowercase()))
+    else {
+        return false;
+    };
+    let after_count = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let count = &rest[..rest.len() - after_count.len()];
+    let delimiters = after_count.strip_prefix(['r', 'R']).unwrap_or(after_count);
+    (count.is_empty() || count.bytes().any(|digit| digit != b'0'))
+        && delimiters.chars().all(|c| ".-+,/_=".contains(c))
 }
 
 /// Whether `text` is the optional `/ip4-length` and `//ip6-length` that may end
@@ -294,6 +327,14 @@ mod tests {
             ("mx//129", 1),
             ("mx/", 1),
             ("a:%{l/}.example.net/33", 1),
+            ("exists:%{z}.example.net", 1),
+            ("include:%{c}.example.net", 1),
+            ("ptr:%{}.example.net", 1),
+            ("a:%{d", 1),
+            ("mx:%d.example.net", 1),
+            ("a:%{d0}.example.net", 1),
+            ("exists:%{ir2}.example.net", 1),
+            ("redirect=%{z}.example.net", 1),
             ("ip4", 1),
             ("ip4:192.0.2.300", 1),
             ("ip4:192.0.2.0/33", 1),
@@ -324,6 +365,8 @@ mod tests {
             "V=SPF1  A  ?MX  -ALL",
             "v=spf1 a:example.net mx:example.net/24 a/24//64 mx//64 a:example.net//64 ~all",
             "v=spf1 a:%{l1r/}._spf.example.net mx:%{l/}.example.net/24//64 -all",
+            "v=spf1 exists:%{I10R.-+,/_=}.a%%b%_c%-d.example.net redirect=%{d2}",
+            "v=spf1 a:example.net/33%{d} -all",
             "v=spf1 ptr ptr:example.net exists:%{i}._spf.example.net ~all",
             "v=spf1 ip4:192.0.2.1 ip4:192.0.2.0/24 ip6:2001:db8::/32 ip6:2001:db8::1 -all",
             "v=spf1 include:%{d}.example.net exp=why.example.net redirect=_spf.example.net",
