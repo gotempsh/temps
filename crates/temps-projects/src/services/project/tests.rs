@@ -10675,7 +10675,7 @@ async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved()
         .await
         .unwrap()
         .expect("a new project has an environment");
-    let approved = Clearance::Approved {
+    let approved = temps_core::Clearance::Approved {
         request_id: 41,
         action: "deploy_to_protected_environment".to_string(),
         held_state: Some(deploy_state(&project, &environment)),
@@ -10714,7 +10714,7 @@ async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved()
         request_id: 41,
         built_from: row.built_from(),
     };
-    assert_eq!(queued().await, [as_approved.clone()]);
+    assert_eq!(queued().await, std::slice::from_ref(&as_approved));
 
     let mut elsewhere: projects::ActiveModel = row.into();
     elsewhere.repo_name = Set("elsewhere".to_string());

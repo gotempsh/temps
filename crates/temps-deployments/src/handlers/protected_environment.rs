@@ -1007,7 +1007,15 @@ mod tests {
             )
             .await;
             match outcome {
-                Ok(()) => assert!(passes),
+                Ok(clearance) => {
+                    assert!(passes);
+                    // The write is handed what was approved, to check again.
+                    assert!(matches!(
+                        clearance,
+                        temps_core::Clearance::Approved { request_id: 3, held_state: Some(held), .. }
+                            if held == held_state
+                    ));
+                }
                 Err(problem) => {
                     assert!(!passes);
                     assert_eq!(problem.status_code, StatusCode::CONFLICT);
@@ -1046,7 +1054,7 @@ mod tests {
             ProtectedOperation::Promote,
             ProtectedOperation::Rollback,
         ] {
-            ask(&harness, operation, false, None)
+            let _: temps_core::Clearance = ask(&harness, operation, false, None)
                 .await
                 .expect("an unprotected environment passes");
         }
@@ -1062,7 +1070,7 @@ mod tests {
             ProtectedOperation::Promote,
             ProtectedOperation::Rollback,
         ] {
-            ask(&harness, operation, true, None)
+            let _: temps_core::Clearance = ask(&harness, operation, true, None)
                 .await
                 .expect("allowed by the policy");
         }
@@ -1127,9 +1135,10 @@ mod tests {
         .expect_err("an approval for a promotion does not open a rollback");
         assert_eq!(mismatch.status_code, StatusCode::CONFLICT);
 
-        ask(&harness, ProtectedOperation::Promote, true, Some(&approved))
-            .await
-            .expect("the approval opens its own gate");
+        let _: temps_core::Clearance =
+            ask(&harness, ProtectedOperation::Promote, true, Some(&approved))
+                .await
+                .expect("the approval opens its own gate");
         assert!(approved.was_claimed());
         assert!(
             harness.recorded().is_empty(),
@@ -1141,9 +1150,10 @@ mod tests {
     async fn an_approval_still_counts_when_the_environment_was_unprotected_meanwhile() {
         let harness = Harness::new(SensitiveActionDecision::RequireApproval);
         let approved = ApprovedChange::new(3, "deploy_to_protected_environment");
-        ask(&harness, ProtectedOperation::Deploy, false, Some(&approved))
-            .await
-            .expect("approved");
+        let _: temps_core::Clearance =
+            ask(&harness, ProtectedOperation::Deploy, false, Some(&approved))
+                .await
+                .expect("approved");
         assert!(approved.was_claimed());
     }
 

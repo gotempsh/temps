@@ -444,6 +444,8 @@ async fn turning_approvals_on_saves_and_audits_when_someone_else_could_approve()
         .append_query_results([Vec::<approval_settings::Model>::new()])
         .append_query_results([Vec::<approval_settings::Model>::new()])
         .append_query_results([count(1)])
+        // The actor's account, locked in the order an account change takes.
+        .append_query_results([Vec::<temps_entities::users::Model>::new()])
         // The settings lock, then the save.
         .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)]);
@@ -626,6 +628,8 @@ async fn saving_the_settings_unchanged_while_on_is_not_held() {
         .append_query_results([vec![settings_row(true)]])
         // Who else could approve: for the save, then for the answer.
         .append_query_results([count(1)])
+        // The actor's account, locked in the order an account change takes.
+        .append_query_results([Vec::<temps_entities::users::Model>::new()])
         .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)]);
     let app = app_with(db, SensitiveActionDecision::RequireApproval);
@@ -648,6 +652,8 @@ async fn an_approved_settings_change_is_saved() {
     let db = mock()
         .append_query_results([vec![settings_row(true)]])
         .append_query_results([vec![settings_row(true)]])
+        // The actor's account, locked in the order an account change takes.
+        .append_query_results([Vec::<temps_entities::users::Model>::new()])
         .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)]);
     let app = app_with(db, SensitiveActionDecision::RequireApproval);
@@ -687,6 +693,8 @@ async fn an_approved_settings_change_needs_an_approver_for_who_asked_not_for_who
         .append_query_results([vec![settings_row(true)]])
         .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)])
+        // The actor's account, locked in the order an account change takes.
+        .append_query_results([Vec::<temps_entities::users::Model>::new()])
         .append_query_results([count(0)]);
     let app = app_with(db, SensitiveActionDecision::RequireApproval);
     let approved = ApprovedChange::new(1, "change_approval_settings".to_string())

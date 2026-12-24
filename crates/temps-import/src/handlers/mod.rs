@@ -357,7 +357,7 @@ mod tests {
         assert!(asked < ran, "the import runs before the policy is asked");
         let guard = &body[..asked];
         assert!(
-            guard.ends_with("if !dry_run {\n        temps_authz::"),
+            guard.ends_with("if !dry_run {\n        let _: temps_core::Clearance = temps_authz::"),
             "only a dry run, which creates nothing, skips the question"
         );
     }

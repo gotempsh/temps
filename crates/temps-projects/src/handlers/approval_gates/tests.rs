@@ -281,7 +281,7 @@ async fn with_approvals_off_the_compose_policy_change_is_let_through_for_every_c
     for stored in [None, Some(false)] {
         for (who, auth, _) in callers() {
             let (gate, recorded) = default_gate(stored, 1);
-            compose_security_policy(
+            let _: temps_core::Clearance = compose_security_policy(
                 call(
                     &gate,
                     &auth,
@@ -303,7 +303,7 @@ async fn with_approvals_off_creating_a_project_is_let_through_for_every_caller()
     for stored in [None, Some(false)] {
         for (who, auth, _) in callers() {
             let (gate, recorded) = default_gate(stored, 2);
-            create_project(
+            let _: temps_core::Clearance = create_project(
                 call(
                     &gate,
                     &auth,
@@ -315,7 +315,7 @@ async fn with_approvals_off_creating_a_project_is_let_through_for_every_caller()
             )
             .await
             .unwrap_or_else(|problem| panic!("{who} was stopped: {problem:?}"));
-            create_project_from_template(
+            let _: temps_core::Clearance = create_project_from_template(
                 call(
                     &gate,
                     &auth,
@@ -1324,7 +1324,7 @@ async fn a_pipeline_to_an_unprotected_environment_is_never_asked_about() {
     // Approvals on, and still no settings read: the mock holds none.
     let (gate, recorded) = default_gate(Some(true), 0);
     let (_, auth, _) = callers().remove(0);
-    deploy_to_protected_environment(
+    let _: temps_core::Clearance = deploy_to_protected_environment(
         call(
             &gate,
             &auth,
@@ -1346,7 +1346,7 @@ async fn with_approvals_off_a_pipeline_to_a_protected_environment_runs_for_every
     let callers = callers();
     let (gate, recorded) = default_gate(Some(false), callers.len());
     for (who, auth, _) in callers {
-        deploy_to_protected_environment(
+        let _: temps_core::Clearance = deploy_to_protected_environment(
             call(
                 &gate,
                 &auth,
@@ -1681,7 +1681,7 @@ async fn hold_and_run(
 #[tokio::test]
 async fn an_approved_pipeline_is_stale_once_the_source_or_the_build_changed() {
     use temps_entities::preset::{Preset, PresetConfig};
-    hold_and_run(project_row(), project_row(), None)
+    let _: temps_core::Clearance = hold_and_run(project_row(), project_row(), None)
         .await
         .expect("the project is as it was");
 
