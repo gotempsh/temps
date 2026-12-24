@@ -78,7 +78,10 @@ but does not verify. Pass it to the installer as
 `curl -fsSL https://temps.sh/install.sh | bash -s -- --allow-unsigned <tag>`.
 
 Enterprise Edition binaries (`temps upgrade --tier ee`) come from the
-license-gated download proxy and are checked against its checksum only.
+license-gated download proxy. `temps upgrade` checks the checksum and a signature
+made with a release key that the `temps` binary carries. A release without a
+signature is refused unless you name it and pass `--allow-unsigned`; one that is
+present but wrong is always refused.
 
 The main container image is signed by digest and carries a GitHub build
 provenance attestation for that digest. Image tags drop the leading `v` (release

@@ -13301,6 +13301,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "p256 0.14.0",
  "pingora-openssl",
  "rand 0.10.5",
  "rcgen",
