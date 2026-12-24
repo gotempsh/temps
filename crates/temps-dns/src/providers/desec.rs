@@ -589,19 +589,11 @@ impl DeSecProvider {
     async fn write_rrset(
         &self,
         domain: &str,
-        subname: &str,
-        record_type: &str,
-        records: &[String],
-        ttl: u32,
+        request: &DeSecRrsetWrite<'_>,
         exists: bool,
         attempt: u32,
     ) -> Result<RrsetWriteOutcome, DnsError> {
-        let request = DeSecRrsetWrite {
-            subname,
-            record_type,
-            records,
-            ttl,
-        };
+        let (subname, record_type) = (request.subname, request.record_type);
         let url = if exists {
             self.rrset_endpoint(domain, subname, record_type)?
         } else {
@@ -614,7 +606,7 @@ impl DeSecProvider {
         };
         let operation = if exists { "update" } else { "create" };
         let context = format!("{operation} {record_type} RRset '{subname}' in zone {domain}");
-        let body = serde_json::to_vec(&request).map_err(DnsError::Serialization)?;
+        let body = serde_json::to_vec(request).map_err(DnsError::Serialization)?;
         let Some(response) = self
             .send_write(method, url, Some(&body), &context, attempt)
             .await?
@@ -704,10 +696,12 @@ impl DeSecProvider {
             } else {
                 self.write_rrset(
                     zone,
-                    subname,
-                    record_type,
-                    &records,
-                    ttl,
+                    &DeSecRrsetWrite {
+                        subname,
+                        record_type,
+                        records: &records,
+                        ttl,
+                    },
                     existing.is_some(),
                     attempt,
                 )
