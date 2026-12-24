@@ -1302,6 +1302,22 @@ mod deployment_response_tests {
     }
 
     #[test]
+    fn the_response_names_the_image_and_the_digest_a_deployment_runs() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let pinned = format!("registry.example.com:5000/team/app@{digest}");
+        let mut resolved = deployment(false, None);
+        resolved.resolved_image = Some(pinned.clone());
+        let json =
+            serde_json::to_value(DeploymentResponse::from_service_deployment(resolved)).unwrap();
+        assert_eq!(json["resolved_image"], serde_json::json!(pinned));
+        assert_eq!(json["image_digest"], serde_json::json!(digest));
+
+        let unresolved = DeploymentResponse::from_service_deployment(deployment(false, None));
+        assert_eq!(unresolved.resolved_image, None);
+        assert_eq!(unresolved.image_digest, None);
+    }
+
+    #[test]
     fn a_response_from_an_older_server_reads_as_not_root() {
         let mut json = serde_json::to_value(DeploymentResponse::from_service_deployment(
             deployment(true, Some("0")),

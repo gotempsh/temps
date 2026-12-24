@@ -32,11 +32,10 @@ pub(crate) async fn continued_image(
         .filter(deployments::Column::EnvironmentId.eq(environment_id))
         .one(db)
         .await
-        .map_err(|e| {
-            JobProcessorError::DatabaseError(format!(
-                "load deployment {deployment_id} of project {} to repeat its image: {e}",
-                job.project_id
-            ))
+        .map_err(|source| JobProcessorError::RepeatedDeployment {
+            deployment_id,
+            project_id: job.project_id,
+            source,
         })?;
     let same_image = |deployment: &deployments::Model| {
         deployment

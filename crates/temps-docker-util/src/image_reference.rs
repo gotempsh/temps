@@ -291,8 +291,9 @@ pub fn digest_in_repository(reference: &ImageReference, repo_digests: &[String])
 /// The name to `docker save` an image under when it is known by digest: an
 /// archive saved by digest names no image, so whoever loads it could not find
 /// it again. One of the image's own `tags`, of the same repository when there
-/// is one; `reference` itself when it is not a digest. `None` when the image
-/// has a digest only.
+/// is one; `reference` itself when it is not a digest. With no such tag, its
+/// [`transferred_name`] if it has that. `None` when the image has a digest
+/// only.
 pub fn name_to_export(reference: &str, tags: &[String]) -> Option<String> {
     if !reference.contains('@') {
         return Some(reference.to_string());
@@ -300,6 +301,7 @@ pub fn name_to_export(reference: &str, tags: &[String]) -> Option<String> {
     let wanted = ImageReference::parse(reference).ok();
     // The archive names the image on the node too, where such a name stands
     // for one digest.
+    let own_name = tags.iter().find(|tag| is_named_after(tag, reference));
     let mut tags = tags.iter().filter(|tag| !is_transferred_name(tag));
     let same_repository = |tag: &&String| {
         matches!(
@@ -310,6 +312,7 @@ pub fn name_to_export(reference: &str, tags: &[String]) -> Option<String> {
     tags.clone()
         .find(same_repository)
         .or_else(|| tags.next())
+        .or(own_name)
         .cloned()
 }
 
@@ -328,6 +331,28 @@ pub fn transferred_name(reference: &str) -> Option<String> {
         "{}:{TRANSFERRED_TAG_PREFIX}{digits}",
         reference.name()
     ))
+}
+
+/// Whether an image with this `id` and these `repo_digests` is, by its
+/// content, the one the digest in `reference` names. The ID is that digest on
+/// Docker's containerd image store, and a pulled image lists it. `false` also
+/// when the daemon says neither: a name alone never counts, because anybody
+/// who can push to the repository can give a tag any name.
+pub fn is_content_of(reference: &str, id: &str, repo_digests: &[String]) -> bool {
+    let Ok(reference) = ImageReference::parse(reference) else {
+        return false;
+    };
+    let Some(digest) = reference.digest() else {
+        return false;
+    };
+    id == digest || digest_in_repository(&reference, repo_digests).as_deref() == Some(digest)
+}
+
+/// Whether `tag` is the [`transferred_name`] of `reference`, in any spelling
+/// (Docker lists `nginx:1` for `docker.io/library/nginx:1`).
+pub fn is_named_after(tag: &str, reference: &str) -> bool {
+    transferred_name(reference)
+        .is_some_and(|name| canonical_image_reference(tag) == canonical_image_reference(&name))
 }
 
 fn is_transferred_name(name: &str) -> bool {
@@ -630,15 +655,44 @@ mod tests {
         assert!(ImageReference::parse(&name).is_ok(), "{name}");
         assert_eq!(transferred_name("ghcr.io/org/app:v2"), None);
 
-        // Such a name is never sent along: on the node it could replace the
-        // copy it stands for.
+        // Such a name is sent along only when it stands for this very image
+        // and nothing else names it: on the node, another image's name could
+        // replace the copy it stands for.
         let pinned = format!("ghcr.io/org/app@{}", DIGEST);
-        let tags = [name, "ghcr.io/org/app:v2".to_string()];
+        let tags = [name.clone(), "ghcr.io/org/app:v2".to_string()];
         assert_eq!(
             name_to_export(&pinned, &tags).as_deref(),
             Some("ghcr.io/org/app:v2")
         );
-        assert_eq!(name_to_export(&pinned, &tags[..1]), None);
+        assert_eq!(name_to_export(&pinned, &tags[..1]), Some(name));
+        // Docker lists the images of Docker Hub by their short name.
+        let short = format!("nginx:temps-{digits}");
+        let hub = format!("docker.io/library/nginx@{DIGEST}");
+        assert_eq!(
+            name_to_export(&hub, std::slice::from_ref(&short)),
+            Some(short)
+        );
+        let other = format!("ghcr.io/org/app:temps-{}", "b".repeat(64));
+        assert_eq!(name_to_export(&pinned, &[other]), None);
+    }
+
+    #[test]
+    fn an_image_is_known_by_its_content_and_not_by_its_name() {
+        let pinned = format!("ghcr.io/org/app@{DIGEST}");
+        let other = format!("sha256:{}", "b".repeat(64));
+        assert!(is_content_of(&pinned, DIGEST, &[]));
+        assert!(is_content_of(
+            &pinned,
+            &other,
+            std::slice::from_ref(&pinned)
+        ));
+        assert!(!is_content_of(&pinned, &other, &[]));
+        assert!(!is_content_of(
+            &pinned,
+            &other,
+            &[format!("ghcr.io/org/app@{other}")]
+        ));
+        assert!(!is_content_of("ghcr.io/org/app:v1", DIGEST, &[]));
     }
 
     /// Housekeeping and retention compare spellings with

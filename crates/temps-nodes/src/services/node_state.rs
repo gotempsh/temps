@@ -31,7 +31,7 @@ use temps_deployer::{
     ContainerDeployer, ContainerLogConfig, ContainerStatus, DeployRequest, DeployerError,
     ImageBuilder, ImageImportStream, ResourceLimits,
 };
-use temps_docker_util::image_reference::{name_to_export, transferred_name};
+use temps_docker_util::image_reference::{is_content_of, name_to_export, transferred_name};
 use temps_entities::deployment_config::DeploymentConfig;
 use temps_entities::{environments, nodes, projects};
 use temps_workload::stream::{
@@ -345,6 +345,19 @@ fn oci_reference(artifact: &Artifact) -> Result<String, DriverError> {
     }
 }
 
+/// Name an image that has a digest but no tag here, so that it can be sent.
+/// `None` when it cannot be named; the node pulls the image then.
+async fn name_after_digest(images: &dyn ImageBuilder, reference: &str) -> Option<String> {
+    let name = transferred_name(reference)?;
+    match images.tag_image(reference, &name).await {
+        Ok(()) => Some(name),
+        Err(error) => {
+            tracing::warn!(image = %reference, %error, "could not name an untagged image to send it to a node");
+            None
+        }
+    }
+}
+
 /// `archive`, Docker's export of `name`, which breaks off instead of ending
 /// when `name` no longer means `image_id`. Docker exports by name, and a pull
 /// that moved it in the meantime can have put another image into the archive.
@@ -564,11 +577,27 @@ impl RuntimeDriver for AgentApiDriver {
                 local_ref: reference,
             });
         }
+        // An earlier transfer left it under a name made from the digest. A tag
+        // of that name can also come from the registry, so the content decides.
+        if let Some(name) = transferred_name(&reference) {
+            if let Ok(held) = self.remote.inspect_image(&name).await {
+                if is_content_of(&reference, &held.id, &held.repo_digests) {
+                    return Ok(PreparedArtifact {
+                        artifact: artifact.clone(),
+                        local_ref: name,
+                    });
+                }
+            }
+        }
         if let Some(local) = &self.local_images {
-            // An image known only by its digest has no name to import it
-            // under; the node pulls that one below.
             let exported = match local.inspect_image(&reference).await {
-                Ok(image) => name_to_export(&reference, &image.tags).map(|name| (name, image.id)),
+                Ok(image) => {
+                    let name = match name_to_export(&reference, &image.tags) {
+                        Some(name) => Some(name),
+                        None => name_after_digest(local.as_ref(), &reference).await,
+                    };
+                    name.map(|name| (name, image.id))
+                }
                 Err(_) => None,
             };
             if let Some((name, image_id)) = exported {
@@ -1079,6 +1108,7 @@ mod tests {
     /// from `ids` (the last one repeats).
     struct OneImage {
         ids: std::sync::Mutex<Vec<&'static str>>,
+        tags: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -1102,6 +1132,10 @@ mod tests {
         ) -> Result<String, temps_deployer::BuilderError> {
             unimplemented!("not used")
         }
+        async fn tag_image(&self, _: &str, tag: &str) -> Result<(), temps_deployer::BuilderError> {
+            self.tags.lock().unwrap().push(tag.to_string());
+            Ok(())
+        }
         async fn save_image(
             &self,
             _: &str,
@@ -1113,7 +1147,10 @@ mod tests {
             &self,
             name: &str,
         ) -> Result<temps_deployer::ImageImportStream, temps_deployer::BuilderError> {
-            assert_eq!(name, "registry.example.test/app:1", "Docker exports by tag");
+            assert!(
+                self.tags.lock().unwrap().iter().any(|tag| tag == name),
+                "Docker exports by tag, not '{name}'"
+            );
             Ok(Box::pin(futures::stream::iter([Ok(bytes::Bytes::from(
                 "archive",
             ))])))
@@ -1144,7 +1181,7 @@ mod tests {
                 os: "linux".to_string(),
                 platform: "linux/amd64".to_string(),
                 size_bytes: 0,
-                tags: vec!["registry.example.test/app:1".to_string()],
+                tags: self.tags.lock().unwrap().clone(),
                 created: None,
                 working_dir: None,
                 config: None,
@@ -1157,7 +1194,9 @@ mod tests {
     }
 
     /// The image a node gets for a digest is kept under a name made from it,
-    /// and refused when its tag moved while it was exported.
+    /// and refused when its tag moved while it was exported. An image whose tag
+    /// names a newer one by now is sent under that name too. One the node has
+    /// under it is not sent again, unless the content is another image's.
     #[tokio::test]
     async fn an_image_sent_to_a_node_is_the_one_asked_for_and_stays_it() {
         use axum::{
@@ -1170,10 +1209,26 @@ mod tests {
 
         let digits = "a".repeat(64);
         let held_as = format!("registry.example.test/app:temps-{digits}");
-        for (ids, expected) in [
-            (vec!["sha256:one"], Some(held_as.clone())),
-            (vec!["sha256:one", "sha256:two"], None),
+        let tag = || vec!["registry.example.test/app:1".to_string()];
+        let wanted = format!("sha256:{digits}");
+        for (ids, tags, on_node, expected) in [
+            (vec!["sha256:one"], tag(), None, Some(held_as.clone())),
+            (vec!["sha256:one", "sha256:two"], tag(), None, None),
+            (vec!["sha256:one"], vec![], None, Some(held_as.clone())),
+            (
+                vec!["sha256:one"],
+                tag(),
+                Some(wanted.clone()),
+                Some(held_as.clone()),
+            ),
+            (
+                vec!["sha256:one"],
+                tag(),
+                Some("sha256:other".to_string()),
+                Some(held_as.clone()),
+            ),
         ] {
+            let reused = on_node.as_ref() == Some(&wanted);
             let names = Names::default();
             let agent = Router::new()
                 .route(
@@ -1192,7 +1247,17 @@ mod tests {
                         },
                     ),
                 )
-                .fallback(|| async { Json(serde_json::json!({ "success": true, "data": false })) })
+                .fallback(move |uri: axum::http::Uri| {
+                    // An agent answers an inspection with the bare image.
+                    let answer = match &on_node {
+                        Some(id) if uri.path().ends_with("/inspect") => serde_json::json!({
+                            "id": id, "architecture": "amd64", "os": "linux",
+                            "platform": "linux/amd64", "size_bytes": 0, "tags": [],
+                        }),
+                        _ => serde_json::json!({ "success": true, "data": false }),
+                    };
+                    async move { Json(answer) }
+                })
                 .with_state(names.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1200,6 +1265,7 @@ mod tests {
             let remote = RemoteNodeDeployer::new(url, "token".into(), "worker-a".into()).unwrap();
             let store = OneImage {
                 ids: std::sync::Mutex::new(ids),
+                tags: std::sync::Mutex::new(tags),
             };
             let driver = AgentApiDriver::new(
                 2,
@@ -1218,7 +1284,11 @@ mod tests {
             server.abort();
             assert_eq!(
                 *names.lock().unwrap(),
-                expected.iter().cloned().collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .filter(|_| !reused)
+                    .cloned()
+                    .collect::<Vec<_>>(),
                 "a name is given to the right image only"
             );
             match (prepared, expected) {

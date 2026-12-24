@@ -2708,6 +2708,17 @@ impl DeployImageJob {
                 }
             }
             Ok(false) => {
+                if let Some(name) = self.sent_copy_on_node(image_tag, remote, context).await {
+                    self.log(
+                        context,
+                        format!(
+                            "Image '{image_tag}' was sent to node '{node_name}' before; using \
+                             that copy ('{name}')"
+                        ),
+                    )
+                    .await?;
+                    return Ok(name);
+                }
                 self.log(
                     context,
                     format!(
@@ -2848,6 +2859,44 @@ impl DeployImageJob {
             .map(|()| held())
     }
 
+    /// The name of the copy of `image_tag` an earlier transfer left on the
+    /// node. The node does not know that copy by its registry digest, and a
+    /// tag of that name can also come from the registry, so the copy counts
+    /// only when its content is the image asked for. `None` when there is no
+    /// such copy, or none the node can run.
+    async fn sent_copy_on_node(
+        &self,
+        image_tag: &str,
+        remote: &Arc<temps_deployer::remote::RemoteNodeDeployer>,
+        context: &WorkflowContext,
+    ) -> Option<String> {
+        use temps_docker_util::image_reference::{is_content_of, transferred_name};
+
+        let name = transferred_name(image_tag)?;
+        if !matches!(remote.image_exists(&name).await, Ok(true)) {
+            return None;
+        }
+        let held = remote.image_identity(&name).await.ok()?;
+        let is_the_image = is_content_of(image_tag, &held.id, &held.repo_digests)
+            || self
+                .expected_image_identity(context)
+                .is_some_and(|expected| expected.matches(&held));
+        if !is_the_image {
+            tracing::warn!(
+                image = %image_tag,
+                node = %remote.node_name(),
+                held_as = %name,
+                held_id = %held.id,
+                "Not using the node's copy: nothing but its name says it is this image"
+            );
+            return None;
+        }
+        self.node_image_platform_mismatch(&name, remote)
+            .await
+            .is_none()
+            .then_some(name)
+    }
+
     /// The name this server's copy of `image_tag` can be sent to a node under.
     async fn name_to_export(
         &self,
@@ -2866,10 +2915,28 @@ impl DeployImageJob {
         if let Some(name) = temps_docker_util::image_reference::name_to_export(image_tag, &tags) {
             return Ok(name);
         }
+        // The copy here has a digest but no tag, for example once its tag was
+        // pulled again and names a newer image. A node cannot load an archive
+        // that names nothing, so the copy gets the name the node will use.
+        let named = match (
+            self.image_builder.as_ref(),
+            temps_docker_util::image_reference::transferred_name(image_tag),
+        ) {
+            (Some(image_builder), Some(name)) => image_builder
+                .tag_image(image_tag, &name)
+                .await
+                .map(|()| name)
+                .map_err(|error| error.to_string()),
+            _ => Err("no name can be made for it".to_string()),
+        };
+        let reason = match named {
+            Ok(name) => return Ok(name),
+            Err(reason) => reason,
+        };
         let msg = format!(
             "Image '{image_tag}' cannot be sent to node '{node_name}' from this server: the copy \
-             here has a digest but no tag, and Docker cannot export one without a tag. Make sure \
-             the node can reach the registry"
+             here has a digest but no tag, and naming it failed ({reason}). Make sure the node \
+             can reach the registry"
         );
         self.log_at(context, LogLevel::Error, format!("ERROR: {msg}"))
             .await?;
