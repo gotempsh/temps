@@ -114,10 +114,16 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
   }
 }
 
-function escapeForMdx(text: string): string {
-  // Wrap substrings containing curly braces in backticks so MDX
-  // doesn't interpret them as JSX expressions.
-  return text.replace(/('[^']*\{[^']*')/g, '`$1`')
+// MDX reads `<` as the start of a JSX tag and `{` as an expression, so prose
+// with a placeholder such as `worker-<random>` would not compile. Inline code
+// is literal in MDX and stays as written.
+export function escapeForMdx(text: string): string {
+  return text
+    .split(/(`[^`]*`)/)
+    .map((part, index) =>
+      index % 2 === 1 ? part : part.replace(/[<{]/g, '\\$&')
+    )
+    .join('')
 }
 
 export function generateMarkdown(
@@ -126,6 +132,7 @@ export function generateMarkdown(
   format: 'markdown' | 'mdx' = 'markdown'
 ): string {
   let md = ''
+  const prose = (text: string) => (format === 'mdx' ? escapeForMdx(text) : text)
 
   for (const cmd of commands) {
     const heading = '#'.repeat(level)
@@ -135,7 +142,7 @@ export function generateMarkdown(
     md += `${heading} \`${cmd.name}${cmd.arguments ? ` ${cmd.arguments}` : ''}\`${aliasText}\n\n`
 
     if (cmd.description) {
-      md += `${cmd.description}\n\n`
+      md += `${prose(cmd.description)}\n\n`
     }
 
     if (cmd.options.length > 0) {
@@ -147,10 +154,7 @@ export function generateMarkdown(
         const defaultVal =
           opt.defaultValue !== undefined ? `\`${opt.defaultValue}\`` : '-'
         const required = opt.required ? 'Yes' : 'No'
-        let escapedDesc = opt.description.replace(/\|/g, '\\|')
-        if (format === 'mdx') {
-          escapedDesc = escapeForMdx(escapedDesc)
-        }
+        const escapedDesc = prose(opt.description.replace(/\|/g, '\\|'))
         md += `| \`${opt.flags.replace(/\|/g, '\\|')}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
       }
       md += '\n'
@@ -161,7 +165,7 @@ export function generateMarkdown(
       for (const sub of cmd.subcommands) {
         const subAliases =
           sub.aliases.length > 0 ? ` (\`${sub.aliases.join('`, `')}\`)` : ''
-      md += `- \`${sub.name.split(' ').pop()}\`${subAliases}${sub.description ? ` - ${sub.description}` : ''}\n`
+      md += `- \`${sub.name.split(' ').pop()}\`${subAliases}${sub.description ? ` - ${prose(sub.description)}` : ''}\n`
       }
       md += '\n'
 

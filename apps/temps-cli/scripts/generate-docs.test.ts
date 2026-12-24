@@ -111,3 +111,21 @@ test('a pipe in an option flag is escaped so it does not split the table row', (
     expect(row.replace(/\\\|/g, '').split('|')).toHaveLength(6)
   }
 })
+
+test('placeholders and braces in descriptions are literal text in MDX', () => {
+  const parent = new Command('fixture').description('Make <member> the hub')
+  parent
+    .command('join')
+    .description('Named worker-<random>, see `temps join <node>`')
+    .option('--config <json>', 'Settings, e.g. {"path":"/healthz"} (<=1 MiB)')
+  const info = extractCommandInfo(parent)
+
+  const mdx = generateMarkdown([info], 2, 'mdx')
+  expect(mdx).toContain('Make \\<member> the hub')
+  expect(mdx).toContain('- `join` - Named worker-\\<random>, see `temps join <node>`')
+  expect(mdx).toContain('Settings, e.g. \\{"path":"/healthz"} (\\<=1 MiB)')
+
+  const markdown = generateMarkdown([info])
+  expect(markdown).toContain('Make <member> the hub')
+  expect(markdown).toContain('e.g. {"path":"/healthz"} (<=1 MiB)')
+})

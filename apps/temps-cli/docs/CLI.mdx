@@ -235,7 +235,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 
 **Subcommands:**
 
-- `secrets` - Manage project secrets — mounted into the deployed container as files at /run/secrets/<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
+- `secrets` - Manage project secrets — mounted into the deployed container as files at /run/secrets/\<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
 - `list` (`ls`) - List all services
 - `create` (`new`) - Create a new service (git-based or manual deployment); add it to a project with `project-groups add`
 - `cloudflare-capability` (`delivery-capability`) - Show whether Cloudflare/Bunny delivery is ready and which one new services get by default
@@ -253,13 +253,13 @@ Manage services: each one deployable app (the console calls these Services). To 
 
 ### `projects secrets`
 
-Manage project secrets — mounted into the deployed container as files at /run/secrets/<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
+Manage project secrets — mounted into the deployed container as files at /run/secrets/\<KEY>, not environment variables. Distinct from `temps secrets` (agent/MCP-sandbox-scoped).
 
 **Subcommands:**
 
 - `get` - Show one project secret's metadata (the value is never returned)
 - `list` (`ls`) - List secrets for a project (values are never returned)
-- `create` (`add`) - Create a project secret (mounted at /run/secrets/<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
+- `create` (`add`) - Create a project secret (mounted at /run/secrets/\<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
 - `update` - Update a project secret (a redeploy is required for running containers to pick it up)
 - `delete` (`rm`) - Delete a project secret
 
@@ -290,20 +290,20 @@ List secrets for a project (values are never returned)
 
 #### `projects secrets create` (alias: `add`)
 
-Create a project secret (mounted at /run/secrets/<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
+Create a project secret (mounted at /run/secrets/\<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `-k, --key <key>` | Secret key — becomes the filename at /run/secrets/<KEY>. Letters, digits, underscore; must start with a letter or underscore. | - | Yes |
-| `-v, --value <value>` | Secret value on the command line (<=1 MiB; visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file | - | No |
+| `-k, --key <key>` | Secret key — becomes the filename at /run/secrets/\<KEY>. Letters, digits, underscore; must start with a letter or underscore. | - | Yes |
+| `-v, --value <value>` | Secret value on the command line (\<=1 MiB; visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file | - | No |
 | `-e, --environment <name>` | Scope to one environment (repeatable; default: all) | `` | No |
 | `-s, --service <name>` | Docker Compose service allowed to read this secret (repeatable; default: every service). Ignored for non-Compose projects, which deploy a single container. | `` | No |
 | `--include-in-preview` | Also mount this secret in preview environments | - | No |
-| `--value-file <path>` | Read the secret value (<=1 MiB) from a file, byte-for-byte (- reads stdin). Keeps it out of shell history | - | No |
-| `--value-stdin` | Read the secret value (<=1 MiB) from stdin, e.g. piped from a secret manager | - | No |
+| `--value-file <path>` | Read the secret value (\<=1 MiB) from a file, byte-for-byte (- reads stdin). Keeps it out of shell history | - | No |
+| `--value-stdin` | Read the secret value (\<=1 MiB) from stdin, e.g. piped from a secret manager | - | No |
 | `--literal` | Send a -v value that starts with @ as is, instead of reading it as a file path (deprecated form) | - | No |
 | `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
@@ -317,14 +317,14 @@ Update a project secret (a redeploy is required for running containers to pick i
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-k, --key <key>` | Key of the secret to update | - | Yes |
-| `-v, --value <value>` | New value on the command line (<=1 MiB; visible in shell history). `-v @path` is deprecated: use --value-file. Give no value source to keep the existing value. | - | No |
+| `-v, --value <value>` | New value on the command line (\<=1 MiB; visible in shell history). `-v @path` is deprecated: use --value-file. Give no value source to keep the existing value. | - | No |
 | `-e, --environment <name>` | Replace environment scoping (repeatable) | `` | No |
 | `-s, --service <name>` | Replace the Docker Compose service scope (repeatable). Pass none to keep the current scope; use --all-services to widen it back to every service. | `` | No |
 | `--all-services` | Deliver to every Compose service, clearing any per-service scope | - | No |
 | `--include-in-preview` | Include in preview environments | - | No |
 | `--no-include-in-preview` | Exclude from preview environments | - | No |
-| `--value-file <path>` | Read the new secret value (<=1 MiB) from a file, byte-for-byte (- reads stdin). Keeps it out of shell history | - | No |
-| `--value-stdin` | Read the new secret value (<=1 MiB) from stdin, e.g. piped from a secret manager | - | No |
+| `--value-file <path>` | Read the new secret value (\<=1 MiB) from a file, byte-for-byte (- reads stdin). Keeps it out of shell history | - | No |
+| `--value-stdin` | Read the new secret value (\<=1 MiB) from stdin, e.g. piped from a secret manager | - | No |
 | `--literal` | Send a -v value that starts with @ as is, instead of reading it as a file path (deprecated form) | - | No |
 | `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
@@ -387,10 +387,10 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-is-public-repo` | Set is_public_repo to false | - | No |
 | `--is-web-app` | The app serves HTTP (false for a worker with no port) | - | No |
 | `--no-is-web-app` | Set is_web_app to false | - | No |
-| `--managed-services <json>` | Managed services to create with the project and link to it; on a failure what was created is removed, and an error names anything that could not be, e.g. [{"name":"shop-db","service_type":"postgres","env_aliases":{"DATABASE_URL":"POSTGRES_URL"}}] (JSON) | - | No |
+| `--managed-services <json>` | Managed services to create with the project and link to it; on a failure what was created is removed, and an error names anything that could not be, e.g. [\{"name":"shop-db","service_type":"postgres","env_aliases":\{"DATABASE_URL":"POSTGRES_URL"}}] (JSON) | - | No |
 | `--performance-metrics-enabled` | Collect web performance metrics | - | No |
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
-| `--storage-service-env-aliases <json>` | Variable aliases per linked storage service, keyed by service id: app name to injected name, e.g. {"12":{"DATABASE_URL":"POSTGRES_URL"}} (JSON) | - | No |
+| `--storage-service-env-aliases <json>` | Variable aliases per linked storage service, keyed by service id: app name to injected name, e.g. \{"12":\{"DATABASE_URL":"POSTGRES_URL"}} (JSON) | - | No |
 | `--use-default-wildcard` | Give environments a hostname under the instance's wildcard domain | - | No |
 | `--no-use-default-wildcard` | Set use_default_wildcard to false | - | No |
 
@@ -454,7 +454,7 @@ Update service name and description
 | `--no-is-web-app` | Set is_web_app to false | - | No |
 | `--performance-metrics-enabled` | Collect web performance metrics | - | No |
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
-| `--preset-config <json>` | Preset-specific build settings as JSON, e.g. {"buildCommand":"bun run build"} (JSON) | - | No |
+| `--preset-config <json>` | Preset-specific build settings as JSON, e.g. \{"buildCommand":"bun run build"} (JSON) | - | No |
 | `--use-default-wildcard` | Give environments a hostname under the instance's wildcard domain | - | No |
 | `--no-use-default-wildcard` | Set use_default_wildcard to false | - | No |
 
@@ -518,7 +518,7 @@ Update git repository settings
 | `--is-public-repo` | The repository is public: clone it without a git connection | - | No |
 | `--no-is-public-repo` | Set is_public_repo to false | - | No |
 | `--git-url <value>` | Clone URL of a public repository | - | No |
-| `--preset-config <json>` | Preset-specific build settings as JSON, e.g. {"buildCommand":"bun run build"} (JSON) | - | No |
+| `--preset-config <json>` | Preset-specific build settings as JSON, e.g. \{"buildCommand":"bun run build"} (JSON) | - | No |
 | `--pull-only-root-directory` | Clone only --directory instead of the whole repository | - | No |
 | `--no-pull-only-root-directory` | Set pull_only_root_directory to false | - | No |
 
@@ -602,7 +602,7 @@ Update deployment configuration (resources, replicas)
 | `--cpu-request <n>` | CPU reserved per container, in microcores | - | No |
 | `--memory-request <n>` | Memory reserved per container, in MB | - | No |
 | `--exposed-port <n>` | Port the container listens on | - | No |
-| `--health <json>` | Health check settings as JSON, e.g. {"path":"/healthz"} (JSON) | - | No |
+| `--health <json>` | Health check settings as JSON, e.g. \{"path":"/healthz"} (JSON) | - | No |
 | `--health-check-timeout-seconds <n>` | Seconds (30-3600) a new deployment's containers get to become ready | - | No |
 | `--stop-timeout-seconds <n>` | Seconds (1-3600) the previous deployment gets to finish in-flight requests | - | No |
 | `--load-balancing <json>` | Load balancing settings as JSON (JSON) | - | No |
@@ -3098,7 +3098,7 @@ Create an alert rule for a service
 | `--id <id>` | Service ID | - | Yes |
 | `-n, --name <name>` | Alert rule name | - | Yes |
 | `-m, --metric <name>` | Metric name, e.g. "pg.connections_active" | - | Yes |
-| `-c, --comparator <op>` | Comparator: >, <, >=, <= | - | Yes |
+| `-c, --comparator <op>` | Comparator: >, \<, >=, \<= | - | Yes |
 | `-t, --threshold <n>` | Threshold value that triggers the alert | - | Yes |
 | `-s, --severity <level>` | warning or critical (default: warning) | - | No |
 | `--for-duration <secs>` | Seconds the breach must persist before firing (default: 0) | - | No |
@@ -3117,7 +3117,7 @@ Update an existing alert rule
 | `--rule-id <id>` | Alert rule ID | - | Yes |
 | `-n, --name <name>` | Alert rule name | - | No |
 | `-m, --metric <name>` | Metric name | - | No |
-| `-c, --comparator <op>` | Comparator: >, <, >=, <= | - | No |
+| `-c, --comparator <op>` | Comparator: >, \<, >=, \<= | - | No |
 | `-t, --threshold <n>` | Threshold value | - | No |
 | `-s, --severity <level>` | warning or critical | - | No |
 | `--for-duration <secs>` | Seconds the breach must persist before firing | - | No |
@@ -3232,7 +3232,7 @@ Copy a database from an external server into a database of this service (Postgre
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Service ID to import into | - | Yes |
-| `--target <name>` | Database that receives the data (created if missing; for Redis, the resource name, usually <project>_<environment>) | - | Yes |
+| `--target <name>` | Database that receives the data (created if missing; for Redis, the resource name, usually \<project>_\<environment>) | - | Yes |
 | `--source-url-env <var>` | Name of an environment variable holding the source connection string (recommended: keeps the password out of shell history) | - | No |
 | `--source-url <url>` | Source connection string (visible in shell history and the process list; prefer --source-url-env) | - | No |
 | `--replace` | Drop the target database first if it already holds data (DESTRUCTIVE) | - | No |
@@ -3757,7 +3757,7 @@ Retune, enable, or disable an alert rule on this node
 |------|-------------|---------|----------|
 | `--node <id>` | Node ID (default: 0, the control plane) | - | No |
 | `--threshold <n>` | Value the metric must cross to fire | - | No |
-| `--comparator <op>` | Comparison operator: >, >=, <, <= | - | No |
+| `--comparator <op>` | Comparison operator: >, >=, \<, \<= | - | No |
 | `--severity <level>` | Alert severity: warning or critical | - | No |
 | `--for-duration <secs>` | Seconds the condition must hold before firing | - | No |
 | `--enable` | Enable the rule | - | No |
@@ -4517,12 +4517,12 @@ Mesh hub: a member that relays between members that cannot reach each other (two
 
 **Subcommands:**
 
-- `set` - Make <member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
+- `set` - Make \<member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
 - `unset` - Remove the hub: relayed pairs go back to trying the direct path
 
 ##### `nodes mesh hub set <member>`
 
-Make <member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
+Make \<member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
 
 **Options:**
 
@@ -4576,7 +4576,7 @@ Start pairing the node at --address. Prints the one command to run on it; the co
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--address <ip[:port]>` | The node's public IP (and mesh port, if not the default) | - | Yes |
-| `--name <name>` | Name the node registers under (default: worker-<random>) | - | No |
+| `--name <name>` | Name the node registers under (default: worker-\<random>) | - | No |
 | `--json` | Output in JSON format (includes the command, which holds a secret) | - | No |
 
 #### `nodes pair cancel <id>`
@@ -4624,7 +4624,7 @@ Add the server at --host. Shows its SSH host key to confirm first (or pass --hos
 | `--passphrase-stdin` | Read the private key passphrase from stdin (not with --password-stdin) | - | No |
 | `--password-stdin` | Read the password from stdin (default: prompt for it) | - | No |
 | `--host-key <fingerprint>` | The SHA256:… host key fingerprint you verified (see `nodes ssh host-key`) | - | No |
-| `--name <name>` | Name the node registers under (default: worker-<random>) | - | No |
+| `--name <name>` | Name the node registers under (default: worker-\<random>) | - | No |
 | `--node-address <ip[:port]>` | The server's public address for WireGuard, if not the one SSH connects to | - | No |
 | `--no-wait` | Return once started instead of following the progress | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4897,7 +4897,7 @@ Update a flag definition (default value, description, visibility)
 | `--description <text>` | New description | - | No |
 | `--client-visible` | Expose this flag to browsers | - | No |
 | `--no-client-visible` | Make this flag server-only | - | No |
-| `--variants <json\|@file>` | Replace the variants, as a JSON array of {key, value, description?} (or @path to a file) | - | No |
+| `--variants <json\|@file>` | Replace the variants, as a JSON array of \{key, value, description?} (or @path to a file) | - | No |
 | `--exposure-rate <percent>` | Share of visitors (0-100) whose browser records a flag_exposure event; 0 turns it off | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -5104,7 +5104,7 @@ Read rows from an entity
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--path <path>` | Container path, slash-separated (e.g. mydb/public) | - | Yes |
-| `--filter <json>` | Backend-specific filter as JSON (SQL: `'{"where":"id > 5"}'`). See: temps data info <service> | - | No |
+| `--filter <json>` | Backend-specific filter as JSON (SQL: '\{"where":"id > 5"}'). See: temps data info \<service> | - | No |
 | `--limit <n>` | Maximum rows to return (default: 20) | - | No |
 | `--offset <n>` | Rows to skip (default: 0) | - | No |
 | `--sort-by <field>` | Field to sort by | - | No |
@@ -5128,7 +5128,7 @@ View project analytics
 - `error-impact` - Errors ranked by the paying customers, persons and visitors they reach, with revenue at risk
 - `page-speed` - Whether visitors with slow page loads (LCP) convert less, per page
 - `experiments` - A/B tests on a flag's variants: results and safety checks that can stop them
-- `ai-cost` - AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
+- `ai-cost` - AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:\<user id>')
 - `incident-impact` - Visitors, conversions and revenue an alarm or incident cost, against the same hours of earlier weeks
 - `what-changed` - Why a metric moved: deploys, flag changes, incidents, errors, routes and channels ranked as causes
 - `compare` - Visitors, sessions, page views and bounce rate against the previous period of the same length
@@ -5273,7 +5273,7 @@ List conversions with visitors, rate and revenue in a period
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 7d, 30d, 3m) | `30d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 7d, 30d, 3m) | `30d` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
@@ -5336,7 +5336,7 @@ Where the visitors who converted came from
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--goal-id <id>` | Conversion ID (see list) | - | Yes |
 | `--by <dimension>` | One of channel, referrer, utm_source, utm_medium, utm_campaign, page, country, device_type, browser, operating_system | `channel` | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 7d, 30d, 3m) | `30d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 7d, 30d, 3m) | `30d` | No |
 | `--limit <n>` | Rows (default: 10, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -5745,7 +5745,7 @@ Change automatic stop and the safety thresholds
 
 ### `analytics ai-cost`
 
-AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
+AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:\<user id>')
 
 **Options:**
 
@@ -5801,7 +5801,7 @@ Visitors, sessions, page views and bounce rate against the previous period of th
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 24h, 7d, 30d); at most 366 days | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 24h, 7d, 30d); at most 366 days | `24h` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
@@ -5872,7 +5872,7 @@ Save an analytics question
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--name <name>` | Unique in the project, 1 to 200 characters | - | Yes |
 | `--description <text>` | What it answers | - | No |
-| `--definition <json>` | The question: {"kind": "retention" \| "impact" \| "what_changed" \| "funnel_drop_off" \| "breakdown", ...that endpoint's parameters} | - | Yes |
+| `--definition <json>` | The question: \{"kind": "retention" \| "impact" \| "what_changed" \| "funnel_drop_off" \| "breakdown", ...that endpoint's parameters} | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 #### `analytics saved update <saved-insight-id>`
@@ -5969,7 +5969,7 @@ Show analytics dashboard overview
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 | `--deployment-id <n>` | Only this deployment (an ID) | - | No |
@@ -5983,7 +5983,7 @@ Show breakdown by dimension: pages, referrers, browsers, os, devices, countries,
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -6006,7 +6006,7 @@ Show the outbound links visitors clicked (outbound_click events)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -6020,7 +6020,7 @@ Show the files visitors downloaded (file_download events)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -6034,7 +6034,7 @@ Show pages visitors could not find: 404s Temps answered and not_found events
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
@@ -6048,7 +6048,7 @@ Show funnel conversion metrics for all funnels
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--json` | Output in JSON format | - | No |
 | `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 | `--country-code <value>` | Only visitors from this country (ISO code, e.g. DE) | - | No |
@@ -6062,7 +6062,7 @@ Show real-user Web Vitals and optional dimension breakdowns
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (ignored with --start-date/--end-date) | `7d` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (ignored with --start-date/--end-date) | `7d` | No |
 | `--start-date <date>` | Explicit window start (RFC 3339; requires --end-date) | - | No |
 | `--end-date <date>` | Explicit window end (RFC 3339; requires --start-date) | - | No |
 | `--environment-id <id>` | Restrict samples to one environment ID | - | No |
@@ -6087,7 +6087,7 @@ Show AI crawler / provider breakdown (web /analytics/ai-agents)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 24h, 7d, 30d) | `24h` | No |
 | `--limit <n>` | Number of rows to fetch (default: 20, max: 100) | - | No |
 | `--group-by <mode>` | Group rows by "agent" (default) or "provider" | `agent` | No |
 | `--path <path>` | Restrict to one URL path (e.g. /docs) | - | No |
@@ -6103,7 +6103,7 @@ Show pages crawled by AI agents, with distinct-agent counts
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 24h, 7d, 30d) | `24h` | No |
 | `--limit <n>` | Number of pages to fetch (default: 20, max: 100) | - | No |
 | `--path <path>` | Restrict to one URL path (returns just that row) | - | No |
 | `--with-agents` | Also fetch and render the per-agent split for each page (slower) | - | No |
@@ -6119,7 +6119,7 @@ Show which agents/providers crawled a single page (e.g. /docs)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 24h, 7d, 30d) | `24h` | No |
 | `--limit <n>` | Number of rows to fetch (default: 50, max: 100) | - | No |
 | `--group-by <mode>` | Group rows by "agent" (default) or "provider" | `agent` | No |
 | `--json` | Output in JSON format | - | No |
@@ -6135,7 +6135,7 @@ Show API traffic timeseries (requests, errors, latency) from /api-analytics/time
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics api-routes`
@@ -6148,7 +6148,7 @@ Show top API routes by request count from /api-analytics/routes
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--limit <n>` | Number of routes to return (default: 20, max: 100) | - | No |
 | `--offset <n>` | Number of ranked routes to skip (default: 0) | - | No |
 | `--sort-by <metric>` | Sort by requests, latency_avg, or error_rate | `requests` | No |
@@ -6166,7 +6166,7 @@ Show top API callers by client IP from /api-analytics/callers
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--limit <n>` | Number of callers to return (default: 20, max: 100) | - | No |
 | `--offset <n>` | Number of ranked callers to skip (default: 0) | - | No |
 | `--sort-by <metric>` | Sort by requests or error_rate | `requests` | No |
@@ -6241,7 +6241,7 @@ Show an AI-generated summary of API traffic from /api-analytics/summary (require
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
-| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--period <period>` | Time period: today, \<n>h, \<n>d, \<n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--refresh` | Generate a fresh summary instead of the cached one | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -6253,7 +6253,7 @@ Attach identity or attributes to a visitor (merges into custom_data; a null valu
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-d, --data <json>` | JSON object to merge, e.g. `'{"user_id":"user_123"}'` | - | No |
+| `-d, --data <json>` | JSON object to merge, e.g. '\{"user_id":"user_123"}' | - | No |
 | `-f, --file <path>` | Read the JSON object to merge from a file | - | No |
 | `--set <key=value>` | Set one key to a string value (repeatable; use --data for numbers, booleans, or nested values) | `` | No |
 | `--unset <key>` | Remove one top-level key (repeatable; sends null) | `` | No |
@@ -6269,7 +6269,7 @@ Label a visitor with your app's user id, as your backend would (browser identify
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--user-id <id>` | Your app's id for this person (at most 256 characters) | - | Yes |
-| `-d, --data <json>` | Traits as a JSON object, e.g. `'{"plan":"pro"}'` | - | No |
+| `-d, --data <json>` | Traits as a JSON object, e.g. '\{"plan":"pro"}' | - | No |
 | `--set <key=value>` | Set one trait to a string value (repeatable) | `` | No |
 | `--unset <key>` | Remove one trait (repeatable; sends null) | `` | No |
 | `--json` | Output in JSON format | - | No |
