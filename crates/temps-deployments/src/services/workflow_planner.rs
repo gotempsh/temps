@@ -1421,18 +1421,30 @@ impl WorkflowPlanner {
         let mut deployment = deployments::Entity::find_by_id(deployment_id)
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Deployment not found"))?;
+            .ok_or_else(|| {
+                sea_orm::DbErr::RecordNotFound(format!("Deployment {deployment_id} not found"))
+            })?;
 
         let project = projects::Entity::find_by_id(deployment.project_id)
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Project not found"))?;
+            .ok_or_else(|| {
+                sea_orm::DbErr::RecordNotFound(format!(
+                    "Project {} not found",
+                    deployment.project_id
+                ))
+            })?;
         clearance.ensure_built_from(|| project.built_from())?;
 
         let environment = environments::Entity::find_by_id(deployment.environment_id)
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Environment not found"))?;
+            .ok_or_else(|| {
+                sea_orm::DbErr::RecordNotFound(format!(
+                    "Environment {} not found",
+                    deployment.environment_id
+                ))
+            })?;
 
         // ADR 045, before a single job row exists: this project's containers
         // receive `/var/run/docker.sock` and run the planned image and command

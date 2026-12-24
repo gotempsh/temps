@@ -4,9 +4,8 @@
 use super::AuthState;
 use crate::audit::{
     AdminMfaResetAudit, AdminPasswordResetAudit, ConcurrentSessionDetectedAudit,
-    EmailVerifiedAudit, LoginAudit, LoginFailedAudit, LogoutAudit, MfaDisabledAudit,
-    MfaEnabledAudit, MfaSetupStartedAudit, MfaVerificationFailedAudit, MfaVerifiedAudit,
-    PasswordResetAudit, RoleAssignedAudit, StepUpVerificationAudit, UpdatedFields,
+    EmailVerifiedAudit, LoginAudit, LogoutAudit, MfaDisabledAudit, MfaEnabledAudit,
+    MfaSetupStartedAudit, MfaVerifiedAudit, PasswordResetAudit, RoleAssignedAudit, UpdatedFields,
     UserCreatedAudit, UserDeletedAudit, UserRestoredAudit, UserUpdatedAudit,
 };
 use crate::avatar::generate_avatar_data_url;
@@ -47,23 +46,13 @@ use temps_core::problemdetails::{new as problem_new, Problem};
 
 mod account_approval;
 mod role_audit;
+mod sign_in_audit;
 mod user_problem;
+use sign_in_audit::{
+    record_login_failure, record_mfa_rejection, record_pending_login,
+    record_step_up_verification_audit,
+};
 use user_problem::mfa_locked_problem;
-
-const MAX_LOGIN_EMAIL_BYTES: usize = 254;
-
-fn bounded_audit_identity(identity: &str) -> String {
-    let normalized = identity.to_lowercase();
-    if normalized.len() <= MAX_LOGIN_EMAIL_BYTES {
-        return normalized;
-    }
-
-    let mut boundary = MAX_LOGIN_EMAIL_BYTES;
-    while !normalized.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    normalized[..boundary].to_string()
-}
 
 fn normalized_login_email(email: &str) -> Option<String> {
     normalize_user_email(email)
@@ -80,82 +69,6 @@ fn parse_user_roles(role_names: &[String]) -> Result<Vec<RoleType>, UserServiceE
             })
         })
         .collect()
-}
-
-async fn record_login_failure(
-    state: &AuthState,
-    metadata: &RequestMetadata,
-    user_id: Option<i32>,
-    attempted_email: &str,
-    login_method: &'static str,
-    reason: &'static str,
-) {
-    if let Err(error) = state
-        .audit_service
-        .create_audit_log(&LoginFailedAudit {
-            user_id,
-            attempted_email: bounded_audit_identity(attempted_email),
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-            login_method: login_method.to_string(),
-            reason: reason.to_string(),
-        })
-        .await
-    {
-        error!(
-            user_id,
-            reason, "Failed to record login failure audit event: {}", error
-        );
-    }
-}
-
-async fn record_mfa_rejection(
-    state: &AuthState,
-    metadata: &RequestMetadata,
-    user_id: Option<i32>,
-    reason: &'static str,
-) {
-    if let Err(error) = state
-        .audit_service
-        .create_audit_log(&MfaVerificationFailedAudit {
-            user_id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-            reason: reason.to_string(),
-        })
-        .await
-    {
-        error!(
-            user_id,
-            reason, "Failed to record MFA rejection audit event: {}", error
-        );
-    }
-}
-
-async fn record_pending_login(
-    state: &AuthState,
-    metadata: &RequestMetadata,
-    user_id: i32,
-    login_method: &'static str,
-) {
-    if let Err(error) = state
-        .audit_service
-        .create_audit_log(&LoginAudit {
-            context: AuditContext {
-                user_id,
-                ip_address: Some(metadata.ip_address.to_string()),
-                user_agent: metadata.user_agent.as_str().to_string(),
-            },
-            success: true,
-            login_method: login_method.to_string(),
-        })
-        .await
-    {
-        error!(
-            user_id,
-            login_method, "Failed to record pending login audit event: {}", error
-        );
-    }
 }
 
 /// Response for a sign-in challenge that can no longer be completed: it is
@@ -175,32 +88,6 @@ fn invalid_mfa_problem() -> Problem {
     problem_new(StatusCode::UNAUTHORIZED)
         .with_title("MFA Verification Failed")
         .with_detail("The verification code is incorrect or has expired. Please try again with a new code from your authenticator app.")
-}
-
-async fn record_step_up_verification_audit(
-    auth_state: &AuthState,
-    metadata: &RequestMetadata,
-    user_id: i32,
-    session_id: i32,
-    success: bool,
-    reason: Option<&str>,
-) {
-    let audit = StepUpVerificationAudit {
-        context: AuditContext {
-            user_id,
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        success,
-        reason: reason.map(str::to_string),
-    };
-    if let Err(error) = auth_state.audit_service.create_audit_log(&audit).await {
-        error!(
-            user_id,
-            session_id, %error,
-            "Failed to record sensitive-action verification audit"
-        );
-    }
 }
 
 #[utoipa::path(
@@ -3202,12 +3089,12 @@ mod tests {
         assert!(super::OIDC_LOGIN_MAX_REQUESTS_PER_MINUTE > credentials);
     }
 
+    use super::sign_in_audit::bounded_audit_identity;
     use super::{
-        assign_role, authorize_admin_target, authorize_role_assignment, bounded_audit_identity,
-        create_user, delete_user, login, normalized_login_email, parse_user_roles,
-        record_pending_login, remove_role, restore_user, update_user, verify_mfa_challenge,
-        AdminTargetDenied, AssignRoleRequest, CreateUserRequest, LoginRequest, RoleChangeDenied,
-        UpdateUserRequest,
+        assign_role, authorize_admin_target, authorize_role_assignment, create_user, delete_user,
+        login, normalized_login_email, parse_user_roles, record_pending_login, remove_role,
+        restore_user, update_user, verify_mfa_challenge, AdminTargetDenied, AssignRoleRequest,
+        CreateUserRequest, LoginRequest, RoleChangeDenied, UpdateUserRequest,
     };
     use crate::auth_service::UserAuthError;
     use crate::context::AuthContext;
