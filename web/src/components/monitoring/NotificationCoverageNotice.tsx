@@ -236,8 +236,8 @@ export function CoverageMessage({
       return someReachNoOne ? (
         <Callout tone="warning" title="Only some environments notify anyone">
           Each {coverage.severity} alert goes only to the destinations of its
-          own environment. Review {routesLink}, or pick the environment this
-          rule watches.
+          own environment. Review {routesLink} so that each one has a
+          destination.
           {list}
           {unchecked}
         </Callout>
