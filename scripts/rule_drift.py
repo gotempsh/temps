@@ -417,8 +417,10 @@ _SETTINGS_ROW_WRITE = re.compile(
 _SETTINGS_ROW_WRITE_SQL = re.compile(
     r"(?:\b(?:UPDATE|INSERT\s+INTO)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|DEFAULT\b)"
     # Without a word that only SQL has, `DELETE` counts where a statement starts:
-    # "Failed to delete from settings" is a message.
-    r"|(?:(?<=[\"');])|^)\s*DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
+    # "Failed to delete from settings" is a message. The first alternatives are
+    # the start of the string, the end of another statement, of a CTE or of a
+    # comment, and a line break written as an escape.
+    r"|(?:(?:(?<=[\"');])|(?<=\*/)|\\[nrt])\s*|^[ \t]*)DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 

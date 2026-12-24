@@ -2009,10 +2009,10 @@ pub async fn ensure_shared_secret_db(
     db: &DatabaseConnection,
     data_dir: &std::path::Path,
 ) -> String {
-    match stored_or_new_shared_secret(db, data_dir).await {
+    let unstored = match stored_or_new_shared_secret(db, data_dir).await {
         Ok(secret) => {
             export_env(&secret);
-            secret
+            return secret;
         }
         Err(SharedSecretError::NotRead(e)) => {
             warn!(
@@ -2026,15 +2026,19 @@ pub async fn ensure_shared_secret_db(
                 error = %source,
                 "failed to persist preview-gateway secret to DB — continuing with in-memory value"
             );
-            let secret = UNSTORED_SECRET.get_or_init(|| secret).clone();
-            export_env(&secret);
             secret
         }
+    };
+    if unstored.is_empty() {
+        return unstored;
     }
+    let secret = UNSTORED_SECRET.get_or_init(|| unstored).clone();
+    export_env(&secret);
+    secret
 }
 
-/// The secret this process runs the gateway with because it could not be
-/// stored. See [`own_shared_secret`].
+/// The secret this process runs the gateway with because the settings could not
+/// be read or it could not be stored. See [`own_shared_secret`].
 static UNSTORED_SECRET: OnceLock<String> = OnceLock::new();
 
 /// The secret of this instance's gateway: the stored one, or the one this
@@ -2061,6 +2065,8 @@ enum SharedSecretError {
 enum StoreSecretError {
     #[error("the preview_gateway section could not be written as JSON: {0}")]
     Serialize(#[from] serde_json::Error),
+    #[error("settings row 1 is not a JSON object")]
+    NotAnObject,
     #[error(transparent)]
     Store(#[from] StoreSettingsError),
     #[error("the settings could not be committed: {0}")]
@@ -2100,9 +2106,10 @@ async fn stored_or_new_shared_secret(
         source,
     };
     let section = serde_json::to_value(&gateway).map_err(|e| not_stored(e.into()))?;
-    if let Some(document) = document.as_object_mut() {
-        document.insert("preview_gateway".into(), section);
-    }
+    document
+        .as_object_mut()
+        .ok_or_else(|| not_stored(StoreSecretError::NotAnObject))?
+        .insert("preview_gateway".into(), section);
     store_settings_document(&transaction, row, document)
         .await
         .map_err(|e| not_stored(e.into()))?;

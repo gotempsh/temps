@@ -1114,6 +1114,40 @@ async fn a_secret_that_could_not_be_stored_is_still_given_to_every_new_container
     );
 }
 
+/// The same when the settings could not be read, or are damaged.
+#[tokio::test]
+async fn a_secret_the_settings_do_not_hold_is_remembered() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    let dir = tempfile::tempdir().unwrap();
+    let damaged = || temps_entities::settings::Model {
+        id: 1,
+        data: serde_json::Value::Null,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    for (what, db) in [
+        (
+            "unreadable",
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("no answer".to_string())]),
+        ),
+        (
+            "damaged",
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![damaged()], vec![damaged()]]),
+        ),
+    ] {
+        let secret = ensure_shared_secret_db(&db.into_connection(), dir.path()).await;
+        assert!(!secret.is_empty(), "{what}");
+        assert_eq!(
+            own_shared_secret(&PreviewGatewaySettings::default()),
+            secret,
+            "{what}"
+        );
+    }
+}
+
 #[test]
 fn ensure_shared_secret_rejects_empty_file() {
     let dir = TempDir::new().unwrap();
