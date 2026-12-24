@@ -553,9 +553,6 @@ impl JobProcessorService {
             .insert(&transaction)
             .await
             .map_err(|error| creation_error("insert", error))?;
-        super::image_attempt::settle(&transaction, &duplicate_key)
-            .await
-            .map_err(|error| creation_error("record the image attempt of", error))?;
         transaction
             .commit()
             .await
@@ -1413,10 +1410,12 @@ WHERE d.id = a.deployment_id
             } else {
                 temps_core::docker_socket_grant::DeployCaller::ProjectWriter
             };
-            match workflow_planner
+            let planned = workflow_planner
                 .create_deployment_jobs(deployment.id, deploy_caller)
-                .await
-            {
+                .await;
+            let attempt_key = super::image_attempt::duplicate_key(&job, durable_job_id);
+            super::image_attempt::settle(db.as_ref(), &attempt_key, deployment.id).await;
+            match planned {
                 Ok(created_jobs) => {
                     info!(
                         "Created {} jobs for deployment {} from DeployImageRequested",

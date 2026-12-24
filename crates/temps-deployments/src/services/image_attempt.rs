@@ -12,14 +12,20 @@
 //! is locked, and locks the source's row too: the scanner records a newer
 //! attempt with an update of that row, so it waits for this transaction and
 //! then sees the deployment it created.
+//!
+//! An attempt is settled (never sent again) once its deployment has its jobs,
+//! not when the row is created: a control plane that stops between the two
+//! leaves a `pending` deployment nothing will ever run, and the request that
+//! comes again must be able to replace it.
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use temps_core::ImageAutomationTrigger;
-use temps_entities::{deployments, environment_image_sources as sources};
+use temps_entities::{deployment_jobs, deployments, environment_image_sources as sources};
+use tracing::warn;
 
 use super::job_processor::{
     is_restart_interrupted_durable_deployment, DeploymentDuplicateKey, JobProcessorError,
@@ -37,6 +43,12 @@ const SUPERSEDING_STATES: [&str; 8] = [
     "deployed",
     "paused",
 ];
+
+/// How long a new deployment may stay without jobs before it counts as left
+/// behind. Planning writes a handful of rows right after the deployment's own,
+/// so a `pending` deployment this old that has none was cut off in between,
+/// and is not one that another delivery is still planning.
+const PLANNING_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 
 /// What makes two deliveries of a queued image job the same request.
 ///
@@ -145,9 +157,13 @@ async fn superseded_reason(
     else {
         return Ok(None);
     };
-    // A restart cut that deployment short: the request stands, unless
-    // something newer took effect on the environment since.
-    if !is_restart_interrupted_durable_deployment(&existing) {
+    // A restart cut that deployment short, while it ran or before it had
+    // anything to run: the request stands, unless something newer took effect
+    // on the environment since. Creating the new deployment cancels the one
+    // left behind, like any other deployment still on its way.
+    if !is_restart_interrupted_durable_deployment(&existing)
+        && !left_before_planning(transaction, &existing).await?
+    {
         return Ok(Some(format!(
             "deployment {} ({}) was already created for it",
             existing.id, existing.state
@@ -179,22 +195,53 @@ async fn superseded_reason(
     }))
 }
 
-/// The attempt of a scan's request has its deployment: nothing sends the
-/// request again. A request keyed by anything else changes nothing.
-pub(super) async fn settle(
+/// Whether `deployment` was created and then abandoned before it was given
+/// any job: still `pending`, older than [`PLANNING_GRACE`], nothing to run.
+/// A deployment that waits at a gate has its jobs and is not one of these.
+async fn left_before_planning(
     transaction: &DatabaseTransaction,
+    deployment: &deployments::Model,
+) -> Result<bool, DbErr> {
+    if deployment.state != "pending" || deployment.created_at > chrono::Utc::now() - PLANNING_GRACE
+    {
+        return Ok(false);
+    }
+    let jobs = deployment_jobs::Entity::find()
+        .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+        .count(transaction)
+        .await?;
+    Ok(jobs == 0)
+}
+
+/// The deployment of a scan's request was planned (or failed in planning, and
+/// says so): nothing sends the request again. A request keyed by anything
+/// else changes nothing.
+///
+/// Not being able to record it is logged and no more: the request may then be
+/// sent once more, and is refused because its deployment exists.
+pub(super) async fn settle<C: ConnectionTrait>(
+    db: &C,
     key: &DeploymentDuplicateKey,
-) -> Result<(), DbErr> {
+    deployment_id: i32,
+) {
     let DeploymentDuplicateKey::ImageAttempt(trigger) = key else {
-        return Ok(());
+        return;
     };
-    sources::Entity::update_many()
+    let settled = sources::Entity::update_many()
         .col_expr(sources::Column::LastAttemptSettledAt, Expr::cust("now()"))
         .filter(sources::Column::Id.eq(trigger.source_id))
         .filter(sources::Column::LastAttemptSeq.eq(trigger.attempt))
-        .exec(transaction)
-        .await?;
-    Ok(())
+        .exec(db)
+        .await;
+    if let Err(error) = settled {
+        warn!(
+            source_id = trigger.source_id,
+            attempt = trigger.attempt,
+            deployment_id,
+            error = %error,
+            "Could not record that an image source's attempt has its deployment"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +400,34 @@ mod tests {
             .expect("deployments")
     }
 
+    /// What the consumer records once the deployment's jobs are planned.
+    async fn planned(db: &DatabaseConnection, trigger: &ImageAutomationTrigger, deployment: i32) {
+        super::settle(
+            db,
+            &DeploymentDuplicateKey::ImageAttempt(trigger.clone()),
+            deployment,
+        )
+        .await;
+    }
+
+    /// Make deployment `id` as old as `age` (an SQL interval).
+    async fn created_ago(db: &DatabaseConnection, id: i32, age: &str) {
+        db.execute_unprepared(&format!(
+            "UPDATE deployments SET created_at = now() - interval '{age}' WHERE id = {id}"
+        ))
+        .await
+        .expect("backdate the deployment");
+    }
+
+    /// One planned job of deployment `id`.
+    fn job_of(id: i32) -> String {
+        format!(
+            "INSERT INTO deployment_jobs (deployment_id, job_id, job_type, name, status, log_id, \
+                 created_at, updated_at) \
+             VALUES ({id}, 'deploy', 'DeployImageJob', 'Deploy', 0, 'log-{id}', now(), now())"
+        )
+    }
+
     async fn source(db: &DatabaseConnection) -> sources::Model {
         sources::Entity::find_by_id(SOURCE)
             .one(db)
@@ -373,9 +448,10 @@ mod tests {
         let context = deployment.context_vars.clone().expect("trigger context");
         assert_eq!(context["image_source_id"], SOURCE);
         assert_eq!(context["image_attempt"], 5);
-        assert!(
-            source(&db).await.last_attempt_settled_at.is_some(),
-            "the attempt has its deployment, so its request is never sent again"
+        assert_eq!(
+            source(&db).await.last_attempt_settled_at,
+            None,
+            "a deployment that has nothing to run yet does not settle the attempt"
         );
 
         // The queue delivers the request again, and the scanner sends it a
@@ -506,7 +582,96 @@ mod tests {
         let deployment = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
 
         assert_eq!(deployment.state, "pending");
+        planned(&db, &trigger(5, 'b'), deployment.id).await;
         assert!(source(&db).await.last_attempt_settled_at.is_some());
+    }
+
+    /// The control plane stopped after it created the attempt's deployment
+    /// and before it planned its jobs. Nothing will ever run that deployment,
+    /// so the attempt is not settled, and the request that comes again (the
+    /// queue's redelivery, or the scanner's second send) replaces it.
+    #[tokio::test]
+    async fn a_deployment_left_before_it_was_planned_is_replaced_when_its_request_comes_again() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let left = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert_eq!(
+            source(&db).await.last_attempt_settled_at,
+            None,
+            "the scanner must still be able to send the request again"
+        );
+        created_ago(&db, left.id, "10 minutes").await;
+
+        let replacement = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+        assert_ne!(replacement.id, left.id);
+        let rows = all(&db).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, "cancelled", "the one left behind is closed");
+        assert_eq!(rows[1].state, "pending");
+
+        // This one is planned, which settles the attempt for good.
+        db.execute_unprepared(&job_of(replacement.id))
+            .await
+            .unwrap();
+        planned(&db, &trigger(5, 'b'), replacement.id).await;
+        assert!(source(&db).await.last_attempt_settled_at.is_some());
+        created_ago(&db, replacement.id, "10 minutes").await;
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("already created"), "{reason}");
+        assert_eq!(all(&db).await.len(), 2);
+    }
+
+    /// A deployment is only given up when it is plainly abandoned: one that
+    /// another delivery may still be planning, and one that has its jobs and
+    /// waits (at a gate, for a runner), both keep the attempt.
+    #[tokio::test]
+    async fn a_pending_deployment_that_is_young_or_has_jobs_keeps_its_attempt() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let deployment = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+        created_ago(&db, deployment.id, "30 seconds").await;
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("already created"), "{reason}");
+
+        db.execute_unprepared(&job_of(deployment.id)).await.unwrap();
+        created_ago(&db, deployment.id, "3 hours").await;
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("already created"), "{reason}");
+
+        let rows = all(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "pending");
+    }
+
+    /// An operator deployed something else after the deployment was left
+    /// behind: the request that comes again does not undo that.
+    #[tokio::test]
+    async fn a_deployment_left_before_it_was_planned_is_not_replaced_over_something_newer() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        let left = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        created_ago(&db, left.id, "10 minutes").await;
+        db.execute_unprepared(&format!(
+            "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 image_name, created_at, updated_at) \
+             VALUES (8402, {PROJECT}, {ENVIRONMENT}, 'shop-manual', 'completed', '{{}}'::jsonb, \
+                 'ghcr.io/org/app:manual', now(), now())"
+        ))
+        .await
+        .unwrap();
+
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+        assert!(
+            reason.contains("replaced the interrupted deployment"),
+            "{reason}"
+        );
+        assert_eq!(all(&db).await.len(), 2);
     }
 
     /// A restart cut the attempt's deployment short. Its request is

@@ -126,7 +126,7 @@ A scan deploys only when the registry shows a digest other than the one it last 
 
 - **A rollback stays.** After you roll back, the next scans find the same digest as before and do nothing. The environment moves forward again when a new image is pushed.
 - **A failed deployment is not retried in a loop.** An image that fails its health check is not deployed again every interval.
-- **A deployment that was asked for and never created is asked for once more.** If Temps restarts between asking for a deployment and creating it, the request is lost. A scan that finds the same image ten minutes or more after the request asks again, one time. If that is lost too, the Image source section still shows the image that was asked for, and **Deploy again** asks once more.
+- **A deployment that was asked for and never started is asked for once more.** If Temps restarts between asking for a deployment and giving it its jobs, the request is lost, and a deployment that was already created stays pending with nothing to run. A scan that finds the same image ten minutes or more after the request asks again, one time, and the new deployment cancels the one left behind. If that is lost too, the Image source section still shows the image that was asked for, and **Deploy again** asks once more.
 
 To deploy what the registry serves now anyway, click **Deploy again** in the Image source section, or:
 

@@ -219,11 +219,11 @@ creates nothing when:
 - the number is not the source's latest attempt: a newer scan recorded another
   one, or the source was pointed at another image or asked to deploy again,
   both of which forget the attempt;
-- that attempt already has a deployment.
+- that attempt already has a deployment, unless a restart cut that deployment
+  short (below).
 
 The job is then settled as superseded, with a log line that says which of these
-it was. Otherwise the deployment is created and the attempt is marked settled
-(`last_attempt_settled_at`) in the same transaction. A request for an older
+it was. Otherwise the deployment is created. A request for an older
 digest that is delivered late, or twice, can therefore no longer create its
 deployment after the newer one and replace it. Jobs without an image trigger
 are not checked against any source.
@@ -234,12 +234,27 @@ for is still wanted; refusing it would leave the digest attempted with nothing
 deployed. A save that changes what is followed forgets the attempt, which the
 latest-attempt check already refuses.
 
-An attempt that still has no deployment ten minutes later lost its request on
-the way: the queue is in memory by default, and a restart between recording
-the attempt and creating the deployment drops it. The next scan that resolves
-the same digest sends the request again under the same number, once per attempt
+The attempt is marked settled (`last_attempt_settled_at`) once the deployment's
+jobs are planned, or planning failed and the deployment says so. It is not
+settled when the deployment row is created: the control plane can stop between
+the two, and the row it leaves is `pending` with nothing to run, which no
+startup recovery picks up.
+
+An attempt that is still not settled ten minutes later lost its request on the
+way: the queue is in memory by default, and a restart between recording the
+attempt and planning its deployment drops it. The next scan that resolves the
+same digest sends the request again under the same number, once per attempt
 (`last_attempt_resent_at`). If the first request was only late, the two meet
 the "already has a deployment" check and one deployment is created.
+
+A request that finds its attempt's deployment cut short by a restart creates
+another, unless something newer took effect on the environment since. Cut
+short means cancelled or failed with the restart as the reason, or still
+`pending` with no jobs two minutes after it was created. Two minutes is far
+longer than planning takes, so a second delivery does not take a deployment
+away from the delivery that is still planning it; a deployment that has its
+jobs and waits, for an approval for instance, is never replaced. Creating the
+new deployment cancels the one left behind.
 
 ### D11. A write names the configuration it was made for
 
