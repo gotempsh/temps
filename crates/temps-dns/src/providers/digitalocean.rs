@@ -254,14 +254,21 @@ impl DigitalOceanProvider {
         }
 
         let response = request.send().await.map_err(|e| {
-            DnsError::ApiError(format!("DigitalOcean API {method} {path} failed: {e}"))
+            DnsError::send_failed(
+                method != "GET",
+                &e,
+                format!("DigitalOcean API {method} {path} failed: {e}"),
+            )
         })?;
 
         let status = response.status();
         let response_text = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read DigitalOcean API response for {method} {path} (HTTP {status}): {e}"
-            ))
+            DnsError::unanswered(
+                method != "GET",
+                format!(
+                    "Failed to read DigitalOcean API response for {method} {path} (HTTP {status}): {e}"
+                ),
+            )
         })?;
         Ok((status, response_text))
     }
@@ -269,22 +276,30 @@ impl DigitalOceanProvider {
     /// Error for a non-success response: status, operation, bounded body.
     fn status_error(method: &str, path: &str, status: StatusCode, body: &str) -> DnsError {
         if let Ok(error) = serde_json::from_str::<DoErrorResponse>(body) {
-            return DnsError::ApiError(format!(
-                "DigitalOcean API error for {} {} (HTTP {}, {}): {}",
+            return DnsError::failed_status(
+                method != "GET",
+                status,
+                format!(
+                    "DigitalOcean API error for {} {} (HTTP {}, {}): {}",
+                    method,
+                    path,
+                    status,
+                    truncate_error_body(&error.id),
+                    truncate_error_body(&error.message)
+                ),
+            );
+        }
+        DnsError::failed_status(
+            method != "GET",
+            status,
+            format!(
+                "DigitalOcean API returned status {} for {} {}: {}",
+                status,
                 method,
                 path,
-                status,
-                truncate_error_body(&error.id),
-                truncate_error_body(&error.message)
-            ));
-        }
-        DnsError::ApiError(format!(
-            "DigitalOcean API returned status {} for {} {}: {}",
-            status,
-            method,
-            path,
-            truncate_error_body(body)
-        ))
+                truncate_error_body(body)
+            ),
+        )
     }
 
     /// Make an authenticated request to DigitalOcean API
@@ -310,13 +325,16 @@ impl DigitalOceanProvider {
         }
 
         serde_json::from_str(&response_text).map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to parse DigitalOcean API response for {} {}: {} - Body: {}",
-                method,
-                path,
-                e,
-                truncate_error_body(&response_text)
-            ))
+            DnsError::unanswered(
+                method != "GET",
+                format!(
+                    "Failed to parse DigitalOcean API response for {} {}: {} - Body: {}",
+                    method,
+                    path,
+                    e,
+                    truncate_error_body(&response_text)
+                ),
+            )
         })
     }
 
@@ -820,7 +838,13 @@ impl DnsProvider for DigitalOceanProvider {
             .await?;
 
         let record = Self::convert_record(&response.domain_record, domain)
-            .ok_or_else(|| DnsError::ApiError("Failed to convert created record".to_string()))?;
+            .ok_or_else(|| {
+                DnsError::unanswered(true, format!(
+                    "DigitalOcean answered the creation of {} '{}' in zone {domain} with a record temps cannot read",
+                    request.content.record_type(),
+                    request.name
+                ))
+            })?;
 
         info!("Created DNS record {} for domain {}", request.name, domain);
 

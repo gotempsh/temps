@@ -30,3 +30,20 @@ async fn a_routing_policy_is_refused_before_a_match_is_accepted() {
         assert!(error.to_string().contains("routing policy"), "{error}");
     }
 }
+
+/// A server error does not say whether the change was applied.
+#[tokio::test]
+async fn a_change_without_a_usable_answer_is_not_confirmed() {
+    let server = apex_txt(&["\"site-verification=abc123\""]).await;
+    mount_change(&server, ResponseTemplate::new(503), 1).await;
+
+    let error = create_mock_provider(&server)
+        .add_record_keeping_existing("example.com", txt_request("@", SPF))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, DnsError::WriteUnconfirmed { .. }),
+        "{error}"
+    );
+}

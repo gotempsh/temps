@@ -430,15 +430,23 @@ impl PowerDnsProvider {
             request = request.json(body);
         }
         let response = request.send().await.map_err(|e| {
-            DnsError::ConnectionFailed(format!(
+            let message = format!(
                 "PowerDNS API {method} {url} failed: {e} (check that the API URL is reachable from this server and that the PowerDNS webserver/API is enabled)"
-            ))
+            );
+            if method == Method::GET || e.is_connect() {
+                DnsError::ConnectionFailed(message)
+            } else {
+                DnsError::WriteUnconfirmed { reason: message }
+            }
         })?;
         let status = response.status();
         let text = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read PowerDNS API response for {method} {url} (HTTP {status}): {e}"
-            ))
+            DnsError::unanswered(
+                method != Method::GET,
+                format!(
+                    "Failed to read PowerDNS API response for {method} {url} (HTTP {status}): {e}"
+                ),
+            )
         })?;
         Ok((status, text))
     }
@@ -792,7 +800,10 @@ impl PowerDnsProvider {
                 "PowerDNS rejected the {operation}: {message}"
             )));
         }
-        Err(self.status_error(&operation, status, &body))
+        Err(match self.status_error(&operation, status, &body) {
+            DnsError::ApiError(message) => DnsError::failed_status(true, status, message),
+            other => other,
+        })
     }
 
     fn replace(

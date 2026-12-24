@@ -33,7 +33,9 @@ pub struct DnsOperationResult {
     pub record_type: String,
     /// Human-readable message
     pub message: String,
-    /// Manual instructions if automatic operation is not available
+    /// Manual instructions if automatic operation is not available. `None`
+    /// when adding the record by hand is not what to do: `message` says what
+    /// is.
     pub manual_instructions: Option<ManualDnsInstructions>,
 }
 
@@ -221,8 +223,9 @@ impl DnsRecordService {
 
     /// Add `request` through `instance`. Nothing here proves that a value
     /// already at the name belongs to temps, so none is replaced: when the
-    /// new one cannot go next to it, the result carries manual instructions
-    /// and says what is in the way.
+    /// new one cannot go next to it, the result says what is in the way and
+    /// what to do about it. It carries no instruction to add the record then:
+    /// following it would cause the conflict that was just avoided.
     async fn add_through(
         &self,
         instance: &dyn DnsProvider,
@@ -256,6 +259,18 @@ impl DnsRecordService {
             Ok(RecordAddition::AlreadyPresent(_)) => done(format!(
                 "The {record_type_str} record is already in place at {provider_name}; nothing was changed"
             )),
+            Err(e @ (DnsError::RecordConflict { .. } | DnsError::WriteUnconfirmed { .. })) => {
+                warn!(
+                    "{} record for {}.{} was not set via {}: {}",
+                    record_type_str, request.name, base_domain, provider_name, e
+                );
+                DnsOperationResult {
+                    automatic: false,
+                    success: false,
+                    message: e.to_string(),
+                    ..done(String::new())
+                }
+            }
             Err(e) => {
                 warn!(
                     "Failed to set {} record automatically: {}",
@@ -538,9 +553,10 @@ mod tests {
             "{}",
             refused.message
         );
-        assert_eq!(
-            refused.manual_instructions.map(|manual| manual.value),
-            Some("203.0.113.2".to_string())
+        assert!(
+            refused.manual_instructions.is_none(),
+            "a conflict must not come with \"add this record\": {:?}",
+            refused.manual_instructions
         );
         assert_eq!(values(), expected);
     }

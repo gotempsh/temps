@@ -419,26 +419,37 @@ impl AzureProvider {
         }
 
         let response = request.send().await.map_err(|e| {
-            DnsError::ApiError(format!("Azure DNS API {method} {path} failed: {e}"))
+            DnsError::send_failed(
+                method != Method::GET,
+                &e,
+                format!("Azure DNS API {method} {path} failed: {e}"),
+            )
         })?;
         let status = response.status();
         let body = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read Azure DNS API response for {method} {path} (HTTP {status}): {e}"
-            ))
+            DnsError::unanswered(
+                method != Method::GET,
+                format!(
+                    "Failed to read Azure DNS API response for {method} {path} (HTTP {status}): {e}"
+                ),
+            )
         })?;
         Ok(AzureResponse { status, body })
     }
 
     /// Error for a non-success response: status, operation, bounded body.
     fn status_error(method: &Method, path: &str, response: &AzureResponse) -> DnsError {
-        DnsError::ApiError(format!(
-            "Azure API returned status {} for {} {}: {}",
+        DnsError::failed_status(
+            *method != Method::GET,
             response.status,
-            method,
-            path,
-            truncate_error_body(&response.body)
-        ))
+            format!(
+                "Azure API returned status {} for {} {}: {}",
+                response.status,
+                method,
+                path,
+                truncate_error_body(&response.body)
+            ),
+        )
     }
 
     /// Parse a JSON response body (an empty body parses as `{}`).
@@ -449,13 +460,16 @@ impl AzureProvider {
     ) -> Result<T, DnsError> {
         let body = if body.is_empty() { "{}" } else { body };
         serde_json::from_str(body).map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to parse Azure DNS API response for {} {}: {} - Body: {}",
-                method,
-                path,
-                e,
-                truncate_error_body(body)
-            ))
+            DnsError::unanswered(
+                *method != Method::GET,
+                format!(
+                    "Failed to parse Azure DNS API response for {} {}: {} - Body: {}",
+                    method,
+                    path,
+                    e,
+                    truncate_error_body(body)
+                ),
+            )
         })
     }
 
@@ -711,7 +725,7 @@ impl AzureProvider {
             .into_iter()
             .next()
             .ok_or_else(|| {
-                DnsError::ApiError(format!(
+                DnsError::unanswered(true, format!(
                     "Azure DNS returned no {record_type} values for record set '{relative_name}' in zone {domain} after writing it"
                 ))
             })

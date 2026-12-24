@@ -444,16 +444,22 @@ impl Route53Provider {
 
         debug!("Route53 API request: {} {}", method, path);
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| DnsError::ApiError(format!("Route 53 API {method} {path} failed: {e}")))?;
+        let response = request.send().await.map_err(|e| {
+            DnsError::send_failed(
+                method != Method::GET,
+                &e,
+                format!("Route 53 API {method} {path} failed: {e}"),
+            )
+        })?;
 
         let status = response.status();
         let response_body = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read Route 53 API response for {method} {path} (HTTP {status}): {e}"
-            ))
+            DnsError::unanswered(
+                method != Method::GET,
+                format!(
+                    "Failed to read Route 53 API response for {method} {path} (HTTP {status}): {e}"
+                ),
+            )
         })?;
 
         Ok((status, response_body))
@@ -461,10 +467,14 @@ impl Route53Provider {
 
     /// Error for a non-success response: status, operation, bounded body.
     fn status_error(method: &Method, path: &str, status: StatusCode, body: &str) -> DnsError {
-        DnsError::ApiError(format!(
-            "Route 53 API returned status {status} for {method} {path}: {}",
-            truncate_error_body(body)
-        ))
+        DnsError::failed_status(
+            *method != Method::GET,
+            status,
+            format!(
+                "Route 53 API returned status {status} for {method} {path}: {}",
+                truncate_error_body(body)
+            ),
+        )
     }
 
     /// Make a signed request to Route 53 API

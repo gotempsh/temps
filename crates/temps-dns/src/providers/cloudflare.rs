@@ -38,6 +38,16 @@ fn map_cf_error(context: &str, error: ApiFailure) -> DnsError {
     DnsError::ApiError(format!("{context}: {error:?}"))
 }
 
+/// Map the failure of a write: [`DnsError::WriteUnconfirmed`] when no usable
+/// answer to it came back.
+fn map_cf_write_error(context: &str, error: ApiFailure) -> DnsError {
+    let unconfirmed = match &error {
+        ApiFailure::Error(status, _) => status.is_server_error(),
+        ApiFailure::Invalid(error) => !error.is_connect(),
+    };
+    DnsError::unanswered(unconfirmed, format!("{context}: {error:?}"))
+}
+
 /// Query string for listing the records of one type at one name.
 ///
 /// `cloudflare` 0.14 can only express a record-type filter as a whole
@@ -674,10 +684,16 @@ impl DnsProvider for CloudflareProvider {
             .client
             .request(&endpoint)
             .await
-            .map_err(|e| DnsError::ApiError(format!("Failed to create record: {:?}", e)))?;
+            .map_err(|e| map_cf_write_error("Failed to create record", e))?;
 
-        Self::convert_cf_record(&response.result, &zone.name)
-            .ok_or_else(|| DnsError::ApiError("Failed to convert created record".to_string()))
+        Self::convert_cf_record(&response.result, &zone.name).ok_or_else(|| {
+            DnsError::unanswered(true, format!(
+                "Cloudflare answered the creation of {} '{}' in zone {} with a record temps cannot read",
+                request.content.record_type(),
+                request.name,
+                zone.name
+            ))
+        })
     }
 
     async fn update_record(
@@ -713,7 +729,7 @@ impl DnsProvider for CloudflareProvider {
             .client
             .request(&endpoint)
             .await
-            .map_err(|e| DnsError::ApiError(format!("Failed to update record: {:?}", e)))?;
+            .map_err(|e| map_cf_write_error("Failed to update record", e))?;
 
         Self::convert_cf_record(&response.result, &zone.name)
             .ok_or_else(|| DnsError::ApiError("Failed to convert updated record".to_string()))

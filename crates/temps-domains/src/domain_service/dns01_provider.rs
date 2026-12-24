@@ -43,11 +43,14 @@ impl std::fmt::Display for Attempt {
 
 /// Whether a failed provider call may be sent again. `idempotent` calls can
 /// also be repeated after a timeout or a dropped connection: a provider
-/// reports a request whose response was lost as `ConnectionFailed` too, so
-/// it may have been applied.
+/// reports a request whose response was lost as `ConnectionFailed` or
+/// `WriteUnconfirmed`, so it may have been applied.
 fn is_transient(attempt: &Attempt, idempotent: bool) -> bool {
     match attempt {
-        Attempt::TimedOut | Attempt::Failed(DnsError::ConnectionFailed(_)) => idempotent,
+        Attempt::TimedOut
+        | Attempt::Failed(DnsError::ConnectionFailed(_) | DnsError::WriteUnconfirmed { .. }) => {
+            idempotent
+        }
         Attempt::Failed(DnsError::RateLimited(_)) => true,
         Attempt::Failed(DnsError::Request(error)) => {
             error.is_connect() || (idempotent && error.is_timeout())

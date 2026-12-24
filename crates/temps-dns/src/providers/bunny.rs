@@ -146,6 +146,7 @@ impl BunnyProvider {
         path: &str,
         body: Option<&Record>,
     ) -> Result<reqwest::Response, DnsError> {
+        let is_write = method != Method::GET;
         let mut request = self
             .client
             .request(method, format!("{}{path}", self.base))
@@ -153,11 +154,15 @@ impl BunnyProvider {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| DnsError::ApiError(format!("Bunny DNS request failed for {path}")))?;
-        match response.status().as_u16() {
+        let response = request.send().await.map_err(|error| {
+            DnsError::send_failed(
+                is_write,
+                &error,
+                format!("Bunny DNS request failed for {path}"),
+            )
+        })?;
+        let status = response.status();
+        match status.as_u16() {
             200..=299 => Ok(response),
             401 | 403 => Err(DnsError::PermissionDenied(format!(
                 "Bunny DNS key lacks access to {path}"
@@ -166,9 +171,11 @@ impl BunnyProvider {
             429 => Err(DnsError::RateLimited(format!(
                 "Bunny DNS rate limited request for {path}"
             ))),
-            status => Err(DnsError::ApiError(format!(
-                "Bunny DNS request for {path} failed (HTTP {status})"
-            ))),
+            code => Err(DnsError::failed_status(
+                is_write,
+                status,
+                format!("Bunny DNS request for {path} failed (HTTP {code})"),
+            )),
         }
     }
     /// Read a response body, refusing anything above `max_response_bytes`
@@ -210,10 +217,20 @@ impl BunnyProvider {
         path: &str,
         body: Option<&Record>,
     ) -> Result<T, DnsError> {
+        let is_write = method != Method::GET;
         let response = self.request(method, path, body).await?;
-        let bytes = self.read_body(response, path).await?;
+        // From here on the request was accepted, so a write was applied.
+        let bytes = match self.read_body(response, path).await {
+            Err(DnsError::ApiError(message)) => {
+                return Err(DnsError::unanswered(is_write, message))
+            }
+            other => other?,
+        };
         serde_json::from_slice(&bytes).map_err(|_| {
-            DnsError::ApiError(format!("Bunny DNS returned an invalid response for {path}"))
+            DnsError::unanswered(
+                is_write,
+                format!("Bunny DNS returned an invalid response for {path}"),
+            )
         })
     }
     async fn zones(&self) -> Result<Vec<Zone>, DnsError> {

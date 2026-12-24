@@ -88,3 +88,29 @@ fn quoted_txt_content_is_decoded_when_read() {
         );
     }
 }
+
+/// A server error does not say whether the record was created; a refusal does.
+#[tokio::test]
+async fn a_create_without_a_usable_answer_is_not_confirmed() {
+    let refused = json!({
+        "success": false, "messages": [], "result": null,
+        "errors": [{"code": 81053, "message": "a record with that host already exists"}]
+    });
+    for (answer, confirmed) in [
+        (ResponseTemplate::new(502), false),
+        (ResponseTemplate::new(200).set_body_string("<html>"), false),
+        (ResponseTemplate::new(400).set_body_json(refused), true),
+    ] {
+        let server = zone(vec![], answer).await;
+        let error = mock_provider(&server)
+            .add_record_keeping_existing("example.com", cname_request())
+            .await
+            .unwrap_err();
+        assert_eq!(matches!(error, DnsError::ApiError(_)), confirmed, "{error}");
+        assert_eq!(
+            matches!(error, DnsError::WriteUnconfirmed { .. }),
+            !confirmed,
+            "{error}"
+        );
+    }
+}

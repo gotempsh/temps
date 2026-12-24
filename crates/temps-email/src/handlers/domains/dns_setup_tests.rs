@@ -24,6 +24,8 @@ struct InMemoryZone {
     next_id: Mutex<u32>,
     /// `create`/`update`/`delete` calls, in order.
     writes: Mutex<Vec<String>>,
+    /// Creates are applied, and their answers never arrive.
+    loses_answers: bool,
 }
 
 impl InMemoryZone {
@@ -124,6 +126,11 @@ impl DnsProvider for InMemoryZone {
             .unwrap()
             .push(format!("create {}", request.name));
         let record = self.store(&request.name, request.content);
+        if self.loses_answers {
+            return Err(DnsError::WriteUnconfirmed {
+                reason: "no answer in time".into(),
+            });
+        }
         Ok(record)
     }
     async fn update_record(
@@ -383,6 +390,35 @@ async fn setup_and_the_live_check_agree_on_spf() {
         let live = crate::dns::spf_status(published.iter().copied(), SPF);
         assert_eq!(live == DnsRecordStatus::Verified, in_place, "{published:?}");
     }
+}
+
+/// The record may be there: saying "not created" would have it added twice.
+#[tokio::test]
+async fn a_write_whose_answer_was_lost_is_not_reported_as_not_created() {
+    let zone = InMemoryZone {
+        loses_answers: true,
+        ..Default::default()
+    };
+
+    let response = setup(&zone, &[spf_record()]).await;
+
+    assert!(!response.success);
+    assert_eq!(response.records_created, 0);
+    let message = &response.results[0].message;
+    assert!(message.starts_with("Could not confirm"), "{message}");
+    for message in [message, &response.message] {
+        assert!(!message.to_lowercase().contains("not created"), "{message}");
+    }
+    assert!(
+        response.message.contains("1 could not be confirmed"),
+        "{}",
+        response.message
+    );
+
+    // Running it again, as the message says, finds the record.
+    let again = setup(&zone, &[spf_record()]).await;
+    assert!(again.success, "{}", again.message);
+    assert_eq!(zone.values("@"), [SPF]);
 }
 
 #[tokio::test]

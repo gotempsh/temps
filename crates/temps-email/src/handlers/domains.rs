@@ -18,6 +18,7 @@ use temps_core::{
     problemdetails::{self, Problem},
     AuditContext, RequestMetadata,
 };
+use temps_dns::errors::DnsError;
 use temps_dns::providers::{DnsProvider, DnsRecordContent, DnsRecordRequest, RecordAddition};
 use tracing::{error, info, warn};
 
@@ -1173,17 +1174,19 @@ async fn create_dns_records(
     records: &[&crate::providers::DnsRecord],
 ) -> SetupDnsResponse {
     let mut results = Vec::with_capacity(records.len());
-    let mut records_created: u32 = 0;
+    let mut outcomes = Vec::with_capacity(records.len());
     for record in records {
-        let (result, created) = create_dns_record(provider, base_domain, record).await;
-        records_created += u32::from(created);
+        let (result, outcome) = create_dns_record(provider, base_domain, record).await;
         results.push(result);
+        outcomes.push(outcome);
     }
 
-    let total_records = results.len() as u32;
-    let in_place = results.iter().filter(|result| result.success).count() as u32;
-    let already_present = in_place - records_created;
-    let missing = total_records - in_place;
+    let count = |wanted: SetupOutcome| outcomes.iter().filter(|o| **o == wanted).count() as u32;
+    let total_records = outcomes.len() as u32;
+    let records_created = count(SetupOutcome::Created);
+    let already_present = count(SetupOutcome::AlreadyPresent);
+    let unconfirmed = count(SetupOutcome::Unconfirmed);
+    let missing = count(SetupOutcome::NotCreated);
 
     let message = if records_created == total_records {
         format!("Successfully created all {total_records} DNS records for {email_domain}")
@@ -1195,6 +1198,9 @@ async fn create_dns_records(
         if already_present > 0 {
             message.push_str(&format!("; {already_present} already in place"));
         }
+        if unconfirmed > 0 {
+            message.push_str(&format!("; {unconfirmed} could not be confirmed"));
+        }
         if missing > 0 {
             message.push_str(&format!(
                 "; {missing} not created. Some records may need manual configuration"
@@ -1205,7 +1211,7 @@ async fn create_dns_records(
     };
 
     SetupDnsResponse {
-        success: missing == 0,
+        success: results.iter().all(|result| result.success),
         records_created,
         total_records,
         results,
@@ -1213,8 +1219,18 @@ async fn create_dns_records(
     }
 }
 
-/// Create a single DNS record using the provider, and whether it was created:
-/// a record that was already there succeeds without being written.
+/// What setup did with one record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupOutcome {
+    Created,
+    AlreadyPresent,
+    /// It was sent, and the provider's answer was lost.
+    Unconfirmed,
+    NotCreated,
+}
+
+/// Create a single DNS record using the provider, and what came of it: a
+/// record that was already there succeeds without being written.
 ///
 /// Nothing proves that temps owns what the name already holds, so existing
 /// values are never replaced or changed. A record that would conflict with
@@ -1223,13 +1239,20 @@ async fn create_dns_record(
     provider: &dyn DnsProvider,
     base_domain: &str,
     record: &crate::providers::DnsRecord,
-) -> (DnsRecordSetupResult, bool) {
-    let outcome = |success: bool, message: String| DnsRecordSetupResult {
-        record_type: record.record_type.clone(),
-        name: record.name.clone(),
-        success,
-        automatic: success,
-        message,
+) -> (DnsRecordSetupResult, SetupOutcome) {
+    let finish = |outcome: SetupOutcome, message: String| {
+        let success = matches!(
+            outcome,
+            SetupOutcome::Created | SetupOutcome::AlreadyPresent
+        );
+        let result = DnsRecordSetupResult {
+            record_type: record.record_type.clone(),
+            name: record.name.clone(),
+            success,
+            automatic: success,
+            message,
+        };
+        (result, outcome)
     };
 
     // Convert the record type and value to DNS provider format
@@ -1253,7 +1276,7 @@ async fn create_dns_record(
                 "Unsupported record type: {}. Please configure manually.",
                 record.record_type
             );
-            return (outcome(false, message), false);
+            return finish(SetupOutcome::NotCreated, message);
         }
     };
 
@@ -1289,7 +1312,7 @@ async fn create_dns_record(
                 record.record_type, record.name, base_domain
             );
             let message = format!("Successfully created {} record", record.record_type);
-            (outcome(true, message), true)
+            finish(SetupOutcome::Created, message)
         }
         Ok(RecordAddition::AlreadyPresent(_)) => {
             info!(
@@ -1300,14 +1323,25 @@ async fn create_dns_record(
                 "{} record already in place; nothing was changed",
                 record.record_type
             );
-            (outcome(true, message), false)
+            finish(SetupOutcome::AlreadyPresent, message)
+        }
+        Err(DnsError::WriteUnconfirmed { reason }) => {
+            warn!(
+                "Creation of {} record for {} was not confirmed: {}",
+                record.record_type, record.name, reason
+            );
+            let message = format!(
+                "Could not confirm whether the {} record was created: {reason}. Run the setup again to check: a record that is already in place is not added twice",
+                record.record_type
+            );
+            finish(SetupOutcome::Unconfirmed, message)
         }
         Err(e) => {
             warn!(
                 "Failed to create {} record for {}: {}",
                 record.record_type, record.name, e
             );
-            (outcome(false, format!("Not created: {e}")), false)
+            finish(SetupOutcome::NotCreated, format!("Not created: {e}"))
         }
     }
 }

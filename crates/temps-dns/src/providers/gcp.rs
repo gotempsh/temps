@@ -317,16 +317,22 @@ impl GcpProvider {
             request = request.json(body);
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| DnsError::ApiError(format!("GCP DNS API {method} {path} failed: {e}")))?;
+        let response = request.send().await.map_err(|e| {
+            DnsError::send_failed(
+                method != Method::GET,
+                &e,
+                format!("GCP DNS API {method} {path} failed: {e}"),
+            )
+        })?;
 
         let status = response.status();
         let response_text = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read GCP DNS API response for {method} {path} (HTTP {status}): {e}"
-            ))
+            DnsError::unanswered(
+                method != Method::GET,
+                format!(
+                    "Failed to read GCP DNS API response for {method} {path} (HTTP {status}): {e}"
+                ),
+            )
         })?;
         Ok((status, response_text))
     }
@@ -338,10 +344,14 @@ impl GcpProvider {
 
     /// Error for a non-success response: status, operation, bounded body.
     fn status_error(method: &Method, path: &str, status: StatusCode, body: &str) -> DnsError {
-        DnsError::ApiError(format!(
-            "GCP API returned status {status} for {method} {path}: {}",
-            truncate_error_body(body)
-        ))
+        DnsError::failed_status(
+            *method != Method::GET,
+            status,
+            format!(
+                "GCP API returned status {status} for {method} {path}: {}",
+                truncate_error_body(body)
+            ),
+        )
     }
 
     /// Make an authenticated request to GCP DNS API
@@ -982,7 +992,7 @@ impl DnsProvider for GcpProvider {
             record_type, request.name, domain
         );
         added.map(RecordAddition::Added).ok_or_else(|| {
-            DnsError::ApiError(format!(
+            DnsError::unanswered(true, format!(
                 "GCP Cloud DNS accepted the {record_type} value added at '{}' in zone {domain}, but temps cannot read it back",
                 request.name
             ))
