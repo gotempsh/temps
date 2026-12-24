@@ -89,6 +89,14 @@ describe('mintedKeyExpiryNotice', () => {
     expect(notice).not.toContain('with this login')
     // The login ends before the server's limit.
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, thirtyDays, INSTANCE, NOW, 45)).toContain('with this login')
+    // A limit of exactly the default life holds the login as well.
+    const ninety = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW, 90)
+    expect(ninety).toContain('the longest this server allows (90 days)')
+    expect(ninety).toContain('run temps login https://temps.example.test, then')
+    // Made with a login some hours old, the key ends with that login.
+    const olderLogin = mintedKeyExpiryNotice({ clientId: 'cursor' }, '2027-03-20T02:00:00Z', INSTANCE, NOW, 90)
+    expect(olderLogin).toContain('with this login')
+    expect(olderLogin).toContain('run temps login https://temps.example.test, then')
     // A limit past the default life cuts nothing short.
     expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW, 365)).not.toContain('longest')
   })

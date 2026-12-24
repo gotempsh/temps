@@ -870,9 +870,12 @@ export function mintedKeyExpiryNotice(
   const day = new Date(expiresAt)
   if (Number.isNaN(day.getTime())) return null
   const life = day.getTime() - now.getTime()
-  const cutShort = life < (DEFAULT_KEY_DAYS - 1) * DAY_MS
+  // A limit of the default life or less holds the login too: even a key that
+  // got the whole default life ends no later than the login that made it.
+  const limited = serverMaxDays !== null && serverMaxDays <= DEFAULT_KEY_DAYS
+  const cutShort = limited || life < (DEFAULT_KEY_DAYS - 1) * DAY_MS
   // An hour covers the request and a clock that differs from the server's.
-  const byServer = cutShort && serverMaxDays !== null && life >= serverMaxDays * DAY_MS - 60 * 60 * 1000
+  const byServer = limited && life >= serverMaxDays * DAY_MS - 60 * 60 * 1000
   const login = cutShort ? `temps login ${shellQuote(instanceUrl)}, then ` : ''
   const why = byServer
     ? `, the longest this server allows (${serverMaxDays} ${serverMaxDays === 1 ? 'day' : 'days'})`
