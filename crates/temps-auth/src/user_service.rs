@@ -915,7 +915,9 @@ impl UserService {
     ///
     /// Answers the user with that role and the roles taken away. A role the
     /// user already has is left as it is, with the date it was given: an
-    /// approver's role has to be old enough.
+    /// approver's role has to be old enough. As with a grant or a removal, a
+    /// role request from single sign-on that was waiting is withdrawn:
+    /// confirming it later would undo this decision.
     pub async fn replace_roles_returning_user(
         &self,
         user_id: i32,
@@ -934,6 +936,10 @@ impl UserService {
             .one(&txn)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        // This may take an administrator away, as `remove_role_from_user` does.
+        if role_type != RoleType::Admin {
+            lock_admin_removals(&txn).await?;
+        }
         confirm::<_, UserServiceError>(clearance, &txn, || owner_fingerprint(&user)).await?;
         let held = temps_entities::user_roles::Entity::find()
             .find_also_related(temps_entities::roles::Entity)
@@ -959,6 +965,7 @@ impl UserService {
                 held_role.map_or_else(|| entry.role_id.to_string(), |held_role| held_role.name)
             })
             .collect();
+        crate::oidc_service::withdraw_role_request(&txn, user_id).await?;
         if !removed.is_empty() {
             temps_entities::user_roles::Entity::delete_many()
                 .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
@@ -2449,7 +2456,7 @@ mod tests {
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![new]])
             .append_query_results([vec![role(RoleType::Admin)]])
-            .append_exec_results([deleted.clone(), deleted])
+            .append_exec_results([deleted.clone(), deleted.clone(), deleted])
             .into_connection();
         let db = Arc::new(db);
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
@@ -2483,6 +2490,10 @@ mod tests {
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![kept]])
             .append_query_results([vec![role(RoleType::Admin)]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
             .into_connection();
         let db = Arc::new(db);
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
@@ -2496,7 +2507,62 @@ mod tests {
         drop(service);
         let db = Arc::try_unwrap(db).expect("the service was the only other owner");
         let log = format!("{:?}", db.into_transaction_log());
-        assert!(!log.contains("INSERT") && !log.contains("DELETE"), "{log}");
+        assert!(
+            !log.contains("INSERT") && !log.contains(r#"DELETE FROM \"user_roles\""#),
+            "{log}"
+        );
+        // Deciding the role withdraws what single sign-on asked for, though.
+        assert!(
+            log.contains(r#"DELETE FROM \"sso_role_elevations\""#),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_the_admin_role_withdraws_a_role_request_and_holds_off_other_removals() {
+        let done = MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let new = held_role(12, RoleType::User);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::User)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![(
+                held_role(11, RoleType::Admin),
+                Some(role(RoleType::Admin)),
+            )]])
+            .append_query_results([vec![new.clone()]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![new]])
+            .append_query_results([vec![role(RoleType::User)]])
+            .append_exec_results([done.clone(), done.clone(), done])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+
+        let (_, removed) = service
+            .replace_roles_returning_user(7, RoleType::User, &Clearance::Settled)
+            .await
+            .expect("replaced");
+        assert_eq!(removed, ["admin"]);
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service was the only other owner");
+        let log = format!("{:?}", db.into_transaction_log());
+        let locked = log
+            .find("FOR NO KEY UPDATE")
+            .expect("other removals of an administrator wait");
+        let taken = log
+            .find(r#"DELETE FROM \"user_roles\""#)
+            .expect("the role is taken");
+        assert!(locked < taken, "{log}");
+        assert!(
+            log.contains(r#"DELETE FROM \"sso_role_elevations\""#),
+            "{log}"
+        );
+        assert_eq!(log.matches("COMMIT").count(), 1, "{log}");
     }
 
     #[test]

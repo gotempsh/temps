@@ -178,6 +178,25 @@ async fn a_manual_role_change_withdraws_the_request() {
     ));
     assert!(fx.role_names(user_id).await.is_empty());
 
+    // Asked once more, then the administrator settles the role in one request.
+    let asked = {
+        fx.ask_for_admin(&provider, "subject-1", "person@example.test")
+            .await;
+        first_request_id(&fx, user_id).await
+    };
+    users
+        .replace_roles_returning_user(user_id, RoleType::User, &temps_core::Clearance::Settled)
+        .await
+        .unwrap();
+    assert!(open_elevation(&fx, user_id).await.is_none(), "replaced");
+    assert!(matches!(
+        fx.service
+            .confirm_role_elevation(user_id, asked, &Clearance::Settled)
+            .await,
+        Err(OidcError::RoleElevationNotFound { .. })
+    ));
+    assert_eq!(fx.role_names(user_id).await, ["user"]);
+
     // A change that fails decides nothing.
     let waiting = first_request_id(&fx, neighbour).await;
     assert!(users
