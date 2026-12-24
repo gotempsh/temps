@@ -1,11 +1,22 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
-import type { GetProjectsResponse, UserResponse } from '@/api/client'
+import { toast } from 'sonner'
+import type {
+  GetProjectsResponse,
+  SetupDnsResponse,
+  UserResponse,
+} from '@/api/client'
 import { getProjectsOptions } from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
@@ -17,7 +28,7 @@ import {
 } from '@/test/console-shell'
 import { installBrowserWindow } from '@/test/dom'
 import { installFakeScrollLayout } from '@/test/fake-scroll-layout'
-import { mockApi } from '@/test/fetch-mock'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { EmailDomainDetail } from './EmailDomainDetail'
 
 installBrowserWindow()
@@ -43,12 +54,16 @@ const PROVIDER = {
   updated_at: '2026-10-12T00:00:00Z',
 }
 
-function renderDomain() {
-  mockApi({})
+function renderDomain({
+  domain = DOMAIN,
+  dnsProviders = [] as unknown[],
+  routes = {} as Parameters<typeof mockApi>[0],
+} = {}) {
+  mockApi(routes)
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
-  client.setQueryData(['email-domain', 7], { domain: DOMAIN, dns_records: [] })
+  client.setQueryData(['email-domain', 7], { domain, dns_records: [] })
   client.setQueryData(['email-stats', 7], {
     total: 0,
     sent: 0,
@@ -60,7 +75,7 @@ function renderDomain() {
   })
   client.setQueryData(['email-providers'], [PROVIDER])
   client.setQueryData(['email-domains'], [DOMAIN])
-  client.setQueryData(['dns-providers'], [])
+  client.setQueryData(['dns-providers'], dnsProviders)
   client.setQueryData(['email-domain-projects', 7], [])
   client.setQueryData(
     getProjectsOptions({ query: { page: 1, per_page: 100 } }).queryKey,
@@ -108,4 +123,70 @@ test('"Authorize a project" scrolls the page to the authorized projects, not the
     await view.findByRole('button', { name: 'Authorize a project' })
   )
   expectOnlyConsoleScrolled(layout, CONSOLE_MAX_SCROLL)
+})
+
+/** Runs automatic DNS setup with the server answering `answer`. */
+async function setupDnsAnswering(answer: SetupDnsResponse) {
+  const pending = { ...DOMAIN, status: 'pending' }
+  const view = renderDomain({
+    domain: pending,
+    dnsProviders: [{ id: 3, name: 'Example DNS', provider_type: 'cloudflare' }],
+    routes: {
+      'POST /email-domains/7/setup-dns': () => jsonResponse(answer),
+      'POST /email-domains/7/verify': () =>
+        jsonResponse({ domain: pending, dns_records: [] }),
+    },
+  })
+  fireEvent.keyDown(
+    (await view.findByText('Select DNS provider')).closest('button')!,
+    { key: 'ArrowDown' }
+  )
+  fireEvent.click(
+    await within(document.body).findByRole('option', { name: /Example DNS/ })
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Setup automatically' }))
+}
+
+test('DNS setup that found every record in place is not announced as creating them', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  try {
+    const message =
+      'All 2 DNS records for mail.example.com were already in place; nothing was changed'
+    await setupDnsAnswering({
+      success: true,
+      records_created: 0,
+      total_records: 2,
+      results: [],
+      message,
+    })
+    await waitFor(() =>
+      expect(success).toHaveBeenCalledWith('DNS records are in place', {
+        description: message,
+      })
+    )
+  } finally {
+    success.mockRestore()
+  }
+})
+
+test('DNS setup that created only some records says what happened to the others', async () => {
+  const warning = spyOn(toast, 'warning').mockImplementation(() => 'id')
+  try {
+    const message =
+      'Created 1 of 3 DNS records for mail.example.com; 1 already in place; 1 not created.'
+    await setupDnsAnswering({
+      success: false,
+      records_created: 1,
+      total_records: 3,
+      results: [],
+      message,
+    })
+    await waitFor(() =>
+      expect(warning).toHaveBeenCalledWith('Some DNS records created', {
+        description: message,
+      })
+    )
+  } finally {
+    warning.mockRestore()
+  }
 })

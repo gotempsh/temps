@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, info, warn};
 
+use super::addition::{conflict, plan_addition, RecordAddition};
 use super::credentials::GcpCredentials;
 use super::traits::{
     decode_txt_presentation, dns_names_equal, encode_txt_presentation, truncate_error_body,
@@ -594,6 +595,28 @@ impl GcpProvider {
             .collect()
     }
 
+    /// Every value of an rrset read at (`name`, `record_type`), or a conflict
+    /// when temps cannot represent all of them (a routing-policy rrset, or a
+    /// value that does not parse).
+    fn readable_values(
+        rrset: &ResourceRecordSet,
+        zone_name: &str,
+        domain: &str,
+        name: &str,
+        record_type: DnsRecordType,
+    ) -> Result<Vec<DnsRecord>, DnsError> {
+        let converted = Self::convert_record(rrset, zone_name);
+        if rrset.rrdatas.is_empty() || converted.len() != rrset.rrdatas.len() {
+            return Err(conflict(
+                domain,
+                name,
+                record_type,
+                "GCP Cloud DNS has a record set at this name and type whose values temps cannot read (for example a routing-policy record set), so temps will not manage it".to_string(),
+            ));
+        }
+        Ok(converted)
+    }
+
     /// Parse record data into DnsRecordContent
     fn parse_record_content(record_type: DnsRecordType, data: &str) -> Option<DnsRecordContent> {
         match record_type {
@@ -813,16 +836,13 @@ impl DnsProvider for GcpProvider {
 
         let mut records = Vec::new();
         for rrset in self.exact_rrsets(&zone, &fqdn, record_type).await? {
-            let converted = Self::convert_record(&rrset, &zone.name);
-            if rrset.rrdatas.is_empty() || converted.len() != rrset.rrdatas.len() {
-                return Err(DnsError::RecordConflict {
-                    domain: domain.to_string(),
-                    name: name.to_string(),
-                    record_type: record_type.to_string(),
-                    reason: "GCP Cloud DNS has a record set at this name and type whose values temps cannot read (for example a routing-policy record set), so temps will not manage it".to_string(),
-                });
-            }
-            records.extend(converted);
+            records.extend(Self::readable_values(
+                &rrset,
+                &zone.name,
+                domain,
+                name,
+                record_type,
+            )?);
         }
         Ok(records)
     }
@@ -893,6 +913,79 @@ impl DnsProvider for GcpProvider {
             ttl: request.ttl.unwrap_or(300),
             proxied: false,
             metadata: HashMap::new(),
+        })
+    }
+
+    /// Cloud DNS stores the values of a (name, type) as one rrset, so a value
+    /// is added by one change that deletes exactly the rrset that was read and
+    /// adds it back with every value, verbatim, plus the new one. Cloud DNS
+    /// applies a change as a whole or not at all, and refuses the deletion
+    /// when the rrset is no longer what was read, so no value written in
+    /// between is lost.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        let record_type = request.content.record_type();
+        let zone = self.resolve_zone(domain).await?;
+        let fqdn = Self::record_fqdn(&request.name, &zone.name);
+        // Cloud DNS holds at most one rrset per name and type.
+        let Some(current) = self
+            .exact_rrsets(&zone, &fqdn, record_type)
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return self
+                .create_record(domain, request)
+                .await
+                .map(RecordAddition::Added);
+        };
+        let existing =
+            Self::readable_values(&current, &zone.name, domain, &request.name, record_type)?;
+        if let Some(record) = plan_addition(domain, &existing, &request)? {
+            return Ok(RecordAddition::AlreadyPresent(record));
+        }
+
+        let mut extended = current.clone();
+        extended
+            .rrdatas
+            .push(Self::format_record_data(&request.content));
+        let added = Self::convert_record(&extended, &zone.name).pop();
+        let change = ChangeRequest {
+            additions: vec![extended],
+            deletions: vec![current],
+        };
+        let path = format!(
+            "/projects/{}/managedZones/{}/changes",
+            self.credentials.project_id, zone.id
+        );
+        let (status, response) = self.send(Method::POST, &path, Some(&change)).await?;
+        if matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
+        ) {
+            return Err(conflict(
+                domain,
+                &request.name,
+                record_type,
+                format!("the GCP Cloud DNS record set at this name and type changed while a value was being added to it (HTTP {status}), so nothing was changed. Retry"),
+            ));
+        }
+        if !status.is_success() {
+            return Err(Self::status_error(&Method::POST, &path, status, &response));
+        }
+
+        info!(
+            "Added a {} value next to the existing ones at {} for domain {}",
+            record_type, request.name, domain
+        );
+        added.map(RecordAddition::Added).ok_or_else(|| {
+            DnsError::ApiError(format!(
+                "GCP Cloud DNS accepted the {record_type} value added at '{}' in zone {domain}, but temps cannot read it back",
+                request.name
+            ))
         })
     }
 
@@ -1590,6 +1683,99 @@ mod integration_tests {
                 if domain == "example.com" && name == "app" && record_type == "A"),
             "unexpected error: {error}"
         );
+    }
+
+    fn txt_request(name: &str, content: &str) -> DnsRecordRequest {
+        DnsRecordRequest {
+            name: name.to_string(),
+            content: DnsRecordContent::TXT {
+                content: content.to_string(),
+            },
+            ttl: Some(60),
+            proxied: false,
+        }
+    }
+
+    const CHANGES_PATH: &str = "/projects/test-project/managedZones/example-com/changes";
+    const SPF: &str = "v=spf1 include:mail.example.net ~all";
+
+    async fn apex_txt(rrdatas: &[&str]) -> MockServer {
+        let server = MockServer::start().await;
+        mount_zone(&server).await;
+        Mock::given(method("GET"))
+            .and(path(RRSETS_PATH))
+            .and(query_param("name", "example.com."))
+            .and(query_param("type", "TXT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "rrsets": [{"name": "example.com.", "type": "TXT", "ttl": 3600, "rrdatas": rrdatas}]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn adding_a_txt_value_keeps_every_value_of_the_set() {
+        let kept = ["\"site-verification=abc123\"", "\"part one \" \"part two\""];
+        let server = apex_txt(&kept).await;
+        Mock::given(method("POST"))
+            .and(path(CHANGES_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let added = create_mock_provider(&server)
+            .await
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap();
+
+        assert!(matches!(added, RecordAddition::Added(record)
+            if record.content.to_value_string() == SPF));
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = requests.last().unwrap().body_json().unwrap();
+        // Deleted exactly as read, added back with one more value.
+        assert_eq!(
+            body,
+            json!({
+                "deletions": [{"name": "example.com.", "type": "TXT", "ttl": 3600, "rrdatas": kept}],
+                "additions": [{"name": "example.com.", "type": "TXT", "ttl": 3600,
+                    "rrdatas": [kept[0], kept[1], format!("\"{SPF}\"")]}]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_leaves_a_conflicting_or_changed_set_alone() {
+        let server = apex_txt(&["\"v=spf1 mx -all\""]).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let error = create_mock_provider(&server)
+            .await
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("v=spf1 mx -all"), "{error}");
+
+        let server = apex_txt(&["\"site-verification=abc123\""]).await;
+        Mock::given(method("POST"))
+            .and(path(CHANGES_PATH))
+            .respond_with(ResponseTemplate::new(412).set_body_json(json!({
+                "error": {"code": 412, "message": "Precondition not met for 'entity.change.deletions[0]'"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = create_mock_provider(&server)
+            .await
+            .add_record_keeping_existing("example.com", txt_request("@", SPF))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DnsError::RecordConflict { .. }), "{error}");
     }
 
     #[tokio::test]

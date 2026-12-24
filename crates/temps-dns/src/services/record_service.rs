@@ -13,7 +13,9 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use crate::errors::DnsError;
-use crate::providers::{DnsRecordContent, DnsRecordRequest, DnsRecordType};
+use crate::providers::{
+    DnsProvider, DnsRecordContent, DnsRecordRequest, DnsRecordType, RecordAddition,
+};
 use crate::services::provider_service::DnsProviderService;
 
 /// Result of a DNS operation
@@ -53,6 +55,10 @@ pub struct ManualDnsInstructions {
 }
 
 /// Service for managing DNS records across providers
+///
+/// The `set_*` methods add a value and keep whatever the name already holds.
+/// To replace a record temps owns, use
+/// [`crate::services::ManagedDnsRecordService`].
 ///
 /// This service is designed to be used by other crates (like temps-domains,
 /// temps-email) to automatically configure DNS records when a domain is
@@ -156,7 +162,8 @@ impl DnsRecordService {
         self.set_record(domain, name, content, ttl, "MX").await
     }
 
-    /// Generic method to set any record type
+    /// Generic method to set any record type. It never replaces an existing
+    /// value; see [`Self::add_through`].
     async fn set_record(
         &self,
         domain: &str,
@@ -179,46 +186,20 @@ impl DnsRecordService {
 
                 let request = DnsRecordRequest {
                     name: name.to_string(),
-                    content: content.clone(),
+                    content,
                     ttl,
                     proxied: false,
                 };
 
-                match instance.set_record(&base_domain, request).await {
-                    Ok(_record) => {
-                        info!(
-                            "Automatically set {} record for {}.{} via {}",
-                            record_type_str, name, base_domain, provider.name
-                        );
-                        Ok(DnsOperationResult {
-                            automatic: true,
-                            success: true,
-                            domain: base_domain,
-                            name: name.to_string(),
-                            record_type: record_type_str.to_string(),
-                            message: format!(
-                                "Successfully set {} record via {}",
-                                record_type_str, provider.name
-                            ),
-                            manual_instructions: None,
-                        })
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to set {} record automatically: {}",
-                            record_type_str, e
-                        );
-                        // Return manual instructions as fallback
-                        Ok(self.create_manual_result(
-                            &base_domain,
-                            name,
-                            &content,
-                            ttl.unwrap_or(300),
-                            record_type_str,
-                            Some(format!("Automatic configuration failed: {}", e)),
-                        ))
-                    }
-                }
+                Ok(self
+                    .add_through(
+                        instance.as_ref(),
+                        &provider.name,
+                        &base_domain,
+                        request,
+                        record_type_str,
+                    )
+                    .await)
             }
             None => {
                 // No automatic management - return manual instructions
@@ -234,6 +215,61 @@ impl DnsRecordService {
                     record_type_str,
                     None,
                 ))
+            }
+        }
+    }
+
+    /// Add `request` through `instance`. Nothing here proves that a value
+    /// already at the name belongs to temps, so none is replaced: when the
+    /// new one cannot go next to it, the result carries manual instructions
+    /// and says what is in the way.
+    async fn add_through(
+        &self,
+        instance: &dyn DnsProvider,
+        provider_name: &str,
+        base_domain: &str,
+        request: DnsRecordRequest,
+        record_type_str: &str,
+    ) -> DnsOperationResult {
+        let done = |message: String| DnsOperationResult {
+            automatic: true,
+            success: true,
+            domain: base_domain.to_string(),
+            name: request.name.clone(),
+            record_type: record_type_str.to_string(),
+            message,
+            manual_instructions: None,
+        };
+        match instance
+            .add_record_keeping_existing(base_domain, request.clone())
+            .await
+        {
+            Ok(RecordAddition::Added(_)) => {
+                info!(
+                    "Automatically set {} record for {}.{} via {}",
+                    record_type_str, request.name, base_domain, provider_name
+                );
+                done(format!(
+                    "Successfully set {record_type_str} record via {provider_name}"
+                ))
+            }
+            Ok(RecordAddition::AlreadyPresent(_)) => done(format!(
+                "The {record_type_str} record is already in place at {provider_name}; nothing was changed"
+            )),
+            Err(e) => {
+                warn!(
+                    "Failed to set {} record automatically: {}",
+                    record_type_str, e
+                );
+                // Return manual instructions as fallback
+                self.create_manual_result(
+                    base_domain,
+                    &request.name,
+                    &request.content,
+                    request.ttl.unwrap_or(300),
+                    record_type_str,
+                    Some(format!("Automatic configuration failed: {}", e)),
+                )
             }
         }
     }
@@ -451,6 +487,62 @@ mod tests {
 
         // Empty string
         assert_eq!(DnsRecordService::extract_base_domain(""), "");
+    }
+
+    // ==================== Existing values ====================
+
+    #[tokio::test]
+    async fn setting_a_record_never_replaces_an_existing_value() {
+        use crate::providers::traits::tests::{txt_record, MockDnsProvider};
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let service = DnsRecordService::new(Arc::new(DnsProviderService::new(
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password("test")),
+        )));
+        let zone = MockDnsProvider::new(vec![txt_record("1", "@", "site-verification=abc123")]);
+        let set = |content: DnsRecordContent| {
+            let request = DnsRecordRequest {
+                name: "@".to_string(),
+                content,
+                ttl: None,
+                proxied: false,
+            };
+            service.add_through(&zone, "Example DNS", "example.com", request, "test")
+        };
+        let values = || -> Vec<String> {
+            let records = zone.records.lock().unwrap();
+            records
+                .iter()
+                .map(|record| record.content.to_value_string())
+                .collect()
+        };
+        let txt = || DnsRecordContent::TXT {
+            content: "other=def456".to_string(),
+        };
+        let a = |address: &str| DnsRecordContent::A {
+            address: address.to_string(),
+        };
+
+        assert!(set(txt()).await.success);
+        let again = set(txt()).await;
+        assert!(again.success && again.message.contains("already in place"));
+        assert!(set(a("203.0.113.1")).await.success);
+        let expected = ["site-verification=abc123", "other=def456", "203.0.113.1"];
+        assert_eq!(values(), expected);
+
+        let refused = set(a("203.0.113.2")).await;
+        assert!(!refused.success && !refused.automatic);
+        assert!(
+            refused.message.contains("203.0.113.1"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            refused.manual_instructions.map(|manual| manual.value),
+            Some("203.0.113.2".to_string())
+        );
+        assert_eq!(values(), expected);
     }
 
     // ==================== ManualDnsInstructions tests ====================

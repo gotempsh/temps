@@ -497,16 +497,12 @@ export function EmailDomainDetail() {
     onSuccess: (data) => {
       setDnsSetupResult(data)
       if (data.success) {
-        toast.success('DNS records created', {
-          description: `${data.records_created} of ${data.total_records} records were created automatically.`,
-        })
+        toast.success('DNS records are in place', { description: data.message })
         verifyMutation.mutate()
       } else if (data.records_created > 0) {
-        toast.warning('Some DNS records created', {
-          description: `${data.records_created} of ${data.total_records} records were created.`,
-        })
+        toast.warning('Some DNS records created', { description: data.message })
       } else {
-        toast.error('Failed to create DNS records', { description: data.message })
+        toast.error('No DNS records created', { description: data.message })
       }
     },
     onError: (err: Error) => {

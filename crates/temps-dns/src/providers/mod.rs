@@ -6,6 +6,7 @@
 //! This module contains the DNS provider trait definitions and implementations
 //! for various DNS providers including Cloudflare, Namecheap, Route53, PowerDNS, etc.
 
+mod addition;
 pub mod azure;
 pub mod bunny;
 pub mod cloudflare;
@@ -24,6 +25,7 @@ pub mod traits;
 /// where it reports one (Cloudflare does).
 pub const METADATA_MODIFIED_ON: &str = "modified_on";
 
+pub use addition::RecordAddition;
 pub use azure::AzureProvider;
 pub use bunny::BunnyProvider;
 pub use cloudflare::CloudflareProvider;

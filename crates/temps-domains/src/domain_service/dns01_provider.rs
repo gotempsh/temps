@@ -20,7 +20,7 @@ use temps_core::retry::RetryConfig;
 use temps_dns::errors::DnsError;
 use temps_dns::providers::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordRequest,
-    DnsRecordType, DnsZone,
+    DnsRecordType, DnsZone, RecordAddition,
 };
 
 /// Longest a single provider API call may take.
@@ -199,6 +199,22 @@ impl DnsProvider for BoundedDnsProvider {
         .await
     }
 
+    /// Delegated, not inherited: the provider's own way of adding a value
+    /// next to others must be used. Not repeated after a lost answer, like a
+    /// create: the retry would report the value it just added as someone
+    /// else's.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        self.call("a record addition", domain, false, || {
+            self.inner
+                .add_record_keeping_existing(domain, request.clone())
+        })
+        .await
+    }
+
     async fn update_record(
         &self,
         domain: &str,
@@ -312,6 +328,15 @@ mod tests {
         async fn create_record(&self, _: &str, _: DnsRecordRequest) -> Result<DnsRecord, DnsError> {
             self.attempt().await.map(|()| record())
         }
+        async fn add_record_keeping_existing(
+            &self,
+            _: &str,
+            _: DnsRecordRequest,
+        ) -> Result<RecordAddition, DnsError> {
+            self.attempt()
+                .await
+                .map(|()| RecordAddition::AlreadyPresent(record()))
+        }
         async fn update_record(
             &self,
             _: &str,
@@ -388,6 +413,29 @@ mod tests {
         });
         assert!(matches!(
             provider.create_record("example.com", txt()).await,
+            Err(DnsError::ConnectionFailed(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The provider's own way of adding is used (only it answers
+    /// `AlreadyPresent` here), and it is not repeated after a timeout.
+    #[tokio::test]
+    async fn adding_a_value_is_left_to_the_provider_and_not_repeated() {
+        let (provider, calls) = bounded(0, || None);
+        assert!(matches!(
+            provider
+                .add_record_keeping_existing("example.com", txt())
+                .await,
+            Ok(RecordAddition::AlreadyPresent(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let (provider, calls) = bounded(1, || None);
+        assert!(matches!(
+            provider
+                .add_record_keeping_existing("example.com", txt())
+                .await,
             Err(DnsError::ConnectionFailed(_))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);

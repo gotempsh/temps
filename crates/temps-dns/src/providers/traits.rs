@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use utoipa::ToSchema;
 
+use super::addition::{plan_addition, RecordAddition};
 use crate::errors::DnsError;
 
 /// Supported DNS provider types
@@ -694,10 +695,53 @@ pub trait DnsProvider: Send + Sync {
         self.delete_record(domain, record_id).await
     }
 
-    /// Set or update a record by name and type (upsert operation)
+    /// Add a value to a name without replacing or changing anything already
+    /// there. This is the write for a caller that has not proved it owns the
+    /// name's existing values.
     ///
-    /// This will create the record if it doesn't exist, or update it if it does.
-    async fn set_record(
+    /// - The value is already there: [`RecordAddition::AlreadyPresent`],
+    ///   nothing is written.
+    /// - The name is free, or holds only TXT values that are independent of
+    ///   this one: the value is added, and the others stay as they are.
+    /// - The name holds values that a second one would invalidate or change
+    ///   the meaning of (another SPF policy, MX set or CNAME target):
+    ///   [`DnsError::RecordConflict`], which says what is there and what to
+    ///   do. Nothing is written.
+    ///
+    /// This default suits a provider whose [`Self::create_record`] adds one
+    /// value, or fails when the name and type exist. Override it when a
+    /// create cannot add next to other values although the API has a safe way
+    /// to, or when [`Self::get_records`] cannot see what is there.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        let record_type = request.content.record_type();
+        let existing = self.get_records(domain, &request.name, record_type).await?;
+        if let Some(record) = plan_addition(domain, &existing, &request)? {
+            return Ok(RecordAddition::AlreadyPresent(record));
+        }
+        if !self.lossless_per_record_writes() {
+            return Err(DnsError::NotSupported(format!(
+                "DNS provider type '{}' can only rewrite the whole zone {domain}, which could drop or alter records temps cannot represent, so {record_type} '{}' was not added. Add it at the provider yourself",
+                self.provider_type(),
+                request.name
+            )));
+        }
+        self.create_record(domain, request)
+            .await
+            .map(RecordAddition::Added)
+    }
+
+    /// Write a record the caller owns, replacing the value now at its name
+    /// and type (or creating it when there is none).
+    ///
+    /// It replaces whatever it finds, so call it only after proving that the
+    /// name holds nothing else: [`crate::services::ManagedDnsRecordService`]
+    /// checks its ownership marker first. Every other caller wants
+    /// [`Self::add_record_keeping_existing`].
+    async fn replace_owned_record(
         &self,
         domain: &str,
         request: DnsRecordRequest,
@@ -847,7 +891,7 @@ impl DnsProvider for ManualDnsProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ==================== Error body truncation ====================
@@ -1404,13 +1448,13 @@ mod tests {
     /// In-memory provider used to test the default `remove_record` implementation
     /// against a real multi-record `list_records` result set (all real providers
     /// route `remove_record` through this same default).
-    struct MockDnsProvider {
-        records: std::sync::Mutex<Vec<DnsRecord>>,
+    pub(crate) struct MockDnsProvider {
+        pub(crate) records: std::sync::Mutex<Vec<DnsRecord>>,
         next_id: std::sync::atomic::AtomicU32,
     }
 
     impl MockDnsProvider {
-        fn new(records: Vec<DnsRecord>) -> Self {
+        pub(crate) fn new(records: Vec<DnsRecord>) -> Self {
             Self {
                 records: std::sync::Mutex::new(records),
                 next_id: std::sync::atomic::AtomicU32::new(1000),
@@ -1507,7 +1551,7 @@ mod tests {
         }
     }
 
-    fn txt_record(id: &str, name: &str, content: &str) -> DnsRecord {
+    pub(crate) fn txt_record(id: &str, name: &str, content: &str) -> DnsRecord {
         DnsRecord {
             id: Some(id.to_string()),
             zone: "example.com".to_string(),
