@@ -19,6 +19,7 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, DatabaseTransaction, EntityT
 use serde_json::{json, Value};
 use temps_config::onboarding::{OnboardingError, OnboardingPatch, OnboardingService};
 use temps_config::private_ingress::{PrivateIngressError, PrivateIngressService};
+use temps_config::private_server::PrivateServerChange;
 use temps_config::settings_guard::{
     install_settings_write_guard, SettingsWrite, SettingsWriteDecision, SettingsWriteGuard,
 };
@@ -224,6 +225,12 @@ fn writes() -> Vec<(&'static str, Write)> {
             .set_cloud_backend_url("https://cloud.example.com")),
         config_write!("set_anonymous_telemetry_enabled", |s| s
             .set_anonymous_telemetry_enabled(false)),
+        config_write!("set_private_server", |s| s.set_private_server(
+            PrivateServerChange {
+                enabled: None,
+                public_address: Some(Some("203.0.113.7".to_string())),
+            }
+        )),
         config_write!("update_geo_settings", |s| s
             .update_geo_settings(|geo| geo.stale_lookup_days = Some(7))),
         config_write!("update_agent_provider_credential", |s| s

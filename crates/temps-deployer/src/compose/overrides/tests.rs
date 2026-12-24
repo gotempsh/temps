@@ -978,7 +978,14 @@ services:
 
     // ...and both get cap_add back, with exactly the minimal safe set.
     assert_eq!(override_yaml.matches("cap_add:").count(), 2);
-    for cap in ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"] {
+    for cap in [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID",
+        "KILL",
+    ] {
         assert_eq!(
             override_yaml.matches(cap).count(),
             2,
@@ -997,7 +1004,14 @@ services:
             .collect::<Vec<_>>();
         assert_eq!(
             caps,
-            vec!["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"]
+            vec![
+                "CHOWN",
+                "DAC_OVERRIDE",
+                "FOWNER",
+                "SETUID",
+                "SETGID",
+                "KILL"
+            ]
         );
     }
 }

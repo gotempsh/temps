@@ -7161,6 +7161,14 @@
             },
             "description": "Workspace preview gateway settings (single shared container per node).\nOwned by `PATCH /preview-gateway/settings` and\n`POST /preview-gateway/upgrade`, which change the gateway's containers\nto match; the generic settings update preserves the stored value."
           },
+          "private_server": {
+            "$ref": "#/components/schemas/PrivateServerSettings",
+            "default": {
+              "enabled": false,
+              "public_address": null
+            },
+            "description": "Whether this server stops the calls it makes on its own, and its public\naddress. Owned by `PUT /settings/private-server`, which validates and\naudits it; the generic settings update preserves the stored value."
+          },
           "production_hostname_template": {
             "default": null,
             "description": "Label for an environment named `production`, when it should differ\n(e.g. `{project}` for `app.example.com`). `None` uses\n`environment_hostname_template`.",
@@ -18654,12 +18662,23 @@
             },
             "type": "array"
           },
+          "always_writable": {
+            "description": "Folders a read-only root filesystem always leaves writable.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "can_edit": {
-            "description": "Whether the caller may change the setting.",
+            "description": "Whether the caller may change the allowed capabilities.",
+            "type": "boolean"
+          },
+          "can_edit_read_only_root": {
+            "description": "Whether the caller may change the read-only root filesystem.",
             "type": "boolean"
           },
           "edit_requirement": {
-            "description": "Who may change it, for a caller who cannot.",
+            "description": "Who may change them, for a caller who cannot.",
             "type": "string"
           },
           "options": {
@@ -18668,6 +18687,16 @@
               "$ref": "#/components/schemas/ContainerCapabilityOption"
             },
             "type": "array"
+          },
+          "read_only_root_paths": {
+            "description": "`null` (the default): this project's containers can write to their\nroot filesystem. A list: it is read-only, except for these folders,\n`always_writable` and the volumes of the project. Applies from the\nnext deployment, and to `job` crons from their next run.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -18675,7 +18704,9 @@
           "options",
           "always_enforced",
           "can_edit",
-          "edit_requirement"
+          "edit_requirement",
+          "always_writable",
+          "can_edit_read_only_root"
         ],
         "type": "object"
       },
@@ -43162,7 +43193,7 @@
             ]
           },
           "last_check_status": {
-            "description": "`ok` or `error` for the most recent refresh attempt; `null` when none\nhas run yet",
+            "description": "The most recent refresh attempt: `ok`, `error`, or why it downloaded\nnothing (`skipped_no_license_key`, `skipped_private_server`). `null`\nwhen none has run yet",
             "example": "ok",
             "type": [
               "string",
@@ -43432,7 +43463,7 @@
             ]
           },
           "last_check_status": {
-            "description": "`ok` or `error` for the most recent refresh attempt.",
+            "description": "The most recent refresh attempt: `ok`, `error`, or why it downloaded\nnothing (`skipped_no_license_key`, `skipped_private_server`). `null`\nwhen none has run yet",
             "type": [
               "string",
               "null"
@@ -46788,6 +46819,10 @@
           "message": {
             "type": "string"
           },
+          "private_server": {
+            "description": "The private server setting: the node stops the calls Temps makes on\nits own. Absent from older servers, which have no such setting.",
+            "type": "boolean"
+          },
           "status": {
             "type": "string"
           }
@@ -46796,7 +46831,8 @@
           "status",
           "message",
           "instances_accepted",
-          "labels_pending"
+          "labels_pending",
+          "private_server"
         ],
         "type": "object"
       },
@@ -63844,6 +63880,106 @@
         ],
         "type": "object"
       },
+      "OutboundConnection": {
+        "description": "One declared destination and whether it can be contacted now.",
+        "properties": {
+          "hosts": {
+            "description": "Hostnames contacted. A `*` stands for any one label.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Stable name.",
+            "type": "string"
+          },
+          "ports": {
+            "description": "Ports and protocol, e.g. `443/tcp`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "purpose": {
+            "description": "Why, and what is lost without it.",
+            "type": "string"
+          },
+          "stopped": {
+            "description": "The private server setting is on and stops this one.",
+            "type": "boolean"
+          },
+          "stopped_by": {
+            "description": "What stops it.",
+            "type": "string"
+          },
+          "stopped_by_private_server": {
+            "description": "Whether the private server setting stops it.",
+            "type": "boolean"
+          },
+          "title": {
+            "description": "What Temps does there.",
+            "type": "string"
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/OutboundTrigger"
+          },
+          "when": {
+            "description": "When it happens.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "trigger",
+          "hosts",
+          "ports",
+          "purpose",
+          "when",
+          "stopped_by",
+          "stopped_by_private_server",
+          "stopped"
+        ],
+        "type": "object"
+      },
+      "OutboundConnectionsResponse": {
+        "description": "Every address Temps contacts, and whether this server is private.",
+        "properties": {
+          "destinations": {
+            "description": "What Temps contacts, most automatic first.",
+            "items": {
+              "$ref": "#/components/schemas/OutboundConnection"
+            },
+            "type": "array"
+          },
+          "private_server": {
+            "description": "Temps stops the calls marked `stopped_by_private_server`.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "description": "The address entered for this server, when one is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "private_server",
+          "destinations"
+        ],
+        "type": "object"
+      },
+      "OutboundTrigger": {
+        "description": "What makes Temps contact an address.",
+        "enum": [
+          "automatic",
+          "configured",
+          "on_request"
+        ],
+        "type": "string"
+      },
       "OutlierAlgorithm": {
         "description": "Outlier detection algorithm.",
         "enum": [
@@ -69467,6 +69603,25 @@
           "tailscale",
           "admit"
         ],
+        "type": "object"
+      },
+      "PrivateServerSettings": {
+        "description": "Whether this server stops the calls it makes on its own, and the address\nit would otherwise have asked a third party for.",
+        "properties": {
+          "enabled": {
+            "default": false,
+            "description": "Stop update checks, usage statistics, list downloads and address\nlookups. What an operator connected (a Git provider, certificates,\ncontainer images) keeps working.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "default": null,
+            "description": "The address DNS records should point at. When it is set, no third\nparty is asked for it, private or not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ProbeLocationView": {
@@ -76957,6 +77112,67 @@
           "configured"
         ],
         "type": "object"
+      },
+      "ReleaseImage": {
+        "description": "One image this release downloads on its own account.",
+        "properties": {
+          "digest": {
+            "description": "The digest of the multi-architecture index.",
+            "example": "sha256:a0064fc3182a86180937778e99bf5ba4c26b8e4afd03d3f0fd12ffc0318e63cf",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "What Temps runs it for.",
+            "example": "Redis 8 with WAL-G, the default for new Redis services",
+            "type": "string"
+          },
+          "reference": {
+            "description": "The full reference, ending in the digest Temps runs.",
+            "example": "ghcr.io/gotempsh/redis-walg:8-trixie@sha256:a0064fc3182a86180937778e99bf5ba4c26b8e4afd03d3f0fd12ffc0318e63cf",
+            "type": "string"
+          },
+          "used_as": {
+            "$ref": "#/components/schemas/ReleaseImageUse"
+          }
+        },
+        "required": [
+          "reference",
+          "digest",
+          "used_as",
+          "purpose"
+        ],
+        "type": "object"
+      },
+      "ReleaseImageList": {
+        "description": "The images pinned by the release this server runs.",
+        "properties": {
+          "images": {
+            "items": {
+              "$ref": "#/components/schemas/ReleaseImage"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The release tag, as `GET /platform/version` reports it.",
+            "example": "v0.1.0-beta.68",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "images"
+        ],
+        "type": "object"
+      },
+      "ReleaseImageUse": {
+        "description": "What Temps runs an image for.",
+        "enum": [
+          "service",
+          "helper",
+          "connector",
+          "sandbox"
+        ],
+        "type": "string"
       },
       "ReleaseListResponse": {
         "properties": {
@@ -94590,6 +94806,7 @@
         "description": "What decided the current telemetry state.",
         "enum": [
           "environment",
+          "private_server",
           "admin_setting",
           "default",
           "unavailable"
@@ -101334,6 +101551,27 @@
         ],
         "type": "object"
       },
+      "UpdatePrivateServerRequest": {
+        "additionalProperties": false,
+        "description": "What to change. A field left out stays as it is stored.",
+        "properties": {
+          "enabled": {
+            "description": "Stop the calls Temps makes on its own.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "public_address": {
+            "description": "The IPv4 or IPv6 address DNS records should point at. `null` forgets\nthe stored one: a private server then has to be told it wherever it is\nneeded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateProjectAccessRequest": {
         "additionalProperties": false,
         "description": "The new role of an existing project grant.",
@@ -101964,6 +102202,40 @@
         },
         "required": [
           "enabled"
+        ],
+        "type": "object"
+      },
+      "UpdateReadOnlyRootRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_writable_paths": {
+            "description": "The value the editor loaded; the save fails with 409 if it changed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "writable_paths": {
+            "description": "`null`: containers can write to their root filesystem. A list\n(possibly empty): it is read-only except for these folders, named\nwith their full path, and `/tmp`. Each is an in-memory folder that\nstarts empty and is gone when the container stops.",
+            "example": [
+              "/var/cache/nginx",
+              "/run"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "writable_paths",
+          "expected_writable_paths"
         ],
         "type": "object"
       },
@@ -166759,6 +167031,39 @@
         ]
       }
     },
+    "/platform/images": {
+      "get": {
+        "description": "The databases, helpers, connectors and sandboxes Temps downloads on its\nown account. Each release carries a fixed list, so an operator can review\nit or copy it to a mirror. Images an operator chose for a service, and the\nimages of deployed applications, are not part of it.",
+        "operationId": "list_release_images",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseImageList"
+                }
+              }
+            },
+            "description": "The images pinned by this release"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the images this release runs, by digest",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
     "/platform/private-ip": {
       "get": {
         "operationId": "get_private_ip",
@@ -169145,6 +169450,70 @@
           },
           "428": {
             "description": "Recent MFA verification required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/projects/{id}/container-security/read-only-root": {
+      "put": {
+        "operationId": "update_read_only_root",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateReadOnlyRootRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerSecurityResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A folder that cannot be made writable"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden, or the assistant tried to loosen the setting without the owner's confirmation"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "409": {
+            "description": "The setting changed since it was loaded; refresh before retrying"
           },
           "500": {
             "description": "Internal server error"
@@ -217204,6 +217573,42 @@
         ]
       }
     },
+    "/settings/outbound-connections": {
+      "get": {
+        "description": "The starting point of a firewall allow-list: add the addresses you entered\nyourself (a self-hosted Git server, an S3 endpoint, an SMTP server,\nwebhooks), which are not listed.",
+        "operationId": "get_outbound_connections",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundConnectionsResponse"
+                }
+              }
+            },
+            "description": "The declared destinations"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The setting could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Every address Temps contacts by itself or for something connected to it:\nwhat for, when, and what stops it.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
     "/settings/preview-domain/status": {
       "get": {
         "description": "`local_only` (`localhost`, `localho.st`), `unresolved` (a name under it\ndoes not resolve), `no_way_in` (it resolves, but to nothing this install\nserves publicly) or `usable`. Recomputed when the setting, the tunnels or\nthe nodes' public ingress change, and every 30 minutes.",
@@ -217345,6 +217750,55 @@
           }
         ],
         "summary": "Serve private addresses from this machine.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/private-server": {
+      "patch": {
+        "description": "While it is on, Temps does not check for updates, send usage statistics,\ndownload lists and databases, or ask a third party for its own address.\nIt applies at once in the process that answers. Other control-plane\nprocesses apply it when they hear of the change, normally within a second,\nand a worker with its next heartbeat. No new check or download starts\nafter that; one already under way may finish, within its own time limit.\nWhat an operator connected keeps working.",
+        "operationId": "update_private_server",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePrivateServerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundConnectionsResponse"
+                }
+              }
+            },
+            "description": "The stored setting and what it stops"
+          },
+          "400": {
+            "description": "The address is not one this server can be reached at"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The setting could not be written"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the private server setting or the address entered for this server.",
         "tags": [
           "Settings"
         ]

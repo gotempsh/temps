@@ -292,7 +292,9 @@ impl ResolverHandle {
         // Built once per resolver. `None` means the operator has
         // configured an empty upstream pool — strict authoritative
         // mode, where outside-zone queries fall through to NXDOMAIN.
-        let upstream = UpstreamResolver::new(&config.upstream_resolvers).map(Arc::new);
+        let upstream =
+            UpstreamResolver::new(&config.upstream_resolvers, &config.added_public_resolvers)
+                .map(Arc::new);
         if let Some(_u) = &upstream {
             info!(
                 upstreams = ?config.upstream_resolvers,

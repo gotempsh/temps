@@ -767,6 +767,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // The running release tag and build string, so the assistant can say
     // which version answers. No secrets.
     "get_platform_version",
+    // The database and helper images this release runs, by digest. Public
+    // image names, no secrets.
+    "list_release_images",
     // Which subsystems this process actually provides (serve profile plus a
     // boolean per capability). No secrets, and it is what lets the assistant
     // answer "why can't I create a database here?" with the real reason
@@ -1104,6 +1107,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_feature_maturity",
     "get_geo_database_status",
     "get_telemetry_settings",
+    // Every address Temps contacts itself, why, and what stops it: a
+    // declared list, no credential.
+    "get_outbound_connections",
     "get_cloud_ai_capability",
     "get_cloud_capability",
     "get_cloud_status",
@@ -1255,6 +1261,8 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // runs it, never a permission mode, and the handler still requires an
     // instance administrator. Narrowing back is an ordinary confirmed write.
     "update_container_security",
+    // Loosening it needs the owner's confirmation, as above.
+    "update_read_only_root",
     // ── Identical builds (reversible: `parallel` is today's behaviour) ──
     "update_identical_builds",
     // ── Container runtime control (reversible) ──

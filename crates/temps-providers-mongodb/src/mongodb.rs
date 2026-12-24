@@ -639,13 +639,15 @@ impl MongodbService {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            // Security hardening for service containers
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             init: crate::utils::MANAGED_SERVICE_CONTAINER_INIT,
             ..Default::default()
         };
         resource_limits.apply_to_host_config(&mut host_config);
+        temps_providers_core::utils::limit_service_privileges(
+            &config.docker_image,
+            &mut host_config,
+        );
 
         ensure_network_exists(docker).await.map_err(|e| {
             EngineError::failed(
@@ -2066,7 +2068,7 @@ impl MongodbService {
         password: &str,
     ) -> Result<()> {
         // Pull the sidecar image (no-op if already present).
-        crate::utils::pull_image_with_retry(&self.docker, MONGO_SIDECAR_IMAGE, None)
+        let sidecar_image = crate::utils::ensure_helper_image(&self.docker, MONGO_SIDECAR_IMAGE)
             .await
             .map_err(|e| {
                 EngineError::failed(
@@ -2159,7 +2161,7 @@ impl MongodbService {
         });
 
         let create_body = bollard::models::ContainerCreateBody {
-            image: Some(MONGO_SIDECAR_IMAGE.to_string()),
+            image: Some(sidecar_image),
             entrypoint: Some(vec!["mongorestore".to_string()]),
             cmd: Some(cmd_args),
             user: Some("root".to_string()),

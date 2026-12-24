@@ -27,8 +27,8 @@ use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
 use temps_node_dns::resolve::{parse_test_query_name, resolve_over_udp, ResolveAnswer};
 use temps_node_dns::standby::{
-    bind_control_socket, lock_control_socket, serve, StandbyError, StandbyLauncher, StandbyLink,
-    StandbyLinkTimings, StandbyTimings, CONTROL_SOCKET_NAME,
+    bind_control_socket, build_identity, lock_control_socket, serve, StandbyError, StandbyLauncher,
+    StandbyLink, StandbyLinkTimings, StandbyTimings, CONTROL_SOCKET_NAME,
 };
 use temps_node_dns::{DnsPolicySlot, ResolverConfig, ResolverHandle, ResolverLiveness, ZoneRecord};
 use temps_workload::{WorkloadKind, WorkloadRef};
@@ -777,6 +777,57 @@ async fn turning_cluster_dns_off_retries_until_the_standby_exits() {
         .await
         .expect("the standby exits on the second request")
         .unwrap();
+}
+
+/// The control plane can make the server private long after the resolver and
+/// its standby started: the standby is armed again, so it does not ask the
+/// public servers either when it takes over.
+#[tokio::test]
+async fn the_standby_is_armed_again_when_the_server_becomes_private() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(dir.path());
+    let listener = bind_control_socket(&socket).expect("bind the control socket");
+    let (arms, mut armed_as) = tokio::sync::mpsc::channel(8);
+    let hello = format!(
+        r#"{{"type":"hello","protocol":1,"build":"{}","pid":1,"serving":false}}"#,
+        build_identity()
+    );
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut framed = Framed::new(stream, LinesCodec::new());
+        framed.send(hello).await.unwrap();
+        while let Some(Ok(line)) = framed.next().await {
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            framed.send(r#"{"type":"armed"}"#).await.unwrap();
+            let _ = arms
+                .send(message["config"]["private_server"].as_bool())
+                .await;
+        }
+    });
+
+    let _open = temps_core::outbound::testing::private_server(false);
+    let (upstream, _) = fake_upstream().await;
+    let config = agent_config(free_address(), dir.path(), upstream);
+    let agent = start_agent_resolver(config, open_policy(), false).await;
+    let link = StandbyLink::start_with(
+        socket.clone(),
+        Arc::new(AlreadyRunning),
+        open_policy(),
+        fast_link(),
+    );
+    link.arm(agent.standby_config(), agent.liveness());
+    let next = Duration::from_secs(5);
+    let first = tokio::time::timeout(next, armed_as.recv()).await.unwrap();
+    assert_eq!(first, Some(Some(false)));
+
+    let _private = temps_core::outbound::testing::private_server(true);
+    let again = tokio::time::timeout(next, armed_as.recv())
+        .await
+        .expect("the standby is armed again");
+    assert_eq!(again, Some(Some(true)));
 }
 
 /// After an upgrade replaced the executable and before the agent restarts,

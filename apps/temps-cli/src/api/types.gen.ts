@@ -3373,6 +3373,12 @@ export type AppSettings = {
      */
     preview_gateway?: PreviewGatewaySettings;
     /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
+    /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
      * `environment_hostname_template`.
@@ -9068,11 +9074,19 @@ export type ContainerSecurityResponse = {
      */
     always_enforced: Array<string>;
     /**
-     * Whether the caller may change the setting.
+     * Folders a read-only root filesystem always leaves writable.
+     */
+    always_writable: Array<string>;
+    /**
+     * Whether the caller may change the allowed capabilities.
      */
     can_edit: boolean;
     /**
-     * Who may change it, for a caller who cannot.
+     * Whether the caller may change the read-only root filesystem.
+     */
+    can_edit_read_only_root: boolean;
+    /**
+     * Who may change them, for a caller who cannot.
      */
     edit_requirement: string;
     /**
@@ -9080,6 +9094,13 @@ export type ContainerSecurityResponse = {
      * be granted.
      */
     options: Array<ContainerCapabilityOption>;
+    /**
+     * `null` (the default): this project's containers can write to their
+     * root filesystem. A list: it is read-only, except for these folders,
+     * `always_writable` and the volumes of the project. Applies from the
+     * next deployment, and to `job` crons from their next run.
+     */
+    read_only_root_paths?: Array<string> | null;
 };
 
 /**
@@ -20537,8 +20558,9 @@ export type GeoDatabaseStatusResponse = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt; `null` when none
-     * has run yet
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -20712,7 +20734,9 @@ export type GeoSettingsMasked = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt.
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -22199,6 +22223,11 @@ export type HeartbeatResponse = {
      */
     labels_refused?: string | null;
     message: string;
+    /**
+     * The private server setting: the node stops the calls Temps makes on
+     * its own. Absent from older servers, which have no such setting.
+     */
+    private_server: boolean;
     status: string;
 };
 
@@ -30063,6 +30092,72 @@ export type OtelS3ArchiveSettingsMasked = {
 };
 
 /**
+ * One declared destination and whether it can be contacted now.
+ */
+export type OutboundConnection = {
+    /**
+     * Hostnames contacted. A `*` stands for any one label.
+     */
+    hosts: Array<string>;
+    /**
+     * Stable name.
+     */
+    id: string;
+    /**
+     * Ports and protocol, e.g. `443/tcp`.
+     */
+    ports: Array<string>;
+    /**
+     * Why, and what is lost without it.
+     */
+    purpose: string;
+    /**
+     * The private server setting is on and stops this one.
+     */
+    stopped: boolean;
+    /**
+     * What stops it.
+     */
+    stopped_by: string;
+    /**
+     * Whether the private server setting stops it.
+     */
+    stopped_by_private_server: boolean;
+    /**
+     * What Temps does there.
+     */
+    title: string;
+    trigger: OutboundTrigger;
+    /**
+     * When it happens.
+     */
+    when: string;
+};
+
+/**
+ * Every address Temps contacts, and whether this server is private.
+ */
+export type OutboundConnectionsResponse = {
+    /**
+     * What Temps contacts, most automatic first.
+     */
+    destinations: Array<OutboundConnection>;
+    /**
+     * Temps stops the calls marked `stopped_by_private_server`.
+     */
+    private_server: boolean;
+    /**
+     * The address entered for this server, when one is.
+     */
+    public_address?: string | null;
+};
+
+/**
+ * What makes Temps contact an address.
+ */
+export type OutboundTrigger = 'automatic' | 'configured' | 'on_request';
+
+/**
  * Outlier detection algorithm.
  */
 export type OutlierAlgorithm = 'dbscan' | 'scaled_dbscan' | 'mad' | 'scaled_mad';
@@ -32821,6 +32916,24 @@ export type PrivateNetworkOption = {
      */
     problem?: string | null;
     tailscale: boolean;
+};
+
+/**
+ * Whether this server stops the calls it makes on its own, and the address
+ * it would otherwise have asked a third party for.
+ */
+export type PrivateServerSettings = {
+    /**
+     * Stop update checks, usage statistics, list downloads and address
+     * lookups. What an operator connected (a Git provider, certificates,
+     * container images) keeps working.
+     */
+    enabled?: boolean;
+    /**
+     * The address DNS records should point at. When it is set, no third
+     * party is asked for it, private or not.
+     */
+    public_address?: string | null;
 };
 
 /**
@@ -36448,6 +36561,41 @@ export type ReleaseHealthTracking = {
      */
     setup_path?: string | null;
 };
+
+/**
+ * One image this release downloads on its own account.
+ */
+export type ReleaseImage = {
+    /**
+     * The digest of the multi-architecture index.
+     */
+    digest: string;
+    /**
+     * What Temps runs it for.
+     */
+    purpose: string;
+    /**
+     * The full reference, ending in the digest Temps runs.
+     */
+    reference: string;
+    used_as: ReleaseImageUse;
+};
+
+/**
+ * The images pinned by the release this server runs.
+ */
+export type ReleaseImageList = {
+    images: Array<ReleaseImage>;
+    /**
+     * The release tag, as `GET /platform/version` reports it.
+     */
+    version: string;
+};
+
+/**
+ * What Temps runs an image for.
+ */
+export type ReleaseImageUse = 'service' | 'helper' | 'connector' | 'sandbox';
 
 export type ReleaseListResponse = {
     releases: Array<string>;
@@ -44583,7 +44731,7 @@ export type TelemetryStatusResponse = {
 /**
  * What decided the current telemetry state.
  */
-export type TelemetryStatusSource = 'environment' | 'admin_setting' | 'default' | 'unavailable';
+export type TelemetryStatusSource = 'environment' | 'private_server' | 'admin_setting' | 'default' | 'unavailable';
 
 /**
  * Why an interval opened.
@@ -47819,6 +47967,22 @@ export type UpdatePreviewAccessBody = {
 };
 
 /**
+ * What to change. A field left out stays as it is stored.
+ */
+export type UpdatePrivateServerRequest = {
+    /**
+     * Stop the calls Temps makes on its own.
+     */
+    enabled?: boolean | null;
+    /**
+     * The IPv4 or IPv6 address DNS records should point at. `null` forgets
+     * the stored one: a private server then has to be told it wherever it is
+     * needed.
+     */
+    public_address?: string | null;
+};
+
+/**
  * The new role of an existing project grant.
  */
 export type UpdateProjectAccessRequest = {
@@ -48108,6 +48272,20 @@ export type UpdatePublicIngressSettingsRequest = {
      * What DNS points at, or `None` for the listen address.
      */
     public_address?: string | null;
+};
+
+export type UpdateReadOnlyRootRequest = {
+    /**
+     * The value the editor loaded; the save fails with 409 if it changed.
+     */
+    expected_writable_paths: Array<string> | null;
+    /**
+     * `null`: containers can write to their root filesystem. A list
+     * (possibly empty): it is read-only except for these folders, named
+     * with their full path, and `/tmp`. Each is an in-memory folder that
+     * starts empty and is gone when the container stops.
+     */
+    writable_paths: Array<string> | null;
 };
 
 /**
@@ -51338,6 +51516,12 @@ export type AppSettingsWritable = {
      * to match; the generic settings update preserves the stored value.
      */
     preview_gateway?: PreviewGatewaySettings;
+    /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
     /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
@@ -85547,6 +85731,33 @@ export type GetHostFactsResponses = {
 
 export type GetHostFactsResponse = GetHostFactsResponses[keyof GetHostFactsResponses];
 
+export type ListReleaseImagesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/images';
+};
+
+export type ListReleaseImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+};
+
+export type ListReleaseImagesResponses = {
+    /**
+     * The images pinned by this release
+     */
+    200: ReleaseImageList;
+};
+
+export type ListReleaseImagesResponse = ListReleaseImagesResponses[keyof ListReleaseImagesResponses];
+
 export type GetPrivateIpData = {
     body?: never;
     path?: never;
@@ -87251,6 +87462,51 @@ export type UpdateContainerSecurityResponses = {
 };
 
 export type UpdateContainerSecurityResponse = UpdateContainerSecurityResponses[keyof UpdateContainerSecurityResponses];
+
+export type UpdateReadOnlyRootData = {
+    body: UpdateReadOnlyRootRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/read-only-root';
+};
+
+export type UpdateReadOnlyRootErrors = {
+    /**
+     * A folder that cannot be made writable
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to loosen the setting without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The setting changed since it was loaded; refresh before retrying
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateReadOnlyRootResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateReadOnlyRootResponse = UpdateReadOnlyRootResponses[keyof UpdateReadOnlyRootResponses];
 
 export type GetProjectDeploymentsData = {
     body?: never;
@@ -117038,6 +117294,37 @@ export type UpdateOnboardingResponses = {
 
 export type UpdateOnboardingResponse = UpdateOnboardingResponses[keyof UpdateOnboardingResponses];
 
+export type GetOutboundConnectionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/outbound-connections';
+};
+
+export type GetOutboundConnectionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be read
+     */
+    500: unknown;
+};
+
+export type GetOutboundConnectionsResponses = {
+    /**
+     * The declared destinations
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type GetOutboundConnectionsResponse = GetOutboundConnectionsResponses[keyof GetOutboundConnectionsResponses];
+
 export type GetPreviewDomainStatusData = {
     body?: never;
     path?: never;
@@ -117166,6 +117453,41 @@ export type PutPrivateIngressResponses = {
 };
 
 export type PutPrivateIngressResponse = PutPrivateIngressResponses[keyof PutPrivateIngressResponses];
+
+export type UpdatePrivateServerData = {
+    body: UpdatePrivateServerRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/private-server';
+};
+
+export type UpdatePrivateServerErrors = {
+    /**
+     * The address is not one this server can be reached at
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be written
+     */
+    500: unknown;
+};
+
+export type UpdatePrivateServerResponses = {
+    /**
+     * The stored setting and what it stops
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type UpdatePrivateServerResponse = UpdatePrivateServerResponses[keyof UpdatePrivateServerResponses];
 
 export type GetPublicIngressStatusData = {
     body?: never;

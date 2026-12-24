@@ -85,6 +85,7 @@ LAYERS: dict[str, str] = {
     "temps-credential-checks": "library",
     "temps-docker-util": "library",
     "temps-file-store": "library",
+    "temps-image-pins": "library",
     "temps-memory": "library",
     "temps-netpol-ebpf-common": "library",
     "temps-plugin-protocol": "library",
