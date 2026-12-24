@@ -254,14 +254,22 @@ impl DigitalOceanProvider {
         }
 
         let response = request.send().await.map_err(|e| {
-            DnsError::ApiError(format!("DigitalOcean API {method} {path} failed: {e}"))
+            DnsError::send_failed(
+                method != "GET",
+                &e,
+                format!("DigitalOcean API {method} {path} failed: {e}"),
+            )
         })?;
 
         let status = response.status();
-        let response_text = response.text().await.map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to read DigitalOcean API response for {method} {path} (HTTP {status}): {e}"
-            ))
+        let response_text = response.text().await.or_else(|e| {
+            DnsError::unread_body(
+                method != "GET",
+                status,
+                format!(
+                    "Failed to read DigitalOcean API response for {method} {path} (HTTP {status}): {e}"
+                ),
+            )
         })?;
         Ok((status, response_text))
     }
@@ -269,22 +277,30 @@ impl DigitalOceanProvider {
     /// Error for a non-success response: status, operation, bounded body.
     fn status_error(method: &str, path: &str, status: StatusCode, body: &str) -> DnsError {
         if let Ok(error) = serde_json::from_str::<DoErrorResponse>(body) {
-            return DnsError::ApiError(format!(
-                "DigitalOcean API error for {} {} (HTTP {}, {}): {}",
+            return DnsError::failed_status(
+                method != "GET",
+                status,
+                format!(
+                    "DigitalOcean API error for {} {} (HTTP {}, {}): {}",
+                    method,
+                    path,
+                    status,
+                    truncate_error_body(&error.id),
+                    truncate_error_body(&error.message)
+                ),
+            );
+        }
+        DnsError::failed_status(
+            method != "GET",
+            status,
+            format!(
+                "DigitalOcean API returned status {} for {} {}: {}",
+                status,
                 method,
                 path,
-                status,
-                truncate_error_body(&error.id),
-                truncate_error_body(&error.message)
-            ));
-        }
-        DnsError::ApiError(format!(
-            "DigitalOcean API returned status {} for {} {}: {}",
-            status,
-            method,
-            path,
-            truncate_error_body(body)
-        ))
+                truncate_error_body(body)
+            ),
+        )
     }
 
     /// Make an authenticated request to DigitalOcean API
@@ -301,22 +317,29 @@ impl DigitalOceanProvider {
         }
 
         if response_text.is_empty() {
-            // For DELETE requests that return no content
+            // A caller that expects nothing back takes an empty answer; to
+            // one that does, it says nothing about what a write did.
             return serde_json::from_str("{}").map_err(|e| {
-                DnsError::ApiError(format!(
-                    "Failed to parse the empty DigitalOcean API response for {method} {path}: {e}"
-                ))
+                DnsError::unanswered(
+                    method != "GET",
+                    format!(
+                        "The DigitalOcean API answered {method} {path} (HTTP {status}) without a body: {e}"
+                    ),
+                )
             });
         }
 
         serde_json::from_str(&response_text).map_err(|e| {
-            DnsError::ApiError(format!(
-                "Failed to parse DigitalOcean API response for {} {}: {} - Body: {}",
-                method,
-                path,
-                e,
-                truncate_error_body(&response_text)
-            ))
+            DnsError::unanswered(
+                method != "GET",
+                format!(
+                    "Failed to parse DigitalOcean API response for {} {}: {} - Body: {}",
+                    method,
+                    path,
+                    e,
+                    truncate_error_body(&response_text)
+                ),
+            )
         })
     }
 
@@ -820,7 +843,13 @@ impl DnsProvider for DigitalOceanProvider {
             .await?;
 
         let record = Self::convert_record(&response.domain_record, domain)
-            .ok_or_else(|| DnsError::ApiError("Failed to convert created record".to_string()))?;
+            .ok_or_else(|| {
+                DnsError::unanswered(true, format!(
+                    "DigitalOcean answered the creation of {} '{}' in zone {domain} with a record temps cannot read",
+                    request.content.record_type(),
+                    request.name
+                ))
+            })?;
 
         info!("Created DNS record {} for domain {}", request.name, domain);
 
@@ -1171,6 +1200,80 @@ mod integration_tests {
         };
 
         DigitalOceanProvider::with_base_url(creds, mock_server.uri()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_created_record_answered_without_a_body_is_unconfirmed() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&mock_server)
+            .await;
+        let provider = create_mock_provider(&mock_server).await;
+        let error = provider
+            .create_record(
+                "example.com",
+                DnsRecordRequest {
+                    name: "send".to_string(),
+                    content: DnsRecordContent::TXT {
+                        content: "site-verification=abc123".to_string(),
+                    },
+                    ttl: Some(300),
+                    proxied: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, DnsError::WriteUnconfirmed { reason } if reason.contains("without a body")),
+            "{error:?}"
+        );
+    }
+
+    /// A server that answers one request with `status` and drops the
+    /// connection in the middle of the body.
+    async fn cutting_off_after(status: &'static str) -> DigitalOceanProvider {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"{}") {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+            }
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 100\r\n\r\n{{\"id\"");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let creds = DigitalOceanCredentials {
+            api_token: "test_token_12345".to_string(),
+        };
+        DigitalOceanProvider::with_base_url(creds, url).unwrap()
+    }
+
+    /// A refusal is known from its status; an accepted write or a server
+    /// error whose body was lost is not known to have failed.
+    #[tokio::test]
+    async fn a_lost_body_leaves_a_write_unconfirmed_unless_it_was_refused() {
+        for (status, refused) in [
+            ("403 Forbidden", true),
+            ("201 Created", false),
+            ("502 Bad Gateway", false),
+        ] {
+            let provider = cutting_off_after(status).await;
+            let error = provider
+                .api_request::<Value>("POST", "/domains/example.com/records", Some(&json!({})))
+                .await
+                .unwrap_err();
+            match &error {
+                DnsError::ApiError(message) if refused => {
+                    assert!(message.contains("403"), "{message}")
+                }
+                DnsError::WriteUnconfirmed { .. } if !refused => {}
+                _ => panic!("{status}: {error:?}"),
+            }
+        }
     }
 
     fn do_record(id: i64, record_type: &str, name: &str, data: &str) -> Value {

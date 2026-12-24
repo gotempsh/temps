@@ -479,6 +479,14 @@ pub trait WorkflowTask: Send + Sync + std::fmt::Debug {
     /// Execute the job with the given context
     async fn execute(&self, context: WorkflowContext) -> Result<JobResult, WorkflowError>;
 
+    /// Whether this job itself recorded its deployment as failed while it
+    /// ran. Such a job publishes nothing about it, and the deployment it
+    /// leaves `failed` looks already settled to whoever handles the job's
+    /// error, so the workflow that ran the job announces the failure.
+    fn recorded_deployment_failure(&self) -> bool {
+        false
+    }
+
     /// Execute the job with cancellation support (default implementation)
     async fn execute_with_cancellation(
         &self,

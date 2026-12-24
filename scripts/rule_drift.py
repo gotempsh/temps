@@ -92,7 +92,9 @@ _CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[
 def mask_source(text: str, keep_strings: bool = False) -> str:
     """Blank out comments, strings and char literals, keeping offsets.
 
-    `keep_strings` leaves string literals, for looking at the SQL in them.
+    `keep_strings` leaves string literals, for looking at the SQL in them. SQL
+    comments stay too: telling them apart takes an SQL parser, and a mistake
+    would hide a statement.
 
     Every masked character becomes a space (newlines are kept), so brace
     matching and regexes on the result see only code while line numbers and
@@ -415,7 +417,14 @@ _SETTINGS_ROW_WRITE = re.compile(
     r"|(?<![\w])settings::\{[^}]*\bActiveModel\b"
 )
 _SETTINGS_ROW_WRITE_SQL = re.compile(
-    r"(?:\b(?:UPDATE|INSERT\s+INTO)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|DEFAULT\b)"
+    # A line break written as an escape ends in a letter, so `\b` alone misses
+    # the word after it.
+    r"(?:(?:\b|(?<=\\[nrt]))INSERT\s+INTO\s+(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    r"(?:\(|(?:DEFAULT|VALUES|SELECT)\b|AS\s+\w+\s*(?:\(|(?:DEFAULT|VALUES|SELECT)\b))"
+    r"|(?:\b|(?<=\\[nrt]))UPDATE\s+(?:ONLY\s+)?(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    # With an alias the assignment has to follow: "update settings and set up
+    # the server" is a message.
+    r"(?:\(|SET\b|(?:AS\s+)?\w+\s+SET\s+(?:\\?\"?\w+\\?\"?|\([^()]*\))\s*=)"
     # Without a word that only SQL has, `DELETE` counts where a statement starts:
     # "Failed to delete from settings" is a message. The first alternatives are
     # the start of the string, the end of another statement, of a CTE or of a
