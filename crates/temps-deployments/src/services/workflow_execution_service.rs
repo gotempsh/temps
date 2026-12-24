@@ -963,38 +963,11 @@ impl WorkflowExecutionService {
                         "Workflow execution failed for deployment {}: {}",
                         deployment_id, e
                     );
-
-                    // Re-read the deployment state before writing "failed".
-                    // A concurrent rollback may have called
-                    // stop_environment_containers which atomically flips a
-                    // mid-flight deployment from "running" to "stopped" to
-                    // signal supersession. Overwriting "stopped" with "failed"
-                    // here would prevent promote/rollback from reusing this
-                    // deployment's image later. Skip the write when already
-                    // in a stable terminal state set by the control plane.
-                    let current_state = self
-                        .get_deployment(deployment_id)
-                        .await
-                        .map(|d| d.state)
-                        .unwrap_or_default();
-                    if matches!(
-                        current_state.as_str(),
-                        "cancelled" | "stopped" | "completed" | "failed"
-                    ) {
-                        info!(
-                            deployment_id,
-                            state = %current_state,
-                            "Workflow ended with an error after the deployment reached a terminal state; preserving that state"
-                        );
-                    } else {
-                        // Update deployment status to failed with reason
-                        self.update_deployment_status_with_reason(
-                            deployment_id,
-                            temps_entities::types::PipelineStatus::Failed,
-                            Some(error_message),
-                        )
+                    // Runs no statement for a failure a job recorded itself,
+                    // so nothing failing here can return before the
+                    // announcement below, the only one that failure gets.
+                    self.record_workflow_failure(&jobs, deployment_id, error_message)
                         .await?;
-                    }
                 }
 
                 // Skipped above as already ended: a failure a job recorded itself.

@@ -357,6 +357,105 @@ async fn a_missing_deployment_is_reported_and_not_announced(
     Ok(())
 }
 
+/// A workflow one of whose jobs recorded the failure itself runs no
+/// statement before announcing it. The state used to be read first, and
+/// with the database gone right after the job's commit that read counted as
+/// "not ended", the write that followed failed, and its error returned
+/// before the announcement: the committed failure was never told. Here the
+/// database refuses everything and the event still goes out, once.
+#[tokio::test]
+async fn a_failure_a_job_recorded_is_announced_when_no_statement_can_run(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut scripted) = scripted(|script, _environment, _deployment| script).await? else {
+        return Ok(());
+    };
+    let jobs: Vec<Arc<dyn WorkflowTask>> = vec![Arc::new(RecordedTheFailure)];
+    let deployment_id = scripted.deployment.id;
+
+    // The two steps of the workflow's error handling, in its order.
+    scripted
+        .service
+        .record_workflow_failure(&jobs, deployment_id, "Required job failed".to_string())
+        .await?;
+    scripted
+        .service
+        .announce_job_recorded_failure(&jobs, deployment_id, &scripted.environment)
+        .await;
+
+    let announced = failures_published(&mut scripted.events).await;
+    let [event] = announced.as_slice() else {
+        panic!("one DeploymentFailed: {announced:?}");
+    };
+    assert_eq!(event.deployment_id, deployment_id);
+    assert_eq!(event.environment_id, scripted.environment.id);
+    assert_eq!(event.environment_name, scripted.environment.name);
+    let statements = scripted.statements();
+    assert!(
+        !statements.contains("UPDATE"),
+        "the failure the job recorded is not written again: {statements}"
+    );
+    Ok(())
+}
+
+/// A workflow none of whose jobs recorded the failure is recorded as failed
+/// with the workflow's error and announced, as before; one whose deployment
+/// ended another way meanwhile keeps that state and is not announced.
+#[tokio::test]
+async fn a_workflow_failure_no_job_recorded_is_recorded_unless_the_deployment_ended(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment) = create_test_data(&db).await?;
+    let superseded = deployments::ActiveModel {
+        project_id: Set(deployment.project_id),
+        environment_id: Set(deployment.environment_id),
+        slug: Set("superseded".to_string()),
+        state: Set("stopped".to_string()),
+        metadata: Set(deployment.metadata.clone()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+    let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+    let mut events = queue.subscribe();
+    let service = service_publishing_to(db.clone(), queue).await?;
+
+    for deployment_id in [deployment.id, superseded.id] {
+        service
+            .record_workflow_failure(&[], deployment_id, "Required job failed".to_string())
+            .await?;
+    }
+
+    let announced = failures_published(&mut events).await;
+    let [event] = announced.as_slice() else {
+        panic!("one DeploymentFailed: {announced:?}");
+    };
+    assert_eq!(event.deployment_id, deployment.id);
+    assert_eq!(event.environment_name, environment.name);
+    assert_eq!(event.error_message.as_deref(), Some("Required job failed"));
+    let recorded = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("the deployment is kept")?;
+    assert_eq!(recorded.state, "failed");
+    assert_eq!(
+        recorded.cancelled_reason.as_deref(),
+        Some("Required job failed")
+    );
+    let kept = deployments::Entity::find_by_id(superseded.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("the superseded deployment is kept")?;
+    assert_eq!(kept.state, "stopped");
+    assert_eq!(kept.cancelled_reason, None);
+    Ok(())
+}
+
 /// What the completion job stores when it rejects a deployment: the reason
 /// names the address it probed.
 const REJECTION: &str = "Route propagation did not complete: \

@@ -95,6 +95,59 @@ impl WorkflowExecutionService {
             .await
     }
 
+    /// Record the deployment of a workflow that ended with `error_message`
+    /// as failed, unless it already ended another way.
+    ///
+    /// One of `jobs` may have recorded the failure itself. That is asked
+    /// first, and no statement is run for it: the row is already `failed`,
+    /// and a read or a write failing here (the database gone right after the
+    /// job's commit) would return before
+    /// [`Self::announce_job_recorded_failure`], the only announcement that
+    /// failure gets.
+    pub(super) async fn record_workflow_failure(
+        &self,
+        jobs: &[Arc<dyn WorkflowTask>],
+        deployment_id: i32,
+        error_message: String,
+    ) -> Result<(), WorkflowExecutionError> {
+        if jobs.iter().any(|job| job.recorded_deployment_failure()) {
+            info!(
+                deployment_id,
+                "A job of the workflow recorded the deployment as failed itself; not recording it again"
+            );
+            return Ok(());
+        }
+        // Re-read the deployment state before writing "failed". A concurrent
+        // rollback may have called stop_environment_containers which
+        // atomically flips a mid-flight deployment from "running" to
+        // "stopped" to signal supersession. Overwriting "stopped" with
+        // "failed" here would prevent promote/rollback from reusing this
+        // deployment's image later. Skip the write when already in a stable
+        // terminal state set by the control plane.
+        let current_state = self
+            .get_deployment(deployment_id)
+            .await
+            .map(|d| d.state)
+            .unwrap_or_default();
+        if matches!(
+            current_state.as_str(),
+            "cancelled" | "stopped" | "completed" | "failed"
+        ) {
+            info!(
+                deployment_id,
+                state = %current_state,
+                "Workflow ended with an error after the deployment reached a terminal state; preserving that state"
+            );
+            return Ok(());
+        }
+        self.update_deployment_status_with_reason(
+            deployment_id,
+            temps_entities::types::PipelineStatus::Failed,
+            Some(error_message),
+        )
+        .await
+    }
+
     async fn record_failure(
         &self,
         deployment_id: i32,
