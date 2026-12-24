@@ -595,6 +595,11 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Declared Secrets Unavailable")
                     .with_detail(err.to_string())
             }
+            DeploymentError::JobContainerUnreadable { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Container Unreadable")
+                    .with_detail(err.to_string())
+            }
             // Fixed by renaming the variable the detail names, not by a retry.
             DeploymentError::JobVariablesUndeliverable { .. } => {
                 problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)

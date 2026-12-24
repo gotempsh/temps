@@ -212,6 +212,20 @@ pub enum DeploymentError {
         what: String,
     },
 
+    /// The container a job run starts beside could not be inspected, so how
+    /// it got its credentials, and its variables, are unknown.
+    #[error(
+        "Cannot read container {container_id} (project {project_id}, environment \
+         {environment_id}) for the job run beside it: {source}"
+    )]
+    JobContainerUnreadable {
+        project_id: i32,
+        environment_id: i32,
+        container_id: String,
+        #[source]
+        source: temps_deployer::DeployerError,
+    },
+
     /// The variables recomputed for a job run beside a container cannot be
     /// delivered as files (ADR-137), e.g. a credential's name cannot be a file
     /// name. The run is refused rather than started with the credential left

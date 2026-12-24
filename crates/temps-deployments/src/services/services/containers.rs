@@ -1002,7 +1002,12 @@ impl DeploymentService {
                 .await?
                 .get_container_info(&container.container_id)
                 .await
-                .map_err(|e| DeploymentError::Other(format!("Failed to get container info: {e}")))
+                .map_err(|source| DeploymentError::JobContainerUnreadable {
+                    project_id,
+                    environment_id,
+                    container_id: container_id.clone(),
+                    source,
+                })
         }
         .await;
         let info = match (info, container.node_id) {

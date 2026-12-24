@@ -6491,6 +6491,55 @@ async fn a_job_beside_a_container_gets_credentials_as_that_container_did_until_t
     Ok(())
 }
 
+/// A container on this host that cannot be inspected refuses the import, and
+/// the error keeps what the deployer said for a caller that matches on it.
+#[tokio::test]
+async fn a_job_import_keeps_why_its_container_could_not_be_read(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the unreadable container job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    let mut deployer = MockContainerDeployer::new();
+    deployer.expect_get_container_info().returning(|id| {
+        Err(temps_deployer::DeployerError::ContainerNotFound(
+            id.to_string(),
+        ))
+    });
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+
+    let error = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await
+        .expect_err("a container that cannot be read gives no variables");
+    assert!(
+        matches!(
+            &error,
+            DeploymentError::JobContainerUnreadable {
+                project_id,
+                environment_id,
+                container_id,
+                source: temps_deployer::DeployerError::ContainerNotFound(_),
+            } if *project_id == project.id
+                && *environment_id == environment.id
+                && *container_id == container.container_id
+        ),
+        "{error:?}"
+    );
+    let problem = temps_core::problemdetails::Problem::from(error);
+    assert_eq!(
+        problem.status_code,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let body = serde_json::to_string(&problem.body)?;
+    assert!(body.contains(&container.container_id), "{body}");
+    Ok(())
+}
+
 /// A worker agent on a free port: it answers a container's info the way the
 /// real one does, with its labels and without its variables.
 async fn agent_reporting_delivery(
