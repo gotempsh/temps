@@ -450,7 +450,9 @@ pub(super) struct SentToEach {
     pub(super) accepted: HashSet<String>,
     refused: usize,
     timed_out: usize,
-    last_error: Option<NotificationError>,
+    /// Why a message was refused. While the refusal of any of them can pass
+    /// it is one that can: the others do not take its next attempt away.
+    error: Option<NotificationError>,
 }
 
 impl SentToEach {
@@ -477,7 +479,7 @@ impl SentToEach {
             return Ok(DeliveryOutcome::NoRecipient);
         }
         Err(self
-            .last_error
+            .error
             .unwrap_or(NotificationError::TransactionalUndelivered))
     }
 }
@@ -558,7 +560,7 @@ where
     let mut at_once = SECURITY_EMAIL_CONCURRENCY;
     let mut sending = FuturesUnordered::new();
     let (mut accepted, mut refused) = (HashSet::new(), 0);
-    let mut last_error = None;
+    let mut refusal: Option<NotificationError> = None;
     loop {
         while sending.len() < at_once {
             let limit = message_limit(
@@ -589,18 +591,19 @@ where
             Ok(Err(error)) if outcome_of(&error) == DeliveryOutcome::TimedOut => {}
             Ok(Err(error)) => {
                 let wait = match outcome_of(&error) {
-                    DeliveryOutcome::TryAgain { after } if again.is_none() => {
-                        Some(after.unwrap_or_default())
-                    }
+                    DeliveryOutcome::TryAgain { after } => Some(after.unwrap_or_default()),
                     _ => None,
                 };
                 let second_try = wait
+                    .filter(|_| again.is_none())
                     .filter(|wait| *wait <= LONGEST_SECOND_TRY_WAIT)
                     .map(|wait| tokio::time::Instant::now() + wait);
-                last_error = Some(error);
                 idle.extend(sender);
                 if second_try.is_none() {
                     refused += 1;
+                    if wait.is_some() || refusal.is_none() {
+                        refusal = Some(error);
+                    }
                 } else {
                     // Perhaps one connection too many for the server, which
                     // other mail of this account may also be using: send
@@ -616,7 +619,7 @@ where
         timed_out: total - accepted.len() - refused,
         accepted,
         refused,
-        last_error,
+        error: refusal,
     }
 }
 

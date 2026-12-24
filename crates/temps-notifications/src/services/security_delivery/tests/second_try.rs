@@ -136,3 +136,40 @@ async fn the_waits_a_server_asks_several_recipients_for_overlap() {
     let took = started.elapsed();
     assert!(took >= asked && took < asked * 4, "{took:?}");
 }
+
+/// Nobody was reached. One recipient the server refuses for good does not take
+/// the next attempt away from another it is only busy for, whichever of them
+/// it answers last.
+#[tokio::test]
+async fn a_refusal_for_good_does_not_end_the_attempts_for_the_others() {
+    const BUSY: &str = "busy@example.test";
+    const GONE: &str = "gone@example.test";
+    for (order, outcome) in [
+        (vec![BUSY, GONE], DeliveryOutcome::TryAgain { after: None }),
+        (vec![GONE, BUSY], DeliveryOutcome::TryAgain { after: None }),
+        (vec![GONE], DeliveryOutcome::GaveUp),
+    ] {
+        let tried = Mutex::new(HashSet::new());
+        let sent = send_to_each(
+            order.iter().map(ToString::to_string).collect(),
+            WITHIN,
+            || Ok(()),
+            |(), mailbox| {
+                // The server is away for the first tries.
+                let away = tried.lock().unwrap().insert(mailbox.clone());
+                async move {
+                    if away || mailbox == BUSY {
+                        Err(NotificationError::TransactionalUndelivered)
+                    } else {
+                        Err(NotificationError::EmailProviderNotInitialized)
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(sent.refused, order.len());
+        let error = sent.into_outcome(1).expect_err("nobody was reached");
+        assert_eq!(outcome_of(&error), outcome, "{order:?}");
+    }
+}
