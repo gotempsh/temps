@@ -2134,4 +2134,5 @@ async fn resolving_a_failure_alarm_by_hand_follows_the_preferences_in_force() {
 }
 
 mod project_deleted;
+mod torn_down_success;
 mod unnamed_environment;

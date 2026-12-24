@@ -461,6 +461,13 @@ const SUCCEEDED_STATES: [&str; 3] = ["completed", "deployed", "paused"];
 /// rolls back, the successful one runs again without publishing another
 /// success. A newer deployment that is only promoted does not count on its
 /// own: it can still fail and roll back.
+///
+/// A newer deployment that succeeded and was torn down since (replaced, or
+/// its environment stopped) is `stopped`, and still counts. `stopped` alone
+/// proves nothing: a deployment replaced before it ever ran is `stopped`
+/// too. `ready_at` does: it is written only by the completion that makes a
+/// deployment `completed`, and never cleared. A deployment completed another
+/// way has none, and once torn down it does not count.
 pub(crate) async fn newer_successful_deployment(
     db: &DatabaseConnection,
     deployment: &deployments::Model,
@@ -468,7 +475,15 @@ pub(crate) async fn newer_successful_deployment(
     deployments::Entity::find()
         .filter(deployments::Column::EnvironmentId.eq(deployment.environment_id))
         .filter(deployments::Column::Id.gt(deployment.id))
-        .filter(deployments::Column::State.is_in(SUCCEEDED_STATES))
+        .filter(
+            Condition::any()
+                .add(deployments::Column::State.is_in(SUCCEEDED_STATES))
+                .add(
+                    Condition::all()
+                        .add(deployments::Column::State.eq("stopped"))
+                        .add(deployments::Column::ReadyAt.is_not_null()),
+                ),
+        )
         .one(db)
         .await
 }
