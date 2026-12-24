@@ -74,6 +74,7 @@ import {
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
 import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
+import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
 import { ProtectedLayout } from './components/layout/ProtectedLayout'
 import SandboxPreviewAccess from './pages/SandboxPreviewAccess'
@@ -718,6 +719,8 @@ const FullAppRoutes = () => {
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
               <AcmeContactEmailBanner />
+              {/* A plugin's rule is set and the plugin is not running. */}
+              <UnenforcedRulesBanner />
               {/* No allowlist limits who can open the console. */}
               <ConsoleOpenBanner />
               {/* Deployed containers cannot reach this instance: their API

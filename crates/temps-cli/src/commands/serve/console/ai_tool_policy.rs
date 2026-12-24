@@ -265,6 +265,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["update_private_server"],
     ),
     (
+        "hides a warning that a restriction is not enforced; an administrator does that after reading it",
+        &["dismiss_unenforced_rule"],
+    ),
+    (
         "the first-run record is the operator's own progress through the welcome flow, which the console writes",
         &["update_onboarding"],
     ),
