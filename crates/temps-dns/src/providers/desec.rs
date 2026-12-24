@@ -713,8 +713,16 @@ impl DeSecProvider {
                 RrsetWriteOutcome::CreateRefused(reason) => refused_create = Some(reason),
             }
         }
+        // Only a create deSEC refused on the last attempt ends here. One more
+        // read tells an RRset that appeared since from a request deSEC finds
+        // invalid, which keeps its own error whatever was throttled before it.
+        if let Some(reason) = refused_create {
+            if self.get_rrset(zone, subname, record_type).await?.is_none() {
+                return Err(DnsError::Validation(reason));
+            }
+        }
         Err(DnsError::RateLimited(format!(
-            "deSEC kept throttling writes to the {record_type} RRset '{subname}' in zone {zone}, or the RRset kept changing; nothing was written in {REQUEST_RETRY_ATTEMPTS} attempts"
+            "deSEC throttled writes to the {record_type} RRset '{subname}' in zone {zone} and the RRset kept changing; nothing was written in {REQUEST_RETRY_ATTEMPTS} attempts"
         )))
     }
 

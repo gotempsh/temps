@@ -1469,6 +1469,45 @@ async fn a_write_throttled_on_its_last_attempt_fails_without_waiting_again() {
     assert!(message.contains("retry after 1 seconds"), "{message}");
 }
 
+/// deSEC answers `400` to a create it finds invalid. That is the request's
+/// own fault and stays a validation error, also when it is the answer to
+/// the last attempt after throttled ones: retrying it changes nothing.
+#[tokio::test]
+async fn a_create_refused_after_throttled_attempts_keeps_its_validation_error() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/domains/example.com/rrsets/"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .up_to_n_times(u64::from(REQUEST_RETRY_ATTEMPTS) - 1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/domains/example.com/rrsets/"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"records": ["Record content malformed."]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = provider(&server)
+        .create_record("example.com", txt_request("_acme-challenge", "value"))
+        .await
+        .expect_err("deSEC refuses the record");
+
+    assert!(
+        matches!(&error, DnsError::Validation(message) if message.contains("Record content malformed")),
+        "{error:?}"
+    );
+}
+
 /// The same for the delete of an RRset's last value: after the wait the
 /// RRset holds someone else's value too, so only this one is taken out.
 #[tokio::test]
