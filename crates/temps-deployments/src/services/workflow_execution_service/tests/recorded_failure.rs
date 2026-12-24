@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::workflow::{JobResult, WorkflowContext, WorkflowTask};
-use sea_orm::{DbErr, MockExecResult};
+use sea_orm::DbErr;
 
 const REASON: &str = "Failed to create jobs: no node can run this deployment";
 
@@ -97,30 +97,134 @@ async fn scripted(
     }))
 }
 
-fn one_row_written() -> MockExecResult {
-    MockExecResult {
-        last_insert_id: 0,
-        rows_affected: 1,
-    }
+/// `deployment` as the guarded `UPDATE ... RETURNING` hands it back once
+/// it recorded the failure.
+fn failed(deployment: &deployments::Model) -> deployments::Model {
+    let mut failed = deployment.clone();
+    failed.state = "failed".to_string();
+    failed.cancelled_reason = Some(REASON.to_string());
+    failed.finished_at = Some(chrono::Utc::now());
+    failed
 }
 
-/// The failure used to be written first and what its event needs read
-/// afterwards. A read that failed then returned an error with `failed`
-/// already committed, and recording the failure again was a no-op that
-/// announced nothing: the event was lost for good. Here the environment
-/// read fails once. Nothing is written by that call (the script holds one
-/// write, and the second call still gets it), and the retry records the
-/// failure and announces it, once.
+/// Where `statement` first appears in what ran against the scripted
+/// database.
+fn position_of(statements: &str, statement: &str) -> usize {
+    statements
+        .find(statement)
+        .unwrap_or_else(|| panic!("{statement} is run: {statements}"))
+}
+
+/// The write is the first statement and the only one that has to succeed:
+/// with every read after it failing (the environment's name, the project
+/// the telemetry labels come from), the failure is recorded with the reason
+/// it was given and announced once, naming no environment.
+///
+/// The environment used to be read before the write, and a read that failed
+/// returned its own error instead: the deployment stayed as it was, and the
+/// caller that retried recorded the database error as the reason, in place
+/// of the build error that had failed it.
 #[tokio::test]
-async fn a_read_that_fails_records_nothing_so_that_the_retry_still_announces(
+async fn a_failed_environment_read_does_not_replace_the_failure_being_recorded(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut scripted) = scripted(|script, _environment, deployment| {
+        script
+            .append_query_results([vec![failed(deployment)]])
+            .append_query_errors([DbErr::Custom("connection reset".into())])
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let deployment = scripted.deployment.clone();
+
+    scripted
+        .service
+        .mark_deployment_failed(deployment.id, REASON.to_string())
+        .await?;
+
+    let announced = failures_published(&mut scripted.events).await;
+    let [event] = announced.as_slice() else {
+        panic!("one DeploymentFailed: {announced:?}");
+    };
+    assert_eq!(event.deployment_id, deployment.id);
+    assert_eq!(event.project_id, deployment.project_id);
+    assert_eq!(event.environment_id, deployment.environment_id);
+    assert_eq!(event.environment_name, "");
+    assert_eq!(event.error_message.as_deref(), Some(REASON));
+
+    let statements = scripted.statements();
+    let written = position_of(&statements, r#"UPDATE \"deployments\""#);
+    assert!(
+        statements[written..].contains(REASON),
+        "the reason given is the one written: {statements}"
+    );
+    assert!(
+        !statements[..written].contains("SELECT"),
+        "nothing is read before the failure is written: {statements}"
+    );
+    assert!(
+        written < position_of(&statements, r#"FROM \"environments\""#),
+        "the environment is read after the failure is written: {statements}"
+    );
+    Ok(())
+}
+
+/// The same for a deployment that could not be planned, which nothing
+/// retries: a failed environment read used to leave it `pending` for good,
+/// with no event. It is failed and announced with its classified cause.
+#[tokio::test]
+async fn an_unplanned_deployment_is_failed_and_announced_when_its_environment_cannot_be_read(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut scripted) = scripted(|script, _environment, deployment| {
+        script
+            .append_query_results([vec![failed(deployment)]])
+            .append_query_errors([DbErr::Custom("connection reset".into())])
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let deployment = scripted.deployment.clone();
+
+    scripted
+        .service
+        .mark_planning_failed(deployment.id, REASON.to_string())
+        .await?;
+
+    let announced = failures_published(&mut scripted.events).await;
+    let [event] = announced.as_slice() else {
+        panic!("one DeploymentFailed: {announced:?}");
+    };
+    assert_eq!(event.deployment_id, deployment.id);
+    assert_eq!(event.environment_id, deployment.environment_id);
+    assert_eq!(event.environment_name, "");
+    let cause = crate::services::failure_classifier::describe_failure(
+        Some(REASON),
+        Some(deployment.project_id),
+    )
+    .expect("a reason is always classified")
+    .title;
+    assert_eq!(event.error_message.as_deref(), Some(cause.as_str()));
+    let statements = scripted.statements();
+    assert!(
+        statements[position_of(&statements, r#"UPDATE \"deployments\""#)..].contains(REASON),
+        "the planner's error is the reason written: {statements}"
+    );
+    Ok(())
+}
+
+/// A write that fails records nothing and announces nothing, and the call
+/// says so: the caller can try again, and that call records the failure and
+/// announces it, once, with the environment's name.
+#[tokio::test]
+async fn a_write_that_fails_announces_nothing_and_the_retry_announces_once(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(mut scripted) = scripted(|script, environment, deployment| {
         script
-            .append_query_results([vec![deployment.clone()]])
             .append_query_errors([DbErr::Custom("connection reset".into())])
-            .append_query_results([vec![deployment.clone()]])
+            .append_query_results([vec![failed(deployment)]])
             .append_query_results([vec![environment.clone()]])
-            .append_exec_results([one_row_written()])
     })
     .await?
     else {
@@ -134,7 +238,7 @@ async fn a_read_that_fails_records_nothing_so_that_the_retry_still_announces(
         .await;
     assert!(
         matches!(first, Err(WorkflowExecutionError::DatabaseError(_))),
-        "the read error is returned: {first:?}"
+        "the write error is returned: {first:?}"
     );
     let announced = failures_published(&mut scripted.events).await;
     assert!(announced.is_empty(), "nothing recorded yet: {announced:?}");
@@ -154,56 +258,6 @@ async fn a_read_that_fails_records_nothing_so_that_the_retry_still_announces(
     Ok(())
 }
 
-/// Nothing the announcement needs is read after the write: both reads come
-/// before the `UPDATE`, and with every later query failing (the project the
-/// telemetry labels come from) the event still goes out complete.
-#[tokio::test]
-async fn the_failure_is_written_after_everything_its_event_needs_was_read(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(mut scripted) = scripted(|script, environment, deployment| {
-        script
-            .append_query_results([vec![deployment.clone()]])
-            .append_query_results([vec![environment.clone()]])
-            .append_exec_results([one_row_written()])
-    })
-    .await?
-    else {
-        return Ok(());
-    };
-    let deployment = scripted.deployment.clone();
-    let environment = scripted.environment.clone();
-
-    scripted
-        .service
-        .mark_deployment_failed(deployment.id, REASON.to_string())
-        .await?;
-
-    let announced = failures_published(&mut scripted.events).await;
-    let [event] = announced.as_slice() else {
-        panic!("one DeploymentFailed: {announced:?}");
-    };
-    assert_eq!(event.deployment_id, deployment.id);
-    assert_eq!(event.project_id, deployment.project_id);
-    assert_eq!(event.environment_id, environment.id);
-    assert_eq!(event.environment_name, environment.name);
-    assert_eq!(event.error_message.as_deref(), Some(REASON));
-
-    let statements = scripted.statements();
-    let written = statements
-        .find(r#"UPDATE \"deployments\""#)
-        .unwrap_or_else(|| panic!("the failure is written: {statements}"));
-    for read in [r#"FROM \"deployments\""#, r#"FROM \"environments\""#] {
-        let read_at = statements
-            .find(read)
-            .unwrap_or_else(|| panic!("{read} is read: {statements}"));
-        assert!(
-            read_at < written,
-            "{read} is read before the failure is written: {statements}"
-        );
-    }
-    Ok(())
-}
-
 /// An environment deleted under its deployment used to end the call with an
 /// error after `failed` was committed, and the event with it. The failure
 /// is announced without the environment's name instead.
@@ -212,9 +266,8 @@ async fn a_failure_whose_environment_is_gone_is_still_announced(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(mut scripted) = scripted(|script, _environment, deployment| {
         script
-            .append_query_results([vec![deployment.clone()]])
+            .append_query_results([vec![failed(deployment)]])
             .append_query_results([Vec::<environments::Model>::new()])
-            .append_exec_results([one_row_written()])
     })
     .await?
     else {
@@ -239,18 +292,18 @@ async fn a_failure_whose_environment_is_gone_is_still_announced(
 }
 
 /// A deployment that already ended is left as it is, and nobody is told it
-/// failed: the write decides, whatever the row read before it said.
+/// failed: the write decides. Its environment is not read at all, so no
+/// read can fail for a deployment there is nothing to announce about (the
+/// one read left only tells an ended deployment from a missing one).
 #[tokio::test]
-async fn a_deployment_that_ended_before_the_write_is_not_announced(
+async fn the_environment_of_a_deployment_that_already_ended_is_not_read(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(mut scripted) = scripted(|script, environment, deployment| {
+    let Some(mut scripted) = scripted(|script, _environment, deployment| {
+        let mut cancelled = deployment.clone();
+        cancelled.state = "cancelled".to_string();
         script
-            .append_query_results([vec![deployment.clone()]])
-            .append_query_results([vec![environment.clone()]])
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 0,
-            }])
+            .append_query_results([Vec::<deployments::Model>::new()])
+            .append_query_results([vec![cancelled]])
     })
     .await?
     else {
@@ -262,6 +315,43 @@ async fn a_deployment_that_ended_before_the_write_is_not_announced(
         .mark_deployment_failed(scripted.deployment.id, REASON.to_string())
         .await?;
 
+    let announced = failures_published(&mut scripted.events).await;
+    assert!(announced.is_empty(), "{announced:?}");
+    let statements = scripted.statements();
+    assert!(
+        !statements.contains(r#"FROM \"environments\""#),
+        "no environment is read for a deployment that already ended: {statements}"
+    );
+    Ok(())
+}
+
+/// A deployment that does not exist is reported with the ID asked for.
+#[tokio::test]
+async fn a_missing_deployment_is_reported_and_not_announced(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut scripted) = scripted(|script, _environment, _deployment| {
+        script
+            .append_query_results([Vec::<deployments::Model>::new()])
+            .append_query_results([Vec::<deployments::Model>::new()])
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let deployment_id = scripted.deployment.id;
+
+    let missing = scripted
+        .service
+        .mark_deployment_failed(deployment_id, REASON.to_string())
+        .await;
+
+    assert!(
+        matches!(
+            missing,
+            Err(WorkflowExecutionError::DeploymentNotFound(id)) if id == deployment_id
+        ),
+        "{missing:?}"
+    );
     let announced = failures_published(&mut scripted.events).await;
     assert!(announced.is_empty(), "{announced:?}");
     Ok(())

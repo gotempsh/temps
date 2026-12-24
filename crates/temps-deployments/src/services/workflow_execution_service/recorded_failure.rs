@@ -16,11 +16,13 @@
 //! [`WorkflowExecutionService::announce_job_recorded_failure`] makes the
 //! workflow that ran the job the one owner of that announcement.
 //!
-//! A third: the announcement is lost. Once `failed` is committed, recording
-//! the failure again changes nothing and announces nothing, so whatever the
-//! announcement needs is read before the write, and a failure a job already
-//! committed is announced with what the workflow knows when the row cannot
-//! be read.
+//! A third: the failure is not recorded, or its announcement is lost. The
+//! only statement that has to succeed is the `UPDATE` itself, which hands
+//! back the row it wrote: no read before it can replace the reason being
+//! recorded with its own error, and no read after it can lose the event (the
+//! environment's name is looked up best effort, and the event is sent before
+//! anything else is read). A failure a job already committed is announced
+//! with what the workflow knows when the row cannot be read.
 
 use super::*;
 use crate::workflow::{WorkflowConfig, WorkflowTask};
@@ -99,17 +101,11 @@ impl WorkflowExecutionService {
         reason: Option<String>,
         announced: Announced,
     ) -> Result<(), WorkflowExecutionError> {
-        // Everything the announcement needs is read before the write. Once
-        // `failed` is committed, a second call changes nothing and announces
-        // nothing: a read that failed after the write would lose the event
-        // for good. One that fails here has recorded nothing, and the caller
-        // can try again. Also what reports a deployment that does not exist.
-        let mut deployment = self.get_deployment(deployment_id).await?;
-        let environment_name = environments::Entity::find_by_id(deployment.environment_id)
-            .one(self.db.as_ref())
-            .await?
-            .map(|environment| environment.name);
-
+        // The write comes first and is the only statement that has to
+        // succeed: nothing read before it can fail and leave the deployment
+        // unfailed, or have its own error recorded as the reason in place of
+        // this one. It returns the row it wrote, so what the announcement
+        // needs is not read again either.
         let now = chrono::Utc::now();
         let mut update = deployments::Entity::update_many()
             .col_expr(deployments::Column::State, Expr::value("failed"))
@@ -123,33 +119,46 @@ impl WorkflowExecutionService {
                 Expr::value(Some(reason.clone())),
             );
         }
-        let recorded = update.exec(self.db.as_ref()).await?.rows_affected > 0;
-        if !recorded {
+        let recorded = update.exec_with_returning(self.db.as_ref()).await?;
+        let Some(deployment) = recorded.into_iter().next() else {
+            // Nothing was written: the deployment had ended, or it does not
+            // exist, which this read reports. Its environment is not read:
+            // nothing is announced for it.
+            let ended = self.get_deployment(deployment_id).await?;
             info!(
                 deployment_id,
-                state_read_before = %deployment.state,
+                state = %ended.state,
                 "Deployment had already ended; it was not recorded as failed and no failure is announced"
             );
             return Ok(());
-        }
+        };
 
-        // The row as this write left it, without reading it again.
-        deployment.state = "failed".to_string();
-        deployment.finished_at = Some(now);
-        deployment.updated_at = now;
-        if reason.is_some() {
-            deployment.cancelled_reason = reason.clone();
-        }
-        // An environment deleted under its deployment: the failure is still
-        // announced, naming none, rather than recorded and never told.
-        let environment_name = environment_name.unwrap_or_else(|| {
-            warn!(
-                deployment_id,
-                environment_id = deployment.environment_id,
-                "Environment of a failed deployment not found; DeploymentFailed published without its name"
-            );
-            String::new()
-        });
+        // The failure is committed and nothing would announce it again, so
+        // the name of its environment is best effort: unreadable, or deleted
+        // under its deployment, the event goes out naming none.
+        let environment_name = match environments::Entity::find_by_id(deployment.environment_id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(environment)) => environment.name,
+            Ok(None) => {
+                warn!(
+                    deployment_id,
+                    environment_id = deployment.environment_id,
+                    "Environment of a failed deployment not found; DeploymentFailed published without its name"
+                );
+                String::new()
+            }
+            Err(error) => {
+                warn!(
+                    deployment_id,
+                    environment_id = deployment.environment_id,
+                    %error,
+                    "Could not read the environment of a failed deployment; DeploymentFailed published without its name"
+                );
+                String::new()
+            }
+        };
         let event_message = match announced {
             Announced::Reason => reason.clone(),
             Announced::ClassifiedCause => crate::services::failure_classifier::describe_failure(
