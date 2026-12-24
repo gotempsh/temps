@@ -46668,6 +46668,34 @@ export type UndrainNodeResponse = {
 };
 
 /**
+ * A rule whose plugin is not running. Nothing is refused because of it.
+ */
+export type UnenforcedRule = {
+    /**
+     * Stable name.
+     */
+    key: string;
+    /**
+     * What the rule is about.
+     */
+    label: string;
+    /**
+     * When the plugin noted it (ISO 8601).
+     */
+    since: string;
+};
+
+/**
+ * The rules that are set on this server and not enforced.
+ */
+export type UnenforcedRulesResponse = {
+    /**
+     * Empty when every rule is enforced, or none is set.
+     */
+    rules: Array<UnenforcedRule>;
+};
+
+/**
  * Merged cross-project trace result (Phase 2 unified waterfall).
  *
  * Spans are sorted by `start_time ASC`.  At most 20 projects and 10,000
@@ -119231,6 +119259,81 @@ export type UpdateTelemetrySettingsResponses = {
 };
 
 export type UpdateTelemetrySettingsResponse = UpdateTelemetrySettingsResponses[keyof UpdateTelemetrySettingsResponses];
+
+export type GetUnenforcedRulesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/unenforced-rules';
+};
+
+export type GetUnenforcedRulesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The rules could not be read
+     */
+    500: unknown;
+};
+
+export type GetUnenforcedRulesResponses = {
+    /**
+     * The rules nothing enforces
+     */
+    200: UnenforcedRulesResponse;
+};
+
+export type GetUnenforcedRulesResponse = GetUnenforcedRulesResponses[keyof GetUnenforcedRulesResponses];
+
+export type DismissUnenforcedRuleData = {
+    body?: never;
+    path: {
+        /**
+         * The rule's stable name
+         */
+        key: string;
+    };
+    query?: never;
+    url: '/settings/unenforced-rules/{key}';
+};
+
+export type DismissUnenforcedRuleErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator
+     */
+    403: unknown;
+    /**
+     * No plugin noted this rule
+     */
+    404: unknown;
+    /**
+     * The rule is enforced; turn it off where it was set
+     */
+    409: unknown;
+    /**
+     * The notice could not be removed
+     */
+    500: unknown;
+};
+
+export type DismissUnenforcedRuleResponses = {
+    /**
+     * Dismissed
+     */
+    204: void;
+};
+
+export type DismissUnenforcedRuleResponse = DismissUnenforcedRuleResponses[keyof DismissUnenforcedRuleResponses];
 
 export type GetUpdateCapabilityData = {
     body?: never;
