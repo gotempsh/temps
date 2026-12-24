@@ -600,9 +600,21 @@ export function EmailDomainDetail() {
     : domain.status
   const isSmtpStatusUnknown = isSmtp && status === undefined
   const isVerified = status === 'verified'
-  // An advisory record that was refused stays explained after the domain is
-  // verified: the reason is nowhere else.
-  const setupLeftARecordOut = dnsSetupResult?.success === false
+  // What setup left out and is still missing. The required records of a
+  // verified domain are in place, whoever added them; an advisory one that was
+  // refused stays explained, because the reason is nowhere else.
+  const leftOut = (dnsSetupResult?.results ?? []).filter(
+    (r) =>
+      !r.success &&
+      !(isAdvisoryDnsRecord(r)
+        ? dnsRecords.some(
+            (d) =>
+              d.record_type === r.record_type &&
+              d.name === r.name &&
+              d.status === 'verified'
+          )
+        : isVerified)
+  )
   const noAuthorizedProjects =
     !isLoadingAuthorizations && !authorizationsError && authorizedProjects.length === 0
   // Advisory records (MX, DMARC) are excluded from the "N of M verified"
@@ -807,7 +819,7 @@ export function EmailDomainDetail() {
             </Card>
             )}
 
-            {!isSmtp && (!isVerified || setupLeftARecordOut) && (
+            {!isSmtp && (!isVerified || leftOut.length > 0) && (
               <>
                 {hasDnsProviders && (
                   <Card>
@@ -873,7 +885,9 @@ export function EmailDomainDetail() {
                           </Callout>
 
                           <div className="space-y-2">
-                            {dnsSetupResult.results.map((result, index) => (
+                            {dnsSetupResult.results
+                              .filter((r) => r.success || leftOut.includes(r))
+                              .map((result, index) => (
                               <div
                                 key={index}
                                 className={cn(
@@ -931,7 +945,7 @@ export function EmailDomainDetail() {
                           a second one, which makes both invalid. Merge the value above into
                           the existing record instead
                         </li>
-                        {dnsSetupResult?.results.some((r) => !r.success) && (
+                        {leftOut.length > 0 && (
                           <li>
                             For a record automatic setup could not add, follow its message
                             above instead of adding it as shown
