@@ -150,6 +150,7 @@ test('a deployment whose entrypoint needs a capability offers the one-click fix 
         read_only_root_paths: null,
         always_writable: ['/tmp'],
         can_edit_read_only_root: false,
+        refuse_root_images: false,
       }),
   })
   const client = new QueryClient({
@@ -212,6 +213,7 @@ test('the capability fix confirmation does not carry over to another deployment'
         read_only_root_paths: null,
         always_writable: ['/tmp'],
         can_edit_read_only_root: false,
+        refuse_root_images: false,
       }),
   })
   const client = new QueryClient({

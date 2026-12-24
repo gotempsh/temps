@@ -53,8 +53,28 @@ async fn a_refused_stack_fails_before_it_is_touched() {
 
     // Any later step would fail differently: this job has no checkout.
     assert!(
-        matches!(&error, WorkflowError::JobExecutionFailed(m) if m == "images are not signed"),
+        matches!(&error, WorkflowError::JobExecutionFailed(m) if m == "The Compose stack of environment 3 was refused: images are not signed"),
         "{error:?}"
+    );
+}
+
+/// Nor may a check that never answers hold the environment for ever.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_never_answers_ends_the_deployment() {
+    let mut job = test_job_with_db(test_db());
+    job.image_admission = Some(Arc::new(Hangs));
+
+    let outcome = tokio::time::timeout(
+        DEPLOYMENT_CHECK_TIMEOUT + std::time::Duration::from_secs(60),
+        job.execute_locked(context()),
+    )
+    .await
+    .expect("the deployment ends");
+
+    assert!(
+        matches!(&outcome, Err(WorkflowError::JobExecutionFailed(m))
+            if m == "The check on the Compose stack of environment 3 did not finish within 45 minutes"),
+        "{outcome:?}"
     );
 }
 

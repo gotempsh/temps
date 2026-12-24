@@ -106,6 +106,31 @@ fn test_job_with_disabled_docker(db: Arc<DbConnection>) -> DeployComposeJob {
         .expect("complete builder should produce a deployment job")
 }
 
+/// ADR-137: a Compose stack cannot deliver credentials as files, so an
+/// environment that asks for it is refused instead of being deployed
+/// with them in the containers' environment.
+#[tokio::test]
+async fn a_stack_is_refused_when_its_environment_delivers_credentials_as_files() {
+    use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+    let mut job = test_job_with_disabled_docker(test_db());
+    assert_eq!(job.credential_delivery, EnvironmentCredentialDelivery::Env);
+    assert_eq!(job.credential_delivery_refusal(), None);
+
+    job.credential_delivery = EnvironmentCredentialDelivery::File;
+    let refusal = job.credential_delivery_refusal().expect("refused");
+    assert!(refusal.contains("credential_delivery: file"), "{refusal}");
+    assert!(refusal.contains("back to env"), "{refusal}");
+
+    // The job stops on it before it reaches Docker or the checkout,
+    // which this fixture would refuse with another error.
+    let context = crate::test_utils::create_test_context("wf".to_string(), 7, 2, 3);
+    let error = job.execute(context).await.unwrap_err();
+    assert!(
+        matches!(&error, WorkflowError::JobValidationFailed(message) if *message == refusal),
+        "{error:?}"
+    );
+}
+
 /// ADR-055 §14: `legacy` never translates; `shadow` translates and only
 /// logs a refusal; `enforce` fails on a refusal, naming the service and
 /// field, before anything touches the running stack.

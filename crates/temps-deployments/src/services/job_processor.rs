@@ -24,6 +24,10 @@ use temps_entities::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
+mod push_targets;
+mod supersede;
+use push_targets::resolve_target_environments;
+
 #[derive(Debug)]
 pub enum JobProcessorError {
     QueueError(String),
@@ -2137,72 +2141,19 @@ WHERE d.id = a.deployment_id
     }
 }
 
-/// Resolve which environment(s) a `GitPushEvent` should deploy to.
-///
-/// When the job carries an explicit `target_environment_id` (a manual trigger
-/// that named a specific environment — e.g. the AI's `trigger_project_pipeline`
-/// with `environment_id`, or the "Deploy to this environment" action), deploy to
-/// exactly that environment and SKIP branch → environment matching. This is what
-/// makes "redeploy to production" actually target production instead of falling
-/// through to whichever environment happens to track (or not track) the branch.
-///
-/// Otherwise fall back to [`find_environments_for_branch`] — the webhook-push
-/// path that infers the target(s) from the branch.
-async fn resolve_target_environments(
-    db: Arc<DbConnection>,
-    project: &temps_entities::projects::Model,
-    job: &temps_core::GitPushEventJob,
-) -> Result<Vec<temps_entities::environments::Model>, String> {
-    use temps_entities::environments;
-
-    if let Some(target_id) = job.target_environment_id {
-        let env = environments::Entity::find_by_id(target_id)
-            .filter(environments::Column::ProjectId.eq(project.id))
-            .filter(environments::Column::DeletedAt.is_null())
-            .one(db.as_ref())
-            .await
-            .map_err(|e| format!("Database error finding target environment {target_id}: {e}"))?
-            .ok_or_else(|| {
-                format!(
-                    "Target environment {} not found or does not belong to project {}",
-                    target_id, project.id
-                )
-            })?;
-        info!(
-            "Manual trigger targets environment {} ({}) directly — bypassing branch matching",
-            env.id, env.name
-        );
-        return Ok(vec![env]);
-    }
-
-    find_environments_for_branch(db, project, job.branch.as_deref()).await
-}
-
 /// Find all environments to deploy to for a given branch push.
 /// Returns every non-preview, non-protected environment tracking this branch
 /// so each can independently apply its own `automatic_deploy` policy.
 /// When no named environments match and preview environments are enabled,
 /// creates/finds a per-branch preview environment and returns it as the sole
-/// entry. Returns an empty Vec only when there are no matches and preview
-/// environments are disabled.
+/// entry. Returns an empty Vec when there are no matches and preview
+/// environments are disabled, or when every preview of the branch is protected.
 async fn find_environments_for_branch(
     db: Arc<DbConnection>,
     project: &temps_entities::projects::Model,
-    branch: Option<&str>,
+    branch_name: &str,
 ) -> Result<Vec<temps_entities::environments::Model>, String> {
     use temps_entities::environments;
-
-    // No branch → use the first environment (tag push, manual trigger without branch)
-    let Some(branch_name) = branch else {
-        let env = environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project.id))
-            .filter(environments::Column::DeletedAt.is_null())
-            .one(db.as_ref())
-            .await
-            .map_err(|e| format!("Database error finding environment: {}", e))?
-            .ok_or_else(|| "No environment found for project".to_string())?;
-        return Ok(vec![env]);
-    };
 
     info!(
         "Looking for environments matching branch '{}' for project {}",
@@ -2246,16 +2197,29 @@ async fn find_environments_for_branch(
         // Slugify the branch name for use in environment name
         let slugified_branch = temps_core::slugify_branch_name(branch_name);
 
-        // Try to find existing preview environment for this branch
+        // Try to find existing preview environment for this branch, an
+        // unprotected one first.
         if let Some(existing_preview) = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project.id))
             .filter(environments::Column::IsPreview.eq(true))
             .filter(environments::Column::Branch.eq(branch_name))
             .filter(environments::Column::DeletedAt.is_null())
+            .order_by_asc(environments::Column::Protected)
+            .order_by_asc(environments::Column::Id)
             .one(db.as_ref())
             .await
             .map_err(|e| format!("Database error finding preview environment: {}", e))?
         {
+            // Every preview of this branch is protected, since an unprotected
+            // one sorts first. None may receive the push, and creating another
+            // would go around that choice, so nothing deploys.
+            if existing_preview.protected {
+                warn!(
+                    "Not deploying push to branch '{}' of project {} ({}): its preview environment '{}' (ID: {}) is protected",
+                    branch_name, project.id, project.slug, existing_preview.name, existing_preview.id
+                );
+                return Ok(Vec::new());
+            }
             info!(
                 "Found existing preview environment '{}' for branch '{}'",
                 existing_preview.name, branch_name
@@ -3102,7 +3066,7 @@ async fn cancel_in_flight_deployments(
     let in_flight_query = deployments::Entity::find()
         .filter(deployments::Column::EnvironmentId.eq(environment_id))
         .filter(deployments::Column::ProjectId.eq(project_id))
-        .filter(deployments::Column::State.is_in(vec!["pending", "running", "deploying", "built"]));
+        .filter(deployments::Column::State.is_in(supersede::SUPERSEDABLE_STATES));
     let in_flight_query = if let Some(current_deployment_id) = current_deployment_id {
         in_flight_query.filter(deployments::Column::Id.ne(current_deployment_id))
     } else {
@@ -3147,23 +3111,18 @@ async fn cancel_in_flight_deployments(
             }
         }
 
-        // Mark the deployment as cancelled
-        let mut active: deployments::ActiveModel = deployment.into();
-        active.state = Set("cancelled".to_string());
-        active.cancelled_reason = Set(Some(
-            "Superseded by a newer deployment for this environment".to_string(),
-        ));
-        active.finished_at = Set(Some(chrono::Utc::now()));
-        active.updated_at = Set(chrono::Utc::now());
-
-        active.update(transaction).await.map_err(|error| {
-            JobProcessorError::DeploymentCreationFailed {
+        // Mark the deployment as cancelled, unless it ended since it was read.
+        let superseded = supersede::cancel_if_in_flight(transaction, deployment_id)
+            .await
+            .map_err(|error| JobProcessorError::DeploymentCreationFailed {
                 project_id,
                 environment_id,
                 operation: "cancel superseded generation before creating",
                 reason: format!("deployment {deployment_id}: {error}"),
-            }
-        })?;
+            })?;
+        if !superseded {
+            continue;
+        }
 
         info!(
             "Cancelled deployment {} (superseded) for environment {}",
@@ -5607,6 +5566,99 @@ mod tests {
         Ok(())
     }
 
+    /// A newer push supersedes the deployments it read as in flight. One
+    /// that failed in between (its failure written but not yet committed
+    /// when the supersession read it) keeps `failed` and its reason, and no
+    /// `DeploymentCancelled` is returned for it; the one still running next
+    /// to it is cancelled and announced.
+    #[tokio::test]
+    async fn superseding_a_deployment_that_just_failed_keeps_it_failed_and_announces_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::TransactionTrait;
+
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping deployment supersession integration test");
+            return Ok(());
+        }
+
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (deployment_id, _) = setup_test_data(db.as_ref()).await?;
+        let deployment = deployments::Entity::find_by_id(deployment_id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("deployment should exist")?;
+        let mut running: deployments::ActiveModel = deployment.into();
+        running.state = Set("running".to_string());
+        let deployment = running.update(db.as_ref()).await?;
+        let still_running = generation_model(
+            deployment.project_id,
+            deployment.environment_id,
+            "still-running",
+            "running",
+            "1111111",
+            Utc::now(),
+        )
+        .insert(db.as_ref())
+        .await?;
+
+        // The failure, written but not yet committed: the supersession
+        // still reads `running`, and its own write waits for this one.
+        let failing = db.begin().await?;
+        let mut failed: deployments::ActiveModel = deployment.clone().into();
+        failed.state = Set("failed".to_string());
+        failed.cancelled_reason = Set(Some("Deploy failed: container exited".to_string()));
+        failed.update(&failing).await?;
+
+        let superseding = db.begin().await?;
+        let supersession = cancel_in_flight_deployments(
+            &superseding,
+            deployment.project_id,
+            deployment.environment_id,
+            None,
+        );
+        let failure_commits = async {
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            failing.commit().await
+        };
+        let (events, committed) = tokio::join!(supersession, failure_commits);
+        committed?;
+        let events = events?;
+        superseding.commit().await?;
+
+        let cancelled_ids: Vec<i32> = events
+            .iter()
+            .filter_map(|event| match event {
+                Job::DeploymentCancelled(event) => Some(event.deployment_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled_ids,
+            vec![still_running.id],
+            "only the deployment that was cancelled is announced"
+        );
+        let persisted = deployments::Entity::find_by_id(deployment.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("failed deployment disappeared")?;
+        assert_eq!(persisted.state, "failed");
+        assert_eq!(
+            persisted.cancelled_reason.as_deref(),
+            Some("Deploy failed: container exited")
+        );
+        let superseded = deployments::Entity::find_by_id(still_running.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("running deployment disappeared")?;
+        assert_eq!(superseded.state, "cancelled");
+        assert_eq!(
+            superseded.cancelled_reason.as_deref(),
+            Some("Superseded by a newer deployment for this environment")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn deployment_admission_is_atomic_with_owner_and_state_fences(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -6269,7 +6321,7 @@ mod tests {
         let production_env = production_env.insert(db.as_ref()).await?;
 
         // Test finding environment for "main" branch
-        let found_envs = find_environments_for_branch(db.clone(), &project, Some("main")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "main").await?;
 
         assert_eq!(found_envs.len(), 1, "exactly one env matches branch 'main'");
         let found_env = &found_envs[0];
@@ -6439,8 +6491,7 @@ mod tests {
         let preview_env = preview_env.insert(db.as_ref()).await?;
 
         // Test finding environment for "feature-auth" branch (no exact match)
-        let found_envs =
-            find_environments_for_branch(db.clone(), &project, Some("feature-auth")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "feature-auth").await?;
 
         assert!(
             found_envs.is_empty(),
@@ -6502,8 +6553,7 @@ mod tests {
             .await?;
         assert!(preview_before.is_none(), "Preview should not exist yet");
 
-        let found_envs =
-            find_environments_for_branch(db.clone(), &project, Some("feature-xyz")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "feature-xyz").await?;
         assert!(found_envs.is_empty(), "an unmatched branch deploys nowhere");
 
         let preview_after = temps_entities::environments::Entity::find()
@@ -6560,12 +6610,12 @@ mod tests {
         let _production_env = _production_env.insert(db.as_ref()).await?;
 
         for branch in ["feature-auth", "feature-payments", "bugfix-login"] {
-            let envs = find_environments_for_branch(db.clone(), &project, Some(branch)).await?;
+            let envs = find_environments_for_branch(db.clone(), &project, branch).await?;
             assert!(envs.is_empty(), "branch '{branch}' must deploy nowhere");
         }
 
         // The tracked branch still deploys to its environment.
-        let main = find_environments_for_branch(db.clone(), &project, Some("main")).await?;
+        let main = find_environments_for_branch(db.clone(), &project, "main").await?;
         assert_eq!(main.len(), 1);
         assert_eq!(main[0].name, "Production");
 
@@ -6574,72 +6624,6 @@ mod tests {
             .all(db.as_ref())
             .await?;
         assert_eq!(all_envs.len(), 1, "no environment was created");
-
-        Ok(())
-    }
-
-    /// Test that when no branch is provided, first environment is used
-    #[tokio::test]
-    async fn test_find_environment_no_branch_uses_first() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let test_db = TestDatabase::with_migrations().await?;
-        let db = test_db.connection_arc();
-
-        // Create test project
-        let project = temps_entities::projects::ActiveModel {
-            name: Set("No Branch Test".to_string()),
-            slug: Set("no-branch-test".to_string()),
-            repo_owner: Set("test-owner".to_string()),
-            repo_name: Set("test-repo".to_string()),
-            git_provider_connection_id: Set(Some(1)),
-            preset: Set(Preset::NextJs),
-            directory: Set("/".to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            deleted_at: Set(None),
-            is_deleted: Set(false),
-            is_public_repo: Set(false),
-            git_url: Set(None),
-            main_branch: Set("main".to_string()),
-            ..Default::default()
-        };
-        let project = project.insert(db.as_ref()).await?;
-
-        // Create multiple environments
-        let env1 = temps_entities::environments::ActiveModel {
-            project_id: Set(project.id),
-            name: Set("Production".to_string()),
-            slug: Set("production".to_string()),
-            host: Set("production.example.com".to_string()),
-            branch: Set(Some("main".to_string())),
-            upstreams: Set(UpstreamList::default()),
-            subdomain: Set("production.example.com".to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        };
-        let env1 = env1.insert(db.as_ref()).await?;
-
-        let _env2 = temps_entities::environments::ActiveModel {
-            project_id: Set(project.id),
-            name: Set("Staging".to_string()),
-            slug: Set("staging".to_string()),
-            host: Set("staging.example.com".to_string()),
-            branch: Set(Some("develop".to_string())),
-            upstreams: Set(UpstreamList::default()),
-            subdomain: Set("staging.example.com".to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        };
-        let _env2 = _env2.insert(db.as_ref()).await?;
-
-        // Test finding environment with no branch specified
-        let found_envs = find_environments_for_branch(db.clone(), &project, None).await?;
-
-        // Should return the first environment (by database order)
-        assert_eq!(found_envs.len(), 1, "no branch → single first env");
-        assert_eq!(found_envs[0].id, env1.id);
 
         Ok(())
     }
@@ -6704,8 +6688,7 @@ mod tests {
         let _production_env = _production_env.insert(db.as_ref()).await?;
 
         // The deleted environment is not a match, and previews are disabled.
-        let found_envs =
-            find_environments_for_branch(db.clone(), &project, Some("feature-test")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "feature-test").await?;
         assert!(
             found_envs.is_empty(),
             "a deleted environment must not receive the push"
@@ -6790,7 +6773,7 @@ mod tests {
         // What the project currently says every preview receives.
         let policy = new_var("PREVIEW_API_URL", true).insert(db.as_ref()).await?;
 
-        let found = find_environments_for_branch(db.clone(), &project, Some("feature-x")).await?;
+        let found = find_environments_for_branch(db.clone(), &project, "feature-x").await?;
         assert_eq!(found.len(), 1);
         let preview = &found[0];
         assert_ne!(

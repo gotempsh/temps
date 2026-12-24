@@ -397,6 +397,10 @@ impl From<SandboxError> for Problem {
                     .with_title("Sandbox Node Eviction In Progress")
                     .with_detail(error.to_string())
             }
+            SandboxError::PlacementSettings {
+                source: temps_config::ConfigServiceError::ChangeRefused(refusal),
+                ..
+            } => refusal.to_problem(),
             SandboxError::PlacementSettings { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Sandbox Placement Settings Unavailable")
@@ -3647,6 +3651,19 @@ mod tests {
     use temps_auth::context::AuthContext;
     use temps_auth::permissions::Role;
     use temps_entities::users;
+
+    #[test]
+    fn a_refused_placement_change_is_a_conflict_with_its_reason() {
+        let refusal = temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+            reason: "Not on this instance.".to_string(),
+        };
+        let problem = Problem::from(SandboxError::PlacementSettings {
+            operation: "save",
+            source: refusal.into(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+    }
 
     /// A workspace's token never holds more than its creator could grant
     /// one directly: an admin's is a deployed container's full access, a

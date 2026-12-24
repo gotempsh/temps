@@ -178,3 +178,20 @@ test('retention explains both event stores, asynchronous expiry and visitor clea
     view.getByText(/There is no manual visitor-delete action/).textContent
   ).toContain('this is not erasure of all visitor data')
 })
+
+test('a geolocation refresh the private server setting stopped is not shown as failed', async () => {
+  const view = mount({
+    ...STORED,
+    geo: {
+      source: 'bundled_github',
+      last_check_at: '2026-01-05T03:00:00Z',
+      last_check_status: 'skipped_private_server',
+      last_refreshed_at: null,
+      effective_refresh_interval_hours: 24,
+      effective_stale_lookup_days: 30,
+    },
+  })
+  expect(await view.findByText('The last refresh was skipped')).toBeTruthy()
+  expect(view.getByText(/The server was private at that time/)).toBeTruthy()
+  expect(view.queryByText('Last refresh check failed')).toBeNull()
+})

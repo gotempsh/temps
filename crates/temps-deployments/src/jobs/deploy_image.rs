@@ -596,6 +596,9 @@ pub struct DeploymentJobConfig {
     /// (`projects.read_only_root_paths`). `None`, the default, is a writable
     /// one.
     pub read_only_root: Option<temps_workload::ReadOnlyRoot>,
+    /// Whether an image that runs as root fails the deployment
+    /// (`projects.refuse_root_images`) instead of being warned about.
+    pub refuse_root_images: bool,
     /// Environment variables with connection strings rewritten for remote nodes.
     /// Used instead of `environment_variables` when a replica deploys to a worker node
     /// (linked-service container names are replaced with their internal
@@ -622,6 +625,15 @@ pub struct DeploymentJobConfig {
     /// egress recorder, from the environment's `egress_recording`. Replicas
     /// on a worker are never given this host's recorder.
     pub recorded_egress: crate::services::egress_recording::RecordedEgress,
+    /// How replicas receive the variables that hold credentials, from the
+    /// environment's `credential_delivery` (ADR-137). `Env` (the default)
+    /// is the request exactly as before; `File` moves them out of the
+    /// container's configured environment into `/run/secrets`, whichever
+    /// host or runtime creates the container.
+    pub credential_delivery: temps_workload_env::CredentialDelivery,
+    /// The variables whose owner marked them secret. Under `File` they are
+    /// delivered as files whatever they are called. Names only.
+    pub secret_variables: std::collections::BTreeSet<String>,
     /// Anti-affinity: avoid placing two replicas on the same node.
     /// When true, the scheduler spreads replicas across different nodes.
     pub anti_affinity: bool,
@@ -654,11 +666,14 @@ pub struct DeploymentJobConfig {
 /// (ADR 045) is not a detail of the deploy call, it is the thing the executing
 /// host's self-report is checked against, and a bare `bool` at a seven-argument
 /// call site is exactly how that check would end up inverted.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReplicaTarget<'a> {
     assignment: &'a crate::services::NodeAssignment,
     /// Whether the scheduler gated this placement on the host Docker socket.
     docker_socket_required: bool,
+    /// The image store of the node that creates the replica, `None` when that
+    /// is a control plane without one.
+    image_store: Option<Arc<dyn ImageBuilder>>,
 }
 
 fn has_explicit_placement_constraints(
@@ -695,10 +710,13 @@ impl Default for DeploymentJobConfig {
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
             read_only_root: None,
+            refuse_root_images: false,
             remote_environment_variables: None,
             cross_node_service_blockers: Vec::new(),
             cluster_dns_hosts: Default::default(),
             recorded_egress: Default::default(),
+            credential_delivery: Default::default(),
+            secret_variables: Default::default(),
             anti_affinity: true,
             exclude_node_ids: Vec::new(),
             workload_mode: Default::default(),
@@ -2423,8 +2441,8 @@ impl DeployImageJob {
         )
         .await;
         match copied {
-            Ok(NodeImageCopy::AlreadyPresent) => Ok(()),
-            Ok(NodeImageCopy::Transferred) => {
+            Ok(NodeImageCopy::AlreadyPresent(_)) => Ok(()),
+            Ok(NodeImageCopy::Transferred(_)) => {
                 self.log(
                     context,
                     format!(
@@ -3947,6 +3965,8 @@ impl DeployImageJob {
             )
             .await?;
 
+            // The image store of the node that creates this replica.
+            let image_store: Option<Arc<dyn ImageBuilder>>;
             // Select deployer based on node assignment
             let deployer: Arc<dyn ContainerDeployer> = match assignment {
                 crate::services::NodeAssignment::Local => {
@@ -3979,6 +3999,7 @@ impl DeployImageJob {
                         context,
                     )
                     .await?;
+                    image_store = self.image_builder.clone();
                     match plane_deployer.as_ref() {
                         Some(plane_deployer) => plane_deployer.clone(),
                         None => self.container_deployer.clone(),
@@ -4092,6 +4113,7 @@ impl DeployImageJob {
                         .await?;
                     replica_image_tag = held;
 
+                    image_store = Some(remote.clone());
                     if enforce {
                         // The worker's agent stays the deployer of every
                         // operation after the create.
@@ -4112,6 +4134,7 @@ impl DeployImageJob {
                     ReplicaTarget {
                         assignment,
                         docker_socket_required,
+                        image_store,
                     },
                 )
                 .await
@@ -4373,10 +4396,11 @@ impl WorkflowTask for DeployImageJob {
 
         let image_output = self.pin_registry_image(image_output, &context).await?;
 
-        // Advisory, once per deployment, before any replica starts: which
-        // user the image runs as, warned about when it is root.
+        // Once per deployment, before any replica starts: which user the
+        // image runs as. Root is warned about, or refused by the project,
+        // which also has each node's own copy checked before a replica starts.
         self.check_and_record_image_user(&image_output, &context)
-            .await;
+            .await?;
 
         // Apply .temps.yaml health config if the build job found one.
         // The BuildImageJob reads .temps.yaml and stores health_check_path as an output.
@@ -5307,6 +5331,13 @@ impl DeployImageJobBuilder {
         self
     }
 
+    /// Whether the project refuses images that run as root
+    /// (`projects.refuse_root_images`).
+    pub fn refuse_root_images(mut self, refuse: bool) -> Self {
+        self.config.refuse_root_images = refuse;
+        self
+    }
+
     /// The isolation `enforce` replicas request (ADR-055 Phase 10).
     pub fn workload_isolation(mut self, isolation: temps_workload::Isolation) -> Self {
         self.config.workload_isolation = isolation;
@@ -5357,6 +5388,23 @@ impl DeployImageJobBuilder {
         recorded_egress: crate::services::egress_recording::RecordedEgress,
     ) -> Self {
         self.config.recorded_egress = recorded_egress;
+        self
+    }
+
+    /// Set how replicas receive credentials (the environment's
+    /// `credential_delivery`).
+    pub fn credential_delivery(
+        mut self,
+        delivery: temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
+    ) -> Self {
+        self.config.credential_delivery =
+            crate::services::credential_delivery::workload_delivery(delivery);
+        self
+    }
+
+    /// Name the variables whose owner marked them secret.
+    pub fn secret_variables(mut self, names: std::collections::BTreeSet<String>) -> Self {
+        self.config.secret_variables = names;
         self
     }
 

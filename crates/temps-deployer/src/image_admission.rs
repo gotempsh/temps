@@ -70,7 +70,7 @@ pub enum ImageAdmissionDecision {
     /// The image may run. The container is pinned to the checked image.
     Admit,
     /// The container must not be created. `reason` is shown in the
-    /// deployment's log as it is.
+    /// deployment's log, after what was refused.
     Refuse { reason: String },
 }
 
@@ -80,6 +80,8 @@ pub enum ImageAdmissionDecision {
 #[async_trait]
 pub trait ImageAdmission: Send + Sync {
     /// An error counts as a refusal: a broken check never lets an image run.
+    /// So does no answer in time: a deployment waits 45 minutes and a run of a
+    /// `job` cron 15, and the call is then dropped.
     async fn admit(
         &self,
         request: &ImageAdmissionRequest,

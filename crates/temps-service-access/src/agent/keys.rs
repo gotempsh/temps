@@ -71,11 +71,14 @@ LIMIT $3 OFFSET $4
 impl AgentAccessService {
     /// Issues a key for one live bundle of a live vault, with its consumer
     /// and its vault link, in one transaction. The secret is returned once.
+    /// `caller_key_id` is the API key asking, if one is: the agent key is
+    /// held to its networks and lifetime.
     pub async fn issue_key(
         &self,
         vault_id: &str,
         issuer_user_id: i32,
         request: IssueAgentKeyRequest,
+        caller_key_id: Option<i32>,
     ) -> Result<(AgentKeyResponse, SecretString), AgentAccessError> {
         let db = |operation| move |e| AgentAccessError::database(operation, vault_id, e);
         let tx = self.db.begin().await.map_err(db("begin agent key issue"))?;
@@ -106,6 +109,7 @@ impl AgentAccessService {
             &request.name,
             &bundle.id,
             request.expires_at,
+            caller_key_id,
         )
         .await
         .map_err(|source| AgentAccessError::IssueKey {

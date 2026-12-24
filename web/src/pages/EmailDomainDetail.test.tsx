@@ -1,11 +1,22 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
-import type { GetProjectsResponse, UserResponse } from '@/api/client'
+import { toast } from 'sonner'
+import type {
+  GetProjectsResponse,
+  SetupDnsResponse,
+  UserResponse,
+} from '@/api/client'
 import { getProjectsOptions } from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
@@ -17,7 +28,7 @@ import {
 } from '@/test/console-shell'
 import { installBrowserWindow } from '@/test/dom'
 import { installFakeScrollLayout } from '@/test/fake-scroll-layout'
-import { mockApi } from '@/test/fetch-mock'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { EmailDomainDetail } from './EmailDomainDetail'
 
 installBrowserWindow()
@@ -43,12 +54,16 @@ const PROVIDER = {
   updated_at: '2026-10-12T00:00:00Z',
 }
 
-function renderDomain() {
-  mockApi({})
+function renderDomain({
+  domain = DOMAIN,
+  dnsProviders = [] as unknown[],
+  routes = {} as Parameters<typeof mockApi>[0],
+} = {}) {
+  mockApi(routes)
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
-  client.setQueryData(['email-domain', 7], { domain: DOMAIN, dns_records: [] })
+  client.setQueryData(['email-domain', 7], { domain, dns_records: [] })
   client.setQueryData(['email-stats', 7], {
     total: 0,
     sent: 0,
@@ -60,7 +75,7 @@ function renderDomain() {
   })
   client.setQueryData(['email-providers'], [PROVIDER])
   client.setQueryData(['email-domains'], [DOMAIN])
-  client.setQueryData(['dns-providers'], [])
+  client.setQueryData(['dns-providers'], dnsProviders)
   client.setQueryData(['email-domain-projects', 7], [])
   client.setQueryData(
     getProjectsOptions({ query: { page: 1, per_page: 100 } }).queryKey,
@@ -108,4 +123,196 @@ test('"Authorize a project" scrolls the page to the authorized projects, not the
     await view.findByRole('button', { name: 'Authorize a project' })
   )
   expectOnlyConsoleScrolled(layout, CONSOLE_MAX_SCROLL)
+})
+
+/**
+ * Runs automatic DNS setup with the server answering `answer`, and returns the
+ * page with how often it asked for verification.
+ */
+async function setupDnsAnswering(
+  answer: SetupDnsResponse,
+  statusOnceVerified = 'pending',
+  recordsOnceVerified: unknown[] = []
+) {
+  const pending = { ...DOMAIN, status: 'pending' }
+  let verifications = 0
+  const view = renderDomain({
+    domain: pending,
+    dnsProviders: [{ id: 3, name: 'Example DNS', provider_type: 'cloudflare' }],
+    routes: {
+      'POST /email-domains/7/setup-dns': () => jsonResponse(answer),
+      'POST /email-domains/7/verify': () => {
+        verifications += 1
+        return jsonResponse({
+          domain: { ...DOMAIN, status: statusOnceVerified },
+          dns_records: recordsOnceVerified,
+        })
+      },
+    },
+  })
+  fireEvent.keyDown(
+    (await view.findByText('Select DNS provider')).closest('button')!,
+    { key: 'ArrowDown' }
+  )
+  fireEvent.click(
+    await within(document.body).findByRole('option', { name: /Example DNS/ })
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Setup automatically' }))
+  return { view, verifications: () => verifications }
+}
+
+const REFUSED_MX =
+  "Not created: DNS record conflict for MX 'send' in zone example.com: 10 feedback.example.net is already there, but so are other MX values (5 mx.example.org)"
+
+/** One setup result per `[type, name, success]`; what fails says why. */
+function results(...records: [string, string, boolean][]) {
+  return records.map(([record_type, name, success]) => ({
+    record_type,
+    name,
+    success,
+    automatic: success,
+    message: success ? `${record_type} record already in place` : REFUSED_MX,
+  }))
+}
+
+test('DNS setup that found every record in place is not announced as creating them', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  try {
+    const message =
+      'All 2 DNS records for mail.example.com were already in place; nothing was changed'
+    await setupDnsAnswering({
+      success: true,
+      records_created: 0,
+      total_records: 2,
+      results: [],
+      message,
+    })
+    await waitFor(() =>
+      expect(success).toHaveBeenCalledWith('DNS records are in place', {
+        description: message,
+      })
+    )
+  } finally {
+    success.mockRestore()
+  }
+})
+
+test('DNS setup that created only some records says what happened to the others', async () => {
+  const warning = spyOn(toast, 'warning').mockImplementation(() => 'id')
+  try {
+    const message =
+      'Created 1 of 3 DNS records for mail.example.com; 1 already in place; 1 not created.'
+    await setupDnsAnswering({
+      success: false,
+      records_created: 1,
+      total_records: 3,
+      results: results(
+        ['TXT', 'send.mail.example.com', false],
+        ['MX', 'send.mail.example.com', true],
+        ['CNAME', 'sel1._domainkey.mail.example.com', true]
+      ),
+      message,
+    })
+    await waitFor(() =>
+      expect(warning).toHaveBeenCalledWith('Some DNS records created', {
+        description: message,
+      })
+    )
+  } finally {
+    warning.mockRestore()
+  }
+})
+
+test('a refused MX is shown and does not keep the domain from being verified', async () => {
+  const warning = spyOn(toast, 'warning').mockImplementation(() => 'id')
+  try {
+    const message =
+      'Created 2 of 3 DNS records for mail.example.com; 1 not created.'
+    const { view, verifications } = await setupDnsAnswering(
+      {
+        success: false,
+        records_created: 2,
+        total_records: 3,
+        results: results(
+          ['TXT', 'mail.example.com', true],
+          ['TXT', 'sel1._domainkey.mail.example.com', true],
+          ['MX', 'mail.example.com', false]
+        ),
+        message,
+      },
+      'verified',
+      // The MX is there, and so are the others it was refused for.
+      [
+        {
+          record_type: 'MX',
+          name: 'mail.example.com',
+          value: 'feedback.example.net',
+          priority: 10,
+          status: 'verified',
+        },
+      ]
+    )
+    await waitFor(() => expect(verifications()).toBe(1))
+    await waitFor(() =>
+      expect(view.queryByText('Manual DNS configuration')).toBeNull()
+    )
+    expect(warning).toHaveBeenCalledWith('Some DNS records created', {
+      description: message,
+    })
+    // The domain is verified, and the whole reason is still on the page, on a line of its own that wraps.
+    const reason = view.getByText(REFUSED_MX)
+    expect(reason.className).toContain('w-full')
+    expect(reason.className).toContain('[overflow-wrap:anywhere]')
+  } finally {
+    warning.mockRestore()
+  }
+})
+
+test('a refused required record is not followed by a verification that cannot pass', async () => {
+  const { view, verifications } = await setupDnsAnswering({
+    success: false,
+    records_created: 2,
+    total_records: 3,
+    results: results(
+      ['TXT', 'mail.example.com', false],
+      ['TXT', 'sel1._domainkey.mail.example.com', true],
+      ['MX', 'mail.example.com', true]
+    ),
+    message: 'Created 2 of 3 DNS records for mail.example.com; 1 not created.',
+  })
+  await view.findByText(REFUSED_MX)
+  expect(verifications()).toBe(0)
+  // The manual steps must not send the reader into the conflict just avoided.
+  view.getByText(/follow its message above instead of adding it as shown/)
+})
+
+test('a refused record the operator fixed is not reported once the domain is verified', async () => {
+  const { view, verifications } = await setupDnsAnswering(
+    {
+      success: false,
+      records_created: 1,
+      total_records: 2,
+      results: results(
+        ['TXT', 'mail.example.com', false],
+        ['TXT', 'sel1._domainkey.mail.example.com', true]
+      ),
+      message: 'Created 1 of 2 DNS records for mail.example.com; 1 not created.',
+    },
+    'verified'
+  )
+  await view.findByText('DNS setup incomplete')
+  expect(verifications()).toBe(0)
+
+  fireEvent.click(view.getByRole('button', { name: 'Verify DNS' }))
+  await waitFor(() =>
+    expect(view.queryByText('DNS setup incomplete')).toBeNull()
+  )
+  expect(view.queryByText(REFUSED_MX)).toBeNull()
+})
+
+test('the manual steps say to merge an existing SPF record, not to add a second one', async () => {
+  const view = renderDomain({ domain: { ...DOMAIN, status: 'pending' } })
+  const step = await view.findByText(/If a name already has an SPF record/)
+  expect(step.textContent).toContain('Merge the value above into the existing record')
+  expect(view.queryByText(/automatic setup could not add/)).toBeNull()
 })

@@ -202,6 +202,7 @@ fn project(id: i32) -> projects::Model {
         log_ingest_kib_per_sec: None,
         allowed_capabilities: Vec::new(),
         read_only_root_paths: None,
+        refuse_root_images: false,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }
@@ -235,6 +236,7 @@ fn environment(id: i32, project_id: i32) -> environments::Model {
         last_activity_at: None,
         ingress_mode: Default::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }

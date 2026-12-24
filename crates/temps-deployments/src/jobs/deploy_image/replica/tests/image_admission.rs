@@ -125,6 +125,30 @@ async fn a_refused_or_failed_check_creates_nothing() {
     }
 }
 
+/// The deployment holds its environment's lock while it waits.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_never_answers_ends_the_deployment_and_creates_nothing() {
+    let admission = ScriptedAdmission::answering_after(
+        DEPLOYMENT_CHECK_TIMEOUT * 1_000,
+        Ok(ImageAdmissionDecision::Admit),
+    );
+    let deployer = Arc::new(ScriptedDeployer::default());
+    let job = checked_job(&admission, &deployer);
+    let context = context_writing_to(&Arc::default());
+
+    let error = tokio::time::timeout(
+        DEPLOYMENT_CHECK_TIMEOUT + std::time::Duration::from_secs(60),
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false),
+    )
+    .await
+    .expect("the deployment ends")
+    .expect_err("the replica must be refused");
+
+    assert!(execution_message(error)
+        .contains("The check on image 'app:1' did not finish within 45 minutes"));
+    assert_nothing_created(&job, &deployer);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_check_says_what_the_deployment_is_waiting_for() {
     for (seconds, said) in [(1, false), (60, true)] {

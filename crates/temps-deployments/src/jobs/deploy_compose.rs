@@ -7,7 +7,9 @@
 //! Outputs container IDs, names, ports, and service names for
 //! MarkDeploymentCompleteJob to register in deployment_containers.
 
-use crate::services::image_check::explained_when_slow;
+use crate::services::image_check::{
+    explained_when_slow, ImageCheckError, DEPLOYMENT_CHECK_TIMEOUT,
+};
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
 use crate::workflow::WorkflowContext;
@@ -263,6 +265,11 @@ pub struct DeployComposeJob {
     /// `enforce` refuses a project the plane cannot express before the
     /// running stack is touched.
     workload_mode: EnvironmentWorkloadMode,
+    /// The environment's `credential_delivery` (ADR-137). A Compose stack
+    /// cannot deliver credentials as files, so anything but `env` is
+    /// refused before the running stack is touched.
+    credential_delivery:
+        temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
     /// Where the stack runs: its pinned home (see `services::compose_placement`).
     host: ComposeStackHost,
     /// The host a requested move leaves: the stack is stopped there (volumes
@@ -300,6 +307,8 @@ pub struct DeployComposeJobBuilder {
     log_id: Option<String>,
     log_service: Option<Arc<LogService>>,
     workload_mode: EnvironmentWorkloadMode,
+    credential_delivery:
+        temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
     host: ComposeStackHost,
     vacate_host: Option<ComposeStackHost>,
     pin_home: bool,
@@ -339,11 +348,21 @@ impl DeployComposeJobBuilder {
             log_id: None,
             log_service: None,
             workload_mode: EnvironmentWorkloadMode::Legacy,
+            credential_delivery: Default::default(),
             host: ComposeStackHost::ControlPlane,
             vacate_host: None,
             pin_home: false,
             placement_drift: None,
         }
+    }
+
+    /// The environment's credential delivery (default `env`).
+    pub fn credential_delivery(
+        mut self,
+        delivery: temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
+    ) -> Self {
+        self.credential_delivery = delivery;
+        self
     }
 
     /// The environment's ADR-055 workload mode (default `legacy`).
@@ -525,6 +544,7 @@ impl DeployComposeJobBuilder {
                 &uuid::Uuid::new_v4().simple().to_string(),
             ),
             workload_mode: self.workload_mode,
+            credential_delivery: self.credential_delivery,
             host: self.host,
             vacate_host: self.vacate_host,
             pin_home: self.pin_home,
@@ -1455,18 +1475,34 @@ impl DeployComposeJob {
             LogLevel::Info,
             "This Compose stack is being checked before it starts. This can take several minutes.",
         );
+        let check = tokio::time::timeout(
+            DEPLOYMENT_CHECK_TIMEOUT,
+            explained_when_slow(admission.admit(&request), explain),
+        );
         let decision = tokio::select! {
             biased;
-            decision = explained_when_slow(admission.admit(&request), explain) => decision,
+            decision = check => decision,
             () = cancelled => return Err(WorkflowError::WorkflowCancelled),
         };
-        let reason = match decision {
-            Ok(ImageAdmissionDecision::NotApplicable | ImageAdmissionDecision::Admit) => {
+        let environment_id = self.environment_id;
+        let refusal = match decision {
+            Ok(Ok(ImageAdmissionDecision::NotApplicable | ImageAdmissionDecision::Admit)) => {
                 return Ok(())
             }
-            Ok(ImageAdmissionDecision::Refuse { reason }) => reason,
-            Err(error) => format!("The images of this Compose stack could not be checked: {error}"),
+            Ok(Ok(ImageAdmissionDecision::Refuse { reason })) => ImageCheckError::StackRefused {
+                environment_id,
+                reason,
+            },
+            Ok(Err(source)) => ImageCheckError::StackCheckFailed {
+                environment_id,
+                source,
+            },
+            Err(_) => ImageCheckError::StackTooSlow {
+                environment_id,
+                minutes: DEPLOYMENT_CHECK_TIMEOUT.as_secs() / 60,
+            },
         };
+        let reason = refusal.to_string();
         tracing::warn!(
             deployment_id = self.deployment_id,
             %reason,
@@ -1481,6 +1517,23 @@ impl DeployComposeJob {
         Err(WorkflowError::JobExecutionFailed(reason))
     }
 
+    /// Why this stack is not deployed under the environment's credential
+    /// delivery, when it is not.
+    fn credential_delivery_refusal(&self) -> Option<String> {
+        use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+        match self.credential_delivery {
+            EnvironmentCredentialDelivery::Env => None,
+            EnvironmentCredentialDelivery::File => Some(format!(
+                "Environment {} delivers credentials as files (credential_delivery: file), \
+                 which a Docker Compose stack cannot do: {}. Set this environment's credential \
+                 delivery back to env to deploy it",
+                self.environment_id,
+                crate::services::credential_delivery::CredentialDeliveryUnsupported::ComposeStack
+                    .message()
+            )),
+        }
+    }
+
     async fn execute_locked(
         &self,
         mut context: WorkflowContext,
@@ -1488,6 +1541,21 @@ impl DeployComposeJob {
         let project_name = format!("temps-{}-{}", self.project_id, self.environment_id);
         if self.cancellation_requested.load(Ordering::Acquire) {
             return Err(WorkflowError::WorkflowCancelled);
+        }
+
+        // The environment asks for credentials as files, which a Compose
+        // stack cannot honour: its compose file decides which variable
+        // reaches which service. Refused here, before the running stack is
+        // touched, rather than deployed with the credentials in the
+        // containers' environment after all.
+        if let Some(message) = self.credential_delivery_refusal() {
+            if let Some(ref log_id) = self.log_id {
+                let _ = self
+                    .log_service
+                    .log_error(log_id, &format!("ERROR: {}", message))
+                    .await;
+            }
+            return Err(WorkflowError::JobValidationFailed(message));
         }
 
         // Refuse before touching the repo checkout, the compose file, or the

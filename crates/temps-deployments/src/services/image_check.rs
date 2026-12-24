@@ -25,13 +25,14 @@ pub struct ImageUse {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Why a container must not be created from an image. Shown to the project's
-/// members, in a deployment's log or with a cron's run.
+/// Why a container must not be created from an image, or a Compose stack must
+/// not start. Shown to the project's members, in a deployment's log or with a
+/// cron's run.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageCheckError {
-    /// The plugin's own words.
-    #[error("{reason}")]
-    Refused { reason: String },
+    /// `reason` is the plugin's own words.
+    #[error("Image '{image}' was refused: {reason}")]
+    Refused { image: String, reason: String },
     #[error("Image '{image}' could not be read on {place}: {source}")]
     Unreadable {
         image: String,
@@ -42,6 +43,19 @@ pub enum ImageCheckError {
     CheckFailed { image: String, source: BoxError },
     #[error("The check on image '{image}' did not finish within {minutes} minutes")]
     TooSlow { image: String, minutes: u64 },
+    /// `reason` is the plugin's own words.
+    #[error("The Compose stack of environment {environment_id} was refused: {reason}")]
+    StackRefused { environment_id: i32, reason: String },
+    #[error("The Compose stack of environment {environment_id} could not be checked: {source}")]
+    StackCheckFailed {
+        environment_id: i32,
+        source: BoxError,
+    },
+    #[error(
+        "The check on the Compose stack of environment {environment_id} did not finish within \
+         {minutes} minutes"
+    )]
+    StackTooSlow { environment_id: i32, minutes: u64 },
 }
 
 /// [`check_image`] for a caller that has a node id and no access to its image
@@ -67,6 +81,13 @@ impl ImageCheck for crate::services::DeploymentService {
         self.check_image_on_node(image, image_use).await
     }
 }
+
+/// How long a deployment waits for the check on one image, or on its Compose
+/// stack. The deployment holds its environment's lock meanwhile, so a check
+/// that never answers must not hold it for ever. It is longer than the 30
+/// minutes a worker is given to scan an image, which a check may wait for.
+pub(crate) const DEPLOYMENT_CHECK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(45 * 60);
 
 /// How long a check may take before somebody is told what is being waited for.
 const QUIET_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -154,7 +175,10 @@ pub(crate) async fn check_image(
     match decision {
         Ok(ImageAdmissionDecision::NotApplicable) => Ok(None),
         Ok(ImageAdmissionDecision::Admit) => image_id.map(Some),
-        Ok(ImageAdmissionDecision::Refuse { reason }) => Err(ImageCheckError::Refused { reason }),
+        Ok(ImageAdmissionDecision::Refuse { reason }) => Err(ImageCheckError::Refused {
+            image: image.to_string(),
+            reason,
+        }),
         Err(source) => Err(ImageCheckError::CheckFailed {
             image: image.to_string(),
             source,
@@ -322,9 +346,12 @@ mod tests {
                 Ok(ImageAdmissionDecision::Refuse {
                     reason: "not signed".to_string(),
                 }),
-                "not signed",
+                "Image 'app:1' was refused: not signed",
             ),
-            (Err("the check broke"), "the check broke"),
+            (
+                Err("the check broke"),
+                "Image 'app:1' could not be checked: the check broke",
+            ),
         ] {
             let checked = check_image(
                 &answering(answer),
@@ -334,7 +361,7 @@ mod tests {
                 ON_WORKER,
             )
             .await;
-            assert!(checked.expect_err("refused").to_string().contains(reason));
+            assert_eq!(checked.expect_err("refused").to_string(), reason);
         }
     }
 

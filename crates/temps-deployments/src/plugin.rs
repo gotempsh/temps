@@ -1063,6 +1063,14 @@ impl TempsPlugin for DeploymentsPlugin {
                 context.require_service::<temps_monitoring::AlarmService>(),
             ))
             .spawn(context.require_service::<dyn temps_core::JobQueue>());
+            // Every other failed deployment notifies through the alarm
+            // service, as the notification preferences ask.
+            std::sync::Arc::new(crate::services::DeploymentFailureAlarms::new(
+                context.require_service::<sea_orm::DatabaseConnection>(),
+                context.require_service::<temps_monitoring::AlarmService>(),
+                context.require_service::<temps_notifications::NotificationPreferencesService>(),
+            ))
+            .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
             // Runs after every plugin has registered its services, so this
             // is the first point at which an optional DeploymentGate (e.g.
@@ -1689,6 +1697,19 @@ impl TempsPlugin for DeploymentsPlugin {
                     project_access_checker:
                         context.get_service::<dyn temps_core::ProjectAccessChecker>(),
                 },
+            )))
+            // How the environment's deployments receive credentials (ADR-137).
+            .merge(handlers::credential_delivery::routes().with_state(Arc::new(
+                handlers::credential_delivery::CredentialDeliveryAppState {
+                    service: Arc::new(
+                        crate::services::credential_delivery::EnvironmentCredentialDeliveryService::new(
+                            context.require_service::<sea_orm::DatabaseConnection>(),
+                        ),
+                    ),
+                    audit_service: context.require_service::<dyn temps_core::AuditLogger>(),
+                    project_access_checker:
+                        context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+                },
             )));
 
         Some(PluginRoutes::new(routes))
@@ -1750,6 +1771,8 @@ impl TempsPlugin for DeploymentsPlugin {
                 <handlers::workload_volumes::WorkloadVolumesApiDoc as UtoimaOpenApi>::openapi(),
                 compose_placement_schema,
                 <handlers::egress_recording::EnvironmentEgressApiDoc as UtoimaOpenApi>::openapi(),
+                <handlers::credential_delivery::CredentialDeliveryApiDoc as UtoimaOpenApi>::openapi(
+                ),
             ],
         ))
     }

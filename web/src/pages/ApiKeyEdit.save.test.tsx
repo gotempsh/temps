@@ -12,6 +12,7 @@ import {
   waitFor,
 } from '@testing-library/react'
 import { Toaster, toast } from 'sonner'
+import { getApiKeyQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { createAppQueryClient } from '@/test/app-query-client'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -40,8 +41,7 @@ const KEY = {
   last_used_at: null,
 }
 
-function renderPage() {
-  const client = createAppQueryClient()
+function renderPage(client = createAppQueryClient()) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/settings/keys/1/edit']}>
@@ -159,6 +159,110 @@ test('a key that never expires can still be saved without an expiry', async () =
   api.restore()
 })
 
+test('saving without touching the allowed networks does not send them', async () => {
+  let sent: Record<string, unknown> | null = null
+  const stored = { ...KEY, allowed_cidrs: ['203.0.113.0/24'] }
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(stored),
+    'PATCH /api-keys/1': async (request) => {
+      sent = (await request.json()) as Record<string, unknown>
+      return jsonResponse({ ...stored, name: 'renamed-key' })
+    },
+  })
+  const view = renderPage()
+  const networks = (await view.findByLabelText(
+    /Allowed networks/
+  )) as HTMLTextAreaElement
+  expect(networks.value).toBe('203.0.113.0/24')
+  await rename(view, 'renamed-key')
+
+  expect(await view.findByText('API key updated successfully')).toBeTruthy()
+  expect(sent).not.toHaveProperty('allowed_cidrs')
+  api.restore()
+})
+
+test('changed allowed networks are sent, and an emptied field removes them', async () => {
+  const sent: Record<string, unknown>[] = []
+  const stored = { ...KEY, allowed_cidrs: ['203.0.113.0/24'] }
+  for (const [typed, expected] of [
+    ['198.51.100.0/24\n2001:db8::/32', ['198.51.100.0/24', '2001:db8::/32']],
+    ['', []],
+  ] as const) {
+    const api = mockApi({
+      'GET /api-keys/1': () => jsonResponse(stored),
+      'PATCH /api-keys/1': async (request) => {
+        sent.push((await request.json()) as Record<string, unknown>)
+        return jsonResponse(stored)
+      },
+    })
+    const view = renderPage()
+    const networks = await view.findByLabelText(/Allowed networks/)
+    await act(async () => {
+      fireEvent.change(networks, { target: { value: typed } })
+    })
+    await act(async () => {
+      fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    })
+    await waitFor(() => expect(api.called('PATCH', '/api-keys/1')).toBe(true))
+    expect(sent[sent.length - 1]!.allowed_cidrs).toEqual([...expected])
+    api.restore()
+    cleanup()
+    toast.dismiss()
+  }
+})
+
+test('allowed networks with a typo are refused before anything is sent', async () => {
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(KEY),
+    'PATCH /api-keys/1': () => jsonResponse(KEY),
+  })
+  const view = renderPage()
+  const networks = await view.findByLabelText(/Allowed networks/)
+  await act(async () => {
+    fireEvent.change(networks, { target: { value: '203.0.113.0/40' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  })
+
+  expect(
+    await view.findByText('The allowed networks are not valid')
+  ).toBeTruthy()
+  expect(api.called('PATCH', '/api-keys/1')).toBe(false)
+  expect(view.queryByText('API key list')).toBeNull()
+  api.restore()
+})
+
+test('a key already in the cache fills the form, so a rename keeps its networks and state', async () => {
+  const restricted = {
+    ...KEY,
+    is_active: false,
+    expires_at: null,
+    allowed_cidrs: ['203.0.113.0/24'],
+  }
+  let sent: Record<string, unknown> | null = null
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(restricted),
+    'PATCH /api-keys/1': async (request) => {
+      sent = (await request.json()) as Record<string, unknown>
+      return jsonResponse({ ...restricted, name: 'renamed-key' })
+    },
+  })
+  // Opened from the detail page: the key is cached before the form mounts.
+  const client = createAppQueryClient()
+  client.setQueryData(getApiKeyQueryKey({ path: { id: 1 } }), restricted)
+  const view = renderPage(client)
+  await rename(view, 'renamed-key')
+
+  expect(await view.findByText('API key updated successfully')).toBeTruthy()
+  expect(sent).not.toBeNull()
+  expect(sent!.name).toBe('renamed-key')
+  expect(sent!.is_active, 'an inactive key stays inactive').toBe(false)
+  // An untouched list is not sent, so the stored restriction stays.
+  expect(sent!.allowed_cidrs).toBeUndefined()
+  api.restore()
+})
+
 test('a save that saved nothing keeps the edits even if the key changed meanwhile', async () => {
   let reads = 0
   const api = mockApi({
@@ -184,6 +288,44 @@ test('a save that saved nothing keeps the edits even if the key changed meanwhil
   expect((view.getByLabelText('Name') as HTMLInputElement).value).toBe(
     'taken-name'
   )
+  api.restore()
+})
+
+test('the key being used while the form is open keeps an unsaved list of networks', async () => {
+  let reads = 0
+  const api = mockApi({
+    'GET /api-keys/1': () =>
+      jsonResponse({ ...KEY, last_used_at: `2026-02-0${++reads}T00:00:00Z` }),
+  })
+  const client = createAppQueryClient()
+  const view = renderPage(client)
+  const networks = (await view.findByLabelText(
+    /Allowed networks/
+  )) as HTMLTextAreaElement
+  await act(async () => {
+    fireEvent.change(networks, { target: { value: '203.0.113.0/24' } })
+  })
+  await act(async () => {
+    await client.invalidateQueries({
+      queryKey: getApiKeyQueryKey({ path: { id: 1 } }),
+    })
+  })
+
+  expect(reads).toBe(2)
+  expect(networks.value).toBe('203.0.113.0/24')
+  api.restore()
+})
+
+test('a blank name is refused before anything is sent', async () => {
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(KEY),
+    'PATCH /api-keys/1': () => jsonResponse(KEY),
+  })
+  const view = renderPage()
+  await rename(view, '   ')
+
+  expect(await view.findByText('The key needs a name')).toBeTruthy()
+  expect(api.called('PATCH', '/api-keys/1')).toBe(false)
   api.restore()
 })
 
@@ -219,5 +361,53 @@ test('an update saved before the agent proxy confirmed its cut shows the stored 
   expect((view.getByLabelText('Name') as HTMLInputElement).value).toBe(
     'renamed-key'
   )
+  api.restore()
+})
+
+test('widening the allowed networks asks for verification, then saves the same change', async () => {
+  const sent: Record<string, unknown>[] = []
+  let verified = false
+  const stored = { ...KEY, allowed_cidrs: ['203.0.113.0/24'] }
+  const api = mockApi({
+    'GET /api-keys/1': () => jsonResponse(stored),
+    'POST /auth/step-up': () => {
+      verified = true
+      return jsonResponse({ verified: true })
+    },
+    'PATCH /api-keys/1': async (request) => {
+      sent.push((await request.json()) as Record<string, unknown>)
+      if (!verified)
+        return jsonResponse(
+          {
+            status: 428,
+            title: 'Verification required',
+            detail: 'Verify this sensitive action',
+            error_code: 'STEP_UP_REQUIRED',
+          },
+          428
+        )
+      return jsonResponse({ ...stored, allowed_cidrs: null })
+    },
+  })
+  const view = renderPage()
+  const networks = await view.findByLabelText(/Allowed networks/)
+  await act(async () => {
+    fireEvent.change(networks, { target: { value: '' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  })
+
+  const code = await view.findByLabelText('TOTP or recovery code')
+  expect(view.queryByText('API key updated successfully')).toBeNull()
+  await act(async () => {
+    fireEvent.change(code, { target: { value: '123456' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Verify and continue' }))
+  })
+
+  expect(await view.findByText('API key updated successfully')).toBeTruthy()
+  expect(sent.map((body) => body.allowed_cidrs)).toEqual([[], []])
   api.restore()
 })

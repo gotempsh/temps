@@ -15,7 +15,9 @@ use temps_core::repo_config::HealthCheckConfig;
 use temps_deployer::DeployResult;
 use temps_providers::externalsvc::port_util::is_port_conflict_error;
 
-use crate::services::image_check::{check_image, explained_when_slow, ImageUse};
+use crate::services::image_check::{
+    check_image, explained_when_slow, ImageCheckError, ImageUse, DEPLOYMENT_CHECK_TIMEOUT,
+};
 use crate::services::NodeAssignment;
 
 /// What the create call needs, decided before anything exists on a host.
@@ -250,6 +252,7 @@ impl DeployImageJob {
         let ReplicaTarget {
             assignment,
             docker_socket_required,
+            image_store,
         } = target;
 
         let PreparedReplica {
@@ -264,6 +267,13 @@ impl DeployImageJob {
             .admit_replica_image(request, context, assignment)
             .await?;
 
+        // Asked about the image the container is created from: the image ID
+        // the admission check let through when there is one, which the tag
+        // may no longer name, and the tag otherwise.
+        let checked_image = self
+            .require_non_root_image(image_store, &request.image_name, &node_name, context)
+            .await?;
+
         let replica = CreatedReplica {
             context,
             deployer,
@@ -272,6 +282,9 @@ impl DeployImageJob {
             container_port,
         };
 
+        if let Some(checked) = &checked_image {
+            self.confirm_non_root_image(checked, &node_name).await?;
+        }
         self.verify_created_replica(&replica, &node_name, docker_socket_required, image_tag)
             .await?;
 
@@ -369,11 +382,20 @@ impl DeployImageJob {
         )
         .await?;
 
+        // Last, so it sees every variable the replica gets, whoever set it.
+        let (environment_vars, secrets) = self
+            .deliver_replica_credentials(context, environment_vars)
+            .await?;
+        crate::services::credential_delivery::label_delivery(
+            &mut labels,
+            self.config.credential_delivery,
+        );
+
         let request = DeployRequest {
             image_name: image_tag.to_string(),
             container_name,
             environment_vars,
-            secrets: self.config.secrets.clone(),
+            secrets,
             port_mappings,
             network_name: None,
             extra_networks: Vec::new(),
@@ -415,6 +437,66 @@ impl DeployImageJob {
             health,
             node_name,
         })
+    }
+
+    /// Split the replica's variables into the container's configured
+    /// environment and its secret files, per the environment's
+    /// `credential_delivery` (ADR-137).
+    ///
+    /// Under `env` the variables and the declared secrets are returned as
+    /// they are. Under `file` every variable that holds a credential leaves
+    /// the environment and becomes a file beside the declared secrets, so
+    /// the request this host, a worker or the workload plane creates the
+    /// container from carries none of them as a variable. The deployment
+    /// log names what moved, never a value.
+    async fn deliver_replica_credentials(
+        &self,
+        context: &WorkflowContext,
+        environment_vars: HashMap<String, String>,
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), WorkflowError> {
+        let delivered = crate::services::credential_delivery::deliver(
+            self.config.credential_delivery,
+            environment_vars,
+            self.config.secrets.clone(),
+            &self.config.secret_variables,
+        )
+        .map_err(|error| {
+            WorkflowError::JobValidationFailed(format!(
+                "Deployment {} cannot deliver its credentials as files: {error}",
+                context.deployment_id
+            ))
+        })?;
+        if !delivered.moved.is_empty() {
+            self.log_at(
+                context,
+                LogLevel::Info,
+                format!(
+                    "Delivering {} credential variable(s) as files under {} instead of the \
+                     container environment: {}. Each has a <NAME>_FILE variable with its path",
+                    delivered.moved.len(),
+                    temps_workload_env::SECRETS_DIR,
+                    delivered.moved.join(", ")
+                ),
+            )
+            .await?;
+        }
+        if !delivered.shadowed.is_empty() {
+            self.log_at(
+                context,
+                LogLevel::Warning,
+                format!(
+                    "Variable(s) {} share a name with a secret: the secret's value is the one \
+                     delivered at {}/<NAME>, and the variable's value is not delivered",
+                    delivered.shadowed.join(", "),
+                    temps_workload_env::SECRETS_DIR
+                ),
+            )
+            .await?;
+        }
+        Ok((
+            delivered.env.into_iter().collect(),
+            delivered.secret_files.into_iter().collect(),
+        ))
     }
 
     /// The health probe to run: the repository's `.temps.yaml` when the build
@@ -832,15 +914,22 @@ impl DeployImageJob {
                 node_id: assignment.node_id(),
             },
         );
-        let checked = explained_when_slow(check, async {
+        let explained = explained_when_slow(check, async {
             let message = format!(
                 "Image '{image}' is being checked before it starts. This can take several minutes."
             );
             if let Err(error) = self.log(context, message).await {
                 tracing::warn!(deployment_id = context.deployment_id, %error, "Could not log");
             }
-        })
-        .await;
+        });
+        let checked = tokio::time::timeout(DEPLOYMENT_CHECK_TIMEOUT, explained)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ImageCheckError::TooSlow {
+                    image: image.clone(),
+                    minutes: DEPLOYMENT_CHECK_TIMEOUT.as_secs() / 60,
+                })
+            });
         match checked {
             Ok(None) => Ok(request),
             Ok(Some(image_id)) => {

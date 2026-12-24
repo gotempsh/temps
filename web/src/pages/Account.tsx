@@ -10,6 +10,9 @@ import {
   verifyAndEnableMfaMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { SignOutOfAppsCard } from '@/components/account/SignOutOfAppsCard'
+import { SessionsCard } from '@/components/account/SessionsCard'
+import { refreshOwnSessions } from '@/components/account/own-sessions'
+import { SsoLinkCard } from '@/components/account/SsoLinkCard'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -204,9 +207,13 @@ export function Account() {
       meta: {
         errorTitle: 'Failed to change password',
       },
-      onSuccess: () => {
+      onSuccess: (_data, variables) => {
         toast.success('Password changed successfully')
         passwordForm.reset()
+        // Signing out the other sessions ended rows the session list shows.
+        if (variables.body.revoke_other_sessions) {
+          void refreshOwnSessions(queryClient)
+        }
       },
     }
   )
@@ -586,6 +593,10 @@ export function Account() {
         </CardContent>
       </Card>
 
+      <SsoLinkCard />
+
+      <SessionsCard />
+
       <SignOutOfAppsCard />
 
       {/* Current-password confirmation before generating a new MFA secret.
@@ -743,9 +754,9 @@ export function Account() {
           <DialogHeader>
             <DialogTitle>Disable two-factor authentication</DialogTitle>
             <DialogDescription>
-              Enter a code from your authenticator app, or one of your
-              recovery codes, to confirm disabling two-factor
-              authentication. This will make your account less secure.
+              Enter a code from your authenticator app, or one of your recovery
+              codes, to confirm disabling two-factor authentication. This will
+              make your account less secure.
             </DialogDescription>
           </DialogHeader>
           <Form {...mfaDisableForm}>

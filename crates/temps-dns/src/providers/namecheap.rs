@@ -12,6 +12,7 @@
 use async_trait::async_trait;
 use reqwest::Client;
 use std::collections::HashMap;
+use temps_core::outbound::OutboundCall;
 use tracing::{debug, info, warn};
 
 use super::credentials::NamecheapCredentials;
@@ -19,6 +20,7 @@ use super::traits::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
     DnsRecordRequest, DnsRecordType, DnsZone,
 };
+use super::METADATA_DISABLED;
 use crate::errors::DnsError;
 
 const NAMECHEAP_API_URL: &str = "https://api.namecheap.com/xml.response";
@@ -75,6 +77,19 @@ impl NamecheapProvider {
         if let Some(ip) = &self.credentials.client_ip {
             return Ok(ip.clone());
         }
+
+        // Namecheap takes an IPv4 address only.
+        if let Some(address) =
+            temps_core::outbound::public_address().filter(std::net::IpAddr::is_ipv4)
+        {
+            return Ok(address.to_string());
+        }
+        temps_core::outbound::permit(OutboundCall::PublicIpLookup).map_err(|blocked| {
+            DnsError::ApiError(format!(
+                "Namecheap needs this server's public IPv4 address: {blocked}. Enter it there, \
+                 or a client IP on the provider"
+            ))
+        })?;
 
         // Try to get public IP from a service
         let response = self
@@ -196,6 +211,14 @@ impl NamecheapProvider {
                     .parse()
                     .unwrap_or(10);
 
+                // An inactive host is kept in the list but not served.
+                let mut metadata = HashMap::new();
+                if Self::extract_xml_attr(line, "IsActive")
+                    .is_some_and(|active| active.eq_ignore_ascii_case("false"))
+                {
+                    metadata.insert(METADATA_DISABLED.to_string(), "true".to_string());
+                }
+
                 let content = match record_type_str.to_uppercase().as_str() {
                     "A" => address
                         .parse()
@@ -232,7 +255,7 @@ impl NamecheapProvider {
                         content,
                         ttl,
                         proxied: false,
-                        metadata: HashMap::new(),
+                        metadata,
                     });
                 }
             }
@@ -978,8 +1001,11 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+    use crate::providers::RecordAddition;
     use wiremock::matchers::{method, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    mod addition;
 
     async fn create_mock_provider(mock_server: &MockServer) -> NamecheapProvider {
         let creds = NamecheapCredentials {
@@ -1422,6 +1448,63 @@ mod integration_tests {
         assert!(matches!(result.unwrap_err(), DnsError::Validation(_)));
     }
 
+    /// A write here sends the whole zone back and drops what the parser does
+    /// not know, such as the redirect below: only a value that is already
+    /// there can be answered, without writing.
+    #[tokio::test]
+    async fn adding_a_value_never_rewrites_the_zone() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("Command", "namecheap.domains.dns.getHosts"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <ApiResponse Status="OK">
+                  <CommandResponse>
+                    <DomainDNSGetHostsResult>
+                      <host HostId="1" Name="@" Type="TXT" Address="site-verification=abc123" TTL="300" MXPref="10" />
+                      <host HostId="2" Name="www" Type="URL301" Address="https://example.com" TTL="300" MXPref="10" />
+                    </DomainDNSGetHostsResult>
+                  </CommandResponse>
+                </ApiResponse>"#,
+            ))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("Command", "namecheap.domains.dns.setHosts"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        let provider = create_mock_provider(&mock_server).await;
+        let request = |content: &str| DnsRecordRequest {
+            name: "@".to_string(),
+            content: DnsRecordContent::TXT {
+                content: content.to_string(),
+            },
+            ttl: Some(300),
+            proxied: false,
+        };
+
+        let error = provider
+            .add_record_keeping_existing(
+                "example.com",
+                request("v=spf1 include:mail.example.net ~all"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, DnsError::NotSupported(message)
+                if message.contains("whole zone example.com") && message.contains("yourself")),
+            "{error}"
+        );
+        assert!(matches!(
+            provider
+                .add_record_keeping_existing("example.com", request("site-verification=abc123"))
+                .await,
+            Ok(RecordAddition::AlreadyPresent(_))
+        ));
+    }
+
     #[tokio::test]
     async fn test_test_connection_success() {
         let mock_server = MockServer::start().await;
@@ -1536,5 +1619,28 @@ mod integration_tests {
         let zone = provider.get_zone("notfound.com").await.unwrap();
 
         assert!(zone.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_client_ip_on_a_private_server_is_the_entered_address_or_an_error() {
+        let provider = NamecheapProvider::new(NamecheapCredentials {
+            api_user: "user".to_string(),
+            api_key: "key".to_string(),
+            client_ip: None,
+            sandbox: true,
+        })
+        .unwrap();
+        let _private = temps_core::outbound::testing::private_server(true);
+        let error = provider.get_client_ip().await.unwrap_err().to_string();
+        assert!(error.contains("Outgoing connections"), "{error}");
+        let _address =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(provider.get_client_ip().await.unwrap(), "203.0.113.7");
+
+        // Namecheap refuses an IPv6 client address, so it is not sent one.
+        let _address =
+            temps_core::outbound::testing::public_address("2001:db8::7".parse().unwrap());
+        let error = provider.get_client_ip().await.unwrap_err().to_string();
+        assert!(error.contains("IPv4"), "{error}");
     }
 }

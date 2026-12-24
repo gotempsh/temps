@@ -298,6 +298,12 @@ export function getWebUrl(): string {
   return config.get('apiUrl').replace(/\/+$/, '').replace(/\/api$/, '')
 }
 
+/** The latest expiry allowed, when the server refused an API key for outliving the one that asked for it. */
+export function latestExpiryAllowed(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null || !('latest_expires_at' in error)) return null
+  return typeof error.latest_expires_at === 'string' ? error.latest_expires_at : null
+}
+
 /**
  * Extract error message from API error response
  */

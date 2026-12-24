@@ -1168,7 +1168,7 @@ use temps_deployer::{
 use std::sync::Mutex as StdMutex;
 
 pub(super) struct TrackingMockContainerDeployer {
-    deployed_containers: Arc<StdMutex<Vec<String>>>,
+    pub(super) deployed_containers: Arc<StdMutex<Vec<String>>>,
     stopped_containers: Arc<StdMutex<Vec<String>>>,
     removed_containers: Arc<StdMutex<Vec<String>>>,
     /// Containers whose removal the test wants to fail.
@@ -1668,6 +1668,7 @@ async fn a_gated_replica_whose_host_did_not_mount_the_socket_fails_the_deploymen
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: true,
+                image_store: None,
             },
         )
         .await
@@ -2186,6 +2187,7 @@ async fn deployed_container_port_env_matches_image_expose_port() {
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: false,
+                image_store: None,
             },
         )
         .await;
@@ -2253,6 +2255,7 @@ async fn dockerfile_runtime_overrides_reach_each_container_request() {
             ReplicaTarget {
                 assignment: &crate::services::NodeAssignment::Local,
                 docker_socket_required: false,
+                image_store: None,
             },
         )
         .await

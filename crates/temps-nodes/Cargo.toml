@@ -65,6 +65,7 @@ tower = { workspace = true, optional = true }
 test-support = ["dep:tower"]
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 temps-migrations = { path = "../temps-migrations" }
 mockall = { workspace = true }
