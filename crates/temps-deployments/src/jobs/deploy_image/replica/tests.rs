@@ -348,6 +348,7 @@ async fn deploy(
         ReplicaTarget {
             assignment,
             docker_socket_required,
+            image_store: None,
         },
     )
     .await

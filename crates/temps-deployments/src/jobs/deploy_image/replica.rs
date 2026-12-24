@@ -250,6 +250,7 @@ impl DeployImageJob {
         let ReplicaTarget {
             assignment,
             docker_socket_required,
+            image_store,
         } = target;
 
         let PreparedReplica {
@@ -264,6 +265,10 @@ impl DeployImageJob {
             .admit_replica_image(request, context, assignment)
             .await?;
 
+        let checked_image = self
+            .require_non_root_image(image_store, image_tag, &node_name, context)
+            .await?;
+
         let replica = CreatedReplica {
             context,
             deployer,
@@ -272,6 +277,9 @@ impl DeployImageJob {
             container_port,
         };
 
+        if let Some(checked) = &checked_image {
+            self.confirm_non_root_image(checked, &node_name).await?;
+        }
         self.verify_created_replica(&replica, &node_name, docker_socket_required, image_tag)
             .await?;
 
