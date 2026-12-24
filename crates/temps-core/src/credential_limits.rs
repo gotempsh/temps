@@ -45,8 +45,9 @@ pub const DEFAULT_UNUSED_WARNING_DAYS: u32 = 90;
 
 /// The life a rotated secret gets when an expiry is required, the credential
 /// had none, and no longest lifetime says how long: what an API key gets
-/// when it is created without one.
-pub const ROTATED_WITHOUT_EXPIRY_DAYS: u32 = 365;
+/// when it is created without one (ADR-137), so that rotating a key that
+/// never expired does not hand out a longer life than making a new one.
+pub const ROTATED_WITHOUT_EXPIRY_DAYS: u32 = 90;
 
 /// How far past the limit a requested expiry may fall: the client computes
 /// "90 days from now" with its own clock.

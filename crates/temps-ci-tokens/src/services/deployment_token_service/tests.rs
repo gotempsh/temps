@@ -2753,7 +2753,8 @@ async fn the_limit_leaves_the_tokens_temps_gives_an_app_alone() {
 
 /// "Every token must expire" without a longest lifetime says no lifetime, so
 /// a token that never expired used to be rotated into another that never
-/// does. Rotation is not refused: the new secret gets a year.
+/// does. Rotation is not refused: the new secret gets the life an API key
+/// made without an expiry has.
 #[tokio::test]
 async fn rotating_where_an_expiry_is_required_gives_the_new_secret_one() {
     let Some((db, service, project, limits)) = setup_limited_env().await else {
@@ -2775,8 +2776,9 @@ async fn rotating_where_an_expiry_is_required_gives_the_new_secret_one() {
     let before = Utc::now();
     let rotated = service.rotate_token(project.id, old.id).await.unwrap();
     let expires_at = rotated.expires_at.expect("the new secret expires");
-    assert!(expires_at >= before + Duration::days(365));
-    assert!(expires_at <= Utc::now() + Duration::days(365));
+    let life = Duration::days(i64::from(temps_core::ROTATED_WITHOUT_EXPIRY_DAYS));
+    assert!(expires_at >= before + life);
+    assert!(expires_at <= Utc::now() + life);
     assert!(service.validate_token(&rotated.token).await.is_ok());
 
     // An expiry it already has is kept: there is no longest lifetime.

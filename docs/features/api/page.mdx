@@ -86,13 +86,13 @@ temps apikeys limits
 
 The defaults are what a server applies on its own. A plugin installed on the server can supply other limits; the endpoint above always answers with the ones in force.
 
-A limit never ends a key that exists. A key outside it keeps working and is marked in its owner's key list while it is outside it: one that never expires until someone gives it an expiry, rotates or deletes it, and one that expires too late until what is left of its life fits the limit. Rotating one gives the new secret at most the longest lifetime. Where every key must expire, rotating one that never did gives the new secret the longest lifetime or, without one, 365 days.
+A limit never ends a key that exists. A key outside it keeps working and is marked in its owner's key list while it is outside it: one that never expires until someone gives it an expiry, rotates or deletes it, and one that expires too late until what is left of its life fits the limit. Rotating one gives the new secret at most the longest lifetime. Where every key must expire, rotating one that never did gives the new secret the longest lifetime or, without one, 90 days.
 
 When the limits cannot be read, new keys and tokens are refused until they can; existing ones keep working and the lists are shown without their notes.
 
 The limits cover:
 
-- **API keys** (`tk_`, `tkp_`), whoever makes them and however: the console, the API, `temps api-key` on the server. Without an expiry in the request, a key gets 365 days or the longest lifetime, whichever is shorter.
+- **API keys** (`tk_`, `tkp_`), whoever makes them and however: the console, the API, `temps api-key` on the server. Without an expiry in the request, a key gets 90 days or the longest lifetime, whichever is shorter. A key that another API key issues, extends or rotates is also held to that key's own expiry: the shorter life wins.
 - **The key `temps login` gets** when you approve it in the browser. It lives 90 days, or the longest lifetime when that is shorter; signing in keeps working.
 - **Agent keys** (`tkv_`), which never live longer than 90 days anyway.
 - **Project tokens** (`dt_`) that someone made.

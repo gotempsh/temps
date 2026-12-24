@@ -2854,7 +2854,8 @@ async fn a_new_key_cannot_outlive_the_server_s_limit() {
         .create_api_key(user.id, key_expiring("allowed", Some(days_from_now(30))))
         .await
         .unwrap();
-    // Without one, Temps picks the longest allowed instead of a year.
+    // Without one, Temps picks the longest allowed instead of its default
+    // lifetime, which is longer.
     let picked = service
         .create_api_key(user.id, key_expiring("picked", None))
         .await
@@ -3211,7 +3212,8 @@ async fn a_rotated_key_counts_as_unused_from_its_rotation() {
 
 /// "Every key must expire" without a longest lifetime says no lifetime, so
 /// a key that never expired used to be rotated into another that never does.
-/// Rotation is not refused: the new secret gets a year.
+/// Rotation is not refused: the new secret gets the life of a key made
+/// without an expiry.
 #[tokio::test]
 async fn rotating_where_an_expiry_is_required_gives_the_new_secret_one() {
     let (db, service, user, limits) = setup_limited_env().await;
@@ -3240,8 +3242,14 @@ async fn rotating_where_an_expiry_is_required_gives_the_new_secret_one() {
     let before = Utc::now();
     let rotated = service.rotate_api_key(user.id, key.id).await.unwrap();
     let expires_at = rotated.expires_at.expect("the new secret expires");
-    assert!(expires_at >= before + Duration::days(365));
-    assert!(expires_at <= Utc::now() + Duration::days(365));
+    // What a key created without an expiry gets.
+    assert_eq!(
+        i64::from(temps_core::ROTATED_WITHOUT_EXPIRY_DAYS),
+        DEFAULT_API_KEY_LIFETIME_DAYS
+    );
+    let life = Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS);
+    assert!(expires_at >= before + life);
+    assert!(expires_at <= Utc::now() + life);
     assert!(service.validate_api_key(&rotated.api_key).await.is_ok());
 }
 
