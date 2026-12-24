@@ -24,6 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
 mod push_targets;
+mod supersede;
 use push_targets::resolve_target_environments;
 
 #[derive(Debug)]
@@ -3066,7 +3067,7 @@ async fn cancel_in_flight_deployments(
     let in_flight_query = deployments::Entity::find()
         .filter(deployments::Column::EnvironmentId.eq(environment_id))
         .filter(deployments::Column::ProjectId.eq(project_id))
-        .filter(deployments::Column::State.is_in(vec!["pending", "running", "deploying", "built"]));
+        .filter(deployments::Column::State.is_in(supersede::SUPERSEDABLE_STATES));
     let in_flight_query = if let Some(current_deployment_id) = current_deployment_id {
         in_flight_query.filter(deployments::Column::Id.ne(current_deployment_id))
     } else {
@@ -3111,23 +3112,18 @@ async fn cancel_in_flight_deployments(
             }
         }
 
-        // Mark the deployment as cancelled
-        let mut active: deployments::ActiveModel = deployment.into();
-        active.state = Set("cancelled".to_string());
-        active.cancelled_reason = Set(Some(
-            "Superseded by a newer deployment for this environment".to_string(),
-        ));
-        active.finished_at = Set(Some(chrono::Utc::now()));
-        active.updated_at = Set(chrono::Utc::now());
-
-        active.update(transaction).await.map_err(|error| {
-            JobProcessorError::DeploymentCreationFailed {
+        // Mark the deployment as cancelled, unless it ended since it was read.
+        let superseded = supersede::cancel_if_in_flight(transaction, deployment_id)
+            .await
+            .map_err(|error| JobProcessorError::DeploymentCreationFailed {
                 project_id,
                 environment_id,
                 operation: "cancel superseded generation before creating",
                 reason: format!("deployment {deployment_id}: {error}"),
-            }
-        })?;
+            })?;
+        if !superseded {
+            continue;
+        }
 
         info!(
             "Cancelled deployment {} (superseded) for environment {}",
@@ -5567,6 +5563,99 @@ mod tests {
         }
         assert_eq!(failed_events, vec![recorded[0].id]);
 
+        Ok(())
+    }
+
+    /// A newer push supersedes the deployments it read as in flight. One
+    /// that failed in between (its failure written but not yet committed
+    /// when the supersession read it) keeps `failed` and its reason, and no
+    /// `DeploymentCancelled` is returned for it; the one still running next
+    /// to it is cancelled and announced.
+    #[tokio::test]
+    async fn superseding_a_deployment_that_just_failed_keeps_it_failed_and_announces_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::TransactionTrait;
+
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping deployment supersession integration test");
+            return Ok(());
+        }
+
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (deployment_id, _) = setup_test_data(db.as_ref()).await?;
+        let deployment = deployments::Entity::find_by_id(deployment_id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("deployment should exist")?;
+        let mut running: deployments::ActiveModel = deployment.into();
+        running.state = Set("running".to_string());
+        let deployment = running.update(db.as_ref()).await?;
+        let still_running = generation_model(
+            deployment.project_id,
+            deployment.environment_id,
+            "still-running",
+            "running",
+            "1111111",
+            Utc::now(),
+        )
+        .insert(db.as_ref())
+        .await?;
+
+        // The failure, written but not yet committed: the supersession
+        // still reads `running`, and its own write waits for this one.
+        let failing = db.begin().await?;
+        let mut failed: deployments::ActiveModel = deployment.clone().into();
+        failed.state = Set("failed".to_string());
+        failed.cancelled_reason = Set(Some("Deploy failed: container exited".to_string()));
+        failed.update(&failing).await?;
+
+        let superseding = db.begin().await?;
+        let supersession = cancel_in_flight_deployments(
+            &superseding,
+            deployment.project_id,
+            deployment.environment_id,
+            None,
+        );
+        let failure_commits = async {
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            failing.commit().await
+        };
+        let (events, committed) = tokio::join!(supersession, failure_commits);
+        committed?;
+        let events = events?;
+        superseding.commit().await?;
+
+        let cancelled_ids: Vec<i32> = events
+            .iter()
+            .filter_map(|event| match event {
+                Job::DeploymentCancelled(event) => Some(event.deployment_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled_ids,
+            vec![still_running.id],
+            "only the deployment that was cancelled is announced"
+        );
+        let persisted = deployments::Entity::find_by_id(deployment.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("failed deployment disappeared")?;
+        assert_eq!(persisted.state, "failed");
+        assert_eq!(
+            persisted.cancelled_reason.as_deref(),
+            Some("Deploy failed: container exited")
+        );
+        let superseded = deployments::Entity::find_by_id(still_running.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("running deployment disappeared")?;
+        assert_eq!(superseded.state, "cancelled");
+        assert_eq!(
+            superseded.cancelled_reason.as_deref(),
+            Some("Superseded by a newer deployment for this environment")
+        );
         Ok(())
     }
 

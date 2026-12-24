@@ -2437,8 +2437,8 @@ impl DeployImageJob {
         )
         .await;
         match copied {
-            Ok(NodeImageCopy::AlreadyPresent) => Ok(()),
-            Ok(NodeImageCopy::Transferred) => {
+            Ok(NodeImageCopy::AlreadyPresent(_)) => Ok(()),
+            Ok(NodeImageCopy::Transferred(_)) => {
                 self.log(
                     context,
                     format!(

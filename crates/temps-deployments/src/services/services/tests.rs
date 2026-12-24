@@ -3800,6 +3800,589 @@ async fn reuse_setup_failure_persists_terminal_deployment_state(
     Ok(())
 }
 
+/// Every DeploymentFailed `events` receives until it is quiet for 500 ms.
+async fn failures_published(
+    events: &mut Box<dyn temps_core::JobReceiver>,
+) -> Vec<temps_core::DeploymentFailedJob> {
+    let mut failed = Vec::new();
+    while let Ok(Ok(job)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
+    {
+        if let temps_core::Job::DeploymentFailed(event) = job {
+            failed.push(event);
+        }
+    }
+    failed
+}
+
+/// A failed promotion or rollback publishes DeploymentFailed once, like a
+/// failed build pipeline does, so the failure alarm and webhooks hear of it,
+/// even when both its inner and outer error handlers mark it failed. The
+/// event carries the classified cause: webhooks and plugins forward it as it
+/// is, and the raw reason can hold a credential.
+#[tokio::test]
+async fn reuse_failure_publishes_deployment_failed_once_without_the_raw_reason(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("running".to_string());
+    let deployment = active_deployment.update(db.as_ref()).await?;
+
+    let secret = "s3cr3t-T0ken-value";
+    let cause = format!("health check timed out probing /ready?token={secret}");
+    // The inner handler, then the outer one, as a failed static promotion
+    // does.
+    service
+        .fail_reuse_deployment(deployment.id, "Failed to activate promotion", &cause)
+        .await;
+    service
+        .fail_reuse_deployment(deployment.id, "Promotion artifact reuse failed", &cause)
+        .await;
+
+    let failed = failures_published(&mut events).await;
+    let [event] = failed.as_slice() else {
+        panic!("one DeploymentFailed: {failed:?}");
+    };
+    assert_eq!(event.deployment_id, deployment.id);
+    assert_eq!(event.environment_id, environment.id);
+    assert_eq!(event.environment_name, environment.name);
+    assert!(
+        event
+            .error_message
+            .as_deref()
+            .is_some_and(|message| !message.contains(secret) && !message.is_empty()),
+        "{event:?}"
+    );
+    // The full reason stays on the deployment, behind its permissions.
+    let persisted = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("failed deployment disappeared")?;
+    assert!(persisted
+        .cancelled_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains(secret)));
+    Ok(())
+}
+
+/// The deployment is failed before its DeploymentFailed is built from a
+/// second read, and no later call announces it again. One read that fails
+/// (a dropped connection) must not leave the failure without its alarm and
+/// webhooks: it is read again. The rows are real ones, replayed by a
+/// connection whose first read fails.
+#[tokio::test]
+async fn the_read_a_reuse_failure_is_published_from_is_tried_again_when_it_fails(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment) = setup_test_data(&db).await?;
+    let dropped = || sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal("connection reset".into()));
+    let retry =
+        temps_core::retry::RetryConfig::new(3).with_base_delay(std::time::Duration::from_millis(1));
+
+    let flaky = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_errors([dropped()])
+        .append_query_results([vec![(deployment.clone(), environment.clone())]])
+        .into_connection();
+    let found = super::reuse::load_failed_reuse_deployment(&flaky, deployment.id, &retry).await?;
+    assert_eq!(found, Some((deployment.clone(), Some(environment))));
+    assert_eq!(flaky.into_transaction_log().len(), 2, "one read, one retry");
+
+    // A read that never succeeds is given up on after the configured
+    // attempts, with the error of the last one.
+    let down = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_errors([dropped(), dropped(), dropped()])
+        .into_connection();
+    let gave_up = super::reuse::load_failed_reuse_deployment(&down, deployment.id, &retry).await;
+    assert!(
+        matches!(gave_up, Err(sea_orm::DbErr::Conn(_))),
+        "{gave_up:?}"
+    );
+    assert_eq!(down.into_transaction_log().len(), 3);
+    Ok(())
+}
+
+/// A deployment whose failed deploy step already marked it failed (and
+/// published that) or that was cancelled publishes nothing more.
+#[tokio::test]
+async fn reuse_failure_of_a_terminal_deployment_publishes_nothing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (_project, _environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    for state in ["failed", "cancelled"] {
+        let mut active_deployment: deployments::ActiveModel =
+            deployments::Entity::find_by_id(deployment.id)
+                .one(db.as_ref())
+                .await?
+                .ok_or("deployment disappeared")?
+                .into();
+        active_deployment.state = Set(state.to_string());
+        active_deployment.finished_at = Set(Some(Utc::now()));
+        active_deployment.update(db.as_ref()).await?;
+        service
+            .fail_reuse_deployment(deployment.id, "Promotion artifact reuse failed", "boom")
+            .await;
+    }
+
+    let failed = failures_published(&mut events).await;
+    assert!(failed.is_empty(), "{failed:?}");
+    Ok(())
+}
+
+/// The completion job of a promotion or rollback, built as they build it.
+fn completion_job_for(
+    service: &DeploymentService,
+    deployment_id: i32,
+) -> crate::jobs::MarkDeploymentCompleteJob {
+    crate::jobs::MarkDeploymentCompleteJobBuilder::new()
+        .job_id("mark_deployment_complete".to_string())
+        .deployment_id(deployment_id)
+        .db(service.db.clone())
+        .log_service(service.log_service.clone())
+        .container_deployer(service.deployer.clone())
+        .queue(service.queue_service.clone())
+        .config_service(service.config_service.clone())
+        .encryption_service(service.encryption_service.clone())
+        .build()
+        .expect("a completion job")
+}
+
+/// A promotion or rollback whose completion job rejects the deployment (the
+/// proxy never confirmed its routes, or a worker never applied them) is
+/// marked failed by that job, in the transaction that restores the previous
+/// route. The outer handler then finds nothing left to mark, and used to
+/// publish nothing: the deployment showed as failed with no alarm,
+/// notification or webhook. The failure is published once, where the job's
+/// error is handled.
+#[tokio::test]
+async fn a_reuse_its_completion_job_rejected_publishes_deployment_failed_once(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("running".to_string());
+    let deployment = active_deployment.update(db.as_ref()).await?;
+    let mut active_environment: environments::ActiveModel = environment.clone().into();
+    active_environment.current_deployment_id = Set(Some(deployment.id));
+    active_environment.update(db.as_ref()).await?;
+
+    // What the job does when the route confirmation times out, and the
+    // error it then returns to the promotion or rollback.
+    let job = completion_job_for(&service, deployment.id);
+    job.reject_unusable_deployment(
+        environment.id,
+        None,
+        "Route table confirmation failed: no route table update within 60s",
+        false,
+    )
+    .await?;
+    let error = crate::workflow::WorkflowError::JobExecutionFailed(
+        "Route table did not confirm new routes within 60s — deployment rolled back".to_string(),
+    );
+    let context = crate::workflow::WorkflowContext::new(
+        "run-rejected".to_string(),
+        deployment.id,
+        project.id,
+        environment.id,
+        Arc::new(NoopLogWriter),
+    );
+    service
+        .end_failed_completion(&job, &context, &error, "promotion")
+        .await;
+    service
+        .fail_reuse_deployment(deployment.id, "Promotion artifact reuse failed", &error)
+        .await;
+
+    let failed = failures_published(&mut events).await;
+    let [event] = failed.as_slice() else {
+        panic!("one DeploymentFailed: {failed:?}");
+    };
+    assert_eq!(event.deployment_id, deployment.id);
+    assert_eq!(event.project_id, project.id);
+    assert_eq!(event.environment_id, environment.id);
+    assert_eq!(event.environment_name, environment.name);
+    let persisted = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("rejected deployment disappeared")?;
+    assert_eq!(persisted.state, "failed");
+    assert!(persisted
+        .cancelled_reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("Route table confirmation failed")));
+    Ok(())
+}
+
+/// A static promotion or rollback runs its completion job through
+/// `complete_static_reuse`, not through the image branches. When that job
+/// rejects the deployment (here a worker gate that cannot be evaluated, after
+/// the route was confirmed) it marks it failed and restores the previous
+/// route itself; the reconciliation and the outer handler then find nothing
+/// left to do, and used to publish nothing. The failure is published once.
+#[tokio::test]
+async fn a_static_reuse_its_completion_job_rejected_publishes_deployment_failed_once(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, previous) = setup_test_data(&db).await?;
+    let mut active_environment: environments::ActiveModel = environment.clone().into();
+    active_environment.current_deployment_id = Set(Some(previous.id));
+    let environment = active_environment.update(db.as_ref()).await?;
+    let now = Utc::now();
+    let candidate = deployments::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(environment.id),
+        slug: Set("rejected-static-reuse".to_string()),
+        state: Set("running".to_string()),
+        metadata: Set(Some(
+            temps_entities::deployments::DeploymentMetadata::default(),
+        )),
+        static_dir_location: Set(Some("cas/static/rejected".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    // No route generation to compare the workers with: the gate after the
+    // route confirmation fails at once, and the job rejects the deployment.
+    db.execute_unprepared("DELETE FROM route_generation WHERE id = 1")
+        .await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+    let Err(error) = service
+        .complete_static_reuse(&project, &environment, &candidate, now)
+        .await
+    else {
+        return Err("the rejected static deployment was reported as completed".into());
+    };
+    // The outer handler of a static promotion.
+    service
+        .fail_reuse_deployment(candidate.id, "Failed to activate static promotion", error)
+        .await;
+
+    let failed = failures_published(&mut events).await;
+    let [event] = failed.as_slice() else {
+        panic!("one DeploymentFailed: {failed:?}");
+    };
+    assert_eq!(event.deployment_id, candidate.id);
+    assert_eq!(event.project_id, project.id);
+    assert_eq!(event.environment_id, environment.id);
+    assert_eq!(event.environment_name, environment.name);
+    let persisted = deployments::Entity::find_by_id(candidate.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("rejected static deployment disappeared")?;
+    assert_eq!(persisted.state, "failed");
+    assert!(
+        persisted
+            .cancelled_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("propagation did not complete")),
+        "{:?}",
+        persisted.cancelled_reason
+    );
+    let restored = environments::Entity::find_by_id(environment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("environment disappeared")?;
+    assert_eq!(restored.current_deployment_id, Some(previous.id));
+    Ok(())
+}
+
+/// A deployment cancelled while its completion job waited keeps that state
+/// when the job rejects it: the job did not mark it failed, so its failed
+/// completion publishes no failure.
+#[tokio::test]
+async fn a_reuse_cancelled_before_its_completion_job_rejected_it_publishes_nothing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("cancelled".to_string());
+    active_deployment.cancelled_reason = Set(Some("Cancelled by user".to_string()));
+    let deployment = active_deployment.update(db.as_ref()).await?;
+
+    let job = completion_job_for(&service, deployment.id);
+    job.reject_unusable_deployment(environment.id, None, "Late route failure", false)
+        .await?;
+    let error = crate::workflow::WorkflowError::JobExecutionFailed("late".to_string());
+    let context = crate::workflow::WorkflowContext::new(
+        "run-cancelled".to_string(),
+        deployment.id,
+        project.id,
+        environment.id,
+        Arc::new(NoopLogWriter),
+    );
+    service
+        .end_failed_completion(&job, &context, &error, "rollback")
+        .await;
+    service
+        .fail_reuse_deployment(deployment.id, "Rollback artifact reuse failed", &error)
+        .await;
+
+    let failed = failures_published(&mut events).await;
+    assert!(failed.is_empty(), "{failed:?}");
+    let persisted = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("cancelled deployment disappeared")?;
+    assert_eq!(persisted.state, "cancelled");
+    assert_eq!(
+        persisted.cancelled_reason.as_deref(),
+        Some("Cancelled by user")
+    );
+    Ok(())
+}
+
+/// A deployment that fails while its cancellation is still on its way (the
+/// cancellation read `running`, then wrote its log line) stays failed: the
+/// failure was already published, and overwriting it left a cancelled
+/// deployment with a failure alarm nothing would close. The cancellation is
+/// refused, and publishes no DeploymentCancelled.
+#[tokio::test]
+async fn a_cancellation_that_loses_to_a_failure_leaves_the_deployment_failed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sea_orm::TransactionTrait;
+
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, _environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("running".to_string());
+    let deployment = active_deployment.update(db.as_ref()).await?;
+
+    // The failure, written but not yet committed: the cancellation still
+    // reads `running`, and its own write waits for this one.
+    let failing = db.begin().await?;
+    let mut failed: deployments::ActiveModel = deployment.clone().into();
+    failed.state = Set("failed".to_string());
+    failed.cancelled_reason = Set(Some("Deploy failed: container exited".to_string()));
+    failed.update(&failing).await?;
+
+    let cancellation = service.cancel_deployment(project.id, deployment.id);
+    let failure_commits = async {
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        failing.commit().await
+    };
+    let (cancelled, committed) = tokio::join!(cancellation, failure_commits);
+    committed?;
+
+    let refused = format!(
+        "Cannot cancel deployment {} of project {} in 'failed' state",
+        deployment.id, project.id
+    );
+    assert!(
+        matches!(&cancelled, Err(DeploymentError::InvalidInput(reason)) if reason.starts_with(&refused)),
+        "the cancellation is refused: {cancelled:?}"
+    );
+    let persisted = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("failed deployment disappeared")?;
+    assert_eq!(persisted.state, "failed");
+    assert_eq!(
+        persisted.cancelled_reason.as_deref(),
+        Some("Deploy failed: container exited")
+    );
+    let mut cancellations = 0;
+    while let Ok(Ok(job)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
+    {
+        if matches!(job, temps_core::Job::DeploymentCancelled(_)) {
+            cancellations += 1;
+        }
+    }
+    assert_eq!(
+        cancellations, 0,
+        "no DeploymentCancelled for a failed deployment"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_deployment_the_project_does_not_have_names_both() {
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([Vec::<deployments::Model>::new()])
+        .into_connection();
+    let service = create_deployment_service_for_test(Arc::new(db));
+
+    let cancelled = service.cancel_deployment(7, 42).await;
+    assert!(
+        matches!(&cancelled, Err(DeploymentError::NotFound(reason))
+            if reason == "Cannot cancel deployment 42: not found in project 7"),
+        "{cancelled:?}"
+    );
+}
+
+/// Cancels the deployment created after `previous_id` once its deploy step
+/// probes the candidate, as recorded in `probes`.
+async fn cancel_in_deploy_step(
+    service: &DeploymentService,
+    project_id: i32,
+    previous_id: i32,
+    probes: &std::sync::Mutex<Vec<String>>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while probes.lock().unwrap().is_empty() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the deploy step never probed its candidate".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let deploying = deployments::Entity::find()
+        .filter(deployments::Column::Id.gt(previous_id))
+        .one(service.db.as_ref())
+        .await?
+        .ok_or("no deployment was created")?;
+    service.cancel_deployment(project_id, deploying.id).await?;
+    Ok(deploying.id)
+}
+
+/// Cancelling a rollback or promotion while its deploy step runs leaves it
+/// cancelled and publishes no DeploymentFailed: the user stopped it, so
+/// there is nothing to alert about.
+#[tokio::test]
+async fn cancelling_a_reuse_in_its_deploy_step_is_not_a_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, _environment, source) = setup_test_data(&db).await?;
+    let target_environment = environments::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("Promotion Target".to_string()),
+        slug: Set("promotion-target".to_string()),
+        host: Set("promotion-target.example.com".to_string()),
+        upstreams: Set(UpstreamList::default()),
+        subdomain: Set("promotion-target.example.com".to_string()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let mut previous_id = source.id;
+    for operation in ["rollback", "promotion"] {
+        // Never ready, so the deploy step runs until it is cancelled.
+        let (app_port, probes) = spawn_recording_app_server("500 Internal Server Error");
+        let mut service = create_deployment_service_for_test(db.clone());
+        service.deployer = Arc::new(mock_deployer_serving_on_port(app_port));
+        configure_test_service_for_http_readiness(&service).await?;
+        let mut events = service.queue_service.subscribe();
+
+        let reuse = async {
+            if operation == "rollback" {
+                service
+                    .rollback_to_deployment(project.id, source.id)
+                    .await
+                    .map(|_| ())
+            } else {
+                service
+                    .promote_deployment(project.id, source.id, target_environment.id)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let (outcome, cancelled) = tokio::join!(
+            reuse,
+            cancel_in_deploy_step(&service, project.id, previous_id, &probes)
+        );
+        let cancelled_id = cancelled?;
+        assert!(outcome.is_err(), "a cancelled {operation} does not succeed");
+
+        let persisted = deployments::Entity::find_by_id(cancelled_id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("cancelled deployment disappeared")?;
+        assert_eq!(persisted.state, "cancelled", "{operation}");
+        assert_eq!(
+            persisted.cancelled_reason.as_deref(),
+            Some("Cancelled by user"),
+            "{operation}"
+        );
+        let failed = failures_published(&mut events).await;
+        assert!(failed.is_empty(), "{operation}: {failed:?}");
+        previous_id = cancelled_id;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_reuse_closes_only_its_own_unfinished_jobs(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -8944,3 +9527,5 @@ async fn the_exec_operations_are_refused_by_the_service_while_the_host_policy_de
         }
     }
 }
+
+mod reuse_failure_fallback;

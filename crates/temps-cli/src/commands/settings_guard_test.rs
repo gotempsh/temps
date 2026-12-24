@@ -31,6 +31,10 @@ impl SettingsWriteGuard for RefusesMarkedSettings {
             _ => SettingsWriteDecision::Allow,
         })
     }
+
+    fn uses_transaction(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn refuse_marked_settings() {
