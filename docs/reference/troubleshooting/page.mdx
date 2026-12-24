@@ -170,7 +170,7 @@ If no other admin can sign in, run this on the server:
 TEMPS_DATABASE_URL=postgresql://... temps reset-admin-password --clear-mfa
 ```
 
-On top of the password reset, this removes the admin's TOTP secret and recovery codes and signs out all of their sessions. If `require_mfa_for_admins` is on, it is turned off, because an admin without MFA could not sign in with a password otherwise. Enroll MFA again from the **Account** page, then turn the setting back on.
+On top of the password reset, this removes the admin's TOTP secret and recovery codes and signs out all of their sessions. If `require_mfa_for_admins` is on, it is turned off, because an admin without MFA could not sign in with a password otherwise. Enroll MFA again from the **Account** page, then turn the setting back on. If `require_mfa_for_all_users` is on it stays on: the next password sign-in sets up the new second factor.
 
 ### The GeoLite2 database is missing
 

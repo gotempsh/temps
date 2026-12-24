@@ -1256,8 +1256,23 @@ pub async fn login(
                 ));
             }
 
+            // Somebody without a second factor who needs one sets it up from
+            // the same pending challenge (`POST /auth/mfa-enrollment`). An
+            // administrator who may not do that with a password was refused
+            // above, by `login`.
+            let enrolment_required = state
+                .auth_service
+                .requires_mfa_enrollment(user.id)
+                .await
+                .map_err(|error| {
+                    error!(user_id = user.id, %error, "Failed to decide whether a sign-in needs a second factor");
+                    problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                        .with_title("Authentication Error")
+                        .with_detail("Could not check the sign-in rules. Please try again.")
+                })?;
+
             // Check if user has MFA enabled
-            if user.mfa_enabled {
+            if user.mfa_enabled || enrolment_required {
                 // Create temporary MFA session
                 match state
                     .auth_service
@@ -1324,10 +1339,15 @@ pub async fn login(
                             headers,
                             Json(AuthResponse {
                                 success: false,
-                                message: "MFA authentication required".to_string(),
+                                message: if enrolment_required {
+                                    "Set up two-factor authentication to finish signing in"
+                                        .to_string()
+                                } else {
+                                    "MFA authentication required".to_string()
+                                },
                                 user_id: None,
                                 mfa_required: true,
-                                mfa_enrollment_required: false,
+                                mfa_enrollment_required: enrolment_required,
                                 mfa_setup: None,
                                 password_change_required: false,
                             }),
@@ -2749,7 +2769,7 @@ async fn reset_user_password(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa)"),
         (status = 404, description = "User not found"),
-        (status = 409, description = "User is deleted, or has no MFA enrolled"),
+        (status = 409, description = "User is deleted, has no MFA enrolled, or is the only administrator who can sign in"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -2802,7 +2822,7 @@ async fn reset_user_mfa(
     // lookup is logged and reported as "not blocked" instead of failing it.
     let password_sign_in_blocked = match app_state
         .auth_service
-        .requires_mfa_enrollment(user_id)
+        .password_sign_in_blocked(user_id)
         .await
     {
         Ok(blocked) => blocked,
@@ -3096,6 +3116,7 @@ async fn verify_and_enable_mfa(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Caller is not a signed-in user session (API keys, CLI tokens and deployment tokens cannot manage MFA)"),
         (status = 400, description = "Invalid verification code"),
+        (status = 409, description = "The caller is an administrator who could not sign in again without a second factor"),
         (status = 429, description = "Second factor locked after repeated wrong codes"),
         (status = 500, description = "Internal server error")
     ),

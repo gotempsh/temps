@@ -161,6 +161,19 @@ impl From<UserServiceError> for Problem {
             UserServiceError::SsoChallengeEnded { .. } => problem_new(StatusCode::UNAUTHORIZED)
                 .with_title("Sign-in Challenge Ended")
                 .with_detail(err.to_string()),
+            UserServiceError::PasswordMfaSetupForbidden { .. } => {
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_title("Enrolment Not Available")
+                    .with_detail(err.to_string())
+            }
+            UserServiceError::MfaNeededToSignIn { .. }
+            | UserServiceError::LastAdministratorWithMfa { .. } => {
+                problem_new(StatusCode::CONFLICT)
+                    .with_title("Second Factor Required")
+                    .with_detail(format!(
+                        "{err}. Turn one of the two rules off in Settings → Security first."
+                    ))
+            }
         }
     }
 }

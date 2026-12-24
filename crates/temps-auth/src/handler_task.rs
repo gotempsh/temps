@@ -15,7 +15,7 @@ use tracing::{error, warn};
 /// had committed would then never get its audit entry. On its own task the
 /// work always runs to the end; dropping the `JoinHandle` detaches it rather
 /// than cancelling it. A client that stays gets the real result.
-pub(crate) async fn run_to_completion<T, F>(operation: &'static str, work: F) -> Result<T, Problem>
+pub async fn run_to_completion<T, F>(operation: &'static str, work: F) -> Result<T, Problem>
 where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T, Problem>> + Send + 'static,
@@ -34,7 +34,7 @@ where
                 operation,
                 status = problem.status_code.as_u16(),
                 detail,
-                "Account operation failed"
+                "Operation run to completion failed"
             );
         }
         result
@@ -42,7 +42,7 @@ where
     match task.await {
         Ok(result) => result,
         Err(join_error) => {
-            error!(operation, %join_error, "Account operation task did not complete");
+            error!(operation, %join_error, "Operation run to completion did not complete");
             Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Operation Did Not Complete")
                 .with_detail(format!(
