@@ -2707,23 +2707,6 @@ async fn process_git_push_event(
             }
         };
 
-    // Update project's last_deployment timestamp once for this push event. A
-    // refused push deploys nothing, so it leaves the timestamp alone.
-    if refusal.is_none() {
-        let mut active_project: temps_entities::projects::ActiveModel = project.clone().into();
-        active_project.last_deployment = sea_orm::Set(Some(Utc::now()));
-        if let Err(e) = active_project.update(db.as_ref()).await {
-            error!(
-                "Failed to update last_deployment for project {}: {}",
-                project.id, e
-            );
-            return Err(JobProcessorError::DatabaseError(format!(
-                "update last deployment timestamp for project {}: {e}",
-                project.id
-            )));
-        }
-    }
-
     // Deploy to each environment that opts in. Each environment applies its own
     // automatic_deploy policy so the user can have one env auto-deploy on push
     // and another deploy on demand — even when both track the same branch.
@@ -2951,6 +2934,19 @@ async fn process_git_push_event(
             "Created deployment {} for project {} environment {} from GitPushEvent",
             deployment.id, project.id, environment.id
         );
+
+        // Only a deployment that was made counts: a refused or repeated one
+        // deploys nothing. The deployment exists by now, so a failed
+        // timestamp does not stop it; completing it writes the time again.
+        let mut deployed_project: temps_entities::projects::ActiveModel = project.clone().into();
+        deployed_project.last_deployment = sea_orm::Set(Some(Utc::now()));
+        if let Err(e) = deployed_project.update(db.as_ref()).await {
+            warn!(
+                project_id = project.id,
+                deployment_id = deployment.id,
+                "Failed to update last_deployment: {e}"
+            );
+        }
 
         post_commit_events.push(Job::DeploymentCreated(temps_core::DeploymentCreatedJob {
             deployment_id: deployment.id,
@@ -5417,6 +5413,15 @@ mod tests {
             let rows = deployments_with_job_counts(db.as_ref(), project.id).await?;
             assert_eq!(rows.len(), 1, "{slug}: {rows:?}");
             let (deployment, jobs) = &rows[0];
+            let project = temps_entities::projects::Entity::find_by_id(project.id)
+                .one(db.as_ref())
+                .await?
+                .expect("project should exist");
+            assert_eq!(
+                project.last_deployment.is_some(),
+                refused.is_none(),
+                "{slug}: only a deployment that was made moves the time"
+            );
             let Some((marker, says)) = refused else {
                 assert_eq!(deployment.state, "pending", "{slug}");
                 assert!(*jobs > 0, "{slug}");
@@ -5509,6 +5514,74 @@ mod tests {
             .expect("still there");
         assert_eq!(under_way.state, "running");
         Ok(())
+    }
+
+    /// The queue may deliver a job again after its deployment was made, and
+    /// the project may have changed by then. The deployment was approved and
+    /// is there, so its history gets no refusal; one that a restart cut
+    /// short is not there, and is refused.
+    #[tokio::test]
+    async fn a_refusal_is_not_recorded_for_a_job_that_was_already_deployed() {
+        const JOB: &str = "11111111-1111-4111-8111-111111111111";
+        let now = Utc::now();
+        let environment = crate::test_utils::environment_row(9, 5, "production");
+        let earlier = |state: &str, cancelled_reason: Option<&str>| deployments::Model {
+            state: state.to_string(),
+            cancelled_reason: cancelled_reason.map(str::to_string),
+            context_vars: Some(serde_json::json!({ "durable_job_id": JOB })),
+            ..crate::test_utils::deployment_row(70, 5, 9)
+        };
+        for (what, row, records) in [
+            ("live", earlier("completed", None), false),
+            ("under way", earlier("running", None), false),
+            (
+                "failed on its own",
+                earlier("failed", Some("build failed")),
+                false,
+            ),
+            (
+                "cut short by a restart",
+                earlier("cancelled", Some(SERVER_RESTART_CANCELLED_REASON)),
+                true,
+            ),
+        ] {
+            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![environment.clone()]])
+                .append_query_results([vec![row.clone()], vec![row]])
+                .into_connection();
+            let (queue, _events) = temps_queue::BroadcastQueueService::create_broadcast_channel(4);
+            let mut deployment = generation_model(5, 9, "again", "pending", "commit", now);
+            deployment.context_vars = Set(Some(serde_json::json!({ "durable_job_id": JOB })));
+
+            let recorded = record_refused_git_deployment(
+                &db,
+                &queue,
+                &crate::test_utils::project_row(5, "shop"),
+                &environment,
+                deployment,
+                &GitRefusal::ApprovalOutOfDate(temps_core::ClearanceRefused::Stale {
+                    request_id: 41,
+                    action: "deploy_to_protected_environment".to_string(),
+                }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+
+            assert_eq!(recorded.is_some(), records, "{what}");
+            // The mock ignores conditions: the lookup has to find any
+            // deployment of the job, not only an earlier refusal.
+            let log = db.into_transaction_log();
+            let lookup = log
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .find(|statement| statement.sql.contains("durable_job_id"))
+                .unwrap_or_else(|| panic!("{what}: {log:?}"));
+            assert!(
+                !lookup.sql.contains(REFUSED_DEPLOYMENT_CONTEXT_KEY),
+                "{what}: {}",
+                lookup.sql
+            );
+        }
     }
 
     /// A Git deployment of a project that only an instance administrator may

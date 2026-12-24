@@ -3509,35 +3509,9 @@ mod tests {
 
     fn deployment_row(id: i32) -> deployments::Model {
         deployments::Model {
-            id,
-            project_id: 3,
-            environment_id: 5,
             slug: "app-abc".to_string(),
-            state: "pending".to_string(),
-            metadata: None,
-            deploying_at: None,
-            ready_at: None,
-            started_at: None,
-            finished_at: None,
-            context_vars: None,
-            branch_ref: None,
-            tag_ref: None,
-            commit_sha: None,
-            commit_message: None,
-            commit_author: None,
-            commit_json: None,
-            cancelled_reason: None,
-            static_dir_location: None,
-            screenshot_location: None,
-            image_name: None,
-            deployment_config: None,
-            promoted_from_deployment_id: None,
             upload_request_id: Some("attempt-1".to_string()),
-            docker_socket_mounted: false,
-            runs_as_root: false,
-            image_user: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            ..crate::test_utils::deployment_row(id, 3, 5)
         }
     }
 

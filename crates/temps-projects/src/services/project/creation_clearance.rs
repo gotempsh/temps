@@ -4,6 +4,9 @@
 //! The project service's own check that a creation passed the approval gate
 //! (ADR-136).
 
+use temps_core::ClearanceRefused;
+
+use super::ProjectService;
 use crate::services::types::{ProjectError, SlugClaimCaller};
 
 /// Every way of creating a project ends in the project service, and only two
@@ -14,17 +17,24 @@ use crate::services::types::{ProjectError, SlugClaimCaller};
 /// approval. With approvals off, and for a cleared caller, this changes
 /// nothing; a creation a second person approved is not even looked up.
 ///
-/// Asked twice: before anything is created for the project, and in the
+/// Asked before anything is created for the project, and again in the
 /// transaction that inserts it, where the settings stay as they are read
 /// until it commits.
+///
+/// A path that asked the gate while approvals were off is told that they
+/// have been turned on since: sent again, its request is held.
 pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
     conn: &C,
     project_name: &str,
     caller: &SlugClaimCaller<'_>,
 ) -> Result<(), ProjectError> {
-    if caller.clearance.not_asked().is_none() {
-        return Ok(());
-    }
+    let asked_too_early = match &caller.clearance {
+        None => None,
+        Some(clearance) => match clearance.not_asked() {
+            Some(action) => Some(action),
+            None => return Ok(()),
+        },
+    };
     let enabled = temps_entities::approval_settings::enabled_for_write(conn)
         .await
         .map_err(|error| ProjectError::DatabaseError {
@@ -37,13 +47,33 @@ pub(super) async fn require_creation_clearance<C: sea_orm::ConnectionTrait>(
         tracing::warn!(
             project_name,
             creator_user_id = ?caller.creator_user_id,
-            "Refused a project creation that did not pass the approval gate"
+            asked_too_early = asked_too_early.is_some(),
+            "Refused a project creation that nobody approved"
         );
-        return Err(ProjectError::CreationNeedsSecondPerson {
-            name: project_name.to_string(),
+        return Err(match asked_too_early {
+            Some(action) => ClearanceRefused::NowRequired {
+                action: action.to_string(),
+            }
+            .into(),
+            None => ProjectError::CreationNeedsSecondPerson {
+                name: project_name.to_string(),
+            },
         });
     }
     Ok(())
+}
+
+impl ProjectService {
+    /// The creation's clearance as it stands now, for a caller about to do
+    /// something for the project that cannot be undone: a repository created
+    /// at the Git provider would stay behind when the insert is refused.
+    pub async fn ensure_creation_cleared(
+        &self,
+        project_name: &str,
+        caller: &SlugClaimCaller<'_>,
+    ) -> Result<(), ProjectError> {
+        require_creation_clearance(self.db.as_ref(), project_name, caller).await
+    }
 }
 
 #[cfg(test)]
@@ -145,19 +175,12 @@ mod tests {
 
     #[test]
     fn a_caller_is_not_cleared_unless_the_gate_says_so() {
-        assert!(SlugClaimCaller::project_writer()
-            .clearance
-            .not_asked()
-            .is_some());
-        assert!(SlugClaimCaller::project_writer()
-            .cleared(approved())
-            .clearance
-            .not_asked()
-            .is_none());
+        assert!(SlugClaimCaller::project_writer().clearance.is_none());
     }
 
     /// Approvals were off when the gate looked, so nobody was asked: the
-    /// insert asks the settings again, whatever the gate answered.
+    /// insert asks the settings again, whatever the gate answered. The same
+    /// request can wait for an approval, so the refusal says to send it again.
     #[tokio::test]
     async fn a_creation_nobody_was_asked_about_is_looked_up_again() {
         let db = mock()
@@ -167,10 +190,20 @@ mod tests {
             action: "create_project",
         });
 
-        assert!(matches!(
-            require_creation_clearance(&db, "shop", &caller).await,
-            Err(ProjectError::CreationNeedsSecondPerson { .. })
-        ));
+        let error = require_creation_clearance(&db, "shop", &caller)
+            .await
+            .expect_err("nobody approved it");
+        assert!(
+            matches!(
+                &error,
+                ProjectError::Clearance(ClearanceRefused::NowRequired { action })
+                    if action == "create_project"
+            ),
+            "{error:?}"
+        );
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "APPROVAL_NOW_REQUIRED");
         let log = format!("{:?}", db.into_transaction_log());
         assert!(log.contains("FOR SHARE"), "held until the insert: {log}");
     }

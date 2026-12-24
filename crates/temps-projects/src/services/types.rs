@@ -214,12 +214,12 @@ pub struct SlugClaimCaller<'a> {
     /// caller (an application's starter project) still knows who they are.
     /// `None` for importers and internal callers.
     pub creator_user_id: Option<i32>,
-    /// What the approval gate answered for this creation (ADR-136).
-    /// `NotAsked` for every path that does not ask it (importers,
-    /// application workspaces, template runs), like for one it let through
-    /// because approvals were off: the project service refuses both while
-    /// approvals are on, up to the insert itself.
-    pub clearance: temps_core::Clearance,
+    /// What the approval gate answered for this creation (ADR-136). `None`
+    /// for a path that does not ask it (importers, application workspaces,
+    /// template runs). The project service refuses those while approvals are
+    /// on, and a creation the gate let through because they were off, up to
+    /// the insert itself.
+    pub clearance: Option<temps_core::Clearance>,
 }
 
 /// The step-up half of [`SlugClaimCaller`].
@@ -229,10 +229,6 @@ pub struct SlugClaimStepUp<'a> {
 }
 
 impl<'a> SlugClaimCaller<'a> {
-    const NOBODY_ASKED: temps_core::Clearance = temps_core::Clearance::NotAsked {
-        action: "create_project",
-    };
-
     /// The caller behind an HTTP request: their authority, and the authorizer
     /// that can challenge them.
     pub fn from_request(
@@ -243,7 +239,7 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::from_instance_admin(auth.is_instance_admin()),
             step_up: Some(SlugClaimStepUp { authorizer, auth }),
             creator_user_id: auth.user_id_opt(),
-            clearance: Self::NOBODY_ASKED,
+            clearance: None,
         }
     }
 
@@ -254,14 +250,14 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::ProjectWriter,
             step_up: None,
             creator_user_id: None,
-            clearance: Self::NOBODY_ASKED,
+            clearance: None,
         }
     }
 
     /// The same caller, with what `ApprovalGate::require` answered for
     /// `SensitiveAction::CreateProject`. Only a handler that asked it has one.
     pub fn cleared(mut self, clearance: temps_core::Clearance) -> Self {
-        self.clearance = clearance;
+        self.clearance = Some(clearance);
         self
     }
 

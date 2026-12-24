@@ -1504,4 +1504,19 @@ mod tests {
             "variables must be validated before the irreversible repository creation"
         );
     }
+
+    /// Approvals may be turned on after the gate let the request through, and
+    /// the project is refused then: the fork must not exist by that time.
+    #[test]
+    fn the_handler_confirms_the_creation_before_it_creates_a_repository() {
+        let source = include_str!("handlers/handlers.rs");
+        let start = source
+            .find("pub async fn create_project_from_template(")
+            .expect("handler exists");
+        let body = &source[start..];
+        let position = |call: &str| body.find(call).unwrap_or_else(|| panic!("{call}"));
+        let confirmed = position(".ensure_creation_cleared(");
+        assert!(position(".cleared(") < confirmed);
+        assert!(confirmed < position("create_repository_and_push_template("));
+    }
 }

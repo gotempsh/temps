@@ -19,7 +19,7 @@
 //! write nobody approved asks again under its own lock, from what it is
 //! about to leave ([`ensure_nobody_to_ask`]).
 
-use sea_orm::DatabaseTransaction;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction};
 use temps_entities::projects;
 use temps_entities::source_type::SourceType;
 
@@ -246,10 +246,32 @@ pub(super) async fn order_with_protection(
 /// Refuse a write nobody was asked about when it needs a second person by now:
 /// it turns the locked `before` into `after`, and approvals are on, and that
 /// changes the source, or the build of a project with a protected
-/// environment. What the gate settled itself is not asked again. The transaction that wrote `after` is rolled back by the
-/// error. A write that changes neither reads nothing.
+/// environment. What the gate settled itself is not asked again. The
+/// transaction that wrote `after` is rolled back by the error. A write that
+/// changes neither reads nothing.
 pub(super) async fn ensure_nobody_to_ask(
     transaction: &DatabaseTransaction,
+    check: &SourceCheck,
+    before: &projects::Model,
+    after: &projects::Model,
+) -> Result<(), ProjectError> {
+    nobody_to_ask(transaction, check, before, after).await
+}
+
+/// [`ensure_nobody_to_ask`] of a save about to change something at the Git
+/// provider, where a refused write undoes nothing. It holds nothing, so the
+/// write asks again.
+pub(super) async fn ensure_nobody_to_ask_yet(
+    db: &DatabaseConnection,
+    check: &SourceCheck,
+    before: &projects::Model,
+    planned: &projects::Model,
+) -> Result<(), ProjectError> {
+    nobody_to_ask(db, check, before, planned).await
+}
+
+async fn nobody_to_ask<C: ConnectionTrait>(
+    conn: &C,
     check: &SourceCheck,
     before: &projects::Model,
     after: &projects::Model,
@@ -265,10 +287,10 @@ pub(super) async fn ensure_nobody_to_ask(
         return Ok(());
     }
     let project_id = before.id;
-    let approvals_on = temps_entities::approval_settings::enabled_for_write(transaction).await?;
+    let approvals_on = temps_entities::approval_settings::enabled_for_write(conn).await?;
     if !approvals_on
         || (!changes_source
-            && !super::build_change::has_protected_environment(transaction, project_id).await?)
+            && !super::build_change::has_protected_environment(conn, project_id).await?)
     {
         return Ok(());
     }

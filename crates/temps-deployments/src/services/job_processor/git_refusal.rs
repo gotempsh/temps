@@ -4,7 +4,8 @@
 //! Git deployments that are recorded without being made.
 
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    TransactionTrait,
 };
 use temps_core::{Job, JobQueue};
 use temps_database::DbConnection;
@@ -71,19 +72,27 @@ impl GitRefusal {
         }
     }
 
-    /// An earlier record of the same refusal, which another delivery of the
-    /// job must not repeat: the same commit for a push, the same job for a
-    /// deployment somebody asked for, who may ask for that commit again.
-    fn already_recorded(
+    /// What an earlier delivery of the same request left behind, which this
+    /// one must not add to: the same refusal of the same commit for a push;
+    /// any deployment of the same job for one somebody asked for, who may ask
+    /// for that commit again. That includes the deployment itself, when it
+    /// was made before the project changed.
+    fn earlier_delivery(
         &self,
         deployment: &deployments::ActiveModel,
     ) -> Option<sea_orm::Condition> {
-        let same = match self {
+        match self {
             Self::InstanceAdminRequired => match &deployment.commit_sha {
-                sea_orm::ActiveValue::Set(Some(commit)) => {
-                    deployments::Column::CommitSha.eq(commit.as_str())
-                }
-                _ => return None,
+                sea_orm::ActiveValue::Set(Some(commit)) => Some(
+                    sea_orm::Condition::all()
+                        .add(deployments::Column::State.eq("failed"))
+                        .add(deployments::Column::CommitSha.eq(commit.as_str()))
+                        .add(Expr::cust(format!(
+                            "context_vars ->> '{REFUSED_DEPLOYMENT_CONTEXT_KEY}' = '{}'",
+                            self.marker()
+                        ))),
+                ),
+                _ => None,
             },
             Self::SecondPersonRequired(_) | Self::ApprovalOutOfDate(_) => {
                 let job_id = match &deployment.context_vars {
@@ -92,13 +101,12 @@ impl GitRefusal {
                     }
                     _ => return None,
                 };
-                Expr::cust_with_values("context_vars ->> 'durable_job_id' = $1", [job_id])
+                Some(sea_orm::Condition::all().add(Expr::cust_with_values(
+                    "context_vars ->> 'durable_job_id' = $1",
+                    [job_id],
+                )))
             }
-        };
-        Some(sea_orm::Condition::all().add(same).add(Expr::cust(format!(
-            "context_vars ->> '{REFUSED_DEPLOYMENT_CONTEXT_KEY}' = '{}'",
-            self.marker()
-        ))))
+        }
     }
 }
 
@@ -150,22 +158,26 @@ pub(super) async fn record_refused_git_deployment(
     .await
     .map_err(|e| creation_failed("lock the environment to record a refused Git deployment", e))?;
 
-    if let Some(same_refusal) = refusal.already_recorded(&new_deployment) {
+    if let Some(earlier) = refusal.earlier_delivery(&new_deployment) {
         let existing = deployments::Entity::find()
             .filter(deployments::Column::ProjectId.eq(project.id))
             .filter(deployments::Column::EnvironmentId.eq(environment.id))
-            .filter(deployments::Column::State.eq("failed"))
-            .filter(same_refusal)
+            .filter(earlier)
+            .order_by_desc(deployments::Column::CreatedAt)
+            .order_by_desc(deployments::Column::Id)
             .one(&transaction)
             .await
-            .map_err(|e| creation_failed("look up an earlier refused Git deployment", e))?;
+            .map_err(|e| creation_failed("look up an earlier delivery of a Git deployment", e))?
+            // Made again by its redelivery, so refused there instead.
+            .filter(|existing| !super::is_restart_interrupted_durable_deployment(existing));
         if let Some(existing) = existing {
             info!(
                 project_id = project.id,
                 environment_id = environment.id,
                 deployment_id = existing.id,
+                state = existing.state,
                 refused = refusal.marker(),
-                "This refused Git deployment was already recorded"
+                "An earlier delivery of this Git deployment was already handled"
             );
             return Ok(None);
         }

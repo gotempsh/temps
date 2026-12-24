@@ -2474,6 +2474,11 @@ mod tests {
                 .append_query_results([vec![caller]])
                 .append_query_results([vec![harness_key_model(false)]])
                 .append_query_results([vec![limited]])
+                // and what the old secret asked for, withdrawn
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
                 .into_connection(),
         );
         let audit = Arc::new(RecordingAuditLogger::default());

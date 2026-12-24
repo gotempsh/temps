@@ -280,6 +280,8 @@ changes:
   turned on either before the change, which is then refused, or after it. The
   migration creates that row, because a lock on a row that does not exist
   holds nobody back.
+  Before something a rolled-back write does not undo (a repository or webhook
+  at the Git provider), the settings are read once more without the lock.
 - `Settled`: there is nobody to ask, with approvals on or off. Temps acts on
   its own, an operator acts from the host, or the request does not change what
   the gate protects. Nothing is read.

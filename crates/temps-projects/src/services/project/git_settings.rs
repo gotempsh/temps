@@ -3,6 +3,8 @@
 
 //! Git source updates for a project.
 
+use sea_orm::TryIntoModel;
+
 use super::*;
 
 /// Whether changing `repo_owner`/`repo_name` would leave `git_url` pointing at
@@ -213,7 +215,7 @@ impl ProjectService {
         let existing_pull_only_root_directory = project.pull_only_root_directory;
 
         // Update the project
-        let mut active_project: projects::ActiveModel = project.into();
+        let mut active_project: projects::ActiveModel = project.clone().into();
         active_project.main_branch = Set(main_branch.clone());
         active_project.repo_owner = Set(repo_owner.clone());
         active_project.repo_name = Set(repo_name.clone());
@@ -231,7 +233,7 @@ impl ProjectService {
 
         // Reject invalid settings before any provider-side webhook changes.
         // Re-resolve under the row lock below; this snapshot can become stale.
-        resolve_preset_patch(
+        let planned_preset = resolve_preset_patch(
             project_preset,
             existing_preset_config.as_ref(),
             preset.as_deref(),
@@ -270,6 +272,23 @@ impl ProjectService {
 
         if let Some(is_public) = is_public_repo {
             active_project.is_public_repo = Set(is_public);
+        }
+
+        // The checks above take as long as the Git host likes, and a refused
+        // write does not put back a webhook replaced below: asked before the
+        // first of them, and again under the row lock.
+        {
+            let mut planned = active_project.clone();
+            if let Some(resolved) = planned_preset {
+                apply_resolved_preset(&mut planned, resolved)?;
+            }
+            super::source_check::ensure_nobody_to_ask_yet(
+                self.db.as_ref(),
+                checked_source,
+                &project,
+                &planned.try_into_model()?,
+            )
+            .await?;
         }
 
         // ── GitLab webhook lifecycle ──────────────────────────────────────────

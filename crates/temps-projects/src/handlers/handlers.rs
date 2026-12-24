@@ -1161,7 +1161,7 @@ fn refuse_assistant_supplied_service_secrets(
         (status = 200, description = "Project created successfully, with its variables, service links and any managed services it asked for", body = ProjectResponse),
         (status = 400, description = "Invalid input, including an invalid managed service or variable; nothing was created"),
         (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
-        (status = 409, description = "Expected project slug, or a managed service name, is already in use"),
+        (status = 409, description = "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
     ),
@@ -4053,6 +4053,37 @@ pub async fn list_project_template_tags(
     Ok(Json(super::templates::ListTagsResponse { tags, total }))
 }
 
+/// The types of the managed services a template is to be linked to.
+async fn selected_service_types(
+    state: &AppState,
+    template_name: &str,
+    service_ids: &[i32],
+) -> Result<Vec<String>, Problem> {
+    let mut types = Vec::with_capacity(service_ids.len());
+    for service_id in service_ids {
+        let selected = state
+            .external_service_manager
+            .get_service(*service_id)
+            .await
+            .map_err(|error| {
+                error!(
+                    service_id = *service_id,
+                    template = %template_name,
+                    "Failed to resolve selected managed service: {error}"
+                );
+                temps_core::error_builder::internal_server_error()
+                    .title("Managed Service Lookup Failed")
+                    .detail(format!(
+                        "Could not verify managed service {service_id} for template \
+                         '{template_name}': {error}"
+                    ))
+                    .build()
+            })?;
+        types.push(selected.service_type.to_ascii_lowercase());
+    }
+    Ok(types)
+}
+
 /// Create a new project from a template
 ///
 /// Image-backed service templates are created directly from their pinned image.
@@ -4069,6 +4100,7 @@ pub async fn list_project_template_tags(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
         (status = 404, description = "Template not found"),
+        (status = 409, description = "Approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`): send it again to have it approved; no project was created. Or the repository name is taken at the Git provider"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
     ),
@@ -4210,28 +4242,8 @@ pub async fn create_project_from_template(
     // The browser normally enforces this selection, but the API must fail
     // before creating a project when a required managed dependency is absent
     // or the caller supplied a service of the wrong type.
-    let mut selected_service_types = Vec::with_capacity(request.storage_service_ids.len());
-    for service_id in &request.storage_service_ids {
-        let selected = state
-            .external_service_manager
-            .get_service(*service_id)
-            .await
-            .map_err(|error| {
-                error!(
-                    service_id = *service_id,
-                    template = %template.slug,
-                    "Failed to resolve selected managed service: {error}"
-                );
-                temps_core::error_builder::internal_server_error()
-                    .title("Managed Service Lookup Failed")
-                    .detail(format!(
-                        "Could not verify managed service {service_id} for template '{}': {error}",
-                        template.name
-                    ))
-                    .build()
-            })?;
-        selected_service_types.push(selected.service_type.to_ascii_lowercase());
-    }
+    let selected_service_types =
+        selected_service_types(&state, &template.name, &request.storage_service_ids).await?;
     if let Err(error) =
         validate_template_service_selection(&service.databases, &selected_service_types)
     {
@@ -4266,6 +4278,13 @@ pub async fn create_project_from_template(
             "Creating repository {} from template {} (fork mode)",
             repository_name, request.template_slug
         );
+        // Asked again after the lookups above: the repository would stay
+        // behind when the insert refuses a creation nobody approved.
+        state
+            .project_service
+            .ensure_creation_cleared(&request.project_name, &slug_claim_caller)
+            .await
+            .map_err(Problem::from)?;
         let new_repo = state
             .project_service
             .git_provider_manager

@@ -10548,6 +10548,62 @@ async fn a_source_change_needs_a_second_person_once_approvals_are_on() {
     assert!(log.contains("ROLLBACK") && !log.contains("COMMIT"), "{log}");
 }
 
+/// A refused write does not put back a webhook, so a save that needs a second
+/// person by now is refused before it touches one at the provider.
+#[tokio::test]
+async fn a_repository_change_is_refused_before_it_touches_a_webhook() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut read = project_for_hosting_lock_test("webhook-kept");
+    read.source_type = temps_entities::source_type::SourceType::Git;
+    read.git_provider_connection_id = Some(4);
+    read.gitlab_webhook_id = Some(12);
+    read.git_url = None;
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![read.clone()]])
+            .append_query_results([vec![approvals(true)]])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let error = service
+        .update_git_settings_checked(
+            read.id,
+            // Disconnected: nothing to verify at a provider, and the old
+            // repository's webhook goes.
+            Some(0),
+            read.main_branch.clone(),
+            "example-owner".to_string(),
+            "another-repository".to_string(),
+            None,
+            read.directory.clone(),
+            None,
+            None,
+            None,
+            None,
+            DeployCaller::default(),
+            &SourceCheck::ApprovalsOff,
+        )
+        .await
+        .err()
+        .expect("nobody approved it");
+
+    assert!(
+        matches!(error, ProjectError::SourceNeedsSecondPerson { project_id } if project_id == read.id),
+        "{error:?}"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("the service held the only other handle")
+            .into_transaction_log()
+    );
+    // Removing a webhook starts with looking up its connection.
+    assert!(!log.contains("git_provider_connections"), "{log}");
+    assert!(!log.contains("BEGIN"), "refused before the write: {log}");
+}
+
 /// The gate asks when the request arrives, and checking the repository then
 /// takes as long as its host likes. Protection turned on meanwhile is seen by
 /// the write: here it waits for the protecting transaction to end.
