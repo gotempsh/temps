@@ -1515,6 +1515,95 @@ async fn a_create_refused_after_throttled_attempts_keeps_its_validation_error() 
     );
 }
 
+/// A GET of the A RRset of `app` that answers `first` once (`None`: no
+/// RRset) and `later` from then on: another writer set it in between.
+async fn mount_changing_address(
+    server: &MockServer,
+    first: Option<&'static str>,
+    later: &'static str,
+) {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/app/A/"))
+        .respond_with(move |_request: &wiremock::Request| {
+            let address = if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                first
+            } else {
+                Some(later)
+            };
+            match address {
+                Some(address) => ResponseTemplate::new(200).set_body_json(json!({
+                    "domain": "example.com", "subname": "app", "name": "app.example.com.",
+                    "type": "A", "records": [address], "ttl": 300
+                })),
+                None => ResponseTemplate::new(404),
+            }
+        })
+        .mount(server)
+        .await;
+}
+
+/// A set replaces the one address a name holds, which the caller read and
+/// decided to replace. After a throttled write the name is read again: an
+/// address that is not the one first read is another writer's, and the
+/// caller never decided anything about it.
+#[tokio::test]
+async fn set_record_does_not_replace_an_address_that_changed_while_it_was_throttled() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    mount_changing_address(&server, Some("192.0.2.10"), "192.0.2.99").await;
+    Mock::given(method("PATCH"))
+        .and(path("/domains/example.com/rrsets/app/A/"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = provider(&server)
+        .set_record("example.com", a_request("app", "192.0.2.20"))
+        .await
+        .expect_err("the address is no longer the one this set read");
+
+    assert!(
+        matches!(&error, DnsError::RecordConflict { reason, .. }
+            if reason.contains("192.0.2.10") && reason.contains("192.0.2.99")),
+        "{error:?}"
+    );
+}
+
+/// The same when the name held nothing and the create was refused because
+/// another writer's address appeared: that address is not replaced.
+#[tokio::test]
+async fn set_record_does_not_replace_an_address_that_won_the_race_for_an_empty_name() {
+    let server = MockServer::start().await;
+    mount_zone_lookup(&server).await;
+    mount_changing_address(&server, None, "192.0.2.99").await;
+    Mock::given(method("POST"))
+        .and(path("/domains/example.com/rrsets/"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"non_field_errors": [DESEC_RRSET_EXISTS]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let error = provider(&server)
+        .set_record("example.com", a_request("app", "192.0.2.20"))
+        .await
+        .expect_err("another writer's address is there now");
+
+    assert!(
+        matches!(&error, DnsError::RecordConflict { reason, .. } if reason.contains("192.0.2.99")),
+        "{error:?}"
+    );
+}
+
 /// The same for the delete of an RRset's last value: after the wait the
 /// RRset holds someone else's value too, so only this one is taken out.
 #[tokio::test]

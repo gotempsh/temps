@@ -1187,8 +1187,23 @@ impl DeSecProvider {
             record_type: type_name.clone(),
             reason,
         };
+        // The single address or CNAME the name held when this set first read
+        // it (`Some(None)`: it held none, or several). The caller decided to
+        // replace that one; a different one found after a throttled or
+        // refused write is someone else's and was never the caller's to drop.
+        let mut first_read: Option<Option<String>> = None;
         let ttl = self
             .change_rrset(&zone.name, &subname, &type_name, |existing| {
+                let routing_value = existing
+                    .filter(|rrset| {
+                        rrset.records.len() == 1
+                            && matches!(
+                                record_type,
+                                DnsRecordType::A | DnsRecordType::AAAA | DnsRecordType::CNAME
+                            )
+                    })
+                    .map(|rrset| Self::canonical_value(&type_name, &rrset.records[0]));
+                let first_read = first_read.get_or_insert_with(|| routing_value.clone());
                 let Some(rrset) = existing.filter(|rrset| !rrset.records.is_empty()) else {
                     let ttl = Self::requested_ttl(zone, request.ttl, None);
                     return Ok(RrsetChange::Write {
@@ -1249,6 +1264,13 @@ impl DeSecProvider {
                     });
                 }
                 if sole_routing_value {
+                    if *first_read != routing_value {
+                        return Err(conflict(format!(
+                            "the value changed while this write waited for deSEC: the name held {} when it was read and holds {} now, which another writer set and this write does not replace",
+                            first_read.as_deref().unwrap_or("no single value"),
+                            Self::describe_values(&rrset.records)
+                        )));
+                    }
                     let ttl = Self::requested_ttl(zone, request.ttl, Some(rrset.ttl));
                     return Ok(RrsetChange::Write {
                         records: vec![value.clone()],
