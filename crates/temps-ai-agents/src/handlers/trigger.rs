@@ -1103,8 +1103,6 @@ pub async fn save_agent_token(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
 
-    use sea_orm::EntityTrait;
-
     // Encrypt the token
     let encrypted = app_state
         .encryption_service
@@ -1115,34 +1113,11 @@ pub async fn save_agent_token(
             })
         })?;
 
-    // Load current settings
-    let record = temps_entities::settings::Entity::find_by_id(1)
-        .one(app_state.db.as_ref())
+    app_state
+        .platform_config_service
+        .set_legacy_agent_token(encrypted)
         .await
-        .map_err(|e| Problem::from(AgentError::Database(e)))?;
-
-    let mut settings_data = record
-        .map(|r| r.data)
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    // Update the agent_sandbox.api_key_encrypted field
-    if let Some(sandbox) = settings_data.get_mut("agent_sandbox") {
-        sandbox["api_key_encrypted"] = serde_json::Value::String(encrypted);
-    } else {
-        settings_data["agent_sandbox"] = serde_json::json!({ "api_key_encrypted": encrypted });
-    }
-
-    // Save back
-    use sea_orm::{ActiveModelTrait, Set};
-    let active = temps_entities::settings::ActiveModel {
-        id: Set(1),
-        data: Set(settings_data),
-        ..Default::default()
-    };
-    active
-        .update(app_state.db.as_ref())
-        .await
-        .map_err(|e| Problem::from(AgentError::Database(e)))?;
+        .map_err(super::ai_providers::provider_credential_persist_problem)?;
 
     // Legacy settings still feed `provider_config("claude_cli")`. Make this
     // writer the same hard freshness boundary as the provider-specific route

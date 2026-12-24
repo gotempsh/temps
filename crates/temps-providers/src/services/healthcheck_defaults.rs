@@ -11,7 +11,7 @@ use std::time::Duration;
 use sqlx::postgres::PgListener;
 
 use serde::Serialize;
-use temps_config::{ConfigService, ManagedServiceHealthcheckSettings};
+use temps_config::{ConfigService, ConfigServiceError, ManagedServiceHealthcheckSettings};
 use temps_providers_core::externalsvc::recreate_guard::ManagedEngine;
 use temps_providers_core::healthcheck::{
     self, registry, HealthcheckOverrides, HealthcheckTimings, ResolvedHealthcheck,
@@ -242,8 +242,11 @@ impl HealthcheckDefaultsService {
                 *section = settings_from_overrides(overrides);
             })
             .await
-            .map_err(|e| ExternalServiceError::DatabaseError {
-                reason: format!("failed to save the managed service healthcheck defaults: {e}"),
+            .map_err(|e| match e {
+                ConfigServiceError::ChangeRefused(refusal) => refusal.into(),
+                e => ExternalServiceError::DatabaseError {
+                    reason: format!("failed to save the managed service healthcheck defaults: {e}"),
+                },
             })?;
         Ok((previous, saved))
     }

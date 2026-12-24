@@ -21,6 +21,22 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 /// Operations withheld from the assistant, grouped by the reason they are.
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
+        "sign-in identity controls (SSO links, role confirmations, sessions, MFA enrolment) decide who can sign in and as whom; a person performs them, and an assistant acting for one must not hold or revoke another's access",
+        &[
+            "allow_own_sso_link",
+            "confirm_sso_role_elevation",
+            "dismiss_sso_role_elevation",
+            "get_own_sso_link",
+            "list_own_sessions",
+            "list_sso_role_elevations",
+            "reset_user_sso_link",
+            "revoke_other_own_sessions",
+            "revoke_own_session",
+            "revoke_user_sessions",
+            "start_sso_mfa_enrollment",
+        ],
+    ),
+    (
         "registry logins decide which account pulls every private image; an administrator types the password and changes them directly",
         &[
             "check_registry_login",
@@ -247,6 +263,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "decides which addresses this server may contact on its own; the operator chooses it in the console or CLI",
         &["update_private_server"],
+    ),
+    (
+        "hides a warning that a restriction is not enforced; an administrator does that after reading it",
+        &["dismiss_unenforced_rule"],
     ),
     (
         "the first-run record is the operator's own progress through the welcome flow, which the console writes",
@@ -498,6 +518,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "turns the record of a workload's outbound connections on or off; that record exists to catch a workload doing what it was told not to, so a prompt injection must not be able to switch it off",
         &["set_egress_recording", "set_environment_egress_recording"],
+    ),
+    (
+        "decides whether an environment's credentials are container environment variables or files only; a prompt injection must not be able to move them back into the environment",
+        &["set_environment_credential_delivery"],
     ),
     (
         "answers whether an email or name belongs to an account; an exact-match lookup for a person sharing a project, which a prompt injection could turn into account enumeration",
