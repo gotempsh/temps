@@ -27,8 +27,23 @@ async fn a_server(
     DatabaseCronConfigService,
     Arc<WorkloadPlane>,
 ) {
+    a_server_with(test_db, 5).await
+}
+
+/// [`a_server`] with a pool of `connections`, which it does not wait long for.
+async fn a_server_with(
+    test_db: &TestDatabase,
+    connections: u32,
+) -> (
+    Arc<DatabaseConnection>,
+    DatabaseCronConfigService,
+    Arc<WorkloadPlane>,
+) {
     let mut options = sea_orm::ConnectOptions::new(test_db.database_url.clone());
-    options.max_connections(5).sqlx_logging(false);
+    options
+        .max_connections(connections)
+        .acquire_timeout(Duration::from_secs(3))
+        .sqlx_logging(false);
     let db = Arc::new(
         sea_orm::Database::connect(options)
             .await
@@ -218,9 +233,63 @@ async fn deciding_about_one_job_does_not_wait_for_the_turn_of_another() {
     );
     assert_eq!(active(&first).await, 0);
 
-    turn.commit().await.expect("the turn ended");
+    turn.end().await.expect("the turn ended");
     waiting.await.expect("dispatched");
     assert_eq!(active(&first).await, 1);
+}
+
+/// A turn keeps a connection while its statements need another. Whatever the
+/// size of the pool, runs that are due at the same moment all get theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runs_due_together_start_with_a_pool_of_any_size() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let first = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let second = another_job(&db, &first).await;
+    let mut due = Utc::now();
+    for connections in [1, 2, 3] {
+        let (_db, server, plane) = a_server_with(&test_db, connections).await;
+        for round in 0..ROUNDS {
+            due += chrono::Duration::minutes(1);
+            let (one, other) = tokio::join!(
+                server.dispatch_job(&first, due, due),
+                server.dispatch_job(&second, due, due),
+            );
+            one.unwrap_or_else(|e| panic!("{connections} connections, round {round}: {e}"));
+            other.unwrap_or_else(|e| panic!("{connections} connections, round {round}: {e}"));
+            for cron in [&first, &second] {
+                let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+                let active = plane.list_active(&owner).await.expect("active");
+                assert_eq!(active.len(), 1, "{connections} connections, round {round}");
+                plane
+                    .delete(active[0].id, "Test", "the next round starts without a run")
+                    .await
+                    .expect("deleted");
+            }
+        }
+    }
+}
+
+/// With one connection there is none for the lock, so a server is on its own;
+/// it still decides one run at a time.
+#[tokio::test]
+async fn a_pool_of_one_connection_still_gives_one_turn_at_a_time() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let (_db, server, _) = a_server_with(&test_db, 1).await;
+    let server = server.with_job_decision_lock_timeout(Duration::from_millis(100));
+    let due = Utc::now();
+    let turn = server.lock_job_decision(1, due).await.expect("a turn");
+    assert!(matches!(
+        server.lock_job_decision(1, due).await.map(|_| ()),
+        Err(CronServiceError::JobDecisionLockTimeout { .. })
+    ));
+    turn.end().await.expect("ended");
+    let next = server.lock_job_decision(1, due).await;
+    assert!(next.is_ok());
 }
 
 /// The wait for a turn is bounded. A run that could not have its turn is an
@@ -277,7 +346,7 @@ async fn a_run_that_cannot_have_its_turn_fails_with_the_reason_and_is_recorded()
 
     // The limit on the wait went with the transaction that set it, and the
     // next occurrence has its turn once the other server is done.
-    turn.commit().await.expect("the turn ended");
+    turn.end().await.expect("the turn ended");
     let next = due + chrono::Duration::minutes(1);
     service
         .dispatch_job(&cron, next, next)

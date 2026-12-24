@@ -42,7 +42,7 @@ use temps_workload_plane::{ApplyRequest, Owner, WorkloadPlane};
 
 mod job_runs;
 mod pending_completions;
-use job_runs::JOB_DECISION_LOCK_TIMEOUT;
+use job_runs::{JobTurns, JOB_DECISION_LOCK_TIMEOUT};
 use pending_completions::{PendingCompletion, PendingCompletions};
 
 #[derive(Error, Debug)]
@@ -138,12 +138,12 @@ pub enum CronServiceError {
         env_id: i32,
     },
 
-    /// Another scheduler held the cron's turn
+    /// Others had the turns
     /// ([`DatabaseCronConfigService::lock_job_decision`]) for the whole wait.
     #[error(
         "Job cron {cron_id}: the run due at {due_at} was not started: after {waited_ms}ms \
-         another Temps server sharing the database was still deciding a run of this cron, so \
-         whether this one may start could not be decided"
+         other job runs were still being decided, by this or another Temps server sharing the \
+         database, so whether this one may start could not be"
     )]
     JobDecisionLockTimeout {
         cron_id: i32,
@@ -262,6 +262,8 @@ pub struct DatabaseCronConfigService {
     /// Longest a `job` run waits for its cron's turn:
     /// [`JOB_DECISION_LOCK_TIMEOUT`].
     job_decision_lock_timeout: Duration,
+    /// How many of those turns this server has at once.
+    job_turns: JobTurns,
     /// Results and alarms of `http` calls the database could not take when
     /// the call ended, written again on every sweep before anything is
     /// claimed ([`pending_completions`]).
@@ -466,6 +468,7 @@ impl DatabaseCronConfigService {
         deployment_token_service: Arc<DeploymentTokenService>,
         encryption_service: Arc<EncryptionService>,
     ) -> Result<Self, CronServiceError> {
+        let job_turns = JobTurns::for_pool(&db);
         // A 3xx answer is recorded as the cron's result. Following it would
         // send the request, and the deployment token, wherever the app points.
         let http_client = temps_core::http_client::client_builder()
@@ -487,6 +490,7 @@ impl DatabaseCronConfigService {
             workflows: OnceLock::new(),
             image_check: OnceLock::new(),
             job_decision_lock_timeout: JOB_DECISION_LOCK_TIMEOUT,
+            job_turns,
             pending: Arc::new(PendingCompletions::default()),
         })
     }

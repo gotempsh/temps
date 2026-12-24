@@ -5,6 +5,7 @@
 //! image, and handing it to the workload plane.
 
 use super::*;
+use tokio::sync::SemaphorePermit;
 
 /// Upper bound on checking the image of one `job` run. The run waits for the
 /// answer in one of the [`MAX_CONCURRENT_CRON_RUNS`] slots, so it may hold it
@@ -23,6 +24,62 @@ pub(super) const JOB_DECISION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// lock on that row of this database's `crons` table, which no statement
 /// on the table itself waits for.
 const JOB_DECISION_LOCK: &str = "SELECT pg_advisory_xact_lock('crons'::regclass::oid::integer, $1)";
+
+/// How many turns ([`DatabaseCronConfigService::lock_job_decision`]) this
+/// server has at once. Each keeps a connection of the pool while its
+/// statements need another one, so with a turn on every connection none could
+/// go on, and all would fail once the wait for a connection ends.
+pub(super) struct JobTurns {
+    slots: Semaphore,
+    /// Whether the pool has a connection to spare for the lock that keeps
+    /// other servers out.
+    locks: bool,
+}
+
+impl JobTurns {
+    pub(super) fn for_pool(db: &DatabaseConnection) -> Self {
+        let connections = match db {
+            DatabaseConnection::SqlxPostgresPoolConnection(_) => {
+                db.get_postgres_connection_pool()
+                    .options()
+                    .get_max_connections() as usize
+            }
+            // A mock has no pool to run out of.
+            _ => usize::MAX,
+        };
+        // One is left for the statements of the turns.
+        let spare = connections.saturating_sub(1);
+        if spare == 0 {
+            warn!(
+                "the database pool has a single connection (TEMPS_DB_MAX_CONNECTIONS): the runs \
+                 of a job cron are decided one at a time on this server only, so do not let \
+                 several servers share the database"
+            );
+        }
+        Self {
+            slots: Semaphore::new(spare.clamp(1, MAX_CONCURRENT_CRON_RUNS)),
+            locks: spare > 0,
+        }
+    }
+}
+
+/// A cron's turn. Ends with [`Self::end`].
+pub(super) struct JobTurn<'a> {
+    /// `None` when the pool has no connection to spare for it.
+    lock: Option<DatabaseTransaction>,
+    _slot: SemaphorePermit<'a>,
+}
+
+impl JobTurn<'_> {
+    /// Give the turn back: dropping the transaction only queues its rollback,
+    /// and the turn would be kept until that is sent.
+    pub(super) async fn end(self) -> Result<(), sea_orm::DbErr> {
+        match self.lock {
+            Some(lock) => lock.commit().await,
+            None => Ok(()),
+        }
+    }
+}
 
 /// Whether a database error is a wait for a lock that ran into the
 /// transaction's `lock_timeout` (`lock_not_available`, SQLSTATE 55P03).
@@ -157,9 +214,8 @@ impl DatabaseCronConfigService {
         let submitted = self
             .decide_and_submit(plane, cron, due_at, now, checked)
             .await;
-        // Ended here, whatever happened: dropping a transaction only queues
-        // its rollback, and the turn would be kept until that is sent.
-        if let Err(error) = turn.commit().await {
+        // Whatever happened.
+        if let Err(error) = turn.end().await {
             warn!(
                 cron_id = cron.id,
                 %error,
@@ -177,19 +233,35 @@ impl DatabaseCronConfigService {
     ///
     /// The turn is a transaction-scoped advisory lock, so it ends with the
     /// transaction however that ends, the server stopping included. The
-    /// wait for it is bounded by [`JOB_DECISION_LOCK_TIMEOUT`] and fails
-    /// with [`CronServiceError::JobDecisionLockTimeout`].
+    /// waits, for one of [`JobTurns`] and then for the lock, are bounded by
+    /// [`JOB_DECISION_LOCK_TIMEOUT`] each and fail with
+    /// [`CronServiceError::JobDecisionLockTimeout`].
     ///
     /// The transaction keeps one pooled connection while the statements of
-    /// the turn use another: at most [`MAX_CONCURRENT_CRON_RUNS`] turns are
-    /// held at once, each for a few statements.
+    /// the turn use another, so [`JobTurns`] limits how many there are at
+    /// once. Each lasts for a few statements.
     pub(super) async fn lock_job_decision(
         &self,
         cron_id: i32,
         due_at: DateTime<Utc>,
-    ) -> Result<DatabaseTransaction, CronServiceError> {
+    ) -> Result<JobTurn<'_>, CronServiceError> {
         use sea_orm::ConnectionTrait as _;
         let timeout = self.job_decision_lock_timeout;
+        let too_long = || CronServiceError::JobDecisionLockTimeout {
+            cron_id,
+            due_at,
+            waited_ms: timeout.as_millis(),
+        };
+        // Never closed, so an error is the time running out.
+        let Ok(Ok(slot)) = time::timeout(timeout, self.job_turns.slots.acquire()).await else {
+            return Err(too_long());
+        };
+        if !self.job_turns.locks {
+            return Ok(JobTurn {
+                lock: None,
+                _slot: slot,
+            });
+        }
         let txn = self.db.begin().await?;
         let locked = async {
             // `SET` binds no parameter: the value is a number formatted
@@ -210,17 +282,16 @@ impl DatabaseCronConfigService {
         }
         .await;
         let Err(error) = locked else {
-            return Ok(txn);
+            return Ok(JobTurn {
+                lock: Some(txn),
+                _slot: slot,
+            });
         };
         if let Err(rollback) = txn.rollback().await {
             debug!(cron_id, %rollback, "could not roll back the wait for a job cron's turn");
         }
         Err(if is_lock_timeout(&error) {
-            CronServiceError::JobDecisionLockTimeout {
-                cron_id,
-                due_at,
-                waited_ms: timeout.as_millis(),
-            }
+            too_long()
         } else {
             CronServiceError::DatabaseError(error)
         })
