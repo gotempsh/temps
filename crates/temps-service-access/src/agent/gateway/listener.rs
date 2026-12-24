@@ -7,7 +7,8 @@
 //! `temps vault run` pins (it receives it with each session). Per connection
 //! it reads the first request head, at most [`MAX_HEAD_BYTES`] within
 //! [`HEAD_DEADLINE`], and requires a `CONNECT` with
-//! `Proxy-Authorization: Bearer <token>` of a live agent session. A connection without one is answered 407 and
+//! `Proxy-Authorization: Bearer <token>` of a live agent session, from a
+//! network the session's key allows. A connection without one is answered 407 and
 //! closed before anything reaches the data plane or an upstream. Otherwise
 //! the header is removed and the connection, from that head on, is handed to
 //! the session's binding: the same `SandboxBinding::serve` a sandbox's
@@ -489,14 +490,16 @@ where
     .map_err(|_| "client did not send a request head in time".to_owned())?;
     let (mut tls, buffered) = accepted?;
     let head = match authorize(&buffered) {
-        Some((token, forwarded)) => gateway.route(&token_hash(&token)).map(|b| (b, forwarded)),
+        Some((token, forwarded)) => gateway
+            .route_from(&token_hash(&token), admission.peer)
+            .map(|b| (b, forwarded)),
         None => None,
     };
     let Some((binding, forwarded)) = head else {
         refused.fetch_add(1, Ordering::Relaxed);
         let _ = tls.write_all(PROXY_AUTH_REQUIRED).await;
         let _ = tls.shutdown().await;
-        return Err("no live agent session token".into());
+        return Err("no live agent session token allowed from this address".into());
     };
     // Authorized: it leaves the unauthenticated pool for a tunnel's place.
     drop(admission);

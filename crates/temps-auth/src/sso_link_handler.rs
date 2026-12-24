@@ -897,6 +897,7 @@ mod tests {
                     expires_at: None,
                     project_id: None,
                     environment_id: None,
+                    allowed_cidrs: None,
                 },
             )
             .await
