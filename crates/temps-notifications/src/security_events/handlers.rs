@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use temps_audit::AuditService;
 use temps_authz::{permission_guard, RequireAuth};
 use temps_core::ai_tool_call::AiToolCall;
+use temps_core::error_builder;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, RequestMetadata};
 use tracing::error;
@@ -401,13 +402,14 @@ async fn update_security_notifications(
 ) -> Result<Json<SecurityNotificationsResponse>, Problem> {
     permission_guard!(auth, SettingsWrite);
     if ai_call.is_some() {
-        return Err(problemdetails::new(StatusCode::FORBIDDEN)
-            .with_type(crate::handlers::SECURITY_DESTINATION_PROTECTED_PROBLEM_TYPE)
-            .with_title("Security notification settings")
-            .with_detail(
+        return Err(error_builder::forbidden()
+            .type_(crate::handlers::SECURITY_DESTINATION_PROTECTED_PROBLEM_TYPE)
+            .title("Security notification settings")
+            .detail(
                 "The assistant cannot change which security notifications are sent or who \
                  receives them. An administrator can, in the notification settings.",
-            ));
+            )
+            .build());
     }
     let context = AuditContext {
         user_id: auth.user_id(),
@@ -426,9 +428,10 @@ async fn update_security_notifications(
     .await
     .map_err(|join_error| {
         error!(error = %join_error, "security notification settings update task failed");
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Security notification settings update failed")
-            .with_detail("The update did not finish; reload the settings to see their state")
+        error_builder::internal_server_error()
+            .title("Security notification settings update failed")
+            .detail("The update did not finish; reload the settings to see their state")
+            .build()
     })??;
     Ok(Json(load_response(&state).await?))
 }

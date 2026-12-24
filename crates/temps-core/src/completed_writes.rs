@@ -40,9 +40,11 @@ pub async fn run_to_completion(request: Request, next: Next) -> Response {
             // Only when the runtime is shutting down.
             tracing::error!(error = %error, "a write was cancelled before it finished");
             axum::response::IntoResponse::into_response(
-                crate::problemdetails::new(axum::http::StatusCode::SERVICE_UNAVAILABLE)
-                    .with_title("The request did not finish")
-                    .with_detail("The server is shutting down. Check whether the change was made before retrying."),
+                crate::error_builder::ErrorBuilder::new(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                    .type_("https://temps.sh/probs/request-not-finished")
+                    .title("The request did not finish")
+                    .detail("The server is shutting down. Check whether the change was made before retrying.")
+                    .build(),
             )
         }
     }
