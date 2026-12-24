@@ -20,9 +20,10 @@ async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
         ) -> Result<Option<String>, ImageCheckError> {
             assert_eq!(image, "registry.example.test/shop:41");
             assert_eq!(image_use, self.1);
-            self.0
-                .clone()
-                .map_err(|reason| ImageCheckError::Refused { reason })
+            self.0.clone().map_err(|reason| ImageCheckError::Refused {
+                image: image.to_string(),
+                reason,
+            })
         }
     }
 
@@ -62,7 +63,7 @@ async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
     );
     assert_eq!(
         executions[0].error_message.as_deref(),
-        Some("ImageRefused: not signed")
+        Some("ImageRefused: Image 'registry.example.test/shop:41' was refused: not signed")
     );
 
     let admitting = cron_service(&db);
@@ -248,8 +249,9 @@ async fn a_refused_image_does_not_stop_the_run_it_was_to_replace() {
     struct Refuses;
     #[async_trait]
     impl ImageCheck for Refuses {
-        async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+        async fn check(&self, image: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
             Err(ImageCheckError::Refused {
+                image: image.to_string(),
                 reason: "not signed".to_string(),
             })
         }
@@ -809,9 +811,10 @@ async fn a_run_refused_after_a_slow_check_is_recorded_as_finished_after_it() {
     struct RefusesLate;
     #[async_trait]
     impl ImageCheck for RefusesLate {
-        async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+        async fn check(&self, image: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
             tokio::time::sleep(Duration::from_millis(300)).await;
             Err(ImageCheckError::Refused {
+                image: image.to_string(),
                 reason: "not signed".to_string(),
             })
         }

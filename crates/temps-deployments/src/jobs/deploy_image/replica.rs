@@ -15,7 +15,9 @@ use temps_core::repo_config::HealthCheckConfig;
 use temps_deployer::DeployResult;
 use temps_providers::externalsvc::port_util::is_port_conflict_error;
 
-use crate::services::image_check::{check_image, explained_when_slow, ImageUse};
+use crate::services::image_check::{
+    check_image, explained_when_slow, ImageCheckError, ImageUse, DEPLOYMENT_CHECK_TIMEOUT,
+};
 use crate::services::NodeAssignment;
 
 /// What the create call needs, decided before anything exists on a host.
@@ -912,15 +914,22 @@ impl DeployImageJob {
                 node_id: assignment.node_id(),
             },
         );
-        let checked = explained_when_slow(check, async {
+        let explained = explained_when_slow(check, async {
             let message = format!(
                 "Image '{image}' is being checked before it starts. This can take several minutes."
             );
             if let Err(error) = self.log(context, message).await {
                 tracing::warn!(deployment_id = context.deployment_id, %error, "Could not log");
             }
-        })
-        .await;
+        });
+        let checked = tokio::time::timeout(DEPLOYMENT_CHECK_TIMEOUT, explained)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ImageCheckError::TooSlow {
+                    image: image.clone(),
+                    minutes: DEPLOYMENT_CHECK_TIMEOUT.as_secs() / 60,
+                })
+            });
         match checked {
             Ok(None) => Ok(request),
             Ok(Some(image_id)) => {

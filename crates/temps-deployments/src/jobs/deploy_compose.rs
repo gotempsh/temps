@@ -7,7 +7,9 @@
 //! Outputs container IDs, names, ports, and service names for
 //! MarkDeploymentCompleteJob to register in deployment_containers.
 
-use crate::services::image_check::explained_when_slow;
+use crate::services::image_check::{
+    explained_when_slow, ImageCheckError, DEPLOYMENT_CHECK_TIMEOUT,
+};
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
 use crate::workflow::WorkflowContext;
@@ -1473,18 +1475,34 @@ impl DeployComposeJob {
             LogLevel::Info,
             "This Compose stack is being checked before it starts. This can take several minutes.",
         );
+        let check = tokio::time::timeout(
+            DEPLOYMENT_CHECK_TIMEOUT,
+            explained_when_slow(admission.admit(&request), explain),
+        );
         let decision = tokio::select! {
             biased;
-            decision = explained_when_slow(admission.admit(&request), explain) => decision,
+            decision = check => decision,
             () = cancelled => return Err(WorkflowError::WorkflowCancelled),
         };
-        let reason = match decision {
-            Ok(ImageAdmissionDecision::NotApplicable | ImageAdmissionDecision::Admit) => {
+        let environment_id = self.environment_id;
+        let refusal = match decision {
+            Ok(Ok(ImageAdmissionDecision::NotApplicable | ImageAdmissionDecision::Admit)) => {
                 return Ok(())
             }
-            Ok(ImageAdmissionDecision::Refuse { reason }) => reason,
-            Err(error) => format!("The images of this Compose stack could not be checked: {error}"),
+            Ok(Ok(ImageAdmissionDecision::Refuse { reason })) => ImageCheckError::StackRefused {
+                environment_id,
+                reason,
+            },
+            Ok(Err(source)) => ImageCheckError::StackCheckFailed {
+                environment_id,
+                source,
+            },
+            Err(_) => ImageCheckError::StackTooSlow {
+                environment_id,
+                minutes: DEPLOYMENT_CHECK_TIMEOUT.as_secs() / 60,
+            },
         };
+        let reason = refusal.to_string();
         tracing::warn!(
             deployment_id = self.deployment_id,
             %reason,
