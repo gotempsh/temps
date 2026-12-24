@@ -22,8 +22,8 @@ const INSTALL_HBA: &str = concat!(
     include_str!("project_login_hba.sh")
 );
 pub(super) const ADOPT_DATABASE_OBJECTS: &str = include_str!("project_login_adopt.sql");
-const COPY_DEFAULT_GRANTS: &str = include_str!("project_login_default_grants.sql");
-const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.sql");
+pub(super) const COPY_DEFAULT_GRANTS: &str = include_str!("project_login_default_grants.sql");
+pub(super) const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.sql");
 const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
@@ -72,6 +72,11 @@ pub fn project_login_identity_command(
     )
 }
 
+/// A role name as an SQL literal. The name is hexadecimal by construction.
+pub(super) fn project_role_literal(login_id: Uuid) -> String {
+    format!("'{}'", ProjectLoginAccess::role_name(login_id))
+}
+
 /// Run one read-only statement inside the container as the service
 /// administrator and print its single value.
 pub fn project_login_read_command(
@@ -81,18 +86,31 @@ pub fn project_login_read_command(
     database: &str,
     statement: &str,
 ) -> (Vec<String>, HashMap<String, String>) {
-    let mut environment = local_admin_environment(admin_user, admin_password, port);
+    let (command, mut environment) =
+        project_login_write_command(admin_user, admin_password, port, database, statement);
     environment.insert(
         "PGOPTIONS".into(),
         "-c statement_timeout=10s -c default_transaction_read_only=on".into(),
     );
+    (command, environment)
+}
+
+/// Run statements inside the container as the service administrator, as one
+/// simple query, which PostgreSQL applies as one transaction.
+pub fn project_login_write_command(
+    admin_user: &str,
+    admin_password: &str,
+    port: u16,
+    database: &str,
+    statement: &str,
+) -> (Vec<String>, HashMap<String, String>) {
     (
         vec![
             "env".into(),
             "-u".into(),
             "PGSERVICE".into(),
             "psql".into(),
-            "-XwAt".into(),
+            "-XwAtq".into(),
             "-v".into(),
             "ON_ERROR_STOP=1".into(),
             "-d".into(),
@@ -100,7 +118,7 @@ pub fn project_login_read_command(
             "-c".into(),
             statement.into(),
         ],
-        environment,
+        local_admin_environment(admin_user, admin_password, port),
     )
 }
 
@@ -301,8 +319,13 @@ impl ProjectLoginServer<'_> {
             .await?;
         let databases = bootstrap
             .query(
-                "SELECT datname::text FROM pg_catalog.pg_database WHERE datdba = \
-                    (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+                // A login keeps a database it is handing over until the
+                // containers using it are gone (`project_login_handover`).
+                "SELECT datname::text FROM pg_catalog.pg_database WHERE datdba IN ( \
+                    SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1 \
+                    UNION ALL SELECT m.roleid FROM pg_catalog.pg_auth_members m \
+                    JOIN pg_catalog.pg_roles member ON member.oid = m.member \
+                    WHERE member.rolname = $1) \
                  AND datallowconn AND NOT datistemplate \
                  AND NOT pg_catalog.starts_with(datname::text, $2)",
                 &[&login.role(), &INITIALIZING_DATABASE_PREFIX],
@@ -599,7 +622,8 @@ impl ProjectLoginAccess {
                 "SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) \
                     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m \
                                     JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid \
-                                    WHERE m.member = r.oid AND parent.rolname <> $2) \
+                                    WHERE m.member = r.oid AND parent.rolname <> $2 \
+                                    AND parent.rolname !~ '^temps_project_[0-9a-f]{32}$') \
                  FROM pg_catalog.pg_roles r WHERE rolname = $1",
                 &[&self.role, &GUARD_ROLE],
             )

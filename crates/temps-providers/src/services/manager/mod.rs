@@ -17,6 +17,7 @@ mod cluster_superuser;
 mod crud;
 mod env_overrides;
 mod env_vars;
+mod environment_postgres_login;
 mod health;
 mod healthcheck;
 mod image_source;
@@ -36,6 +37,7 @@ mod networking;
 mod node_loss;
 mod pending_removals;
 mod persistence;
+mod postgres_admin;
 mod postgres_login_preview;
 mod project_links;
 mod project_postgres_login;
@@ -59,6 +61,9 @@ pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub(crate) use cluster_lifecycle::ClusterRetries;
 pub use cluster_restore::in_place_cluster_restore_refusal;
+pub use environment_postgres_login::{
+    EnvironmentPostgresLogin, PostgresLoginNotSettled, PostgresLoginScope,
+};
 pub(crate) use health::unregistered_members_note;
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,

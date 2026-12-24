@@ -24,13 +24,14 @@ pub(super) struct ProjectPostgresLogin {
     pub password: String,
 }
 
+/// `recorded` holds the databases by service that the administrator agreed to
+/// transfer when a scoped login was switched on.
 pub(super) fn can_adopt_database(
-    settings: &project_postgres_login_settings::Model,
+    recorded: &serde_json::Value,
     service_id: i32,
     database: &str,
 ) -> bool {
-    settings
-        .legacy_databases
+    recorded
         .get(service_id.to_string())
         .and_then(serde_json::Value::as_array)
         .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(database)))
@@ -618,11 +619,7 @@ mod tests {
 
     #[test]
     fn opt_in_only_authorizes_the_recorded_database_on_its_service() {
-        let settings = project_postgres_login_settings::Model {
-            project_id: 7,
-            enabled: true,
-            legacy_databases: serde_json::json!({"10": ["application", "application_preview"]}),
-        };
+        let settings = serde_json::json!({"10": ["application", "application_preview"]});
         assert!(can_adopt_database(&settings, 10, "application_preview"));
         assert!(!can_adopt_database(&settings, 11, "application_preview"));
         assert!(!can_adopt_database(&settings, 10, "neighbor"));

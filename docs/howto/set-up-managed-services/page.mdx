@@ -234,6 +234,26 @@ A database can have changed owner in a deployment that then fails for another re
 
 To go back, turn the setting off and redeploy. The app connects as the administrator again, which can reach everything the project's login owns. Temps leaves the ownership as it is, drops nothing, and picks up from there if you turn the setting on again.
 
+### Keep environments apart
+
+A project's login opens the databases of all its environments, so a preview deployment can read production's data. To prevent that, give an environment a login of its own under **Environment → Settings → PostgreSQL login**, or run:
+
+```bash
+# See what would change
+bunx @temps-sdk/cli projects preview-environment-postgres-login 20 --project my-app
+
+# Switch, then redeploy the environment
+bunx @temps-sdk/cli projects set-environment-postgres-login 20 --project my-app --enabled true
+```
+
+The environment needs a database of its own on every linked PostgreSQL service. Temps refuses the switch when a database is shared with another environment or project.
+
+The running version keeps its access while the new one starts, so the switch causes no downtime. Once the new version serves and the old containers are gone, Temps ends the access of the previous login, within about a minute. Until then the environment's settings say that the previous login still has access.
+
+Turning the setting off works the same way in the other direction: the next deployment uses the project's setting again, and no data is dropped.
+
+Before you downgrade Temps to a version without this setting, turn it off for every environment and redeploy. An older version does not know these logins, and its deployments fail with a message that the database belongs to a different owner.
+
 ---
 
 ## Import an existing container {{ anchor: true, id: 'import-an-existing-container' }}

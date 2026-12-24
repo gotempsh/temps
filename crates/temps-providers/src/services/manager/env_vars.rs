@@ -364,19 +364,34 @@ impl ExternalServiceManager {
                 &service,
                 &parameters,
             ) {
-            self.enabled_postgres_login_settings(project_id).await?
+            self.scoped_postgres_login(project_id, environment_id)
+                .await?
         } else {
             None
         };
         let _assignment_guard = assignment_guard.filter(|_| scoped_postgres.is_some());
-        let project_login = if let Some(settings) = scoped_postgres {
+        let project_login = if let Some(scoped) = scoped_postgres {
             self.check_project_database_assignment(service_id_val, project_id, &resource_name)
                 .await?;
             let login = self
-                .allocate_project_postgres_login(self.db.as_ref(), project_id, service_id_val)
+                .allocate_scoped_postgres_login(
+                    scoped.scope,
+                    project_id,
+                    environment_id,
+                    service_id_val,
+                )
                 .await?;
+            self.hand_over_postgres_database(
+                &service,
+                &parameters,
+                &resource_name,
+                (project_id, environment_id),
+                login.id,
+                scoped.switched_at,
+            )
+            .await?;
             let adopt_existing = super::project_postgres_login::can_adopt_database(
-                &settings,
+                &scoped.adoptable,
                 service_id_val,
                 &resource_name,
             );
