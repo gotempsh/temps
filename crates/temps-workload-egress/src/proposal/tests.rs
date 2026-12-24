@@ -194,10 +194,14 @@ fn a_host_behind_several_addresses_says_how_many() {
         ],
         &[],
     );
-    assert_eq!(
-        listed.iter().map(|d| d.host_addresses).collect::<Vec<_>>(),
-        [2, 2, 2, 1]
-    );
+    assert_eq!(listed.len(), 4);
+    for destination in &listed {
+        let addresses = match destination.host.as_deref() {
+            Some("cdn.example.com") => 2,
+            _ => 1,
+        };
+        assert_eq!(destination.host_addresses, addresses, "{destination:?}");
+    }
 }
 
 #[test]
