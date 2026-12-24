@@ -43,15 +43,17 @@ fn oidc_holding(provider: bool) -> Arc<temps_auth::oidc_service::OidcService> {
             .into();
         db = db
             .append_query_results([vec![managed_provider()]])
+            // Nobody signs in through it.
+            .append_query_results([Vec::<temps_entities::users::Model>::new()])
             .append_query_results([vec![ended]])
-            // Login states, session lock, late ingress grants, mappings and
-            // the provider itself.
+            // Login states, session lock, late ingress grants, role requests,
+            // mappings and the provider itself.
             .append_exec_results(vec![
                 sea_orm::MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
                 };
-                5
+                6
             ]);
     } else {
         db = db.append_query_results([Vec::<temps_entities::oidc_providers::Model>::new()]);
