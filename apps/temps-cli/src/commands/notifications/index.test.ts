@@ -546,7 +546,7 @@ describe('notification routes against a server without route filters', () => {
     expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
       { enabled: true, expected_updated_at: filteredRoute.updated_at },
     ])
-    expect(output(run)).toContain('left disabled')
+    expect(output(run)).toContain('created disabled')
     expect(output(run)).toContain('was changed by someone else')
     expect(run.stdout).not.toContain('created successfully')
   })
@@ -557,9 +557,23 @@ describe('notification routes against a server without route filters', () => {
       'POST /notification-routes': { ...filteredRoute, enabled: false },
       'PUT /notification-routes/5': () => problem(403, { title: 'Forbidden', detail: 'notification_providers:write is required' }),
     })
-    expect(output(run)).toContain('left disabled')
-    expect(output(run)).toContain('--enabled true')
+    expect(output(run)).toContain('created disabled')
+    // The printed retry names the version that was created, so it cannot
+    // enable the route after someone lifted its filters.
+    expect(output(run)).toContain(`--enabled true --expected-updated-at ${filteredRoute.updated_at}`)
     expect(run.stdout).not.toContain('created successfully')
+  })
+
+  test('update sends the version it is meant for', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'update', '--id', '5', '--enabled', 'true', '--expected-updated-at', filteredRoute.updated_at],
+      { 'PUT /notification-routes/5': { ...filteredRoute, enabled: true } }
+    )
+    expect(run.error).toBeUndefined()
+    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
+      { enabled: true, expected_updated_at: filteredRoute.updated_at },
+    ])
   })
 
   test('create that cannot probe never sends an enabled route to a server that drops the filters', async () => {

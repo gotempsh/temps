@@ -5036,6 +5036,7 @@ Update a notification route
 | `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id>; replaces the current filter, "" forwards every project | - | No |
 | `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform; replaces the current filter, "" forwards every kind | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
+| `--expected-updated-at <time>` | Change the route only if it was last saved at this time (its updated_at in `routes show --json`); refused when someone saved it since | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `notifications routes remove` (alias: `rm`)
@@ -5434,6 +5435,7 @@ Manage external services (databases, caches, storage)
 - `update-tls` - Update service tls
 - `get-managed-ca-certificate` - Get managed ca certificate
 - `test-wal-archive-target` - Test wal archive target
+- `wal-alarm-coverage` - Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it
 - `get-workload-mode` - Get a database's workload mode (internal, operator-only)
 - `update-workload-mode` - Change a database's workload mode (internal, operator-only)
 - `get-workload-pending-changes` - List what a recreate from the workload spec would change (internal, operator-only)
@@ -6539,6 +6541,18 @@ Get managed ca certificate
 Test wal archive target
 
 **Usage:** `services test-wal-archive-target <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `services wal-alarm-coverage`
+
+Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it
+
+**Usage:** `services wal-alarm-coverage <id> [options]`
 
 **Options:**
 

@@ -64,6 +64,7 @@ interface RouteUpdateOptions {
   projects?: string
   sources?: string
   enabled?: string
+  expectedUpdatedAt?: string
   json?: boolean
 }
 
@@ -665,6 +666,7 @@ export function registerNotificationsCommands(program: Command): void {
     .option('--projects <projects>', `${ROUTE_PROJECTS_HELP}; replaces the current filter, "" forwards every project`)
     .option('--sources <sources>', `${ROUTE_SOURCES_HELP}; replaces the current filter, "" forwards every kind`)
     .option('--enabled <enabled>', 'Enable or disable (true/false)')
+    .option('--expected-updated-at <time>', 'Change the route only if it was last saved at this time (its updated_at in `routes show --json`); refused when someone saved it since')
     .option('--json', 'Output in JSON format')
     .action(updateRoute)
 
@@ -1680,7 +1682,10 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
     })
     if (enableError || !enabledRoute) {
       throw new Error(
-        `Route ${data.id} was created with its filters but left disabled: enabling it failed (${getErrorMessage(enableError)}). Enable it with: temps notifications routes update --id ${data.id} --enabled true`
+        // The version is in the command too: run after someone changed the
+        // route, it is refused again instead of enabling a route whose
+        // filters may be gone.
+        `Route ${data.id} was created disabled, with its filters, and could not be enabled (${getErrorMessage(enableError) ?? 'no response'}). Check it with: temps notifications routes show --id ${data.id}. If it is still disabled and as you created it, enable it with: temps notifications routes update --id ${data.id} --enabled true --expected-updated-at ${data.updated_at}`
       )
     }
     if (!routeHasFilters(enabledRoute)) {
@@ -1740,6 +1745,7 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
         projects: options.projects !== undefined ? parseRouteProjects(options.projects) : undefined,
         sources: options.sources !== undefined ? parseRouteSources(options.sources) : undefined,
         enabled: parsedEnabled ?? undefined,
+        expected_updated_at: options.expectedUpdatedAt ?? undefined,
       },
     })
     if (error) {

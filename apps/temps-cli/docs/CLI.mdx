@@ -2401,6 +2401,7 @@ Update a notification route
 | `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as &lt;project_id>:&lt;environment_id>; replaces the current filter, "" forwards every project | - | No |
 | `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform; replaces the current filter, "" forwards every kind | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
+| `--expected-updated-at <time>` | Change the route only if it was last saved at this time (its updated_at in `routes show --json`); refused when someone saved it since | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `notifications routes remove` (alias: `rm`)
