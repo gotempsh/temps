@@ -21,25 +21,11 @@ import { SecurityPage } from './SecurityPage'
 installBrowserWindow()
 afterEach(cleanup)
 
-test('the session lifetime cannot be edited while a save is in flight', async () => {
-  // The save reads the stored settings before it writes; holding that read
-  // keeps the save in flight.
-  let saving = false
-  let finishSave: () => void = () => {}
-  mockApi({
-    'GET /settings': async () => {
-      if (saving) {
-        await new Promise<void>((resolve) => {
-          finishSave = resolve
-        })
-      }
-      return jsonResponse({ session_lifetime_hours: 168 })
-    },
-  })
+function renderPage() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
-  const view = render(
+  return render(
     <AuthContext.Provider
       value={{
         user: { id: 1, role: 'admin' } as UserResponse,
@@ -58,6 +44,24 @@ test('the session lifetime cannot be edited while a save is in flight', async ()
       </QueryClientProvider>
     </AuthContext.Provider>
   )
+}
+
+test('the session lifetime cannot be edited while a save is in flight', async () => {
+  // The save reads the stored settings before it writes; holding that read
+  // keeps the save in flight.
+  let saving = false
+  let finishSave: () => void = () => {}
+  mockApi({
+    'GET /settings': async () => {
+      if (saving) {
+        await new Promise<void>((resolve) => {
+          finishSave = resolve
+        })
+      }
+      return jsonResponse({ session_lifetime_hours: 168 })
+    },
+  })
+  const view = renderPage()
   const lifetime = () =>
     view.container.querySelector<HTMLInputElement>('#session-lifetime-hours')!
   await waitFor(() => expect(lifetime().value).toBe('168'))
@@ -79,4 +83,43 @@ test('the session lifetime cannot be edited while a save is in flight', async ()
     finishSave()
   })
   await waitFor(() => expect(lifetime().readOnly).toBe(false))
+})
+
+test('requiring a second factor from everybody is saved on its own', async () => {
+  const stored = {
+    preview_domain: 'apps.example.test',
+    session_lifetime_hours: 168,
+    require_mfa_for_all_users: false,
+    require_mfa_for_admins: false,
+  }
+  const saves: Record<string, unknown>[] = []
+  mockApi({
+    'GET /settings': () => jsonResponse(stored),
+    'GET /users': () =>
+      jsonResponse([
+        { user: { id: 1, mfa_enabled: true }, roles: [{ name: 'admin' }] },
+        { user: { id: 2, mfa_enabled: false }, roles: [{ name: 'user' }] },
+      ]),
+    'PUT /settings': async (request: Request) => {
+      const body = (await request.json()) as Record<string, unknown>
+      saves.push(body)
+      return jsonResponse({ ...stored, ...body })
+    },
+  })
+  const view = renderPage()
+  const everybody = await waitFor(() =>
+    view.getByRole('switch', { name: 'Everybody' })
+  )
+  await waitFor(() =>
+    expect(view.queryByText('1 person has no second factor')).not.toBeNull()
+  )
+  await act(async () => {
+    fireEvent.click(everybody)
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  })
+  await waitFor(() => expect(saves).toHaveLength(1))
+  expect(saves[0].require_mfa_for_all_users).toBe(true)
+  expect(saves[0].require_mfa_for_admins).toBeUndefined()
 })

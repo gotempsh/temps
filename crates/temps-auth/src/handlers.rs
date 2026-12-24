@@ -1256,8 +1256,23 @@ pub async fn login(
                 ));
             }
 
+            // Somebody without a second factor who needs one sets it up from
+            // the same pending challenge (`POST /auth/mfa-enrollment`). An
+            // administrator who may not do that with a password was refused
+            // above, by `login`.
+            let enrolment_required = state
+                .auth_service
+                .requires_mfa_enrollment(user.id)
+                .await
+                .map_err(|error| {
+                    error!(user_id = user.id, %error, "Failed to decide whether a sign-in needs a second factor");
+                    problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                        .with_title("Authentication Error")
+                        .with_detail("Could not check the sign-in rules. Please try again.")
+                })?;
+
             // Check if user has MFA enabled
-            if user.mfa_enabled {
+            if user.mfa_enabled || enrolment_required {
                 // Create temporary MFA session
                 match state
                     .auth_service
@@ -1324,10 +1339,15 @@ pub async fn login(
                             headers,
                             Json(AuthResponse {
                                 success: false,
-                                message: "MFA authentication required".to_string(),
+                                message: if enrolment_required {
+                                    "Set up two-factor authentication to finish signing in"
+                                        .to_string()
+                                } else {
+                                    "MFA authentication required".to_string()
+                                },
                                 user_id: None,
                                 mfa_required: true,
-                                mfa_enrollment_required: false,
+                                mfa_enrollment_required: enrolment_required,
                                 mfa_setup: None,
                                 password_change_required: false,
                             }),
@@ -2802,7 +2822,7 @@ async fn reset_user_mfa(
     // lookup is logged and reported as "not blocked" instead of failing it.
     let password_sign_in_blocked = match app_state
         .auth_service
-        .requires_mfa_enrollment(user_id)
+        .password_sign_in_blocked(user_id)
         .await
     {
         Ok(blocked) => blocked,

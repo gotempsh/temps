@@ -260,6 +260,11 @@ pub enum UserServiceError {
     SsoChallengeEnded { user_id: i32 },
 
     #[error(
+        "Administrator {user_id} may not set up a second factor with a password alone on this instance"
+    )]
+    PasswordMfaSetupForbidden { user_id: i32 },
+
+    #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
     )]
     MfaLocked {
@@ -1545,7 +1550,7 @@ impl UserService {
         // commit. That holds whether or not the revocation takes the user
         // lock (provider teardown does not).
         if let MfaSetupReauth::SsoSignInChallenge(token) = reauth {
-            let live = temps_entities::sessions::Entity::find()
+            let challenge = temps_entities::sessions::Entity::find()
                 .filter(
                     temps_entities::sessions::Column::SessionToken
                         .eq(crate::auth_service::stored_session_token(token)),
@@ -1559,13 +1564,26 @@ impl UserService {
                 // on a revocation that then rolls back, and a cutoff taken
                 // before that wait would accept a challenge that expired
                 // during it.
-                .is_some_and(|challenge| challenge.expires_at > Utc::now());
-            if !live {
+                .filter(|challenge| challenge.expires_at > Utc::now());
+            let Some(challenge) = challenge else {
                 warn!(
                     user_id,
                     "MFA enrolment refused: its single sign-on challenge ended while the second factor was prepared"
                 );
                 return Err(UserServiceError::SsoChallengeEnded { user_id });
+            };
+            // A password challenge also stands on the rule for
+            // administrators, which may have been turned on, or come to cover
+            // this user, while the second factor was prepared.
+            if !crate::auth_service::opened_by_sso(&challenge)
+                && crate::auth_service::password_may_not_set_up_mfa_on(&transaction, user_id)
+                    .await?
+            {
+                warn!(
+                    user_id,
+                    "MFA enrolment refused: administrators may not set up a second factor with a password alone"
+                );
+                return Err(UserServiceError::PasswordMfaSetupForbidden { user_id });
             }
         }
 

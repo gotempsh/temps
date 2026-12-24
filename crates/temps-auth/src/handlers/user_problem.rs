@@ -161,6 +161,11 @@ impl From<UserServiceError> for Problem {
             UserServiceError::SsoChallengeEnded { .. } => problem_new(StatusCode::UNAUTHORIZED)
                 .with_title("Sign-in Challenge Ended")
                 .with_detail(err.to_string()),
+            UserServiceError::PasswordMfaSetupForbidden { .. } => {
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_title("Enrolment Not Available")
+                    .with_detail(err.to_string())
+            }
         }
     }
 }

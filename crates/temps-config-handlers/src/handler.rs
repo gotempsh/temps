@@ -696,6 +696,11 @@ pub struct AppSettingsResponse {
     /// SSO/OIDC sign-in issues them a session.
     pub require_mfa_for_admins: bool,
 
+    /// When enabled, everybody needs a second factor to sign in. Whoever has
+    /// none sets it up while signing in, and sessions that began without one
+    /// stop working. API keys and CLI logins are not affected.
+    pub require_mfa_for_all_users: bool,
+
     /// How long a console session lasts after sign-in, in hours (1 to 2160,
     /// default 168). Applies to sessions issued after a change.
     pub session_lifetime_hours: u32,
@@ -1410,6 +1415,7 @@ impl From<AppSettings> for AppSettingsResponse {
             trusted_private_networks: settings.trusted_private_networks,
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            require_mfa_for_all_users: settings.require_mfa_for_all_users,
             session_lifetime_hours: settings.session_lifetime_hours,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
@@ -2710,6 +2716,31 @@ fn preserve_omitted_security_fields(incoming: &mut AppSettings, current: &AppSet
     if incoming.trust_loopback_forwarded_ip.is_none() {
         incoming.trust_loopback_forwarded_ip = current.trust_loopback_forwarded_ip;
     }
+}
+
+/// Requiring a second factor from everybody ends the sessions of whoever has
+/// none. The administrator turning it on needs one already, so that at least
+/// one administrator can still sign in without setting anything up.
+fn refuse_mfa_rule_by_someone_without_mfa(
+    auth: &temps_auth::AuthContext,
+    stored: &AppSettings,
+    next: &AppSettings,
+) -> Result<(), Problem> {
+    let turning_on = next.require_mfa_for_all_users && !stored.require_mfa_for_all_users;
+    if !turning_on || auth.user.as_ref().is_some_and(|user| user.mfa_enabled) {
+        return Ok(());
+    }
+    Err(ErrorBuilder::new(StatusCode::CONFLICT)
+        .type_("https://temps.sh/probs/own-mfa-required")
+        .title("Set Up Your Own Second Factor First")
+        .detail(
+            "Requiring a second factor from everybody would sign you out, because your account \
+             has none. Set up two-factor authentication for your account, then turn this on. \
+             Nothing was saved.",
+        )
+        .value("error_code", "OWN_MFA_REQUIRED")
+        .value("field", "require_mfa_for_all_users")
+        .build())
 }
 
 /// Restore every value the GET response masks or elides, so a client that
@@ -4121,6 +4152,8 @@ async fn save_settings(
             .value("field", "session_lifetime_hours")
             .build()
     })?;
+
+    refuse_mfa_rule_by_someone_without_mfa(auth, &stored_settings, &settings)?;
 
     // Merge the `cloud` block *before* the guard comparison below, not after:
     // a save that never mentioned `cloud` is not a request to widen the spend
@@ -8922,6 +8955,90 @@ mod tests {
             2,
             "one record per save, none for the merge that was redone"
         );
+    }
+
+    /// Requiring a second factor from everybody needs an administrator who has
+    /// one, so nobody signs the last working administrator out; turning it off
+    /// and saving anything else needs none.
+    #[tokio::test]
+    async fn requiring_a_second_factor_from_everybody_needs_ones_own_first() {
+        use tower::ServiceExt;
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping second factor settings test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let save = |mfa_enabled: bool, body: serde_json::Value| {
+            let state = state.clone();
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(temps_auth::AuthContext::new_session(
+                    rotation_test_user(mfa_enabled),
+                    temps_auth::Role::Admin,
+                ))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            async move {
+                let response = configure_routes()
+                    .with_state(state)
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, body)
+            }
+        };
+        let required = || async {
+            state
+                .config_service
+                .get_settings_uncached()
+                .await
+                .unwrap()
+                .require_mfa_for_all_users
+        };
+        let on = serde_json::json!({ "require_mfa_for_all_users": true });
+        let off = serde_json::json!({ "require_mfa_for_all_users": false });
+
+        let (status, refused) = save(false, on.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error_code"], "OWN_MFA_REQUIRED", "{refused}");
+        assert_eq!(refused["field"], "require_mfa_for_all_users", "{refused}");
+
+        assert!(!required().await, "nothing saved");
+
+        let (status, saved) = save(true, on).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(required().await);
+
+        // Already on: an unrelated save does not trip over the rule.
+        let (status, saved) =
+            save(false, serde_json::json!({ "session_lifetime_hours": 24 })).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(required().await);
+
+        let (status, saved) = save(false, off).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(!required().await);
     }
 
     #[tokio::test]
