@@ -18,6 +18,8 @@ use tracing::{debug, info, warn};
 
 mod cloud_external_url;
 mod hostname_claim;
+mod second_factor_rule;
+pub use second_factor_rule::another_administrator_has_mfa;
 
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
 
@@ -287,6 +289,12 @@ pub enum ConfigServiceError {
          nothing was written: merge the change onto the settings as they are now and save again"
     )]
     MergeBaseMoved,
+
+    #[error(
+        "Platform settings (row 1) were not saved: require_mfa_for_all_users would sign every \
+         administrator out, because no active administrator has a second factor"
+    )]
+    NoAdministratorHasSecondFactor,
 
     #[error("Failed to read external TLS policy from settings row 1: {source}")]
     ExternalTlsSettingDatabase {
@@ -2423,6 +2431,21 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // (`PUT /settings/shield`), which audits each change.
         settings.shield = locked_settings.shield.clone();
         preserve_provider_credential_proof(&mut settings, &locked_settings);
+
+        match second_factor_rule::locks_every_administrator_out(&txn, &locked_settings, &settings)
+            .await
+        {
+            Ok(false) => {}
+            refused => {
+                if let Err(rollback) = txn.rollback().await {
+                    warn!(%rollback, "Failed to roll back refused settings update");
+                }
+                return Err(match refused {
+                    Err(error) => error.into(),
+                    Ok(_) => ConfigServiceError::NoAdministratorHasSecondFactor,
+                });
+            }
+        }
 
         // The handler checked that a new public ingress hostname was free, but
         // before this transaction. Status page hostnames (#1412) are claimed

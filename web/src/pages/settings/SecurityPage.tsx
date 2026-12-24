@@ -26,6 +26,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { AdminGateCard } from '@/components/settings/AdminGateCard'
+import { SecondFactorSettings } from '@/components/settings/SecondFactorSettings'
 import {
   SecuritySettings,
   type SecuritySettingsFormData as SecurityFormData,
@@ -88,6 +89,8 @@ export function SecurityPage() {
       block_unrouted_hosts: true,
       unrouted_allowed_hosts_text: '',
       session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
+      require_mfa_for_all_users: false,
+      require_mfa_for_admins: false,
     },
   })
 
@@ -168,6 +171,9 @@ export function SecurityPage() {
           ).join('\n'),
           session_lifetime_hours:
             settings.session_lifetime_hours ?? DEFAULT_SESSION_LIFETIME_HOURS,
+          require_mfa_for_all_users:
+            settings.require_mfa_for_all_users ?? false,
+          require_mfa_for_admins: settings.require_mfa_for_admins ?? false,
         },
         { keepDirtyValues: true }
       )
@@ -181,6 +187,8 @@ export function SecurityPage() {
       loopback_ja4_header,
       block_unrouted_hosts,
       unrouted_allowed_hosts_text,
+      require_mfa_for_all_users,
+      require_mfa_for_admins,
       ...rest
     } = data
     try {
@@ -188,6 +196,13 @@ export function SecurityPage() {
         ...rest,
         ...(dirtyFields.trusted_proxy_cidrs_text
           ? { trusted_proxy_cidrs: parseProxyRanges(trusted_proxy_cidrs_text) }
+          : {}),
+        // Only when changed: the server checks the person turning a rule on.
+        ...(dirtyFields.require_mfa_for_all_users
+          ? { require_mfa_for_all_users }
+          : {}),
+        ...(dirtyFields.require_mfa_for_admins
+          ? { require_mfa_for_admins }
           : {}),
         loopback_ja4_header: loopback_ja4_header.trim() || null,
         unrouted_hosts: {
@@ -296,6 +311,11 @@ export function SecurityPage() {
             )}
           </div>
         </SettingsSection>
+        <SecondFactorSettings
+          control={control}
+          setValue={setValue}
+          saving={isSubmitting}
+        />
         <SettingsSection
           id="setting-response-branding"
           title="Response privacy"

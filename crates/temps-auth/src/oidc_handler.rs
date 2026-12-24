@@ -834,8 +834,8 @@ async fn complete_oidc_login(
         return Ok((headers, Redirect::to("/auth/change-password")).into_response());
     }
 
-    // `require_mfa_for_admins` covers single sign-on too: an administrator
-    // without a Temps second factor gets the pending challenge instead of a
+    // The second-factor rules cover single sign-on too: whoever they apply to
+    // and has no Temps second factor gets the pending challenge instead of a
     // session, and enrols from it (`POST /auth/mfa-enrollment`) before
     // `POST /auth/verify-mfa` issues the session. A pending challenge
     // authenticates nothing, so until then the sign-in can be used for

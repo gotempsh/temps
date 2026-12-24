@@ -90,9 +90,9 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 /// has them enrol before it issues a session. Sessions issued before the
 /// setting was turned on are not touched, so an admin holding one keeps
 /// `users.mfa_enabled == false` and passes this gate without a challenge
-/// until it expires. Closing that window requires revoking those sessions,
-/// or registering a custom [`SensitiveActionAuthorizer`] that denies
-/// unenrolled principals.
+/// until it expires. `AppSettings::require_mfa_for_all_users` closes that
+/// window: while it is on, no session of a user without a second factor is
+/// accepted, so every session that reaches this gate can be challenged.
 pub struct DefaultSensitiveActionAuthorizer {
     db: Arc<sea_orm::DatabaseConnection>,
 }

@@ -75,4 +75,6 @@ pub use service::{
     PIPELINE_LOGS_DIR_NAME,
 };
 // Used by the settings handlers in `temps-config-handlers`.
-pub use service::{preserve_provider_credential_proof, rebase_on_cloud_external_url};
+pub use service::{
+    another_administrator_has_mfa, preserve_provider_credential_proof, rebase_on_cloud_external_url,
+};

@@ -159,6 +159,8 @@ impl ProjectService {
     /// Reinstall (or install for the first time) a GitLab webhook for a project.
     /// Called by `POST /projects/{id}/gitlab/reinstall-webhook`.
     pub async fn reinstall_gitlab_webhook(&self, project_id: i32) -> Result<i32, ProjectError> {
+        // The project is read once a running change has stored its webhooks.
+        let webhook_turn = self.webhook_turn(project_id).await?;
         let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
             .await?
@@ -211,6 +213,8 @@ impl ProjectService {
         active_project.gitlab_webhook_id = Set(Some(hook_id as i32));
         active_project.gitlab_webhook_signing_token = Set(Some(encrypted_token));
         active_project.update(self.db.as_ref()).await?;
+
+        webhook_turn.release().await;
 
         info!(
             "Reinstalled GitLab webhook {} for project {}",

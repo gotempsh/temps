@@ -1139,6 +1139,36 @@ fn legacy_settings_json_without_require_mfa_for_admins_deserializes() {
     assert!(!parsed.require_mfa_for_admins);
 }
 
+/// Who needs a second factor, and who may set one up with a password alone.
+#[test]
+fn the_mfa_rules_combine_with_the_administrator_rule_as_the_stricter_one() {
+    let rules = |admins, everyone| AppSettings {
+        require_mfa_for_admins: admins,
+        require_mfa_for_all_users: everyone,
+        ..AppSettings::default()
+    };
+    // (admins, everyone, is_admin) -> (required, a password may enrol)
+    for ((admins, everyone, is_admin), expected) in [
+        ((false, false, true), (false, false)),
+        ((true, false, false), (false, false)),
+        ((true, false, true), (true, false)),
+        ((false, true, false), (true, true)),
+        ((false, true, true), (true, true)),
+        ((true, true, false), (true, true)),
+        ((true, true, true), (true, false)),
+    ] {
+        let settings = rules(admins, everyone);
+        assert_eq!(
+            (
+                settings.requires_mfa(is_admin),
+                settings.enrols_mfa_with_password(is_admin)
+            ),
+            expected,
+            "admins={admins} everyone={everyone} is_admin={is_admin}"
+        );
+    }
+}
+
 #[test]
 fn require_mfa_for_admins_round_trips_through_json() {
     let s = AppSettings {
@@ -1480,10 +1510,12 @@ fn session_settings_survive_a_malformed_sibling_section() {
     let stored = AppSettings::from_json(serde_json::json!({
         "session_lifetime_hours": 1,
         "require_mfa_for_admins": true,
+        "require_mfa_for_all_users": true,
         "trusted_proxy_cidrs": 42
     }));
     assert_eq!(stored.session_lifetime_hours, 1);
     assert!(stored.require_mfa_for_admins);
+    assert!(stored.require_mfa_for_all_users);
 
     // Absent or null is the default, as on a clean read.
     for absent in [
@@ -1496,6 +1528,7 @@ fn session_settings_survive_a_malformed_sibling_section() {
             default_session_lifetime_hours()
         );
         assert!(!settings.require_mfa_for_admins);
+        assert!(!settings.require_mfa_for_all_users);
     }
 
     // A lifetime that is itself unreadable is the shortest one, never the

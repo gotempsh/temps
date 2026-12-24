@@ -139,6 +139,7 @@ pub mod feature_flag_environments;
 pub mod feature_flags;
 pub mod funnel_steps;
 pub mod funnels;
+pub mod git_connection_scope;
 pub mod git_provider_connections;
 pub mod git_providers;
 pub mod github_manifest_states;
