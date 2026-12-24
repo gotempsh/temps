@@ -74,6 +74,13 @@ pub fn configure_routes() -> Router<Arc<RegistryLoginsAppState>> {
 
 impl From<RegistryLoginError> for Problem {
     fn from(error: RegistryLoginError) -> Self {
+        if let RegistryLoginError::Settings {
+            source: temps_config::ConfigServiceError::ChangeRefused(refusal),
+            ..
+        } = &error
+        {
+            return refusal.to_problem();
+        }
         let (status, title) = match &error {
             RegistryLoginError::NotFound { .. } => {
                 (StatusCode::NOT_FOUND, "Registry Login Not Found")

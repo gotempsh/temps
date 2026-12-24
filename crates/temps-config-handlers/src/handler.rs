@@ -1964,6 +1964,9 @@ async fn rotate_cluster_ca(
                     .detail("The active cluster CA state is incomplete or invalid. Check the server logs and restore the control-plane settings backup before retrying.")
                     .build()
             }
+            ClusterCaError::Settings(ConfigServiceError::ChangeRefused(refusal)) => {
+                refusal.to_problem()
+            }
             error => {
                 error!(%error, "Failed to rotate cluster CA");
                 ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -2066,6 +2069,23 @@ fn enrollment_error_to_problem(e: temps_config::enrollment_tokens::EnrollmentErr
     }
 }
 
+/// Why `token` was not created: the CA it depends on could not be made.
+fn cluster_ca_problem(error: temps_config::cluster_ca::ClusterCaError, token: &str) -> Problem {
+    if let temps_config::cluster_ca::ClusterCaError::Settings(error) = &error {
+        if let Some(refused) = error.refusal_problem() {
+            return refused;
+        }
+    }
+    error!(%error, "Failed to initialize the cluster CA before creating the {token}");
+    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .title("Cluster CA Initialization Failed")
+        .detail(format!(
+            "The {token} was not created because the cluster trust root could not be \
+             initialized. Check the server logs for details."
+        ))
+        .build()
+}
+
 /// Mint a short-lived, single-use node enrollment token.
 #[utoipa::path(
     tag = "Settings",
@@ -2095,13 +2115,7 @@ async fn mint_enrollment_token(
         &app_state.encryption_service,
     )
     .await
-    .map_err(|error| {
-        error!(%error, "Failed to initialize cluster CA before enrollment-token minting");
-        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .title("Cluster CA Initialization Failed")
-            .detail("The enrollment token was not created because the cluster trust root could not be initialized. Check the server logs for details.")
-            .build()
-    })?;
+    .map_err(|error| cluster_ca_problem(error, "enrollment token"))?;
     let ca_fingerprint = Some(
         temps_core::node_pki::ca_fingerprint_sha256(&cluster_ca.cert_pem).map_err(|error| {
             error!(%error, "Failed to fingerprint initialized cluster CA");
@@ -4808,6 +4822,9 @@ async fn save_settings(
                 .build()
                 .into())
         }
+        Err(temps_config::ConfigServiceError::ChangeRefused(refusal)) => {
+            Err(refusal.to_problem().into())
+        }
         Err(e) => {
             tracing::error!("Failed to update settings: {}", e);
             Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -4899,13 +4916,7 @@ async fn generate_join_token(
         &app_state.encryption_service,
     )
     .await
-    .map_err(|error| {
-        error!(%error, "Failed to initialize cluster CA before join-token generation");
-        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .title("Cluster CA Initialization Failed")
-            .detail("The join token was not created because the cluster trust root could not be initialized. Check the server logs for details.")
-            .build()
-    })?;
+    .map_err(|error| cluster_ca_problem(error, "join token"))?;
 
     // Generate a random 32-byte token as hex
     let plaintext_token = {
@@ -4921,6 +4932,9 @@ async fn generate_join_token(
         .set_join_token_hash(Some(token_hash))
         .await
         .map_err(|e| {
+            if let Some(refused) = e.refusal_problem() {
+                return refused;
+            }
             error!("Failed to store join token hash: {}", e);
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Settings Error")
@@ -4975,6 +4989,9 @@ async fn revoke_join_token(
         .set_join_token_hash(None)
         .await
         .map_err(|e| {
+            if let Some(refused) = e.refusal_problem() {
+                return refused;
+            }
             error!("Failed to revoke join token: {}", e);
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Settings Error")
@@ -5877,6 +5894,24 @@ mod tests {
                 "{field}: detail must name the setting, got {detail:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_cluster_ca_keeps_its_reason_and_other_failures_stay_internal() {
+        use temps_config::{cluster_ca::ClusterCaError, ConfigServiceError};
+        let refused = ClusterCaError::Settings(ConfigServiceError::ChangeRefused(
+            temps_core::settings_refusal::SettingsWriteRefusal::Refused {
+                reason: "Not on this instance.".to_string(),
+            },
+        ));
+        let problem = cluster_ca_problem(refused, "join token");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["detail"], "Not on this instance.");
+
+        let failed = ClusterCaError::Pki("10.0.0.1 is unreachable".to_string());
+        let problem = cluster_ca_problem(failed, "join token");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!problem.body["detail"].to_string().contains("10.0.0.1"));
     }
 
     #[test]
