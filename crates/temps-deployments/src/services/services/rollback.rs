@@ -681,6 +681,7 @@ impl DeploymentService {
                     // The project's container security opt-in, as it is now:
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())
+                    .read_only_root(project.read_only_root())
                     // ADR 045: the same audit sink an ordinary deploy uses, so a
                     // rollback/promotion that mounts the socket is recorded rather
                     // than only logged.
@@ -737,6 +738,9 @@ impl DeploymentService {
                 );
                 std::collections::HashMap::new()
             };
+            let deploy_job_model = self
+                .record_reuse_variables(deploy_job_model, &resolved_env)
+                .await?;
             deploy_builder = deploy_builder.environment_variables(resolved_env.clone());
 
             deploy_builder = self
@@ -803,8 +807,6 @@ impl DeploymentService {
 
                     // Update deploy job record to Success
                     let mut active_job: deployment_jobs::ActiveModel = deploy_job_model.into();
-                    active_job.job_config =
-                        Set(self.sealed_reuse_variables(rollback_deployment_id, &resolved_env));
                     active_job.status = Set(temps_entities::types::JobStatus::Success);
                     active_job.finished_at = Set(Some(chrono::Utc::now()));
                     let _ = active_job.update(self.db.as_ref()).await;

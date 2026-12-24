@@ -14,9 +14,11 @@ use clap::Args;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use std::fs;
 use std::io::{self, Write};
+mod completion;
+mod console_access;
 mod eager_dns;
 mod generated_hostname;
 use eager_dns::issuance_contact;
@@ -24,6 +26,7 @@ use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopb
 use std::path::{Path, PathBuf};
 use temps_auth::UserService;
 use temps_config::AppSettings;
+use temps_core::outbound::OutboundCall;
 use temps_core::{url_validation::validate_ipv4, EncryptionService};
 use temps_dns::providers::credentials::{
     AzureCredentials, CloudflareCredentials, DigitalOceanCredentials, GcpCredentials,
@@ -279,6 +282,9 @@ pub struct SetupCommand {
     /// pools, which run out after about 31 networks
     #[arg(long)]
     pub skip_docker_address_pools: bool,
+
+    #[command(flatten)]
+    pub console_access: console_access::ConsoleAccessArgs,
 }
 
 fn generate_secure_password() -> String {
@@ -809,6 +815,12 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
+    // Setup puts the address in A records and generated names, which hold
+    // IPv4 only; an IPv6 address entered in the settings is of no use here.
+    if let Some(address @ std::net::IpAddr::V4(_)) = temps_core::outbound::public_address() {
+        return Ok(address.to_string());
+    }
+    temps_core::outbound::permit(OutboundCall::PublicIpLookup)?;
     let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
@@ -1310,6 +1322,8 @@ async fn import_external_certificate(
 ) -> anyhow::Result<domains::Model> {
     use chrono::Utc;
 
+    let domain = crate::commands::domain::storable_domain_name(domain)?;
+    let domain = domain.as_str();
     let is_wildcard = domain.starts_with("*.");
 
     // Encrypt the private key
@@ -1318,10 +1332,7 @@ async fn import_external_certificate(
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(domain))
-        .one(db)
-        .await?;
+    let existing = domains::find_live(db, domain).await?;
 
     if let Some(existing_domain) = existing {
         // Update existing domain
@@ -1336,7 +1347,11 @@ async fn import_external_certificate(
         domain_update.verification_method = Set("manual".to_string());
         domain_update.updated_at = Set(Utc::now());
 
-        let updated = domain_update.update(db).await?;
+        // An order placed before this import is never finalized over it.
+        let txn = db.begin().await?;
+        let updated = domain_update.update(&txn).await?;
+        temps_entities::acme_orders::supersede_pending(&txn, updated.id).await?;
+        txn.commit().await?;
         Ok(updated)
     } else {
         // Create new domain
@@ -1647,6 +1662,16 @@ impl SetupCommand {
     }
 
     pub fn execute(self) -> anyhow::Result<()> {
+        self.console_access.validate()?;
+        let console_access = console_access::ConsoleAccessStep {
+            args: self.console_access.clone(),
+            database_url: self.database_url.clone(),
+            interactive: !self.non_interactive
+                && !self.auto
+                && !matches!(self.output_format, OutputFormat::Json)
+                && super::docker_pools::stdin_is_terminal(),
+            json_output: matches!(self.output_format, OutputFormat::Json),
+        };
         let pools = DockerPoolsStep {
             skip: self.skip_docker_address_pools,
             restart_requested: self.restart_docker,
@@ -1655,12 +1680,17 @@ impl SetupCommand {
                 && !matches!(self.output_format, OutputFormat::Json),
             json_output: matches!(self.output_format, OutputFormat::Json),
         };
-        self.provision()?;
+        let completion = self.provision()?;
+        // Before Docker may restart, which can take the database with it.
+        let access = console_access.run();
+        // Reported last, and also when the list was not saved: the generated
+        // password is shown nowhere else.
+        completion.report(access.as_ref().err())?;
         pools.run();
-        Ok(())
+        access
     }
 
-    fn provision(mut self) -> anyhow::Result<()> {
+    fn provision(mut self) -> anyhow::Result<completion::Completion> {
         // Setup provisions the database it is given, never a discovered one.
         let database_url = crate::database_url_source::resolve_database_url(
             self.database_url.as_deref(),
@@ -1758,6 +1788,9 @@ impl SetupCommand {
                 print_substep(&format!("{} Database reachable", "✓".bright_green()));
                 print_substep("Running migrations...");
                 print_substep(&format!("{} Migrations applied", "✓".bright_green()));
+                // Running setup again on a private server asks no third party
+                // for its address.
+                rt.block_on(temps_config::private_server::publish_stored(&db))?;
                 db
             }
             Err(e) => {
@@ -1880,11 +1913,13 @@ impl SetupCommand {
             println!();
         }
 
-        let wildcard_domain = self.wildcard_domain.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
-            )
-        })?;
+        let wildcard_domain = temps_domains::normalize_domain_name(
+            self.wildcard_domain.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
+                )
+            })?,
+        );
 
         // Initialize roles (admin, user)
         print_section("Initializing Roles");
@@ -2273,14 +2308,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         // Check if SSL provisioning is skipped
@@ -2400,14 +2435,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         // SSL Certificate Provisioning
@@ -2578,13 +2613,8 @@ impl SetupCommand {
                         "{} Domain already exists, using existing record",
                         "ℹ".bright_blue()
                     ));
-                    rt.block_on(async {
-                        domains::Entity::find()
-                            .filter(domains::Column::Domain.eq(&wildcard_domain))
-                            .one(db.as_ref())
-                            .await
-                    })?
-                    .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
+                    rt.block_on(domains::find_live(db.as_ref(), &wildcard_domain))?
+                        .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
                 } else {
                     println!();
                     return Err(anyhow::anyhow!("Failed to create domain: {}", e));
@@ -2624,14 +2654,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         };
 
         // Step 4: Request DNS-01 challenge from Let's Encrypt
@@ -2667,14 +2697,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         print_substep(&format!(
@@ -3114,25 +3144,15 @@ impl SetupCommand {
         }
         println!();
 
-        finish_setup(
-            &user,
-            &password,
-            &wildcard_domain,
-            self.non_interactive,
-            self.admin_password.is_some(),
-            &self.output_format,
-        )
+        Ok(completion::Completion {
+            user,
+            password,
+            wildcard_domain,
+            non_interactive: self.non_interactive,
+            password_was_provided: self.admin_password.is_some(),
+            output_format: self.output_format,
+        })
     }
-}
-
-/// JSON output structure for automation
-#[derive(serde::Serialize)]
-struct SetupResult {
-    success: bool,
-    admin_email: String,
-    admin_password: Option<String>,
-    wildcard_domain: String,
-    message: String,
 }
 
 /// Docker's address pool, configured once setup succeeded (the server is
@@ -3184,134 +3204,41 @@ impl DockerPoolsStep {
     }
 }
 
-fn finish_setup(
-    user: &users::Model,
-    password: &str,
-    wildcard_domain: &str,
-    non_interactive: bool,
-    password_was_provided: bool,
-    output_format: &OutputFormat,
-) -> anyhow::Result<()> {
-    // JSON output for automation
-    if matches!(output_format, OutputFormat::Json) {
-        let result = SetupResult {
-            success: true,
-            admin_email: user.email.clone(),
-            admin_password: if password.is_empty() {
-                None
-            } else {
-                Some(password.to_string())
-            },
-            wildcard_domain: wildcard_domain.to_string(),
-            message: "Setup completed successfully".to_string(),
-        };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&result)
-                .unwrap_or_else(|_| r#"{"success":true}"#.to_string())
-        );
-        return Ok(());
-    }
-
-    // Text output (default)
-    print_section("Setup Complete!");
-
-    println!();
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!("{}", "   🎉 Temps is ready to use!".bright_white().bold());
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!();
-
-    println!(
-        "{} {}",
-        "Wildcard Domain:".bright_white().bold(),
-        wildcard_domain.bright_cyan()
-    );
-
-    // Only show password and prompt if password was auto-generated (not user-provided)
-    // and we're not in non-interactive mode
-    let show_password_prompt = !password.is_empty() && !password_was_provided;
-
-    if show_password_prompt {
-        println!(
-            "{} {}",
-            "Admin Email:".bright_white().bold(),
-            user.email.bright_cyan()
-        );
-        println!(
-            "{} {}",
-            "Admin Password:".bright_white().bold(),
-            password.bright_yellow().bold()
-        );
-        println!();
-        println!(
-            "{}",
-            "⚠️  IMPORTANT: Save this password now!"
-                .bright_yellow()
-                .bold()
-        );
-        println!(
-            "{}",
-            "This is the only time it will be displayed.".bright_white()
-        );
-        println!();
-
-        if !non_interactive {
-            loop {
-                if ask_confirmation("Have you saved the password? (y/n):")? {
-                    break;
-                }
-                println!();
-                println!(
-                    "{} {}",
-                    "Password:".bright_white().bold(),
-                    password.bright_yellow().bold()
-                );
-                println!();
-            }
-        }
-    } else if !password.is_empty() {
-        // Password was provided by user, just show email
-        println!(
-            "{} {}",
-            "Admin Email:".bright_white().bold(),
-            user.email.bright_cyan()
-        );
-    }
-
-    println!();
-    println!("{}", "Next steps:".bright_white().bold());
-    println!();
-    println!("   {} Start the server:", "1.".bright_cyan());
-    println!(
-        "      {} TEMPS_DATABASE_URL=<URL> temps serve",
-        "$".bright_cyan()
-    );
-    println!();
-    println!(
-        "   {} Access the admin panel at http://localhost:3000",
-        "2.".bright_cyan()
-    );
-    println!();
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!();
-
-    debug!("Setup completed successfully");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a private server the address is the one entered, or unknown: no
+    /// lookup service is asked.
+    #[tokio::test]
+    async fn a_private_server_does_not_look_its_public_address_up() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let error = detect_public_ip().await.unwrap_err();
+        let blocked = error.downcast_ref::<temps_core::outbound::OutboundBlocked>();
+        assert_eq!(
+            blocked.map(|blocked| blocked.call),
+            Some(OutboundCall::PublicIpLookup),
+            "{error}"
+        );
+
+        let _entered =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(detect_public_ip().await.unwrap(), "203.0.113.7");
+    }
+
+    /// Everything setup does with the address needs IPv4, so an entered IPv6
+    /// address does not stand in for it: a private server has none then.
+    #[tokio::test]
+    async fn an_entered_ipv6_address_is_not_used_for_ipv4_names() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let _entered =
+            temps_core::outbound::testing::public_address("2001:4860:4860::8888".parse().unwrap());
+        let error = detect_public_ip().await.unwrap_err();
+        assert!(
+            error.is::<temps_core::outbound::OutboundBlocked>(),
+            "{error}"
+        );
+    }
 
     #[test]
     fn a_rejected_cloudflare_token_says_to_limit_it_to_the_domain_zone() {
@@ -3415,6 +3342,21 @@ mod tests {
         .insert(db)
         .await
         .expect("failed domain inserted");
+        let ordered = temps_entities::domains::find_live(db, "imported.example.com")
+            .await
+            .expect("lookup")
+            .expect("the domain");
+        temps_entities::acme_orders::ActiveModel {
+            order_url: Set("https://ca.example.test/order/1".to_string()),
+            domain_id: Set(ordered.id),
+            email: Set("ops@example.com".to_string()),
+            status: Set("pending".to_string()),
+            identifiers: Set(serde_json::json!([])),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("order inserted");
         let encryption = EncryptionService::new(
             "0000000000000000000000000000000000000000000000000000000000000000",
         )
@@ -3439,6 +3381,13 @@ mod tests {
         assert_eq!(imported.on_demand_backoff_until, None);
         assert_eq!(imported.on_demand_failure_streak, 0);
         assert_eq!(imported.on_demand_last_failure_at, None);
+        // The order placed before it can no longer be finalized over it.
+        let order = temps_entities::acme_orders::Entity::find()
+            .one(db)
+            .await
+            .expect("lookup")
+            .expect("the order stays");
+        assert_eq!(order.status, temps_entities::acme_orders::STATUS_INVALID);
     }
 
     fn parse_setup(extra_args: &[&str]) -> Box<SetupCommand> {
@@ -3449,6 +3398,29 @@ mod tests {
             panic!("expected setup command");
         };
         command
+    }
+
+    #[test]
+    fn console_access_flags_repeat_or_take_commas() {
+        let command = parse_setup(&[
+            "--console-allowed-ip",
+            "203.0.113.0/24,10.0.0.0/8",
+            "--console-allowed-ip",
+            "192.0.2.1",
+            "--console-allowed-host",
+            "console.example.com",
+        ]);
+        assert_eq!(
+            command.console_access.console_allowed_ip,
+            ["203.0.113.0/24", "10.0.0.0/8", "192.0.2.1"]
+        );
+        assert!(command.console_access.validate().is_ok());
+        assert!(
+            parse_setup(&["--console-allowed-host", "https://console.example.com"])
+                .console_access
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

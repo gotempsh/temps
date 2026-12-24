@@ -775,11 +775,17 @@ async fn delete_person_rows<C: ConnectionTrait>(
             OR session_id IN (SELECT id FROM request_sessions WHERE visitor_id = ANY({ids_bind}::int4[]))"
     );
     progress.request_logs += run(txn, "delete legacy request logs", sql, b).await? as i64;
+    // Scoped to the project the deletion was authorized for: a Speed sample
+    // of another project is never the person's, even if it names one of
+    // their visitor rows or sessions (sessions carry no project). Deleting
+    // the session below only unlinks such a sample (`ON DELETE SET NULL`).
     let mut b = Binds::default();
     let ids_bind = b.push(ids.to_vec());
     let sql = format!(
-        "DELETE FROM performance_metrics WHERE visitor_id = ANY({ids_bind}::int4[]) \
-            OR session_id IN (SELECT id FROM request_sessions WHERE visitor_id = ANY({ids_bind}::int4[]))"
+        "DELETE FROM performance_metrics WHERE project_id = {} \
+            AND (visitor_id = ANY({ids_bind}::int4[]) \
+              OR session_id IN (SELECT id FROM request_sessions WHERE visitor_id = ANY({ids_bind}::int4[])))",
+        b.push(project_id),
     );
     progress.performance_metrics = run(txn, "delete web vitals", sql, b).await? as i64;
     let mut b = Binds::default();

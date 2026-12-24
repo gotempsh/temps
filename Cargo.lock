@@ -4394,9 +4394,9 @@ dependencies = [
 
 [[package]]
 name = "git2"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddddbf932745a6be37109b6112d3ee09696106f848449069d3a57bba937ab82e"
+checksum = "c497be5cd0f0d090cea6eb2dfc4a241900a884379509ab78d7cca2a30f5b8150"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -5970,9 +5970,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.4+1.9.3"
+version = "0.19.0+2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b26f66f35e1871b22efcf7191564123d2a446ca0538cde63c23adfefa9b15b7"
+checksum = "0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750"
 dependencies = [
  "cc",
  "libc",
@@ -12945,6 +12945,7 @@ name = "temps-analytics-events"
 version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "axum",
  "chrono",
@@ -13165,6 +13166,7 @@ dependencies = [
  "temps-deployment-logs",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-migrations",
  "temps-providers",
  "temps-teams",
@@ -13353,6 +13355,7 @@ dependencies = [
  "temps-flags",
  "temps-geo",
  "temps-git",
+ "temps-image-pins",
  "temps-import",
  "temps-infra",
  "temps-ingress",
@@ -13376,6 +13379,7 @@ dependencies = [
  "temps-providers",
  "temps-proxy",
  "temps-queue",
+ "temps-registry-logins",
  "temps-revenue",
  "temps-routes",
  "temps-sandbox",
@@ -13808,6 +13812,7 @@ dependencies = [
  "temps-presets",
  "temps-providers",
  "temps-queue",
+ "temps-registry-logins",
  "temps-runtime-health",
  "temps-screenshots",
  "temps-test-utils",
@@ -13888,6 +13893,7 @@ name = "temps-docker-capture"
 version = "0.1.0-beta.68"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bollard",
  "serde_json",
  "tokio",
@@ -14358,11 +14364,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "temps-analytics",
  "temps-authz",
  "temps-core",
  "temps-entities",
  "temps-geo",
  "temps-routes",
+ "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -14492,6 +14500,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-image-pins"
+version = "0.1.0-beta.68"
+dependencies = [
+ "bollard",
+ "serde_json",
+ "temps-docker-capture",
+ "temps-docker-util",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "temps-import"
 version = "0.1.0-beta.68"
 dependencies = [
@@ -14512,10 +14532,10 @@ dependencies = [
  "temps-deployer",
  "temps-deployment-logs",
  "temps-deployments",
- "temps-docker-util",
  "temps-entities",
  "temps-environments",
  "temps-git",
+ "temps-image-pins",
  "temps-import-caprover",
  "temps-import-coolify",
  "temps-import-docker",
@@ -14526,6 +14546,7 @@ dependencies = [
  "temps-import-types",
  "temps-projects",
  "temps-providers",
+ "temps-registry-logins",
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
@@ -14736,8 +14757,10 @@ dependencies = [
  "sysinfo",
  "temps-authz",
  "temps-config",
+ "temps-connector-pins",
  "temps-core",
  "temps-entities",
+ "temps-image-pins",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -15025,6 +15048,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
  "uuid",
 ]
@@ -15160,6 +15184,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-metrics",
  "temps-network",
  "temps-node-dns",
@@ -15281,6 +15306,7 @@ dependencies = [
  "sea-orm-migration 1.1.20",
  "serde",
  "serde_json",
+ "temps-alarms",
  "temps-authz",
  "temps-cloud",
  "temps-cloud-protocol",
@@ -15579,6 +15605,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-metrics",
  "temps-migrations",
  "temps-network",
@@ -15640,6 +15667,7 @@ dependencies = [
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-service-protocol",
  "temps-test-utils",
  "temps-workload",
@@ -15678,6 +15706,7 @@ dependencies = [
  "temps-database",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-providers-core",
  "temps-providers-postgres",
  "temps-test-containers",
@@ -15827,6 +15856,7 @@ dependencies = [
  "temps-database",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-providers-core",
  "thiserror 2.0.21",
  "tokio",
@@ -15940,6 +15970,31 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "temps-registry-logins"
+version = "0.1.0-beta.68"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "reqwest 0.12.28",
+ "sea-orm 1.1.20",
+ "serde",
+ "serde_json",
+ "temps-authz",
+ "temps-config",
+ "temps-core",
+ "temps-docker-util",
+ "temps-entities",
+ "temps-test-utils",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "utoipa",
 ]
 
 [[package]]
@@ -16349,6 +16404,7 @@ dependencies = [
  "sea-orm 1.1.20",
  "serde",
  "serde_json",
+ "temps-analytics",
  "temps-authz",
  "temps-core",
  "temps-entities",
@@ -16490,8 +16546,10 @@ dependencies = [
  "temps-core",
  "temps-database",
  "temps-deployer",
+ "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
+ "temps-image-pins",
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
@@ -16715,7 +16773,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
- "temps-docker-util",
+ "temps-docker-capture",
+ "temps-image-pins",
  "temps-netpol-ebpf-common",
  "temps-workload",
  "thiserror 2.0.21",

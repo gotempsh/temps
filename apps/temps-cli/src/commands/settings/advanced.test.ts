@@ -103,6 +103,17 @@ describe('settings apply helpers', () => {
     expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
   })
 
+  test('the private server setting is refused with its own command, not silently kept', () => {
+    for (const field of ['enabled=true', 'public_address=203.0.113.7']) {
+      expect(() => mergeSettings(current, undefined, settingsAssignments([`private_server.${field}`], undefined))).toThrow(
+        /is not changed by a settings save. Use: temps settings outbound/,
+      )
+    }
+    expect(() => mergeSettings(current, { private_server: { enabled: true } }, [])).toThrow(/Use: temps settings outbound --private/)
+    const stored = { ...current, private_server: { enabled: true, public_address: null } }
+    expect(mergeSettings(stored, { private_server: { enabled: true, public_address: null } }, [])).toEqual(stored)
+  })
+
   test('a field with its own command is refused with that command', () => {
     const withGateway = { ...current, preview_gateway: { enabled: true, image: 'gateway:1' } }
     for (const value of ['false', 'true']) {
@@ -244,6 +255,16 @@ describe('temps settings (advanced)', () => {
       routes,
     )
     expect(save.bodies[0]?.body).toEqual({ allowed_hosts: [], allowed_ips: ['10.0.0.0/8', '192.0.2.1'], trust_forwarded_for: false })
+  })
+
+  test('admin-gate warns while nothing limits the console', async () => {
+    const gate = { allowed_hosts: [], allowed_ips: [], trust_forwarded_for: false, editable: true, source: 'default' }
+    const show = async (body: object) => {
+      const run = await runWithApi(registerSettingsCommands, ['settings', 'admin-gate'], { 'GET /admin/gate-settings': body })
+      return `${run.stdout}${run.stderr}`
+    }
+    expect(await show(gate)).toContain('open to everyone')
+    expect(await show({ ...gate, allowed_ips: ['10.0.0.0/8'] })).not.toContain('open to everyone')
   })
 
   test('admin-gate refuses to edit a gate set by the environment', async () => {

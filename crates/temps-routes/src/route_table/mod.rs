@@ -927,6 +927,7 @@ async fn load_status_page_hosts(
                    AND d.certificate IS NOT NULL
                    AND d.private_key IS NOT NULL
                    AND (d.expiration_time IS NULL OR d.expiration_time > now())
+                   AND d.superseded_at IS NULL
                    AND lower(d.domain) = spd.hostname,
                    FALSE
                ) AS serving
@@ -4116,6 +4117,7 @@ mod tests {
                 log_ingest_lines_per_sec: None,
                 log_ingest_kib_per_sec: None,
                 allowed_capabilities: Vec::new(),
+                read_only_root_paths: None,
                 identical_build_mode: Default::default(),
                 identical_build_scope: Default::default(),
             })

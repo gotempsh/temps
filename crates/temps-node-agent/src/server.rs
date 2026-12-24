@@ -144,6 +144,10 @@ pub fn build_router(
             post(handlers::deploy_container_v2),
         )
         .route(
+            "/agent/v3/containers/deploy",
+            post(handlers::deploy_container_v3),
+        )
+        .route(
             "/agent/containers/{id}/stop",
             post(handlers::stop_container),
         )
@@ -628,6 +632,10 @@ struct HeartbeatAck {
     /// Why the labels sent are not kept for approval either.
     #[serde(default)]
     labels_refused: Option<String>,
+    /// The control plane's private server setting. Absent from servers that
+    /// predate it, which have nothing to stop.
+    #[serde(default)]
+    private_server: bool,
 }
 
 /// Put the overlay addresses just listed into heartbeat `body`, with the
@@ -830,8 +838,10 @@ fn spawn_heartbeat_loop(
             // last accepted beat.
             let instance_reports = match &node_runtime {
                 Some(runtime) => {
-                    capacity["node_capabilities"] =
-                        serde_json::json!([crate::node_runtime::STATE_STREAM_CAPABILITY]);
+                    capacity["node_capabilities"] = serde_json::json!([
+                        crate::node_runtime::STATE_STREAM_CAPABILITY,
+                        temps_workload::stream::READ_ONLY_ROOT_CAPABILITY,
+                    ]);
                     runtime.pending_reports().await
                 }
                 None => Vec::new(),
@@ -1161,6 +1171,7 @@ fn spawn_heartbeat_loop(
                                     beats_since_addresses_sent = 0;
                                 }
                                 if let Some(ack) = &ack {
+                                    temps_core::outbound::set_private_server(ack.private_server);
                                     if let Some(reason) = &ack.labels_refused {
                                         tracing::warn!(node_id, %reason, "the control plane refuses these labels");
                                     }
@@ -2047,6 +2058,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_node_is_private_only_when_the_server_says_so() {
+        let private = |body: &[u8]| heartbeat_ack(body).map(|ack| ack.private_server);
+        assert_eq!(private(br#"{"private_server":true}"#), Some(true));
+        // A server that predates the setting.
+        assert_eq!(private(br#"{"status":"ok"}"#), Some(false));
+        // Unreadable: the caller keeps what it last heard.
+        assert_eq!(private(b"<html>bad gateway</html>"), None);
+    }
+
+    #[test]
     fn instance_reports_count_as_sent_only_when_the_server_recorded_them() {
         let instance_reports_acknowledged =
             |body: &[u8]| heartbeat_ack(body).is_some_and(|ack| ack.instances_accepted);
@@ -2760,6 +2781,7 @@ pub(crate) mod tests {
                 project_slug: None,
                 control_plane_grants_socket: false,
                 allowed_capabilities: Vec::new(),
+                read_only_root: None,
                 cluster_dns_hosts: Vec::new(),
             })
             .await

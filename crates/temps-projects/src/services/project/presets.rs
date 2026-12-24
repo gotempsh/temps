@@ -335,7 +335,7 @@ fn validate_compose_public_ports(
 }
 
 /// `relaxed_capability_services` grants a compose service back the Linux
-/// capabilities (CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID) many official
+/// capabilities (CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL) many official
 /// images' entrypoints need to fix ownership on a data directory and drop
 /// from root to a service user at startup — this is not unique to database
 /// images (confirmed live: Gitea's own official image hits the identical

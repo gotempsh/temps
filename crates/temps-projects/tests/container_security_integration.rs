@@ -3,7 +3,8 @@
 
 //! `projects.allowed_capabilities` against a real PostgreSQL: the migration,
 //! the service SQL, the CHECK constraint that refuses anything outside the
-//! allow-list even for a direct write, and the down migration.
+//! allow-list even for a direct write, and the down migration. And the same
+//! for `projects.read_only_root_paths`, which has no constraint.
 
 use std::sync::Arc;
 
@@ -13,16 +14,19 @@ use temps_projects::services::container_security::{
     ContainerSecurityError, ContainerSecurityService,
 };
 use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
-use temps_workload::ContainerCapability;
+use temps_workload::{ContainerCapability, ReadOnlyRoot};
 
 const MIGRATION: &str = "m20261122_000001_add_allowed_capabilities_to_projects";
+const ROOT_MIGRATION: &str = "m20261224_000003_project_read_only_root";
 
-async fn column_exists(db: &DatabaseConnection) -> Result<bool, sea_orm::DbErr> {
+async fn column_exists(db: &DatabaseConnection, column: &str) -> Result<bool, sea_orm::DbErr> {
     Ok(db
         .query_one(Statement::from_string(
             db.get_database_backend(),
-            "SELECT 1 FROM information_schema.columns WHERE table_name = 'projects' \
-         AND column_name = 'allowed_capabilities' AND table_schema = current_schema()",
+            format!(
+                "SELECT 1 FROM information_schema.columns WHERE table_name = 'projects' \
+                 AND column_name = '{column}' AND table_schema = current_schema()"
+            ),
         ))
         .await?
         .is_some())
@@ -50,23 +54,30 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
     )
     .await
     .expect("projects table");
-    let migration = Migrator::migrations()
-        .into_iter()
-        .find(|migration| migration.name() == MIGRATION)
-        .expect("the allowed capabilities migration is registered");
+    let named = |name: &str| {
+        Migrator::migrations()
+            .into_iter()
+            .find(|migration| migration.name() == name)
+            .expect("the migration is registered")
+    };
+    let migration = named(MIGRATION);
+    let root_migration = named(ROOT_MIGRATION);
     let manager = SchemaManager::new(db);
     migration.up(&manager).await.expect("migration up");
     // Idempotent: a re-run after a partial apply does not fail.
     migration.up(&manager).await.expect("migration up again");
+    root_migration.up(&manager).await.expect("root up");
+    root_migration.up(&manager).await.expect("root up again");
 
     let service = ContainerSecurityService::new(database.db.clone() as Arc<DatabaseConnection>);
+    let existing = service.get(7).await.expect("read");
     assert!(
-        service
-            .allowed_capabilities(7)
-            .await
-            .expect("read")
-            .is_empty(),
+        existing.allowed_capabilities.is_empty(),
         "existing projects default to fully hardened"
+    );
+    assert_eq!(
+        existing.read_only_root, None,
+        "existing projects keep a writable root filesystem"
     );
 
     let nbs = vec!["NET_BIND_SERVICE".to_string()];
@@ -76,7 +87,11 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
         .expect("allow NET_BIND_SERVICE");
     assert!(change.previous.is_empty());
     assert_eq!(
-        service.allowed_capabilities(7).await.expect("read back"),
+        service
+            .get(7)
+            .await
+            .expect("read back")
+            .allowed_capabilities,
         vec![ContainerCapability::NetBindService]
     );
 
@@ -89,7 +104,7 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
     ));
     // A deleted project is not found.
     assert!(matches!(
-        service.allowed_capabilities(8).await,
+        service.get(8).await,
         Err(ContainerSecurityError::NotFound { project_id: 8 })
     ));
 
@@ -103,7 +118,11 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
         assert!(result.is_err(), "{forbidden} must violate the constraint");
     }
     assert_eq!(
-        service.allowed_capabilities(7).await.expect("unchanged"),
+        service
+            .get(7)
+            .await
+            .expect("unchanged")
+            .allowed_capabilities,
         vec![ContainerCapability::NetBindService]
     );
 
@@ -113,16 +132,49 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
         .await
         .expect("back to fully hardened");
     assert!(service
-        .allowed_capabilities(7)
+        .get(7)
         .await
         .expect("read")
+        .allowed_capabilities
         .is_empty());
 
-    migration.down(&manager).await.expect("migration down");
-    assert!(
-        !column_exists(db)
-            .await
-            .expect("information_schema is readable"),
-        "down drops the column"
+    // Read-only with no extra folder is not the same as writable.
+    let root = |paths: &[&str]| ReadOnlyRoot::parse(paths).expect("valid folders");
+    let data = vec!["/data".to_string()];
+    service
+        .update_read_only_root(7, Some(&[]), None)
+        .await
+        .expect("read-only");
+    assert_eq!(
+        service.get(7).await.expect("read").read_only_root,
+        Some(root(&[]))
     );
+    assert!(matches!(
+        service.update_read_only_root(7, Some(&data), None).await,
+        Err(ContainerSecurityError::Conflict { project_id: 7, .. })
+    ));
+    service
+        .update_read_only_root(7, Some(&data), Some(&[]))
+        .await
+        .expect("a writable folder");
+    assert_eq!(
+        service.get(7).await.expect("read").read_only_root,
+        Some(root(&["/data"]))
+    );
+    service
+        .update_read_only_root(7, None, Some(&data))
+        .await
+        .expect("writable again");
+    assert_eq!(service.get(7).await.expect("read").read_only_root, None);
+
+    root_migration.down(&manager).await.expect("root down");
+    migration.down(&manager).await.expect("migration down");
+    for column in ["allowed_capabilities", "read_only_root_paths"] {
+        assert!(
+            !column_exists(db, column)
+                .await
+                .expect("information_schema is readable"),
+            "down drops {column}"
+        );
+    }
 }

@@ -5,8 +5,9 @@ use crate::resolve_installation_secrets;
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -50,6 +51,7 @@ pub async fn anonymous_telemetry_preference(
 /// from `AppSettings`' serde field name.
 const GEO_SETTINGS_KEY: &str = "geo";
 
+use crate::private_server::{self, PrivateServerChange, PrivateServerSettings, PRIVATE_SERVER_KEY};
 use crate::AgentSandboxSettings;
 use crate::AnalyticsRetentionSettings;
 use crate::AppSettings;
@@ -86,7 +88,9 @@ pub struct SettingsUpdateResult {
     pub revision: Option<String>,
 }
 
-/// An optimistic-concurrency precondition on a settings write.
+/// Optimistic-concurrency preconditions on a settings write: the revision a
+/// client read (`expected`) and the document the caller merged the request
+/// onto (`merge_base`).
 ///
 /// The revision is computed by the caller's `revision_of` (the handler's,
 /// over the masked view a reader sees), so this crate never decides what a
@@ -99,19 +103,24 @@ pub struct SettingsRevisionCheck {
     pub expected: Option<String>,
     pub revision_of: fn(&AppSettings) -> String,
     /// The stored document the caller merged the request onto (omitted
-    /// fields, masked secrets). With an `expected` revision, the write is
-    /// refused when the locked row no longer matches it: the revision covers
-    /// only what a reader sees, so a rotated credential or a field outside
-    /// the view could otherwise change underneath a matching revision and be
-    /// reverted from this older base. Sections the write keeps from the
-    /// locked row anyway are not compared.
+    /// fields, masked secrets). The write is refused when the locked row no
+    /// longer matches it, whether or not a revision was expected: every
+    /// field the client did not send would otherwise be written back from
+    /// this older base, reverting what another save stored since. With an
+    /// `expected` revision that is [`ConfigServiceError::StaleRevision`]
+    /// (the revision covers only what a reader sees, so a rotated credential
+    /// can change underneath a matching one); without one it is
+    /// [`ConfigServiceError::MergeBaseMoved`], and the caller merges again
+    /// onto the current row. Sections the write keeps from the locked row
+    /// anyway are not compared.
     pub merge_base: Option<AppSettings>,
 }
 
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 11] = [
+    PRIVATE_SERVER_KEY,
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
     "preview_gateway",
@@ -227,6 +236,12 @@ pub enum ConfigServiceError {
     #[error(transparent)]
     StaleRevision(temps_core::revision::StaleRevision),
 
+    #[error(
+        "Platform settings (row 1) were saved again while this save was being prepared, so \
+         nothing was written: merge the change onto the settings as they are now and save again"
+    )]
+    MergeBaseMoved,
+
     #[error("Failed to read external TLS policy from settings row 1: {source}")]
     ExternalTlsSettingDatabase {
         #[source]
@@ -309,6 +324,9 @@ pub enum ConfigServiceError {
 
     #[error("Settings section '{section}' is malformed")]
     MalformedSettingsSection { section: &'static str },
+
+    #[error("'{address}' cannot be this server's public address: {reason}")]
+    InvalidPublicAddress { address: String, reason: String },
 
     /// The submitted public ingress hostname was claimed by a status page
     /// while the settings save was in flight (#1412).
@@ -1098,8 +1116,10 @@ pub struct ConfigService {
 
 /// Publish the settings that sync call sites read from process-wide caches
 /// (TLS verification and the outbound SSRF trust list), so they never await
-/// a DB lookup. Always called under the settings-cache generation guard.
-fn publish_process_wide_settings(settings: &AppSettings) {
+/// a DB lookup. Always called under the settings-cache generation guard, which
+/// orders the reads of one service; `private_server_changes`, taken before the
+/// read, orders the private server setting across the services of a process.
+fn publish_process_wide_settings(settings: &AppSettings, private_server_changes: u64) {
     let proxy_ranges = match temps_core::trusted_proxies::TrustedProxyRanges::parse(
         &settings.trusted_proxy_cidrs,
     ) {
@@ -1119,6 +1139,9 @@ fn publish_process_wide_settings(settings: &AppSettings) {
     temps_core::url_validation::set_trusted_private_networks(trusted_networks_from_settings(
         settings,
     ));
+    settings
+        .private_server
+        .publish_read_since(private_server_changes);
 }
 
 /// Entries are validated on save; one that fails here was written around the
@@ -1858,6 +1881,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// Load the settings row and cache it.
     async fn load_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
         let generation = self.settings_cache.read().await.generation;
+        let private_server_changes = private_server::published_changes();
 
         // Cache miss or stale: load from the DB and repopulate.
         let record = settings::Entity::find_by_id(1)
@@ -1879,8 +1903,13 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             None => (AppSettings::default(), true),
         };
         let settings = Arc::new(settings);
-        self.cache_settings(generation, Arc::clone(&settings), decoded)
-            .await;
+        self.cache_settings(
+            generation,
+            private_server_changes,
+            Arc::clone(&settings),
+            decoded,
+        )
+        .await;
         Ok(settings)
     }
 
@@ -1899,6 +1928,28 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         };
         serde_json::from_value(value).map_err(|_| ConfigServiceError::MalformedSettingsSection {
             section: "agent_sandbox",
+        })
+    }
+
+    /// Load only the registry login from the authoritative settings row, for
+    /// the same reasons as [`Self::get_agent_sandbox_settings`]: a document
+    /// that does not decode must not read as a login that was removed.
+    ///
+    /// Takes the connection to read on: a caller inside a transaction must
+    /// not wait for a second one from a pool that may have no other.
+    pub async fn get_docker_registry_settings_in<C: sea_orm::ConnectionTrait>(
+        &self,
+        db: &C,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError> {
+        let record = settings::Entity::find_by_id(1).one(db).await?;
+        let section = record
+            .and_then(|row| row.data.get("docker_registry").cloned())
+            .filter(|section| !section.is_null());
+        let Some(section) = section else {
+            return Ok(crate::DockerRegistrySettings::default());
+        };
+        serde_json::from_value(section).map_err(|_| ConfigServiceError::MalformedSettingsSection {
+            section: "docker_registry",
         })
     }
 
@@ -1978,8 +2029,13 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     #[cfg(test)]
     async fn cache_settings_if_current(&self, generation: u64, settings: AppSettings) -> bool {
-        self.cache_settings(generation, Arc::new(settings), true)
-            .await
+        self.cache_settings(
+            generation,
+            private_server::published_changes(),
+            Arc::new(settings),
+            true,
+        )
+        .await
     }
 
     /// `publish_limits` is false for a snapshot that is a fallback to the
@@ -1987,6 +2043,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     async fn cache_settings(
         &self,
         generation: u64,
+        private_server_changes: u64,
         settings: Arc<AppSettings>,
         publish_limits: bool,
     ) -> bool {
@@ -2002,7 +2059,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             settings.expose_platform_identity(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        publish_process_wide_settings(&settings);
+        publish_process_wide_settings(&settings, private_server_changes);
         if publish_limits {
             self.publish_subscribed_settings(&settings);
         }
@@ -2013,6 +2070,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     async fn publish_committed_settings_if_current(
         &self,
         generation: u64,
+        private_server_changes: u64,
         settings: AppSettings,
     ) -> bool {
         let mut cache = self.settings_cache.write().await;
@@ -2024,7 +2082,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             settings.expose_platform_identity(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        publish_process_wide_settings(&settings);
+        publish_process_wide_settings(&settings, private_server_changes);
         self.publish_subscribed_settings(&settings);
         self.store_settings_snapshot(&cache, Arc::new(settings));
         true
@@ -2119,7 +2177,9 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     /// [`Self::update_settings_with_proxy_intent`] with an optional
     /// [`SettingsRevisionCheck`]: a stale `expected` revision is refused with
-    /// [`ConfigServiceError::StaleRevision`] and nothing is written.
+    /// [`ConfigServiceError::StaleRevision`], a `merge_base` the row has
+    /// moved past without one with [`ConfigServiceError::MergeBaseMoved`],
+    /// and nothing is written.
     pub async fn update_settings_checked(
         &self,
         mut settings: AppSettings,
@@ -2140,6 +2200,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         };
         let now = Utc::now();
         let cache_generation = self.settings_cache.read().await.generation;
+        let private_server_changes = private_server::published_changes();
 
         // The settings row can drift from the actual TimescaleDB jobs (for
         // example after a manual policy change). Prefer the live, tiny policy
@@ -2194,30 +2255,33 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         };
         if let Some(check) = &revision_check {
             let current = (check.revision_of)(&locked_settings);
-            let stale = temps_core::revision::check_expected_revision(
+            let refused = temps_core::revision::check_expected_revision(
                 || "Platform settings".to_string(),
                 check.expected.as_deref(),
                 &current,
             )
             .err()
+            .map(ConfigServiceError::StaleRevision)
             .or_else(|| {
-                let expected = check.expected.as_ref()?;
                 let base = check.merge_base.as_ref()?;
-                merge_base_is_stale(base, &locked_settings).then(|| {
-                    temps_core::revision::StaleRevision {
-                        resource: "Platform settings (saved again while this save was being \
-                                   prepared)"
-                            .to_string(),
-                        expected: expected.clone(),
-                        current: current.clone(),
+                merge_base_is_stale(base, &locked_settings).then(|| match &check.expected {
+                    Some(expected) => {
+                        ConfigServiceError::StaleRevision(temps_core::revision::StaleRevision {
+                            resource: "Platform settings (saved again while this save was being \
+                                       prepared)"
+                                .to_string(),
+                            expected: expected.clone(),
+                            current: current.clone(),
+                        })
                     }
+                    None => ConfigServiceError::MergeBaseMoved,
                 })
             });
-            if let Some(stale) = stale {
+            if let Some(refused) = refused {
                 if let Err(rollback) = txn.rollback().await {
                     warn!(%rollback, "Failed to roll back a refused stale settings update");
                 }
-                return Err(ConfigServiceError::StaleRevision(stale));
+                return Err(refused);
             }
         }
         settings.trusted_private_networks = match trusted_private_networks_intent {
@@ -2244,6 +2308,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
+        // And so has the private server setting (`set_private_server`).
+        settings.private_server = locked_settings.private_server.clone();
         // CA lifecycle and join tokens have dedicated, locked write paths. Generic
         // settings saves must neither erase them nor revert a concurrent rotation.
         settings.multi_node.cluster_ca_cert_pem =
@@ -2494,7 +2560,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // cache publication. Its generation change prevents this older bulk
         // snapshot from replacing the authoritative cache.
         if !self
-            .publish_committed_settings_if_current(cache_generation, settings)
+            .publish_committed_settings_if_current(
+                cache_generation,
+                private_server_changes,
+                settings,
+            )
             .await
         {
             self.invalidate_settings_cache().await;
@@ -2902,6 +2972,33 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         .await
     }
 
+    /// Change only the `docker_registry` section, under the settings-row lock.
+    pub async fn update_docker_registry_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::DockerRegistrySettings),
+    {
+        self.update_settings_section("docker_registry", update_fn)
+            .await
+    }
+
+    /// [`Self::update_docker_registry_settings`] as part of the caller's own
+    /// transaction. The caller commits, and then calls
+    /// [`Self::invalidate_settings_cache`].
+    pub async fn update_docker_registry_settings_in<F>(
+        &self,
+        transaction: &DatabaseTransaction,
+        update_fn: F,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::DockerRegistrySettings),
+    {
+        self.write_settings_section(transaction, "docker_registry", update_fn)
+            .await
+    }
+
     /// Read-modify-write one top-level section of the settings document under
     /// the settings-row lock. A missing section starts from its default; a
     /// stored section that does not parse is reported rather than replaced, so
@@ -2915,17 +3012,35 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         T: Default + serde::Serialize + serde::de::DeserializeOwned,
         F: FnOnce(&mut T),
     {
+        let transaction = self.db.begin().await?;
+        let value = self
+            .write_settings_section(&transaction, section_name, update_fn)
+            .await?;
+        transaction.commit().await?;
+        self.invalidate_settings_cache().await;
+        Ok(value)
+    }
+
+    async fn write_settings_section<T, F>(
+        &self,
+        transaction: &DatabaseTransaction,
+        section_name: &'static str,
+        update_fn: F,
+    ) -> Result<T, ConfigServiceError>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&mut T),
+    {
         let malformed = || ConfigServiceError::MalformedSettingsSection {
             section: section_name,
         };
-        let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
         let query = if self.is_postgres() {
             query.lock_exclusive()
         } else {
             query
         };
-        let existing = query.one(&transaction).await?;
+        let existing = query.one(transaction).await?;
         let now = Utc::now();
 
         let mut document = existing
@@ -2949,7 +3064,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             let mut active: settings::ActiveModel = model.into();
             active.data = Set(document);
             active.updated_at = Set(now);
-            active.update(&transaction).await?;
+            active.update(transaction).await?;
         } else {
             settings::ActiveModel {
                 id: Set(1),
@@ -2957,12 +3072,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 created_at: Set(now),
                 updated_at: Set(now),
             }
-            .insert(&transaction)
+            .insert(transaction)
             .await?;
         }
 
-        transaction.commit().await?;
-        self.invalidate_settings_cache().await;
         Ok(value)
     }
 
@@ -3386,6 +3499,77 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(Some(enabled))
+    }
+
+    /// Change the private server setting and return it as it was and as it
+    /// is. What `change` does not name stays as stored.
+    ///
+    /// Only its own key is rewritten, under the row lock, for the reasons
+    /// given on [`Self::set_anonymous_telemetry_enabled`]. This process
+    /// applies it before returning; the others when their settings cache
+    /// hears of the change.
+    pub async fn set_private_server(
+        &self,
+        change: PrivateServerChange,
+    ) -> Result<(PrivateServerSettings, PrivateServerSettings), ConfigServiceError> {
+        // An address that is refused is refused before the row is locked.
+        change.apply(&PrivateServerSettings::default())?;
+        let transaction = self.db.begin().await?;
+        let query = settings::Entity::find_by_id(1);
+        let query = if self.is_postgres() {
+            query.lock_exclusive()
+        } else {
+            query
+        };
+        let existing = query.one(&transaction).await?;
+        let now = Utc::now();
+        let mut document = existing
+            .as_ref()
+            .map(|model| model.data.clone())
+            .unwrap_or_else(|| AppSettings::default().to_json());
+        let before = PrivateServerSettings::from_document(&document);
+        let after = change.apply(&before)?;
+        let value = serde_json::to_value(&after).map_err(|_| {
+            ConfigServiceError::MalformedSettingsSection {
+                section: PRIVATE_SERVER_KEY,
+            }
+        })?;
+        let fields =
+            document
+                .as_object_mut()
+                .ok_or(ConfigServiceError::MalformedSettingsSection {
+                    section: "settings",
+                })?;
+        fields.insert(PRIVATE_SERVER_KEY.to_string(), value);
+        if let Some(model) = existing {
+            let mut active: settings::ActiveModel = model.into();
+            active.data = Set(document);
+            active.updated_at = Set(now);
+            active.update(&transaction).await?;
+        } else {
+            settings::ActiveModel {
+                id: Set(1),
+                data: Set(document),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&transaction)
+            .await?;
+        }
+        {
+            // Commit and publish under the settings-cache guard, so a load
+            // that read the row before this change cannot publish the old
+            // value afterwards, and two saves publish in the order they
+            // commit. Nothing takes the row lock while holding the guard, so
+            // waiting for it here cannot deadlock.
+            let mut cache = self.settings_cache.write().await;
+            transaction.commit().await?;
+            cache.generation = cache.generation.wrapping_add(1);
+            self.settings_snapshot.store(None);
+            after.publish();
+        }
+        self.invalidate_settings_cache().await;
+        Ok((before, after))
     }
 
     /// Atomically update only the geolocation section of the shared settings
@@ -4377,6 +4561,89 @@ mod tests {
         assert!(update_sql.contains("not-an-object"), "{update_sql}");
     }
 
+    #[tokio::test]
+    async fn set_private_server_rewrites_only_its_own_key() {
+        let mut locked = settings_row("kept.example.com");
+        locked.data["rate_limiting"] = serde_json::json!("not-an-object");
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![locked.clone()], vec![locked]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let svc = ConfigService::new(test_config(), db.clone());
+
+        // An address alone: publishing `enabled` would reach other tests.
+        let (before, after) = svc
+            .set_private_server(PrivateServerChange {
+                enabled: None,
+                public_address: Some(Some(" 203.0.113.7 ".to_string())),
+            })
+            .await
+            .expect("private server setting saved");
+        assert_eq!(before, PrivateServerSettings::default());
+        assert_eq!(after.public_address.as_deref(), Some("203.0.113.7"));
+        drop(svc);
+
+        let update_sql = Arc::try_unwrap(db)
+            .expect("test should release database connection")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .find(|sql| sql.starts_with("UPDATE "))
+            .expect("settings update statement");
+        assert!(update_sql.contains("203.0.113.7"), "{update_sql}");
+        assert!(update_sql.contains("kept.example.com"), "{update_sql}");
+        assert!(update_sql.contains("not-an-object"), "{update_sql}");
+    }
+
+    /// What the change leaves out comes from the locked row, not from what
+    /// the caller last read.
+    #[tokio::test]
+    async fn set_private_server_keeps_what_the_change_does_not_name() {
+        let mut stored = settings_row("kept.example.com");
+        stored.data["private_server"] =
+            serde_json::json!({"enabled": false, "public_address": "203.0.113.7"});
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results(vec![vec![stored.clone()], vec![stored]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let (before, after) = svc
+            .set_private_server(PrivateServerChange {
+                enabled: Some(false),
+                public_address: None,
+            })
+            .await
+            .expect("private server setting saved");
+        assert_eq!(after, before);
+        assert_eq!(after.public_address.as_deref(), Some("203.0.113.7"));
+    }
+
+    #[tokio::test]
+    async fn an_unusable_public_address_is_refused_before_the_database() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Sqlite).into_connection());
+        let svc = ConfigService::new(test_config(), db);
+        let error = svc
+            .set_private_server(PrivateServerChange {
+                enabled: Some(true),
+                public_address: Some(Some("127.0.0.1".to_string())),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ConfigServiceError::InvalidPublicAddress { .. }),
+            "{error}"
+        );
+    }
+
     /// The bootstrap marker is read from the raw document: a malformed
     /// unrelated section must not hide it and re-grant a consent the
     /// operator has since withdrawn.
@@ -4724,6 +4991,7 @@ mod tests {
         let mut locked_settings = AppSettings::from_json(locked.data.clone());
         locked_settings.plugin_installation_reporting_enabled = true;
         locked_settings.anonymous_telemetry_enabled = Some(false);
+        locked_settings.private_server.enabled = true;
         locked_settings.agent_sandbox.providers.insert(
             "codex_cli".into(),
             crate::ProviderConfig {
@@ -4766,6 +5034,7 @@ mod tests {
         assert_eq!(cached.preview_domain, "new.example.com");
         assert!(cached.plugin_installation_reporting_enabled);
         assert_eq!(cached.anonymous_telemetry_enabled, Some(false));
+        assert!(cached.private_server.enabled);
         let provider = &cached.agent_sandbox.providers["codex_cli"];
         assert_eq!(provider.auth_type, "subscription");
         assert_eq!(
@@ -5054,8 +5323,12 @@ mod tests {
             ..AppSettings::default()
         };
         assert!(
-            !svc.publish_committed_settings_if_current(started_generation, stale)
-                .await
+            !svc.publish_committed_settings_if_current(
+                started_generation,
+                private_server::published_changes(),
+                stale
+            )
+            .await
         );
         assert_eq!(
             svc.get_settings()
@@ -5173,6 +5446,55 @@ mod tests {
             .iter()
             .flat_map(|transaction| transaction.statements())
             .all(|statement| !statement.to_string().starts_with("UPDATE ")));
+    }
+
+    /// The setting is committed and published in one step that a settings
+    /// load cannot interleave with: while one holds the cache, nothing is
+    /// committed yet, so it cannot publish the old value over the new one.
+    /// Stores an address only: publishing `enabled` would reach other tests.
+    #[tokio::test]
+    async fn the_private_server_setting_commits_under_the_settings_cache_guard() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping private server test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("private server test database failed: {error}"),
+        };
+        let service = Arc::new(ConfigService::new(test_config(), database.db.clone()));
+        service
+            .update_settings(service.get_settings().await.expect("settings"))
+            .await
+            .expect("a settings row");
+        let stored = || async {
+            let row = settings::Entity::find_by_id(1)
+                .one(database.db.as_ref())
+                .await
+                .expect("read the row")
+                .expect("a settings row");
+            PrivateServerSettings::from_document(&row.data).public_address
+        };
+
+        let loading = service.settings_cache.read().await;
+        let saving = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .set_private_server(PrivateServerChange {
+                        enabled: None,
+                        public_address: Some(Some("203.0.113.7".to_string())),
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(stored().await, None, "committed while a load was running");
+        drop(loading);
+        saving.await.expect("task").expect("save");
+        assert_eq!(stored().await.as_deref(), Some("203.0.113.7"));
     }
 
     #[tokio::test]
@@ -5307,6 +5629,7 @@ mod tests {
             "a rotation leaves the revision as it was"
         );
 
+        let base_for_unconditional = base.clone();
         let mut stale = base.clone();
         stale.preview_domain = "mine.example.test".to_string();
         let check = |merge_base: AppSettings| SettingsRevisionCheck {
@@ -5335,6 +5658,38 @@ mod tests {
             stored.docker_registry.password.as_deref(),
             Some("after-rotation"),
             "the rotation is kept"
+        );
+
+        // The same save without an expected revision is refused too: the
+        // fields its client did not send still come from the older document.
+        let mut unconditional = base_for_unconditional.clone();
+        unconditional.preview_domain = "mine.example.test".to_string();
+        let refused = service
+            .update_settings_checked(
+                unconditional,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                Some(SettingsRevisionCheck {
+                    expected: None,
+                    ..check(base_for_unconditional)
+                }),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ConfigServiceError::MergeBaseMoved)),
+            "an unconditional save merged onto a stale document was not refused"
+        );
+        assert_eq!(
+            service
+                .get_settings_uncached()
+                .await
+                .expect("read")
+                .docker_registry
+                .password
+                .as_deref(),
+            Some("after-rotation"),
+            "the rotation is still kept"
         );
 
         // Merged onto the current row, the same change is saved.

@@ -73,6 +73,7 @@ use temps_projects::ProjectsPlugin;
 use temps_providers::ProvidersPlugin;
 use temps_proxy::ProxyPlugin;
 use temps_queue::QueuePlugin;
+use temps_registry_logins::RegistryLoginsPlugin;
 use temps_revenue::RevenuePlugin;
 use temps_sandbox::plugin::SandboxPlugin;
 use temps_screenshots::ScreenshotsPlugin;

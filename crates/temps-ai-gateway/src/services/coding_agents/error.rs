@@ -21,6 +21,9 @@ pub enum CodingAgentError {
     #[error("the npm registry answer for {package} is not a release document: {reason}")]
     RegistryParse { package: String, reason: String },
 
+    #[error(transparent)]
+    PrivateServer(#[from] temps_core::outbound::OutboundBlocked),
+
     #[error("coding-agent settings database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }

@@ -501,13 +501,17 @@ async fn run_service_create(
         }
     }
 
+    temps_workload_docker::limit_service_privileges(&request.image, &mut host_config);
+
     let container_config = bollard::models::ContainerCreateBody {
         image: Some(request.image.clone()),
         env: Some(env),
         exposed_ports: Some(exposed_ports),
         host_config: Some(host_config),
         cmd: request.command.clone(),
-        labels: Some(HashMap::from([
+        // The control plane knows a service by its container name; its image
+        // must not claim another identity.
+        labels: Some(temps_workload::labels::pinned(HashMap::from([
             ("sh.temps.managed".to_string(), "true".to_string()),
             ("sh.temps.service".to_string(), "true".to_string()),
             (
@@ -516,7 +520,7 @@ async fn run_service_create(
             ),
             ("sh.temps.service.name".to_string(), request.name.clone()),
             (CREATE_ATTEMPT_LABEL.to_string(), attempt.clone()),
-        ])),
+        ]))),
         ..Default::default()
     };
 
@@ -527,7 +531,7 @@ async fn run_service_create(
 
         // The pull is the long step; it stops as soon as the caller does.
         let pulled = tokio::select! {
-            pulled = temps_docker_util::pull_image(docker, temps_docker_util::PullSpec::new(image_ref)) => pulled,
+            pulled = temps_image_pins::pull(docker, image_ref, None) => pulled,
             () = caller.gone() => {
                 return abandon_create(docker, &container_name, None, &created_volumes).await;
             }
@@ -933,7 +937,7 @@ fn with_cleanup_note(message: String, left_behind: Option<String>) -> String {
 /// Pull `image` unless it is present. The same pull `create_service` does.
 async fn pull_service_image(docker: &bollard::Docker, image: &str) -> Result<(), String> {
     tracing::info!(image = %image, "Pulling image (if not present)...");
-    temps_docker_util::pull_image(docker, temps_docker_util::PullSpec::new(image))
+    temps_image_pins::pull(docker, image, None)
         .await
         .map_err(|e| format!("Failed to pull image '{}': {}", image, e.cause_text()))?;
     tracing::info!(image = %image, "Image ready");

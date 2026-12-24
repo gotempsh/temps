@@ -40,10 +40,12 @@ use bollard::Docker;
 use futures::StreamExt;
 pub mod data;
 pub mod secrets;
+pub mod service_privileges;
 pub mod shape;
 pub mod volume;
 
 pub use data::{data_container_create_body, data_host_config, DataExtras, DATA_DEFAULT_PIDS_LIMIT};
+pub use service_privileges::{adds_only_service_capabilities, limit_service_privileges};
 pub use shape::{diff as shape_diff, ContainerShape, ShapeDifference, ShapeField};
 pub use volume::DockerVolumeProvider;
 
@@ -51,7 +53,8 @@ use temps_workload::{
     Artifact, ArtifactKinds, AttachmentKind, Attachments, ContainerCapability, DriverCapabilities,
     DriverError, InstanceHandle, InstanceSpec, InstanceState, InstanceStats, InstanceStatus,
     Isolation, LimitSupport, ListedInstance, LogLine, LogQuery, LogRotation, LogStream,
-    PortProtocol, PreparedArtifact, RestartPolicy, RuntimeDriver, SecurityProfile, VolumeKinds,
+    PortProtocol, PreparedArtifact, ReadOnlyRoot, RestartPolicy, RuntimeDriver, SecurityProfile,
+    VolumeKinds,
 };
 
 /// The driver's name in handles, capabilities and errors.
@@ -104,6 +107,32 @@ pub fn hardened_host_config_with_capabilities(
         binds: (!binds.is_empty()).then_some(binds),
         ..Default::default()
     }
+}
+
+/// How each writable folder of a read-only root filesystem is mounted: in
+/// memory, usable by whatever user the image runs as, and bounded, so a
+/// container without a memory limit cannot fill the host's memory. What it
+/// holds counts towards the container's memory limit.
+const WRITABLE_FOLDER: &str = "rw,nosuid,nodev,mode=1777,size=1g";
+
+/// Make the container's root filesystem read-only, except for the folders in
+/// `root`. A folder a volume is mounted on already is one.
+fn make_root_read_only(root: &ReadOnlyRoot, host: &mut HostConfig) {
+    // `source:target[:options]`; Docker's targets are absolute paths.
+    let mounted: Vec<&str> = host
+        .binds
+        .iter()
+        .flatten()
+        .filter_map(|bind| bind.split(':').nth(1))
+        .map(|target| target.trim_end_matches('/'))
+        .collect();
+    let folders = root
+        .writable()
+        .filter(|path| !mounted.contains(path))
+        .map(|path| (path.to_string(), WRITABLE_FOLDER.to_string()))
+        .collect();
+    host.readonly_rootfs = Some(true);
+    host.tmpfs = Some(folders);
 }
 
 pub fn restart_policy_name(policy: RestartPolicy) -> RestartPolicyNameEnum {
@@ -213,7 +242,7 @@ pub fn container_create_body(
     // project); admission refuses them for every other kind, and a
     // sandbox or function that somehow carried one still gets none.
     let mut hardened = match spec.security {
-        SecurityProfile::Data => data_host_config(binds),
+        SecurityProfile::Data => data_host_config(&spec.image, binds),
         SecurityProfile::Trusted | SecurityProfile::HostPrivileged => {
             hardened_host_config_with_capabilities(binds, &spec.capabilities)
         }
@@ -221,6 +250,9 @@ pub fn container_create_body(
     };
     if let Some(pids) = spec.limits.pids {
         hardened.pids_limit = Some(pids);
+    }
+    if let Some(root) = &spec.read_only_root {
+        make_root_read_only(root, &mut hardened);
     }
     let host_config = HostConfig {
         port_bindings: Some(port_bindings),
@@ -243,6 +275,20 @@ pub fn container_create_body(
         ..hardened
     };
 
+    // The identity labels are always in the request: Docker would otherwise
+    // take them from the image, and an image must not say whose it is.
+    let mut labels: HashMap<String, String> = spec.labels.clone().into_iter().collect();
+    let owner_is_known = spec.owner.id != 0;
+    if owner_is_known {
+        labels
+            .entry(temps_workload::labels::KIND.to_string())
+            .or_insert_with(|| spec.owner.kind.as_str().to_string());
+        labels
+            .entry(temps_workload::labels::OWNER_ID.to_string())
+            .or_insert_with(|| spec.owner.id.to_string());
+    }
+    temps_workload::labels::pin_identity(&mut labels);
+
     ContainerCreateBody {
         image: Some(spec.image.clone()),
         env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
@@ -252,7 +298,7 @@ pub fn container_create_body(
         entrypoint: docker_entrypoint_override(spec.entrypoint.as_deref()),
         working_dir: spec.workdir.clone(),
         user: spec.user.clone(),
-        labels: (!spec.labels.is_empty()).then(|| spec.labels.clone().into_iter().collect()),
+        labels: Some(labels),
         ..Default::default()
     }
 }
@@ -881,6 +927,42 @@ fn docker_entrypoint_override(entrypoint: Option<&[String]>) -> Option<Vec<Strin
 
 #[cfg(test)]
 mod tests {
+    /// Docker fills a label the request leaves out from the image, so every
+    /// label that says whose container this is must be in the request.
+    #[test]
+    fn the_request_always_says_whose_container_it_is() {
+        use temps_workload::labels::{ENVIRONMENT, KIND, OWNER_ID};
+        let labels = |spec: &InstanceSpec| {
+            container_create_body(spec, &Attachments::default(), vec![])
+                .labels
+                .unwrap()
+        };
+        let mut service = spec();
+        service.owner = temps_workload::WorkloadRef::new(temps_workload::WorkloadKind::Service, 4);
+        service.labels.clear();
+        let of_service = labels(&service);
+        assert_eq!(of_service[KIND], "service");
+        assert_eq!(of_service[OWNER_ID], "4");
+        assert_eq!(of_service[ENVIRONMENT], "", "pinned to nothing");
+
+        // The deployer does not know the deployment's id: the caller's
+        // labels carry it, and without them nothing is claimed.
+        let mut replica = spec();
+        replica.owner =
+            temps_workload::WorkloadRef::new(temps_workload::WorkloadKind::Deployment, 0);
+        replica.labels = [
+            (KIND.to_string(), "deployment".to_string()),
+            (OWNER_ID.to_string(), "42".to_string()),
+            (ENVIRONMENT.to_string(), "7".to_string()),
+        ]
+        .into();
+        let of_replica = labels(&replica);
+        assert_eq!(of_replica[OWNER_ID], "42");
+        assert_eq!(of_replica[ENVIRONMENT], "7");
+        replica.labels.clear();
+        assert!(labels(&replica).values().all(String::is_empty));
+    }
+
     #[test]
     fn container_dns_search_is_internal_only() {
         let mut attach = Attachments::default();
@@ -1019,6 +1101,7 @@ mod tests {
             labels: BTreeMap::from([("sh.temps.deploy_id".into(), "31".into())]),
             security: SecurityProfile::Trusted,
             capabilities: vec![],
+            read_only_root: None,
         }
     }
 
@@ -1203,6 +1286,27 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_root_keeps_only_the_named_folders_writable() {
+        let mut s = spec();
+        let host = |s: &InstanceSpec, binds: Vec<String>| {
+            container_create_body(s, &attach(), binds)
+                .host_config
+                .expect("a host config")
+        };
+        let before = host(&s, vec![]);
+        assert_eq!((before.readonly_rootfs, before.tmpfs), (None, None));
+
+        s.read_only_root = ReadOnlyRoot::parse(&["/var/cache/nginx", "/data"]).ok();
+        let after = host(&s, vec!["uploads:/data/:rw".to_string()]);
+        assert_eq!(after.readonly_rootfs, Some(true));
+        let mut folders: Vec<String> = after.tmpfs.expect("folders").into_keys().collect();
+        folders.sort();
+        assert_eq!(folders, ["/tmp", "/var/cache/nginx"], "/data is a volume");
+        assert_eq!(after.cap_drop, before.cap_drop);
+        assert_eq!(after.security_opt, before.security_opt);
+    }
+
+    #[test]
     fn an_allowed_capability_is_added_and_every_other_hardening_stays() {
         let mut s = spec();
         s.capabilities = vec![
@@ -1245,13 +1349,17 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_pids_cap_overrides_the_default_and_empty_labels_are_omitted() {
+    fn a_spec_pids_cap_overrides_the_default_and_only_identity_labels_are_added() {
         let mut s = spec();
         s.limits.pids = Some(2048);
         s.labels.clear();
         let body = container_create_body(&s, &Attachments::default(), vec![]);
         assert_eq!(body.host_config.as_ref().unwrap().pids_limit, Some(2048));
-        assert_eq!(body.labels, None);
+        let labels = body.labels.as_ref().unwrap();
+        assert_eq!(labels.len(), temps_workload::labels::IDENTITY.len());
+        assert!(temps_workload::labels::IDENTITY
+            .iter()
+            .all(|key| labels.contains_key(*key)));
         assert_eq!(body.host_config.as_ref().unwrap().binds, None);
     }
 

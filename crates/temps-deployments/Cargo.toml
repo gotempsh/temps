@@ -33,6 +33,7 @@ temps-metrics = { path = "../temps-metrics" }
 temps-dns = { path = "../temps-dns" }
 temps-queue = { path = "../temps-queue" }
 temps-providers = { path = "../temps-providers" }
+temps-registry-logins = { path = "../temps-registry-logins" }
 temps-presets = { path = "../temps-presets", features = ["openapi"] }
 temps-screenshots = { path = "../temps-screenshots" }
 temps-vulnerability-scanner = { path = "../temps-vulnerability-scanner" }
@@ -87,6 +88,7 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-nodes = { path = "../temps-nodes", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 # The recording capability a node reports, faked in the egress recording tests.
