@@ -6,6 +6,7 @@ import { getSandboxResourceDefaultsOptions } from '@/api/client/@tanstack/react-
 import { defaultHint } from '@/components/sandboxes/sandbox-create'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { SettingsLoadFailure } from '@/components/settings/SettingsLoadFailure'
+import { dataOrThrow } from '@/lib/api-problem'
 import { isForbiddenRead } from '@/lib/read-failure'
 import { useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -192,14 +193,17 @@ export function SandboxRuntimeSettings() {
 
   const {
     data: sandboxStatus = null,
+    error: statusError,
     isFetching: statusLoading,
     refetch: fetchSandboxStatus,
   } = useQuery({
     queryKey: ['sandbox-status'],
-    queryFn: async (): Promise<SandboxStatus | null> => {
-      const { data } = await getGlobalSandboxStatus()
-      return (data as SandboxStatus | undefined) ?? null
-    },
+    // Rejects on a failure, which keeps the last known status on screen.
+    queryFn: async (): Promise<SandboxStatus> =>
+      (await dataOrThrow(
+        getGlobalSandboxStatus(),
+        'Could not check Docker'
+      )) as SandboxStatus,
     retry: false,
   })
 
@@ -437,6 +441,14 @@ export function SandboxRuntimeSettings() {
                   )}
                 </Button>
               </div>
+              {statusError && (
+                <ReadFailure
+                  resource="Docker status"
+                  error={statusError}
+                  cached={sandboxStatus !== null}
+                  embedded
+                />
+              )}
               {sandboxStatus ? (
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-sm">

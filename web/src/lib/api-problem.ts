@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { attachHttpStatus, errorWithStatus } from './http-error-status'
+import {
+  attachHttpStatus,
+  errorWithStatus,
+  httpStatusOf,
+} from './http-error-status'
 
 /**
  * Utilities for extracting human-readable information from RFC 7807
@@ -44,7 +48,12 @@ export async function dataOrThrow<T>(
   // The request never reached the server: keep what the browser said.
   if (error instanceof Error) throw error
   const failure = attachHttpStatus(error, response)
-  throw errorWithStatus(problemDetail(failure, fallback), failure)
+  // A 5xx without a JSON body stays a string, which cannot carry its status.
+  const source =
+    httpStatusOf(failure) === undefined && response && !response.ok
+      ? { status: response.status }
+      : failure
+  throw errorWithStatus(problemDetail(failure, fallback), source)
 }
 
 /** The console path an RFC 7807 gate refusal points at, when it carries one. */

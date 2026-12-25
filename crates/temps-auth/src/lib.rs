@@ -71,7 +71,7 @@ pub use sensitive_action::{
     require_sensitive_action, DefaultSensitiveActionAuthorizer, StepUpError, StepUpService,
     STEP_UP_TTL_MINUTES,
 };
-pub use session_idle::session_not_idle;
+pub use session_idle::{session_not_idle, session_not_idle_sql};
 pub use state::*;
 
 // Authorization primitives live in `temps-authz`; re-exported so existing

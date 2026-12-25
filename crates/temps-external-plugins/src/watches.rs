@@ -868,9 +868,6 @@ UPDATE plugin_watch_deliveries SET status='skipped' FROM suspended
     }
 }
 
-/// A lease can precede a pause. Retire paused work and check the current
-/// delivery immediately before posting to the conversation. Its message trigger
-/// verifies the state again in the insert transaction across different hosts.
 /// The watch owner's session, while it is one the console would accept: a
 /// watch does nothing more for somebody whose session ended.
 fn owner_session(session_id: i32, user_id: i32) -> Select<temps_entities::sessions::Entity> {
@@ -883,6 +880,9 @@ fn owner_session(session_id: i32, user_id: i32) -> Select<temps_entities::sessio
         .filter(temps_auth::session_not_idle(now))
 }
 
+/// A lease can precede a pause. Retire paused work and check the current
+/// delivery immediately before posting to the conversation. Its message trigger
+/// verifies the state again in the insert transaction across different hosts.
 async fn wake_is_pending(db: &DatabaseConnection, id: &str) -> Result<bool, WatchError> {
     Ok(db
         .query_one(Statement::from_sql_and_values(
@@ -908,15 +908,16 @@ async fn append_watch_notification(
 ) -> Result<(), WatchError> {
     // Claim and append one notification in one statement. A retry after
     // a committed write cannot append it twice or revive a paused watch.
-    let appended = db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,r#"
+    let appended = db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,format!(r#"
 WITH claimed AS (
  UPDATE plugin_watch_deliveries d SET status='delivered', delivered_at=statement_timestamp()
  FROM plugin_chat_watches w,external_plugin_actors a
  WHERE d.id=$1::text::uuid AND d.status='pending' AND w.id=d.watch_id AND NOT w.paused
  AND a.id=w.actor_id AND a.active AND a.ai_tools_enabled AND a.binary_sha256=w.digest
  AND w.mode='notify' AND d.wake_message_id IS NULL
- AND EXISTS (SELECT 1 FROM sessions s JOIN ai_conversations c ON c.created_by=s.user_id
-             WHERE s.id=w.session_id AND c.id=w.conversation_id AND NOT s.mfa_pending AND s.expires_at>statement_timestamp())
+ AND EXISTS (SELECT 1 FROM sessions JOIN ai_conversations c ON c.created_by=sessions.user_id
+             WHERE sessions.id=w.session_id AND c.id=w.conversation_id AND NOT sessions.mfa_pending
+             AND sessions.expires_at>statement_timestamp() AND {not_idle})
  RETURNING w.conversation_id,w.source,w.subject,coalesce(w.label,w.subject) AS label
 ), message AS (
  INSERT INTO ai_messages(conversation_id,role,content,metadata,created_at)
@@ -924,7 +925,7 @@ WITH claimed AS (
  jsonb_build_object('plugin_watch_notification',$1::text,'plugin',$2::text,'source',source,'subject',subject),now()
  FROM claimed RETURNING conversation_id
 )
-UPDATE ai_conversations SET last_activity_at=now() FROM message WHERE ai_conversations.id=message.conversation_id"#,
+UPDATE ai_conversations SET last_activity_at=now() FROM message WHERE ai_conversations.id=message.conversation_id"#, not_idle=temps_auth::session_not_idle_sql()),
                 [delivery.into(),plugin.into()])).await.map_err(store("append chat watch notification"))?;
     if appended.rows_affected() == 0 {
         return Err(reject(

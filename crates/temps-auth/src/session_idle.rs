@@ -100,12 +100,19 @@ fn is_idle(now: DateTime<Utc>) -> SimpleExpr {
 /// caller that looks a session up without going through
 /// [`crate::AuthService`].
 pub fn session_not_idle(now: DateTime<Utc>) -> SimpleExpr {
-    Expr::cust_with_values(
-        format!(
-            "COALESCE(sessions.last_seen_at > $1 - {}, true)",
-            idle_limit_sql()
-        ),
-        [now],
+    Expr::cust_with_values(not_idle_sql("$1"), [now])
+}
+
+/// [`session_not_idle`] at the time the statement runs, for a statement
+/// written as SQL that reads the table under its own name.
+pub fn session_not_idle_sql() -> String {
+    not_idle_sql("statement_timestamp()")
+}
+
+fn not_idle_sql(now: &str) -> String {
+    format!(
+        "COALESCE(sessions.last_seen_at > {now} - {}, true)",
+        idle_limit_sql()
     )
 }
 

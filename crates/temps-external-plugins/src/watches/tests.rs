@@ -190,7 +190,21 @@ VALUES(9913,'5127c44a-a841-46bb-b69e-597f3204c7ac','hash','changed','2','{"resou
     assert!(append_watch_notification(&db, notification_id, "reports")
         .await
         .is_err());
-    db.execute_unprepared("UPDATE sessions SET mfa_pending=false WHERE id=9901")
+    // Nor for a session that went idle while the delivery was being checked.
+    db.execute_unprepared(
+        r#"
+UPDATE sessions SET mfa_pending=false,last_seen_at=now()-interval '45 minutes' WHERE id=9901;
+INSERT INTO settings(id,data,created_at,updated_at)
+VALUES (1,'{"session_idle_minutes":30}',now(),now())
+ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data;
+"#,
+    )
+    .await
+    .unwrap();
+    assert!(append_watch_notification(&db, notification_id, "reports")
+        .await
+        .is_err());
+    db.execute_unprepared("UPDATE sessions SET last_seen_at=now() WHERE id=9901")
         .await
         .unwrap();
     append_watch_notification(&db, notification_id, "reports")
@@ -386,8 +400,8 @@ async fn stalled_router_releases_the_wake_slot_at_its_hard_deadline() {
 async fn a_watch_stops_when_its_owners_session_goes_idle() {
     let fixture = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(fixture) => fixture,
-        Err(_) if !temps_test_utils::docker_available().await => {
-            println!("Docker not available, skipping test");
+        Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+            println!("Docker not available, skipping test: {e}");
             return;
         }
         Err(e) => panic!("watch session fixture: {e}"),
