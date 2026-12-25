@@ -9,6 +9,11 @@ use sha2::Sha256;
 
 pub const HEADER: &str = "x-origin-probe-authorization";
 
+/// Sent with [`HEADER`] by a probe that wants the route a visitor takes: the
+/// proxy then redirects it to HTTPS like anyone else, which it does not do to
+/// a plain signed probe. Read only on a request whose signature holds.
+pub const AS_VISITOR_HEADER: &str = "x-origin-probe-as-visitor";
+
 fn mac(key: &str, host: &str, issued: u64) -> Option<Hmac<Sha256>> {
     if key.is_empty() {
         return None;

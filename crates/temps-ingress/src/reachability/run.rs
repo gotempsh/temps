@@ -4959,6 +4959,9 @@ mod tests {
                 network: None,
                 nothing_set_up: false,
                 private_dns: None,
+                internal: None,
+                extent: None,
+                lost_internet_at: None,
                 findings: Vec::new(),
             }
         }

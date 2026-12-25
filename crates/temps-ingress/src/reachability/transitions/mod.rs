@@ -26,6 +26,15 @@
 //! that fails once changes nothing. A break is recorded once it has been
 //! seen twice, at least [`CONFIRM_AFTER`] apart.
 //!
+//! An address that DNS points inside a network is another matter: whether it
+//! opens there ([`super::internal_check`]) says nothing about the internet.
+//! One that was only ever internal is not recorded, so it raises no alarm
+//! and is no outage on a status page. One that was open from the internet
+//! (`extent` on its row says so) and that DNS now moves inside is a break
+//! for its visitors, even while it opens on the network. A row from before
+//! `extent` was recorded says neither, and changes nothing until its address
+//! is judged open from the internet again.
+//!
 //! The alarm follows what is recorded, not the moment it changed: when
 //! opening or closing it fails, is held back by the alarm cooldown, or the
 //! server stops between the two, the next judgment sets it right. A caller
@@ -57,7 +66,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
 };
 use temps_alarms::{AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
-use temps_core::environment_address::{ReachSummary, ReachSummaryState};
+use temps_core::environment_address::{ReachExtent, ReachSummary, ReachSummaryState};
 use temps_core::retry::RetryConfig;
 use temps_entities::reachability_transitions::{NOT_REACHABLE, REACHABLE};
 use thiserror::Error;
@@ -105,13 +114,22 @@ const LOCK_CLASS: i32 = 0x7265_6163;
 /// An address that only opens on this computer is counted only when the
 /// environment has no other: with a real address beside it, it is not one
 /// visitors are missing. `None` when there is no address to judge.
+///
+/// `state` is about the people each address is for; what Temps opened from
+/// its own server is said beside it, in `extent` and `internal`.
 pub fn summarize(addresses: &[AddressReachability]) -> Option<ReachSummary> {
     if addresses.is_empty() {
         return None;
     }
+    let extent = addresses.iter().filter_map(|a| a.reach_extent()).max();
+    let opens_inside =
+        |a: &AddressReachability| a.state != ReachState::Reachable && a.reach_extent().is_some();
+    let lost_internet = addresses.iter().any(|a| a.lost_internet_at.is_some());
     let outward: Vec<&AddressReachability> = addresses
         .iter()
-        .filter(|a| !is_local_only(&a.address))
+        .filter(|a| {
+            !is_local_only(&a.address) && a.reach_extent() != Some(ReachExtent::ThisComputer)
+        })
         .collect();
     if outward.is_empty() {
         return Some(ReachSummary {
@@ -119,6 +137,9 @@ pub fn summarize(addresses: &[AddressReachability]) -> Option<ReachSummary> {
             reachable: 0,
             total: addresses.len() as u32,
             reason: addresses.first().map(|a| a.reason.clone()),
+            extent,
+            internal: addresses.iter().filter(|a| opens_inside(a)).count() as u32,
+            lost_internet,
         });
     }
     let total = outward.len() as u32;
@@ -151,7 +172,69 @@ pub fn summarize(addresses: &[AddressReachability]) -> Option<ReachSummary> {
         reachable,
         total,
         reason,
+        extent,
+        internal: outward.iter().filter(|a| opens_inside(a)).count() as u32,
+        lost_internet,
     })
+}
+
+/// Say on each address DNS points inside a network whether, and when, it
+/// stopped being open from the internet ([`AddressReachability::lost_internet_at`]).
+/// Most environments have no such address, and are not looked up. A failed
+/// read is logged and leaves it unsaid: the alarm does not depend on it.
+pub(crate) async fn mark_lost_internet(
+    db: &DatabaseConnection,
+    environment_id: i32,
+    addresses: &mut [AddressReachability],
+) {
+    let inside = |a: &AddressReachability| {
+        !a.audience.is_private()
+            && a.state != ReachState::Reachable
+            && (a.private_dns.is_some() || a.reach_extent().is_some())
+    };
+    if !addresses.iter().any(inside) {
+        return;
+    }
+    let lost = match lost_since(db, environment_id).await {
+        Ok(lost) => lost,
+        Err(error) => {
+            warn!(
+                environment_id,
+                %error,
+                "could not read whether the environment's addresses were open from the internet"
+            );
+            return;
+        }
+    };
+    for address in addresses.iter_mut().filter(|a| inside(a)) {
+        address.lost_internet_at = lost.get(&address.address).copied();
+    }
+}
+
+/// The addresses of an environment recorded as broken, and since when.
+async fn lost_since(
+    db: &DatabaseConnection,
+    environment_id: i32,
+) -> Result<HashMap<String, temps_core::UtcDateTime>, DbErr> {
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT address, at FROM ( \
+               SELECT DISTINCT ON (address) address, from_state, state, at \
+               FROM reachability_transitions \
+               WHERE environment_id = $1 \
+               ORDER BY address, at DESC, id DESC) newest \
+             WHERE state = $2 AND from_state = $3",
+            [
+                environment_id.into(),
+                NOT_REACHABLE.into(),
+                REACHABLE.into(),
+            ],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("", "address")?, row.try_get("", "at")?)))
+        .collect()
 }
 
 /// One address as a judgment left it.
@@ -161,6 +244,17 @@ pub(crate) enum Seen {
     Settled {
         reachable: bool,
         way_in: Option<String>,
+        reason: String,
+        /// Who can open it, while someone can.
+        extent: Option<ReachExtent>,
+    },
+    /// DNS points it inside a network, or at the computer Temps runs on: it
+    /// is not for the internet, or no longer. Whether that is a break
+    /// depends on what is recorded: it is one for an address that was open
+    /// from the internet, and nothing for any other.
+    Inside {
+        /// Whether Temps opened it there.
+        opens: bool,
         reason: String,
     },
     /// Not reachable, in a way that by itself reads as "nothing was ever set
@@ -186,8 +280,13 @@ pub(crate) fn seen(addresses: &[AddressReachability], deployed: bool) -> BTreeMa
                     reachable: true,
                     way_in: a.way_in.clone(),
                     reason: a.reason.clone(),
+                    extent: a.reach_extent(),
                 },
                 ReachState::NotReachable if a.nothing_set_up && !deployed => return None,
+                _ if a.private_dns.is_some() || a.reach_extent().is_some() => Seen::Inside {
+                    opens: a.reach_extent().is_some(),
+                    reason: a.reason.clone(),
+                },
                 ReachState::NotReachable if a.nothing_set_up => Seen::NothingSetUp {
                     reason: a.reason.clone(),
                 },
@@ -195,6 +294,7 @@ pub(crate) fn seen(addresses: &[AddressReachability], deployed: bool) -> BTreeMa
                     reachable: false,
                     way_in: a.way_in.clone(),
                     reason: a.reason.clone(),
+                    extent: None,
                 },
                 ReachState::Checking | ReachState::Unknown => Seen::Undecided,
             };
@@ -209,6 +309,9 @@ pub(crate) struct Recorded {
     /// The state it left; `None` the first time it was judged.
     pub from: Option<bool>,
     pub reachable: bool,
+    /// Who it was open to when it was last judged reachable. `None` for a
+    /// row from before this was recorded.
+    pub extent: Option<ReachExtent>,
 }
 
 impl Recorded {
@@ -226,6 +329,7 @@ pub(crate) struct Change {
     pub reachable: bool,
     pub way_in: Option<String>,
     pub reason: String,
+    pub extent: Option<ReachExtent>,
 }
 
 /// What the alarm of an environment does after a judgment.
@@ -249,8 +353,12 @@ pub(crate) enum Episode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
     pub changes: Vec<Change>,
-    /// Recorded addresses the environment no longer has a way in for.
+    /// Recorded addresses the environment no longer has a way in for, and
+    /// ones that were never open from anywhere outside and now open inside.
     pub forget: Vec<String>,
+    /// Reachable addresses whose row does not say who they are open to, or
+    /// says it wrong: the row is marked, no change is recorded.
+    pub mark: Vec<(String, ReachExtent)>,
     /// Addresses seen not reachable for the first time: asked again before
     /// anything is recorded.
     pub unconfirmed: Vec<String>,
@@ -289,20 +397,48 @@ pub(crate) fn plan_in_order(
     let mut after = recorded.clone();
     let mut changes = Vec::new();
     let mut unconfirmed = Vec::new();
+    let mut mark = Vec::new();
+    let mut never_outside = Vec::new();
     for (address, seen) in seen {
         let before = recorded.get(address).copied();
-        let (reachable, way_in, reason) = match seen {
+        let (reachable, way_in, reason, extent) = match seen {
             Seen::Settled {
                 reachable,
                 way_in,
                 reason,
-            } => (*reachable, way_in.clone(), reason),
+                extent,
+            } => (*reachable, way_in.clone(), reason.clone(), *extent),
+            Seen::Inside { opens, reason } => match before {
+                Some(row) if row.reachable && row.extent == Some(ReachExtent::Internet) => {
+                    (false, None, moved_inside(address, reason), None)
+                }
+                // Recorded as not reachable without ever having been: an
+                // earlier version did that for being private. It opens for
+                // the people it is for, so it is no outage.
+                Some(row) if *opens && !row.reachable && !row.broke() => {
+                    never_outside.push(address.clone());
+                    continue;
+                }
+                _ => continue,
+            },
             // An address never recorded was never given a way in. One that
             // was recorded had one, and no longer has.
-            Seen::NothingSetUp { reason } if before.is_some() => (false, None, reason),
+            Seen::NothingSetUp { reason } if before.is_some() => {
+                (false, None, reason.clone(), None)
+            }
             Seen::NothingSetUp { .. } | Seen::Undecided => continue,
         };
-        if before.is_some_and(|b| b.reachable == reachable) {
+        if let Some(row) = before.filter(|b| b.reachable == reachable) {
+            if let Some(extent) = extent.filter(|_| reachable && row.extent != extent) {
+                mark.push((address.clone(), extent));
+                after.insert(
+                    address.clone(),
+                    Recorded {
+                        extent: Some(extent),
+                        ..row
+                    },
+                );
+            }
             continue;
         }
         let breaks = before.is_some_and(|b| b.reachable) && !reachable;
@@ -311,13 +447,21 @@ pub(crate) fn plan_in_order(
             continue;
         }
         let from = before.map(|b| b.reachable);
-        after.insert(address.clone(), Recorded { from, reachable });
+        after.insert(
+            address.clone(),
+            Recorded {
+                from,
+                reachable,
+                extent,
+            },
+        );
         changes.push(Change {
             address: address.clone(),
             from,
             reachable,
             way_in,
-            reason: reason.clone(),
+            reason,
+            extent,
         });
     }
     let missing: Vec<String> = recorded
@@ -326,7 +470,8 @@ pub(crate) fn plan_in_order(
         .cloned()
         .collect();
     let forget_postponed = !may_forget && !missing.is_empty();
-    let forget = if may_forget { missing } else { Vec::new() };
+    let mut forget = if may_forget { missing } else { Vec::new() };
+    forget.append(&mut never_outside);
     for address in &forget {
         after.remove(address);
     }
@@ -348,11 +493,21 @@ pub(crate) fn plan_in_order(
     Plan {
         changes,
         forget,
+        mark,
         unconfirmed,
         forget_postponed,
         episode,
         after,
     }
+}
+
+/// Why an address that was open from the internet no longer is, when DNS now
+/// points it inside.
+fn moved_inside(address: &str, reason: &str) -> String {
+    format!(
+        "{address} was open from the internet, and the DNS this server sees now gives it no \
+         public address. {reason}"
+    )
 }
 
 /// What the alarm of an environment should be, from what is recorded: used
@@ -368,6 +523,7 @@ pub(crate) fn standing(
     };
     let reason = match seen.get(address) {
         Some(Seen::Settled { reason, .. } | Seen::NothingSetUp { reason }) => reason.clone(),
+        Some(Seen::Inside { reason, .. }) => moved_inside(address, reason),
         Some(Seen::Undecided) | None => format!("{address} was reachable and no longer is."),
     };
     Episode::Opened {
@@ -1091,6 +1247,7 @@ impl ReachabilityTransitions {
                             reachable: false,
                             ..
                         } | Seen::NothingSetUp { .. }
+                            | Seen::Inside { .. }
                     )
                 )
         });
@@ -1259,7 +1416,7 @@ impl ReachabilityTransitions {
         let rows = txn
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT DISTINCT ON (address) address, from_state, state \
+                "SELECT DISTINCT ON (address) id, address, from_state, state, extent \
                  FROM reachability_transitions \
                  WHERE environment_id = $1 \
                  ORDER BY address, at DESC, id DESC",
@@ -1267,15 +1424,19 @@ impl ReachabilityTransitions {
             ))
             .await?;
         let mut recorded = BTreeMap::new();
+        let mut newest_rows = HashMap::new();
         for row in rows {
             let address: String = row.try_get("", "address")?;
             let from: Option<String> = row.try_get("", "from_state")?;
             let state: String = row.try_get("", "state")?;
+            let extent: Option<String> = row.try_get("", "extent")?;
+            newest_rows.insert(address.clone(), row.try_get::<i64>("", "id")?);
             recorded.insert(
                 address,
                 Recorded {
                     from: from.map(|state| state == REACHABLE),
                     reachable: state == REACHABLE,
+                    extent: extent.as_deref().and_then(ReachExtent::parse),
                 },
             );
         }
@@ -1289,8 +1450,8 @@ impl ReachabilityTransitions {
             txn.execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO reachability_transitions \
-                 (environment_id, address, way_in, from_state, state, reason, at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())",
+                 (environment_id, address, way_in, from_state, state, reason, extent, at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())",
                 [
                     environment_id.into(),
                     change.address.clone().into(),
@@ -1298,7 +1459,21 @@ impl ReachabilityTransitions {
                     change.from.map(state_name).into(),
                     state_name(change.reachable).into(),
                     change.reason.clone().into(),
+                    change.extent.map(ReachExtent::as_str).into(),
                 ],
+            ))
+            .await?;
+        }
+        // Once per address, the first time it is judged open by a version
+        // that records who to.
+        for (address, extent) in &plan.mark {
+            let Some(id) = newest_rows.get(address) else {
+                continue;
+            };
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE reachability_transitions SET extent = $2 WHERE id = $1",
+                [(*id).into(), extent.as_str().into()],
             ))
             .await?;
         }

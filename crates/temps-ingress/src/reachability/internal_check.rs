@@ -1,0 +1,648 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Does the app open at an address that is not public?
+//!
+//! An instance on a company network, a VPN, a home server or a laptop serves
+//! its apps at names that resolve to a private address, or to the computer
+//! itself. DNS alone cannot say whether such an address works, so Temps opens
+//! it, from the server, the way a visitor there does: the name's own answer,
+//! the listener behind it, the certificate where HTTPS is used, and an answer
+//! that comes from this environment's app.
+//!
+//! What a success says, and no more: it opens on the network the address is
+//! on, as seen from this server ([`ReachExtent::Network`]), or on the
+//! computer Temps runs on ([`ReachExtent::ThisComputer`]). It is not "open
+//! from the internet", so [`AddressReachability::state`] keeps its meaning
+//! and the result is a field of its own. Another subnet or a VPN client was
+//! not checked, and the reason says so.
+//!
+//! The check cannot be used to look around the network behind this server. A
+//! project member chooses the names, so:
+//!
+//! - it dials only this server's own addresses ([`Targets::own`]): its
+//!   network interfaces, loopback, and what the hosts an administrator set
+//!   for the instance resolve to. A name that resolves to any other machine
+//!   is not dialed, and the answer says only that it was not checked;
+//! - it dials only the ports Temps itself listens on, and 80 and 443;
+//! - the addresses are pinned, no proxy is used, a redirect is followed only
+//!   to HTTPS on the same host and only once, and no body is read;
+//! - the request is signed for the host ([`temps_core::probe_auth`]), and
+//!   only this instance's proxy can say that the app answered. What another
+//!   server on those ports says is never repeated.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, LOCATION};
+use temps_core::environment_address::ReachExtent;
+use temps_core::probe_auth::{self, ResponseSource};
+use temps_core::worker_ingress::{address_scope, AddressScope};
+use url::Url;
+
+use super::compute::{is_local_only, Resolution, INGRESS_SETUP_PATH, UNCHECKED_FROM_HERE};
+use super::forward_check::{causes, tls_failure, TEMPS_ANSWER_HEADER};
+use super::model::{
+    ActionKind, AddressReachability, Audience, InternalReach, InternalState, ReachAction,
+    ReachState,
+};
+use super::probe_cache::ProbeMode;
+
+/// How long one URL may take to answer. The server asks itself, so an answer
+/// that takes longer is one a visitor would not wait for either.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long all the URLs of one address may take together.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+/// Right after a deployment the route can be a moment behind it.
+const ROUTE_RETRIES: u32 = 2;
+const ROUTE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// What the proxy's private listener marks its refusals with.
+const PRIVATE_INGRESS_HEADER: &str = "x-temps-private-ingress";
+
+/// The scheme and port the console and the project page link an app with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LinkBase {
+    pub https: bool,
+    /// `None` for the scheme's own port.
+    pub port: Option<u16>,
+}
+
+/// Where this instance answers, from its own configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Targets {
+    /// The addresses that are this server's. Nothing else is dialed.
+    pub own: Vec<IpAddr>,
+    /// How apps are linked to; asked first, because it is what people open.
+    pub link: LinkBase,
+    /// The proxy's plain HTTP port.
+    pub http_port: u16,
+    /// The proxy's HTTPS port, when it has one.
+    pub https_port: Option<u16>,
+    /// The environment is asleep: asking would wake it, so it is not asked.
+    pub asleep: bool,
+}
+
+/// One address's question: what to dial, and at which URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub host: String,
+    pub ips: Vec<IpAddr>,
+    pub urls: Vec<String>,
+    /// Only a sign-in page in front of the app is a right answer.
+    pub signed_in: bool,
+}
+
+impl Question {
+    /// What tells this question from another about the same host.
+    pub fn key(&self) -> String {
+        format!(
+            "{}\n{:?}\n{}\n{}",
+            self.host,
+            self.ips,
+            self.urls.join(" "),
+            self.signed_in
+        )
+    }
+
+    /// Who opens an address answered at these IPs.
+    fn extent(&self) -> ReachExtent {
+        if self.ips.iter().all(IpAddr::is_loopback) {
+            ReachExtent::ThisComputer
+        } else {
+            ReachExtent::Network
+        }
+    }
+}
+
+/// What the check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InternalProbe {
+    /// The app answered at `url`.
+    Opens { url: String },
+    /// It did not open, and why, as a sentence without its full stop.
+    Fails(Failure),
+    /// Temps could not tell; why, as a sentence without its full stop.
+    Unchecked(String),
+}
+
+/// Why the app does not open, worst news last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// Nothing accepted the connection or answered in time.
+    Silent { url: String },
+    /// Something that is not this instance's proxy answered.
+    AnotherApp { url: String },
+    /// This instance answered with its console or API.
+    Console { url: String },
+    /// This instance's proxy has no route for the host.
+    NoRoute { url: String },
+    /// It redirects to another host, which is not followed.
+    Redirects { url: String },
+    /// The route is there and no instance of the app is.
+    NoBackend { url: String },
+    /// The app answers without the sign-in the address is meant to have.
+    NoSignIn { url: String },
+    /// The certificate offered there is refused.
+    Certificate { url: String, why: String },
+}
+
+impl Failure {
+    /// Which of several failures says the most about what to fix.
+    fn weight(&self) -> u8 {
+        match self {
+            Failure::Silent { .. } => 0,
+            Failure::AnotherApp { .. } => 1,
+            Failure::Console { .. } => 2,
+            Failure::Redirects { .. } => 3,
+            Failure::NoRoute { .. } => 4,
+            Failure::NoBackend { .. } => 5,
+            Failure::Certificate { .. } => 6,
+            Failure::NoSignIn { .. } => 7,
+        }
+    }
+
+    fn why(&self) -> String {
+        match self {
+            Failure::Silent { url } => format!("nothing answers at {url} on this server"),
+            Failure::AnotherApp { url } => {
+                format!("something other than Temps answers at {url} on this server")
+            }
+            Failure::Console { url } => {
+                format!("the Temps console answers at {url}, not this app")
+            }
+            Failure::NoRoute { url } => format!("Temps answers at {url}, but with no app for it"),
+            Failure::Redirects { url } => format!("{url} redirects to another host"),
+            Failure::NoBackend { url } => {
+                format!("Temps answers at {url}, but no instance of the app is running")
+            }
+            Failure::NoSignIn { url } => {
+                format!("{url} opens the app without asking anyone to sign in")
+            }
+            Failure::Certificate { url, why } => format!("{url} does not open: {why}"),
+        }
+    }
+
+    fn action(&self) -> Option<ReachAction> {
+        match self {
+            Failure::Silent { .. } | Failure::AnotherApp { .. } => Some(
+                ReachAction::new(
+                    ActionKind::OpenIngress,
+                    "Check which address and port the Temps proxy listens on",
+                )
+                .with_href(INGRESS_SETUP_PATH),
+            ),
+            Failure::Console { .. } => Some(
+                ReachAction::new(
+                    ActionKind::OpenIngress,
+                    "Set the external URL to the port apps are served on",
+                )
+                .with_href("/settings"),
+            ),
+            Failure::NoRoute { .. } | Failure::NoBackend { .. } => {
+                Some(ReachAction::new(ActionKind::Deploy, "Deploy it again"))
+            }
+            Failure::Certificate { .. } => Some(
+                ReachAction::new(
+                    ActionKind::OpenIngress,
+                    "Add a certificate that the computers on this network trust",
+                )
+                .with_href("/domains"),
+            ),
+            Failure::NoSignIn { .. } => Some(ReachAction::new(
+                ActionKind::MakeReachable,
+                "Set up the sign-in again",
+            )),
+            Failure::Redirects { .. } => None,
+        }
+    }
+}
+
+/// Whether the verdict is one the check is for: an address that anyone, or
+/// anyone who signs in, may open, and that is not known to be open from the
+/// internet. Private and tailnet addresses have checks of their own.
+pub fn applies(verdict: &AddressReachability, deployed: bool) -> bool {
+    deployed
+        && matches!(verdict.audience, Audience::Public | Audience::SignedIn)
+        && matches!(
+            verdict.state,
+            ReachState::Unknown | ReachState::NotReachable
+        )
+}
+
+/// Whether the name itself settles where it points, without a lookup:
+/// `localhost` and the names under it are the computer they are opened on
+/// (RFC 6761). `localho.st` is an ordinary name, and has to be looked up.
+pub fn is_localhost_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .len()
+            .checked_sub(".localhost".len())
+            .and_then(|at| host.get(at..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(".localhost"))
+}
+
+/// What to ask about `host`, or what is said without asking. `None` when a
+/// public address is among the answers, or there is no answer at all: the
+/// check says nothing about those.
+pub fn question(
+    host: &str,
+    audience: Audience,
+    resolution: &Resolution,
+    targets: &Targets,
+) -> Option<Result<Question, String>> {
+    let ips = match resolution {
+        Resolution::Ips(ips) if !ips.is_empty() => ips,
+        Resolution::Failed(error) if is_local_only(host) => {
+            return Some(Err(format!("{host} could not be looked up: {error}")))
+        }
+        Resolution::NoRecord | Resolution::Ips(_) if is_local_only(host) => {
+            return Some(Err(format!(
+                "{host} did not resolve on this server, which a name like it needs an internet \
+                 connection for"
+            )))
+        }
+        Resolution::Ips(_) | Resolution::NoRecord | Resolution::Failed(_) | Resolution::Skipped => {
+            return None
+        }
+    };
+    if ips
+        .iter()
+        .any(|ip| address_scope(*ip) == AddressScope::Public)
+    {
+        return None;
+    }
+    // Loopback is this server's whatever its interfaces say.
+    let own: Vec<IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|ip| {
+            ip.is_loopback() || (targets.own.contains(ip) && address_scope(*ip).is_internal())
+        })
+        .collect();
+    if own.is_empty() {
+        return Some(Err(
+            "it does not point at an address of this server, so Temps did not open it".to_string(),
+        ));
+    }
+    Some(Ok(Question {
+        host: host.to_string(),
+        ips: own,
+        urls: candidate_urls(host, targets),
+        signed_in: audience == Audience::SignedIn,
+    }))
+}
+
+trait Internal {
+    fn is_internal(self) -> bool;
+}
+
+impl Internal for AddressScope {
+    fn is_internal(self) -> bool {
+        matches!(self, AddressScope::Private | AddressScope::Cgnat)
+    }
+}
+
+/// `scheme://host[:port]/`, without the scheme's own port.
+fn url_of(https: bool, host: &str, port: u16) -> String {
+    let (scheme, usual) = if https { ("https", 443) } else { ("http", 80) };
+    let host = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+        _ => host.to_string(),
+    };
+    if port == usual {
+        format!("{scheme}://{host}/")
+    } else {
+        format!("{scheme}://{host}:{port}/")
+    }
+}
+
+/// The URLs the app may open at, the one apps are linked with first. Each is
+/// a port this instance listens on, or the usual one of its scheme.
+fn candidate_urls(host: &str, targets: &Targets) -> Vec<String> {
+    let usual = if targets.link.https { 443 } else { 80 };
+    let mut urls = vec![url_of(
+        targets.link.https,
+        host,
+        targets.link.port.unwrap_or(usual),
+    )];
+    let mut add = |url: String| {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    };
+    add(url_of(true, host, 443));
+    if let Some(port) = targets.https_port {
+        add(url_of(true, host, port));
+    }
+    add(url_of(false, host, 80));
+    add(url_of(false, host, targets.http_port));
+    urls
+}
+
+/// What one URL answered.
+enum Answer {
+    Opens,
+    /// A redirect to HTTPS on the same host.
+    UseHttps(String),
+    Fails(Failure),
+    /// A rule of this instance refused the check: it says nothing about who
+    /// else gets in.
+    Refused(String),
+}
+
+/// Judge one answer. Only this instance's proxy is believed about what
+/// answered; the status of anything else is not looked at.
+fn classify(
+    url: &str,
+    host: &str,
+    signed_in: bool,
+    is_redirect: bool,
+    headers: &HeaderMap,
+) -> Answer {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let from_temps = headers.contains_key(TEMPS_ANSWER_HEADER);
+    let source = text(probe_auth::RESPONSE_SOURCE_HEADER).and_then(ResponseSource::parse);
+    let at = || url.to_string();
+    match source {
+        Some(ResponseSource::Application | ResponseSource::NoStaticFile) if signed_in => {
+            Answer::Fails(Failure::NoSignIn { url: at() })
+        }
+        Some(
+            ResponseSource::Application
+            | ResponseSource::NoStaticFile
+            | ResponseSource::SignIn
+            | ResponseSource::Password,
+        ) => Answer::Opens,
+        Some(ResponseSource::NoRoute) => Answer::Fails(Failure::NoRoute { url: at() }),
+        Some(ResponseSource::NoBackend) => Answer::Fails(Failure::NoBackend { url: at() }),
+        Some(ResponseSource::Platform) => Answer::Fails(Failure::Console { url: at() }),
+        Some(
+            ResponseSource::AccessRules
+            | ResponseSource::RateLimit
+            | ResponseSource::Shield
+            | ResponseSource::EdgeRule,
+        ) => Answer::Refused(format!(
+            "an access rule of this environment refused the check at {url}"
+        )),
+        None if from_temps && is_redirect => {
+            let target = text(LOCATION.as_str())
+                .and_then(|to| Url::parse(url).ok().and_then(|base| base.join(to).ok()));
+            match target {
+                Some(target)
+                    if target.scheme() == "https"
+                        && target
+                            .host_str()
+                            .is_some_and(|to| to.eq_ignore_ascii_case(host)) =>
+                {
+                    Answer::UseHttps(url_of(true, host, target.port().unwrap_or(443)))
+                }
+                _ => Answer::Fails(Failure::Redirects { url: at() }),
+            }
+        }
+        // The listener for private addresses serves only those.
+        None if headers.contains_key(PRIVATE_INGRESS_HEADER) => {
+            Answer::Fails(Failure::NoRoute { url: at() })
+        }
+        None if from_temps => Answer::Fails(Failure::Console { url: at() }),
+        None => Answer::Fails(Failure::AnotherApp { url: at() }),
+    }
+}
+
+/// Ask the URLs of one address, in order, until the app answers.
+pub async fn probe(question: &Question, key: &str, mode: ProbeMode) -> InternalProbe {
+    let client = match client(question) {
+        Ok(client) => client,
+        Err(error) => return InternalProbe::Unchecked(format!("no HTTP client: {error}")),
+    };
+    probe_with(&client, question, key, mode).await
+}
+
+fn client(question: &Question) -> Result<reqwest::Client, reqwest::Error> {
+    pinned(temps_core::http_client::client_builder(), question).build()
+}
+
+/// The limits every probe has: one deadline, no proxy, no redirect followed,
+/// and no address but the ones already checked.
+fn pinned(builder: reqwest::ClientBuilder, question: &Question) -> reqwest::ClientBuilder {
+    // The port of a pinned address is not used: the URL's is.
+    let addresses: Vec<SocketAddr> = question
+        .ips
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, 0))
+        .collect();
+    builder
+        .timeout(PROBE_TIMEOUT)
+        .user_agent("Temps-Reachability/1.0")
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&question.host, &addresses)
+}
+
+async fn probe_with(
+    client: &reqwest::Client,
+    question: &Question,
+    key: &str,
+    mode: ProbeMode,
+) -> InternalProbe {
+    let attempts = match mode {
+        ProbeMode::Fresh => ROUTE_RETRIES,
+        ProbeMode::Cached => 0,
+    };
+    let mut left = attempts;
+    loop {
+        let answer = tokio::time::timeout(CHECK_TIMEOUT, ask_all(client, question, key))
+            .await
+            .unwrap_or_else(|_| {
+                InternalProbe::Unchecked(format!(
+                    "it did not answer within {} seconds",
+                    CHECK_TIMEOUT.as_secs()
+                ))
+            });
+        match answer {
+            InternalProbe::Fails(Failure::NoRoute { .. }) if left > 0 => {
+                left -= 1;
+                tokio::time::sleep(ROUTE_RETRY_DELAY).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+async fn ask_all(client: &reqwest::Client, question: &Question, key: &str) -> InternalProbe {
+    let mut worst: Option<Failure> = None;
+    let mut refused: Option<String> = None;
+    let mut asked: Vec<String> = Vec::new();
+    for first in &question.urls {
+        let mut url = first.clone();
+        // At most one redirect, to HTTPS on the same host.
+        for followed in [false, true] {
+            if asked.contains(&url) {
+                break;
+            }
+            asked.push(url.clone());
+            match ask(client, question, key, &url).await {
+                Answer::Opens => return InternalProbe::Opens { url },
+                Answer::UseHttps(to) if !followed => url = to,
+                Answer::UseHttps(_) => {
+                    worst = heavier(worst, Failure::Redirects { url: url.clone() });
+                    break;
+                }
+                Answer::Refused(why) => {
+                    refused.get_or_insert(why);
+                    break;
+                }
+                Answer::Fails(failure) => {
+                    worst = heavier(worst, failure);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(why) = refused {
+        return InternalProbe::Unchecked(why);
+    }
+    match worst {
+        Some(failure) => InternalProbe::Fails(failure),
+        None => InternalProbe::Unchecked("there was no URL to open".to_string()),
+    }
+}
+
+/// The failure to report: the first of the ones that say the most.
+fn heavier(current: Option<Failure>, next: Failure) -> Option<Failure> {
+    match current {
+        Some(current) if current.weight() >= next.weight() => Some(current),
+        _ => Some(next),
+    }
+}
+
+async fn ask(client: &reqwest::Client, question: &Question, key: &str, url: &str) -> Answer {
+    let sent = client
+        .head(url)
+        .header(
+            probe_auth::HEADER,
+            probe_auth::sign(key, &question.host, probe_auth::now()),
+        )
+        // Take the route a visitor takes, the redirect to HTTPS included.
+        .header(probe_auth::AS_VISITOR_HEADER, "1")
+        .header("cache-control", "no-cache, no-store")
+        .send()
+        .await;
+    match sent {
+        Ok(response) => classify(
+            url,
+            &question.host,
+            question.signed_in,
+            response.status().is_redirection(),
+            response.headers(),
+        ),
+        Err(error) => match tls_failure(&causes(&error)) {
+            Some(why) => Answer::Fails(Failure::Certificate {
+                url: url.to_string(),
+                why: why.to_string(),
+            }),
+            None => Answer::Fails(Failure::Silent {
+                url: url.to_string(),
+            }),
+        },
+    }
+}
+
+/// The verdict once the check has answered. The state keeps its meaning,
+/// "the people the address is for can open it", so an address that opens
+/// here is still not reported as open from the internet: what was found is
+/// in [`AddressReachability::internal`], and in the reason.
+///
+/// An address DNS points inside that does not open there either is settled
+/// as not reachable: there is nobody left who could open it.
+pub fn judged(
+    mut verdict: AddressReachability,
+    question: Result<Question, String>,
+    probe: Option<InternalProbe>,
+) -> AddressReachability {
+    let host = verdict.address.clone();
+    let private_dns = verdict.private_dns.is_some();
+    let told = verdict
+        .reason
+        .strip_suffix(UNCHECKED_FROM_HERE)
+        .unwrap_or(&verdict.reason)
+        .to_string();
+    let (extent, found) = match question {
+        Ok(question) => (
+            Some(question.extent()),
+            probe.unwrap_or_else(|| InternalProbe::Unchecked("it was not asked".to_string())),
+        ),
+        Err(why) => (None, InternalProbe::Unchecked(why)),
+    };
+    match (found, extent) {
+        (InternalProbe::Opens { url }, Some(extent)) => {
+            let reason = match extent {
+                ReachExtent::ThisComputer => format!(
+                    "{host} opens on the computer Temps runs on, and only there: Temps opened \
+                     {url} on it."
+                ),
+                ReachExtent::Network | ReachExtent::Internet => {
+                    let networks = verdict
+                        .private_dns
+                        .as_ref()
+                        .map(|dns| format!(" ({})", dns.ranges.join(", ")))
+                        .unwrap_or_default();
+                    format!(
+                        "{host} opens on this server's network{networks}: Temps opened {url} \
+                         from the server. Other networks and VPN clients were not checked, and \
+                         its DNS here gives no address for the internet."
+                    )
+                }
+            };
+            verdict.reason.clone_from(&reason);
+            // Nothing is missing: making it public is an offer.
+            verdict.action = Some(ReachAction::new(
+                ActionKind::MakeReachable,
+                "Make it public",
+            ));
+            verdict.internal = Some(InternalReach {
+                state: InternalState::Reachable,
+                extent: Some(extent),
+                url: Some(url),
+                reason,
+                action: None,
+            });
+        }
+        (InternalProbe::Opens { .. }, None) => {}
+        (InternalProbe::Fails(failure), extent) => {
+            let reason = format!(
+                "Temps tried to open {host} from this server: {}.",
+                failure.why()
+            );
+            verdict.reason = format!("{told} It does not open there either: {}.", failure.why());
+            if private_dns {
+                verdict.state = ReachState::NotReachable;
+            }
+            verdict.internal = Some(InternalReach {
+                state: InternalState::NotReachable,
+                extent,
+                url: None,
+                reason,
+                action: failure.action(),
+            });
+        }
+        (InternalProbe::Unchecked(why), extent) => {
+            let reason = format!("Temps could not check {host} from this server: {why}.");
+            if verdict.reason != told {
+                verdict.reason = format!("{told} {reason}");
+            }
+            verdict.internal = Some(InternalReach {
+                state: InternalState::NotChecked,
+                extent,
+                url: None,
+                reason,
+                action: None,
+            });
+        }
+    }
+    verdict
+}
+
+#[cfg(test)]
+mod tests;

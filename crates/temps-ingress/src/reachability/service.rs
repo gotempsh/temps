@@ -1187,6 +1187,12 @@ impl ReachabilityService {
         // another's DNS before its gate or plain-HTTP check.
         let gates = self.signed_in_gates(&hosts).await;
         let policies = self.http_policies(&hosts).await;
+        let inside = if deployed && addresses.iter().any(|a| !a.audience.is_private()) {
+            self.internal_targets(environment_id, mode).await
+        } else {
+            None
+        };
+        let inside = inside.as_ref();
         let judged = join_all(addresses.iter().map(|input| {
             let tunnel = tunnels.get(&input.address).cloned();
             let temps_managed_dns = managed.contains(&input.address);
@@ -1261,12 +1267,155 @@ impl ReachabilityService {
                     };
                     verdict = super::http_check::judged(verdict, policy, probe);
                 }
+                // Not known to be public: does it open from this server?
+                if let Some(targets) = inside {
+                    if super::internal_check::applies(&verdict, deployed) {
+                        verdict = self
+                            .checked_inside(
+                                environment_id,
+                                verdict,
+                                &facts.resolution,
+                                targets,
+                                &key,
+                                mode,
+                            )
+                            .await;
+                    }
+                }
                 (verdict, facts.resolution)
             }
         }))
         .await;
-        self.judge_certificates(environment_id, judged, directs)
-            .await
+        let mut judged = self
+            .judge_certificates(environment_id, judged, directs)
+            .await;
+        for verdict in &mut judged {
+            verdict.extent = verdict.reach_extent();
+        }
+        judged
+    }
+
+    /// Where this instance answers, for [`super::internal_check`]. `None`
+    /// when it cannot be told just now: nothing is then opened, and nothing
+    /// is said about it.
+    async fn internal_targets(
+        &self,
+        environment_id: i32,
+        mode: ProbeMode,
+    ) -> Option<super::internal_check::Targets> {
+        let settings = match self.settings().await {
+            Ok(settings) => settings,
+            Err(error) => {
+                warn!(%error, "could not read the settings; no address was opened from this server");
+                return None;
+            }
+        };
+        let asleep = environments::Entity::find_by_id(environment_id)
+            .select_only()
+            .column(environments::Column::Sleeping)
+            .into_tuple::<bool>()
+            .one(self.deps.db.as_ref())
+            .await;
+        let asleep = match asleep {
+            Ok(asleep) => asleep.unwrap_or(false),
+            Err(error) => {
+                warn!(
+                    environment_id,
+                    %error,
+                    "could not tell whether the environment is asleep; its addresses were not \
+                     opened from this server"
+                );
+                return None;
+            }
+        };
+        let external = settings
+            .external_url
+            .as_deref()
+            .and_then(|url| url::Url::parse(url).ok());
+        let mut own = self.deps.public_address.own_addresses();
+        // Behind a NAT or in a container, this server's address is one its
+        // interfaces do not list: the hosts an administrator set say it.
+        let named = [
+            settings.edge_target.as_deref().map(str::trim),
+            external.as_ref().and_then(url::Url::host_str),
+        ];
+        for host in named.into_iter().flatten().filter(|host| !host.is_empty()) {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            own.extend(
+                self.probes
+                    .lookup(environment_id, host, mode)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        let server = self.deps.config.get_server_config();
+        Some(super::internal_check::Targets {
+            own,
+            // The same scheme and port the project page links apps with.
+            link: match &external {
+                Some(url) => super::internal_check::LinkBase {
+                    https: url.scheme() != "http",
+                    port: url.port(),
+                },
+                None => super::internal_check::LinkBase {
+                    https: false,
+                    port: Some(self.deps.config.proxy_port()),
+                },
+            },
+            http_port: self.deps.config.proxy_port(),
+            https_port: server
+                .tls_address
+                .as_deref()
+                .and_then(|address| address.rsplit_once(':'))
+                .and_then(|(_, port)| port.parse().ok()),
+            asleep,
+        })
+    }
+
+    /// `verdict` with what opening its address from this server found.
+    async fn checked_inside(
+        &self,
+        environment_id: i32,
+        verdict: AddressReachability,
+        resolution: &Resolution,
+        targets: &super::internal_check::Targets,
+        key: &str,
+        mode: ProbeMode,
+    ) -> AddressReachability {
+        use super::internal_check;
+        // A name that only this computer resolves was not looked up to judge
+        // it; whether it opens here needs its answer.
+        let local = if internal_check::is_localhost_name(&verdict.address) {
+            Some(Resolution::Ips(vec![IpAddr::from([127, 0, 0, 1])]))
+        } else if is_local_only(&verdict.address) {
+            let answer = self
+                .probes
+                .lookup(environment_id, &verdict.address, mode)
+                .await;
+            Some(match answer {
+                Ok(ips) => Resolution::Ips(ips),
+                Err(error) => Resolution::Failed(error),
+            })
+        } else {
+            None
+        };
+        let Some(question) = internal_check::question(
+            &verdict.address,
+            verdict.audience,
+            local.as_ref().unwrap_or(resolution),
+            targets,
+        ) else {
+            return verdict;
+        };
+        let probe = match &question {
+            Ok(question) => Some(
+                self.probes
+                    .internal(environment_id, question, key, mode, targets.asleep)
+                    .await,
+            ),
+            Err(_) => None,
+        };
+        internal_check::judged(verdict, question, probe)
     }
 
     /// The last word on the addresses Temps serves over HTTPS itself:
@@ -1466,7 +1615,7 @@ impl ReachabilityService {
             .gather(&scope.project, &scope.environment, &settings.preview_domain)
             .await?;
         let directs = self.directs(&settings).await;
-        let addresses = self
+        let mut addresses = self
             .judge(
                 environment_id,
                 &gathered.addresses,
@@ -1476,6 +1625,12 @@ impl ReachabilityService {
                 ProbeMode::Cached,
             )
             .await;
+        super::transitions::mark_lost_internet(
+            self.deps.db.as_ref(),
+            environment_id,
+            &mut addresses,
+        )
+        .await;
         let state = overall_state(&addresses);
         let plan = if state == super::model::ReachState::Reachable {
             None
@@ -4879,6 +5034,9 @@ impl RunOps for LiveOps {
                 network: None,
                 nothing_set_up: false,
                 private_dns: None,
+                internal: None,
+                extent: None,
+                lost_internet_at: None,
                 findings: Vec::new(),
             })
     }

@@ -1759,6 +1759,9 @@ async fn projects_monitor_health_says_whether_visitors_can_get_in_once_that_was_
             reachable: 1,
             total: 2,
             reason: Some("shop.example.com has no DNS record.".to_string()),
+            extent: Some(temps_core::environment_address::ReachExtent::Internet),
+            internal: 0,
+            lost_internet: false,
         },
     }));
     fx.app_state
@@ -1776,6 +1779,9 @@ async fn projects_monitor_health_says_whether_visitors_can_get_in_once_that_was_
             "reachable": 1,
             "total": 2,
             "reason": "shop.example.com has no DNS record.",
+            "extent": "internet",
+            "internal": 0,
+            "lost_internet": false,
         })
     );
 }

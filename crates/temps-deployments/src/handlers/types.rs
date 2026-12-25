@@ -336,9 +336,17 @@ pub struct DeploymentEnvironmentResponse {
     /// Best first: the primary address (ADR 068 D4) leads when it is known.
     pub domains: Vec<String>,
     /// The environment's primary address as a URL. `null` while it is not
-    /// known, or when nobody can reach the environment.
+    /// known, or when nobody can reach the environment. One that opens only
+    /// on this server's network, or on the computer Temps runs on, is given
+    /// too: `primary_extent` says so.
     #[serde(default)]
     pub primary_url: Option<String>,
+    /// Who can open `primary_url`: `internet`, `network` (this server's
+    /// network, or a private one) or `this_computer` (the computer Temps
+    /// runs on, so a link to it works in no other). `null` without a
+    /// `primary_url`.
+    #[serde(default)]
+    pub primary_extent: Option<temps_core::environment_address::ReachExtent>,
     /// Why nobody can reach the environment; set only when Temps is sure.
     #[serde(default)]
     pub no_address_reason: Option<String>,
@@ -376,6 +384,7 @@ impl DeploymentResponse {
                 slug: deployment.environment.slug,
                 domains: deployment.environment.domains,
                 primary_url: deployment.environment.primary_url,
+                primary_extent: deployment.environment.primary_extent,
                 no_address_reason: deployment.environment.no_address_reason,
                 service_urls: Vec::new(),
             },
@@ -1265,6 +1274,7 @@ mod deployment_response_tests {
                 slug: "production".to_string(),
                 domains: vec!["my-app.example.com".to_string()],
                 primary_url: None,
+                primary_extent: None,
                 no_address_reason: None,
                 reachability_warning: None,
             },

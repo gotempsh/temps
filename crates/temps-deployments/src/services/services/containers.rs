@@ -524,6 +524,7 @@ impl DeploymentService {
             name: environment.name,
             slug: environment.slug,
             primary_url: None,
+            primary_extent: None,
             no_address_reason: None,
             reachability_warning: None,
             domains: vec![], // Could be populated if needed
