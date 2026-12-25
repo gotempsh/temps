@@ -459,9 +459,16 @@ function JoinTokenSection() {
     meta: { errorTitle: 'Could not load node transport' },
   })
   const sharedTokenAccepted = sharedJoinTokenAccepted(transport.data)
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
   const generateToken = useMutation({
     ...generateJoinTokenMutation(),
-    meta: { errorTitle: 'Failed to generate join token' },
+    onError: (error) => {
+      if (handleSensitiveActionError(error, () => void handleGenerate())) return
+      toast.error('Failed to generate join token', {
+        description: problemDetail(error, 'Try again.'),
+      })
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: getJoinTokenStatusOptions().queryKey,
@@ -491,7 +498,7 @@ function JoinTokenSection() {
       setGeneratedToken(result.token)
       toast.success('Join token generated')
     } catch {
-      // The app-wide mutation handler already toasts this failure.
+      // The mutation's own `onError` reported it.
     }
   }
 
@@ -593,6 +600,7 @@ function JoinTokenSection() {
           </Button>
         </div>
         {confirmTokenDialog}
+        {verificationDialog}
       </div>
     )
   }
@@ -650,6 +658,7 @@ function JoinTokenSection() {
           </Button>
         </div>
         {confirmTokenDialog}
+        {verificationDialog}
       </div>
     )
   }
@@ -684,6 +693,7 @@ function JoinTokenSection() {
         }}
         sharedTokenRefused={!sharedTokenAccepted}
       />
+      {verificationDialog}
     </div>
   )
 }

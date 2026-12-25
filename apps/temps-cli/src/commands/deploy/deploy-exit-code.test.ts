@@ -13,6 +13,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerDeployCommands } from './index.js'
+import { registerUpCommand } from '../up/index.js'
 import { runWithApi, type MockRoute } from '../../lib/mock-api.js'
 
 const GIT_PROJECT = {
@@ -82,15 +83,60 @@ describe('temps deploy (git) exit status', () => {
     expect(run.exitCode).toBe(1)
   }, 15_000)
 
-  test('a deployment the CLI cannot find after triggering exits 1', async () => {
-    const run = await runWithApi(
+  test('a started deployment whose list cannot be read exits 3: its outcome is unknown', async () => {
+    const unreadable = () => problem(500, 'database unavailable')
+    const before = await runWithApi(
       registerDeployCommands,
       ['deploy', '-p', 'web', '--yes'],
-      // The list never shows a deployment newer than the trigger.
-      gitDeployRoutes('running', { 'GET /projects/7/deployments': problem(500, 'database unavailable') }),
+      gitDeployRoutes('running', { 'GET /projects/7/deployments': unreadable }),
     )
-    expect(run.exitCode).toBe(1)
-  })
+    expect(before.requests).toContain('POST /projects/7/trigger-pipeline')
+    expect(before.stdout + before.stderr).toContain('its outcome is unknown')
+    expect(before.exitCode).toBe(3)
+
+    let listed = 0
+    const after = await runWithApi(
+      registerDeployCommands,
+      ['deploy', '-p', 'web', '--yes'],
+      gitDeployRoutes('running', {
+        'GET /projects/7/deployments': () => (listed++ === 0 ? { deployments: [{ id: 41 }] } : problem(403, 'not allowed')),
+      }),
+    )
+    expect(after.stdout + after.stderr).toContain('its status could not be read')
+    expect(after.exitCode).toBe(3)
+    // A refusal is final: it is not asked for again.
+    expect(listed).toBe(2)
+
+    const unread = await runWithApi(
+      registerDeployCommands,
+      ['deploy', '-p', 'web', '--yes'],
+      gitDeployRoutes('running', { 'GET /projects/7/deployments/42': () => problem(403, 'not allowed') }),
+    )
+    expect(unread.requests).toContain('GET /projects/7/deployments/42')
+    expect(unread.exitCode).toBe(3)
+  }, 90_000)
+
+  test('temps up exits like temps deploy: 3 when unknown, 1 when failed', async () => {
+    const up = (extra: Record<string, MockRoute> = {}, status = 'failed') =>
+      runWithApi(registerUpCommand, ['up', '-p', 'web', '--yes', '--branch', 'main'], gitDeployRoutes(status, extra))
+    const refused = () => problem(403, 'not allowed')
+
+    const unlisted = await up({ 'GET /projects/7/deployments': refused })
+    expect(unlisted.requests).toContain('POST /projects/7/trigger-pipeline')
+    expect(unlisted.stdout + unlisted.stderr).toContain('its outcome is unknown')
+    expect(unlisted.exitCode).toBe(3)
+    let listed = 0
+    const lost = await up({
+      'GET /projects/7/deployments': () => (listed++ === 0 ? { deployments: [{ id: 41 }] } : refused()),
+    })
+    expect(lost.stdout + lost.stderr).toContain('its status could not be read')
+    expect(lost.exitCode).toBe(3)
+    expect(listed).toBe(2)
+    const unread = await up({ 'GET /projects/7/deployments/42': refused })
+    expect(unread.requests).toContain('GET /projects/7/deployments/42')
+    expect(unread.exitCode).toBe(3)
+    expect((await up()).exitCode).toBe(1)
+  }, 90_000)
 
   test('an --environment the project does not have exits 1 without deploying anywhere', async () => {
     const run = await runWithApi(

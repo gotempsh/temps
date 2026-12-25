@@ -253,6 +253,25 @@ pub struct DefaultResourceLimits {
     pub cpu_whole_cores: bool,
 }
 
+/// The image a create starts when the request names none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultImage {
+    pub reference: String,
+    /// The operator chose it in the sandbox settings. Otherwise it is the one
+    /// this release of Temps uses.
+    pub chosen_by_operator: bool,
+}
+
+impl DefaultImage {
+    /// The image this release uses.
+    pub fn of_release(reference: impl Into<String>) -> Self {
+        Self {
+            reference: reference.into(),
+            chosen_by_operator: false,
+        }
+    }
+}
+
 /// A handle to an active sandbox. Opaque to callers — the internal fields
 /// are provider-specific (Docker container ID, Vercel sandbox ID, etc.).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
@@ -1570,6 +1589,24 @@ pub trait SandboxProvider: Send + Sync {
     fn default_resource_limits(&self, backend: Option<SandboxBackend>) -> DefaultResourceLimits {
         let _ = backend;
         DefaultResourceLimits::default()
+    }
+
+    /// The image `create` starts for `config` when that names none, on the
+    /// node and the backend it is placed on. `None` when the sandbox runs no
+    /// image. A provider that does not say is an error, so that nobody takes
+    /// its silence for an image that may run.
+    async fn default_image(
+        &self,
+        config: &SandboxCreateConfig,
+    ) -> Result<Option<DefaultImage>, AgentError> {
+        Err(AgentError::SandboxProviderUnavailable {
+            provider: self.name().to_string(),
+            reason: format!(
+                "it does not say which image a sandbox runs when none is named (requested \
+                 backend: {:?})",
+                config.backend
+            ),
+        })
     }
 
     /// The `TEMPS_API_URL` of a sandbox created with `config` (its

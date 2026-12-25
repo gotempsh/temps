@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { isRefusedStatus } from './refused-status.js'
+
 /**
  * Helpers for locating the deployment created by a pipeline trigger.
  *
@@ -73,6 +75,8 @@ export function selectTriggeredDeployment(
 export type FetchDeploymentsResult = {
   deployments?: DeploymentCandidate[] | null
   error?: unknown
+  /** HTTP status of the answer; absent when the server did not answer. */
+  status?: number
 }
 
 export type WaitForTriggeredDeploymentOptions = {
@@ -90,7 +94,9 @@ export type WaitForTriggeredDeploymentResult =
 
 /**
  * Poll until a deployment newer than `afterId` appears (optionally matching
- * `commit`), or until attempts are exhausted.
+ * `commit`), or until attempts are exhausted. A refused read ends the wait at
+ * once; a failure that may pass (a 5xx, a rate limit, no answer) is asked again
+ * and is `fetch_failed` only when the last attempt still fails.
  */
 export async function waitForTriggeredDeployment(
   fetchDeployments: () => Promise<FetchDeploymentsResult>,
@@ -101,8 +107,8 @@ export async function waitForTriggeredDeployment(
   const sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const { deployments, error } = await fetchDeployments()
-    if (error) {
+    const { deployments, error, status } = await fetchDeployments()
+    if (error && (isRefusedStatus(status) || attempt === maxAttempts - 1)) {
       return { ok: false, error: 'fetch_failed', cause: error }
     }
 

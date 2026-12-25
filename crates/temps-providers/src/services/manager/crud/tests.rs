@@ -3375,6 +3375,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Redis,
             serde_json::json!({}),
         ))
+        .await
         .expect("a redis service with generated parameters is valid");
 
     let internal_key = local
@@ -3382,6 +3383,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Redis,
             serde_json::json!({"container_name": "someone-elses-container"}),
         ))
+        .await
         .expect_err("an internal-only parameter is refused");
     assert!(
         matches!(
@@ -3404,6 +3406,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Minio,
             serde_json::json!({}),
         ))
+        .await
         .expect_err("MinIO creation is deprecated");
     assert!(minio.to_string().contains("deprecated"), "{minio}");
 
@@ -3413,6 +3416,7 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
             ServiceType::Redis,
             serde_json::json!({}),
         ))
+        .await
         .expect_err("this server runs no local workloads");
     assert!(
         matches!(

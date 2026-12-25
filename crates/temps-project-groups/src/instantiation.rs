@@ -1535,6 +1535,22 @@ impl InstantiationEngine {
         }
     }
 
+    /// May every service of `plan` run what it is made from? Asked while
+    /// somebody waits for the answer and before the first step runs, which
+    /// may create a project, a database and a repository.
+    pub async fn check_sources(&self, plan: &InstantiationPlan) -> Result<(), Problem> {
+        for service in &plan.services {
+            if let Some(spec) = plan.template.service(&service.template_service) {
+                self.creator
+                    .project_service
+                    .check_new_template_service(spec, &service.runtime_overrides)
+                    .await
+                    .map_err(Problem::from)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Lease duration in seconds: a heartbeat older than this is considered stale.
     const HEARTBEAT_LEASE_SECS: i64 = 120;
     /// How often the engine writes a heartbeat while running.
@@ -4292,6 +4308,77 @@ services:
             )),
             audit,
         ))
+    }
+
+    /// The first step may create a project, a database or a repository, so
+    /// every service is asked about before it, not the first one only.
+    #[tokio::test]
+    async fn a_plan_with_one_refused_service_is_refused() {
+        use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+
+        let conn = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let check = |refused: fn(&WorkloadSource) -> bool| {
+            let conn = conn.clone();
+            async move {
+                let (projects, git) = crate::repository::tests::project_service(conn.clone())
+                    .await
+                    .expect("a Docker client is made without connecting");
+                let projects = Arc::try_unwrap(projects)
+                    .ok()
+                    .expect("nothing else holds it")
+                    .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                        move |_: WorkloadSourceScope, sources: &[WorkloadSource]| {
+                            if sources.iter().any(refused) {
+                                GateDecision::Block {
+                                    reason: "not this one".to_string(),
+                                }
+                            } else {
+                                GateDecision::Allow
+                            }
+                        },
+                    )));
+                let engine = test_engine(&conn, Arc::new(projects), git)
+                    .expect("a Docker client is made without connecting");
+                let template: ProjectTemplate = yaml_serde::from_str(STACK_APP).expect("template");
+                let services = planned(&template);
+                engine
+                    .check_sources(&InstantiationPlan {
+                        template,
+                        carries_release: true,
+                        provenance: None,
+                        target: new_project(),
+                        fork: None,
+                        repository: None,
+                        follow_repository: false,
+                        databases: Vec::new(),
+                        services,
+                        storage_claim_ids: Vec::new(),
+                        group_id: None,
+                        steps: Vec::new(),
+                    })
+                    .await
+            }
+        };
+        check(|_| false).await.expect("nothing is refused");
+        // `cache` is the last service and the only one from an image.
+        let image = check(|source| matches!(source, WorkloadSource::Image { .. })).await;
+        assert_eq!(image.unwrap_err().status_code, 422);
+        let git = check(|source| *source == WorkloadSource::Git).await;
+        assert_eq!(git.unwrap_err().status_code, 422);
+    }
+
+    /// Both endpoints that store a plan ask first.
+    #[test]
+    fn a_plan_is_checked_before_it_is_stored() {
+        let handlers = include_str!("instantiation_handlers.rs");
+        let stored = "= store_or_replay(";
+        assert_eq!(handlers.matches(stored).count(), 2);
+        for before in handlers.split(stored).take(2) {
+            let last = before.trim_end().lines().rev().nth(1).unwrap_or_default();
+            assert_eq!(last.trim(), "state.engine.check_sources(&plan).await?;");
+        }
     }
 
     async fn project_ids_and_types(

@@ -187,6 +187,7 @@ fn verified_session(user_id: i32) -> sessions::Model {
         mfa_pending_origin: None,
         mfa_failed_attempts: 0,
         created_at: None,
+        last_seen_at: Utc::now(),
     }
 }
 

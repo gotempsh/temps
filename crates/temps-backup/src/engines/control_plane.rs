@@ -10,10 +10,9 @@
 //! 2. Run `pg_dumpall --globals-only` (when the cluster is this server's own,
 //!    see [`ClusterGlobals`]) + `pg_dump | gzip` as a one-shot Docker
 //!    container (on Temps' own network) whose entrypoint is the backup command
-//!    itself. The dump stays in the sidecar's own filesystem and is streamed
-//!    out through the Docker archive API into an attempt-scoped host dir
-//!    under `<data_dir>/backups/tmp` (see `dump_capture`); the sidecar is
-//!    removed on every path.
+//!    itself, and stream its output straight into the S3 object (see
+//!    `dump_capture`): the dump is never a file. The sidecar is removed on
+//!    every path.
 //!
 //!    When the Docker daemon does not answer (a hosted plane without one),
 //!    the same two commands run as host processes instead, using the
@@ -21,8 +20,9 @@
 //!    server's (see [`super::control_plane_host`]). A reachable daemon always
 //!    takes the sidecar path, so installs with Docker are unaffected. A
 //!    server started without Docker at all (a microVM control plane,
-//!    ADR-100) goes straight to the host tools.
-//! 3. Upload the resulting `.sql.gz` to S3 (single-part or multipart).
+//!    ADR-100) goes straight to the host tools. They write into an
+//!    attempt-scoped dir under `<data_dir>/backups/tmp`, uploaded afterwards.
+//! 3. Tag the object.
 //! 4. Write a `metadata.json` companion object.
 //!
 //! ## What is backed up
@@ -37,12 +37,12 @@
 //!
 //! ## Retry semantics
 //!
-//! Every attempt gets a fresh [`DumpAttempt`]: its own sidecar container
-//! name, its own directory inside the sidecar and its own host directory.
-//! A container or file left behind by a failed (or crashed) attempt can
-//! therefore never block the next one, and an attempt deletes only what it
-//! created. The S3 key is per backup, so a retried upload replaces the
-//! object instead of adding a second one.
+//! Every attempt gets its own sidecar container name, or its own host
+//! directory ([`DumpAttempt`]) when it runs without Docker. A container or
+//! file left behind by a failed (or crashed) attempt can therefore never
+//! block the next one, and an attempt deletes only what it created. The S3
+//! key is per backup, so a retried upload replaces the object instead of
+//! adding a second one.
 
 use std::sync::Arc;
 
@@ -54,7 +54,9 @@ use super::control_plane_host::{
     run_host_dump, select_dump_runner, DumpRunner, DumpToolProbe, HostDumpRequest,
     LocalDumpToolProbe, PG_DUMP, PG_DUMPALL,
 };
-use super::dump_capture::{capture_dump, CaptureRequest, DumpAttempt, DumpCaptureError};
+use super::dump_capture::{
+    attempt_container_name, stream_dump_to_s3, DumpAttempt, DumpCaptureError,
+};
 use super::oneshot::OneShotSpec;
 use super::pg_client_tools::{self, HostToolProbe};
 use super::v2_common;
@@ -66,10 +68,10 @@ const DUMP_FILE_SUFFIX: &str = "backup.sql.gz";
 const CONTROL_PLANE_TOOL: &str = "Control-plane PostgreSQL";
 /// Prefix of the attempt-scoped sidecar container name.
 const CONTAINER_NAME_PREFIX: &str = "temps-cp-backup";
-/// File names inside the sidecar's attempt directory.
-const SIDECAR_DUMP_SQL: &str = "backup.sql";
-const SIDECAR_DUMP_GZ: &str = "backup.sql.gz";
-const SIDECAR_STDERR: &str = "pg_dump.stderr";
+/// File names inside a host dump's attempt directory.
+const HOST_DUMP_SQL: &str = "backup.sql";
+const HOST_DUMP_GZ: &str = "backup.sql.gz";
+const HOST_STDERR: &str = "pg_dump.stderr";
 
 /// High-volume observability/analytics tables backed up schema-only.
 ///
@@ -208,20 +210,6 @@ impl BackupEngine for ControlPlaneEngine {
                 .into_reference();
         }
 
-        // ── Attempt-scoped working dir + container command ───────────────────
-        //
-        // The sidecar writes into its own filesystem and the dump is streamed
-        // out through the Docker archive API (see `dump_capture`): no bind
-        // mount, so Docker in a VM or on another host works, and the
-        // container name and every path are scoped to this attempt, so a
-        // retry never collides with what a failed attempt left behind. The
-        // host copy still lives under `<data_dir>/backups/tmp`, which is
-        // sized for control-plane dumps, unlike a possibly small `/tmp`.
-        let backup_dir = v2_common::ensure_backup_tmpdir(&deps.config_service).await?;
-        let attempt =
-            DumpAttempt::new_in(&backup_dir, CONTROL_PLANE_TOOL, ENGINE_KEY, &backup_uuid)?;
-        let host_dump_path = attempt.host_path(SIDECAR_DUMP_GZ);
-
         let globals = resolve_cluster_globals(deps.db.as_ref()).await?;
         if globals == ClusterGlobals::Omit {
             info!(
@@ -239,6 +227,7 @@ impl BackupEngine for ControlPlaneEngine {
             "ControlPlaneEngine: dumping schema-only for high-volume tables",
         );
 
+        let tags = v2_common::BackupTags::load_for_backup(&ctx.db, ctx.backup_id).await;
         let file_size = match &runner {
             DumpRunner::Docker => {
                 let docker = match &deps.docker {
@@ -256,7 +245,7 @@ impl BackupEngine for ControlPlaneEngine {
                     })?;
                 debug!(backup_id, %network_mode, "ControlPlaneEngine: dump container network");
                 let spec = control_plane_dump_spec(
-                    &attempt,
+                    &backup_uuid,
                     backup_id,
                     &image_tag,
                     &target,
@@ -264,22 +253,19 @@ impl BackupEngine for ControlPlaneEngine {
                     &excluded.patterns,
                     globals,
                 );
-
-                capture_dump(
+                let size = stream_dump_to_s3(
                     &docker,
-                    CaptureRequest {
-                        tool: CONTROL_PLANE_TOOL,
-                        spec,
-                        container_path: attempt.container_path(SIDECAR_DUMP_GZ),
-                        host_path: host_dump_path.clone(),
-                        failure_log: Some((
-                            attempt.container_path(SIDECAR_STDERR),
-                            attempt.host_path(SIDECAR_STDERR),
-                        )),
-                    },
+                    &s3_client,
+                    &s3_source.bucket_name,
+                    &s3_key,
+                    CONTROL_PLANE_TOOL,
+                    spec,
                     &ctx.cancel,
                 )
-                .await?
+                .await?;
+                v2_common::apply_object_tags(&s3_client, &s3_source.bucket_name, &s3_key, &tags)
+                    .await?;
+                file_size_i64(backup_id, size)?
             }
             DumpRunner::Host {
                 pg_dump,
@@ -295,59 +281,51 @@ impl BackupEngine for ControlPlaneEngine {
                     "ControlPlaneEngine: Docker is not reachable, dumping with the host's \
                      PostgreSQL client tools",
                 );
-                run_host_dump(
+                // `<data_dir>/backups/tmp` is sized for control-plane dumps,
+                // unlike a possibly small `/tmp`. Dropping the attempt
+                // deletes its directory, on every path.
+                let backup_dir = v2_common::ensure_backup_tmpdir(&deps.config_service).await?;
+                let attempt =
+                    DumpAttempt::new_in(&backup_dir, CONTROL_PLANE_TOOL, ENGINE_KEY, &backup_uuid)?;
+                let host_dump_path = attempt.host_path(HOST_DUMP_GZ);
+                let size = run_host_dump(
                     HostDumpRequest {
                         pg_dump,
                         pg_dumpall,
                         target: &target,
                         exclude_patterns: &excluded.patterns,
                         globals,
-                        sql_path: attempt.host_path(SIDECAR_DUMP_SQL),
+                        sql_path: attempt.host_path(HOST_DUMP_SQL),
                         gz_path: host_dump_path.clone(),
-                        stderr_path: attempt.host_path(SIDECAR_STDERR),
+                        stderr_path: attempt.host_path(HOST_STDERR),
                         workdir: attempt.workdir_guard(),
                     },
                     &ctx.cancel,
                 )
-                .await?
+                .await?;
+                let size = file_size_i64(backup_id, size)?;
+                v2_common::upload_file(
+                    &s3_client,
+                    &s3_source.bucket_name,
+                    &s3_key,
+                    &host_dump_path.to_string_lossy(),
+                    "application/x-gzip",
+                    size,
+                    Some(&tags),
+                    &ctx.cancel,
+                )
+                .await
+                .map_err(|error| {
+                    DumpCaptureError::upload(
+                        CONTROL_PLANE_TOOL,
+                        &s3_source.bucket_name,
+                        &s3_key,
+                        error,
+                    )
+                })?;
+                size
             }
         };
-        let file_size = i64::try_from(file_size).map_err(|_| BackupError::Failed {
-            reason: format!(
-                "control-plane dump for backup {backup_id} is larger than i64::MAX bytes"
-            ),
-        })?;
-        let host_dump_path_str = host_dump_path.to_string_lossy().into_owned();
-
-        info!(
-            backup_id,
-            path = %host_dump_path_str,
-            size_bytes = file_size,
-            "ControlPlaneEngine: dump completed",
-        );
-
-        // ── Upload dump ──────────────────────────────────────────────────────
-        if ctx.cancel.is_cancelled() {
-            return Err(BackupError::Cancelled);
-        }
-        let tags = v2_common::BackupTags::load_for_backup(&ctx.db, ctx.backup_id).await;
-        v2_common::upload_file(
-            &s3_client,
-            &s3_source.bucket_name,
-            &s3_key,
-            &host_dump_path_str,
-            "application/x-gzip",
-            file_size,
-            Some(&tags),
-            &ctx.cancel,
-        )
-        .await
-        .map_err(|error| {
-            DumpCaptureError::upload(CONTROL_PLANE_TOOL, &s3_source.bucket_name, &s3_key, error)
-        })?;
-        // Deletes this attempt's host dir (and the dump in it); every early
-        // return above does the same when `attempt` drops.
-        drop(attempt);
 
         info!(
             backup_id,
@@ -388,6 +366,12 @@ impl BackupEngine for ControlPlaneEngine {
             compression: "gzip".to_string(),
         })
     }
+}
+
+fn file_size_i64(backup_id: i32, size: u64) -> Result<i64, BackupError> {
+    i64::try_from(size).map_err(|_| BackupError::Failed {
+        reason: format!("control-plane dump for backup {backup_id} is larger than i64::MAX bytes"),
+    })
 }
 
 /// What control-plane backups will do on a server without Docker, for the
@@ -532,11 +516,9 @@ async fn resolve_cluster_globals(db: &DatabaseConnection) -> Result<ClusterGloba
 /// single-database `pg_dump` with
 /// the heavy tables dumped schema-only. Both restore through the same
 /// `psql --dbname=<cp-db> --file=dump.sql` path as the old `pg_dumpall`
-/// format. Everything is written into this attempt's directory inside the
-/// sidecar's own filesystem; stderr goes to a file next to the dump and is
-/// copied out only when the command fails.
+/// format. Both write to the sidecar's standard output, as one gzip stream.
 fn control_plane_dump_spec(
-    attempt: &DumpAttempt,
+    backup_uuid: &str,
     backup_id: i32,
     image: &str,
     target: &ControlPlaneTarget,
@@ -556,12 +538,10 @@ fn control_plane_dump_spec(
         v2_common::shell_escape(&target.username),
     );
     let db = v2_common::shell_escape(&target.database);
-    let stderr = v2_common::shell_escape(&attempt.container_path(SIDECAR_STDERR));
-    let out = v2_common::shell_escape(&attempt.container_path(SIDECAR_DUMP_SQL));
     let globals_cmd = match globals {
         ClusterGlobals::Include => format!(
             "pg_dumpall --globals-only --clean --if-exists --no-password \
-             {connection} --database={db} 2>>{stderr} >> {out} && "
+             {connection} --database={db} && "
         ),
         ClusterGlobals::Omit => String::new(),
     };
@@ -570,16 +550,14 @@ fn control_plane_dump_spec(
         .iter()
         .map(|flag| format!("{flag} "))
         .collect();
-    let pg_dump_cmd = format!(
-        "mkdir -p {dir} && {globals_cmd}\
+    let pg_dump_cmd = temps_docker_util::dump_script::gzip_stdout_script(&format!(
+        "{globals_cmd}\
          pg_dump --clean --if-exists --no-password {scope_flags}\
-         {connection} {exclude_flags} --dbname={db} \
-         2>>{stderr} >> {out} && gzip {out}",
-        dir = v2_common::shell_escape(&attempt.container_dir()),
-    );
+         {connection} {exclude_flags} --dbname={db}",
+    ));
     OneShotSpec {
         image: image.to_string(),
-        name: attempt.container_name(CONTAINER_NAME_PREFIX),
+        name: attempt_container_name(CONTAINER_NAME_PREFIX, backup_uuid),
         engine: ENGINE_KEY,
         backup_id,
         entrypoint: vec!["sh".to_string(), "-c".to_string()],
@@ -914,6 +892,7 @@ mod dump_tests {
     //! PostgreSQL reached over host networking, and skip (with a message)
     //! only when no Docker daemon answers or the images cannot be pulled.
 
+    use super::super::dump_capture::collect_dump;
     use super::*;
     use std::time::Duration;
 
@@ -932,12 +911,7 @@ mod dump_tests {
     // ── Spec + attempt scoping ───────────────────────────────────────────
 
     #[test]
-    fn dump_spec_is_attempt_scoped_and_has_no_bind_mount() {
-        let parent = tempfile::tempdir().expect("parent");
-        let first = DumpAttempt::new_in(parent.path(), CONTROL_PLANE_TOOL, ENGINE_KEY, "b-uuid")
-            .expect("first attempt");
-        let retry = DumpAttempt::new_in(parent.path(), CONTROL_PLANE_TOOL, ENGINE_KEY, "b-uuid")
-            .expect("retry attempt");
+    fn dump_spec_streams_and_is_attempt_scoped() {
         let excludes = vec![
             "public.proxy_logs".to_string(),
             "_timescaledb_internal._hyper_3_*".to_string(),
@@ -945,7 +919,7 @@ mod dump_tests {
         let target = target("127.0.0.1", 5432, "pa's$word");
 
         let spec = control_plane_dump_spec(
-            &first,
+            "b-uuid",
             7,
             "postgres:18",
             &target,
@@ -954,7 +928,7 @@ mod dump_tests {
             ClusterGlobals::Include,
         );
         let retry_spec = control_plane_dump_spec(
-            &retry,
+            "b-uuid",
             7,
             "postgres:18",
             &target,
@@ -987,18 +961,10 @@ mod dump_tests {
         );
 
         let cmd = &spec.cmd[0];
-        for path in [
-            first.container_path(SIDECAR_DUMP_SQL),
-            first.container_path(SIDECAR_STDERR),
-            first.container_dir(),
-        ] {
-            assert!(cmd.contains(&path), "missing {path}: {cmd}");
-        }
-        assert!(!cmd.contains(&retry.container_dir()), "{cmd}");
-        assert!(!cmd.contains("/backup/"), "no bind-mount path: {cmd}");
+        assert!(!cmd.contains(".sql"), "the dump must not be a file: {cmd}");
 
         // Dump semantics: globals first, then the single-database dump with
-        // the exclusions, appended to the same file, then gzip.
+        // the exclusions, in one gzip stream.
         let globals = cmd.find("pg_dumpall --globals-only").expect("globals");
         let database = cmd.find("&& pg_dump --clean").expect("pg_dump");
         assert!(globals < database, "{cmd}");
@@ -1006,15 +972,6 @@ mod dump_tests {
         assert!(cmd.contains("--exclude-table-data='_timescaledb_internal._hyper_3_*'"));
         assert!(cmd.contains("--host='127.0.0.1' --port='5432' --username='postgres'"));
         assert!(cmd.contains("--dbname='temps'"));
-        assert!(cmd.contains(&format!(
-            "2>>'{}' >> '{}'",
-            first.container_path(SIDECAR_STDERR),
-            first.container_path(SIDECAR_DUMP_SQL)
-        )));
-        assert!(cmd.ends_with(&format!(
-            "gzip '{}'",
-            first.container_path(SIDECAR_DUMP_SQL)
-        )));
         assert!(
             !cmd.contains("pa's"),
             "the password must stay out of argv: {cmd}"
@@ -1024,11 +981,8 @@ mod dump_tests {
 
     #[test]
     fn a_dump_without_globals_never_runs_pg_dumpall() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let attempt = DumpAttempt::new_in(dir.path(), CONTROL_PLANE_TOOL, ENGINE_KEY, "b-uuid")
-            .expect("attempt");
         let spec = control_plane_dump_spec(
-            &attempt,
+            "b-uuid",
             7,
             "postgres:18",
             &target("127.0.0.1", 5432, TEST_PASSWORD),
@@ -1060,16 +1014,16 @@ mod dump_tests {
         let earlier =
             DumpAttempt::new_in(backup_dir.path(), CONTROL_PLANE_TOOL, ENGINE_KEY, "b-uuid")
                 .expect("earlier attempt");
-        std::fs::write(earlier.host_path(SIDECAR_DUMP_GZ), b"earlier").expect("earlier dump");
+        std::fs::write(earlier.host_path(HOST_DUMP_GZ), b"earlier").expect("earlier dump");
 
         let retry =
             DumpAttempt::new_in(backup_dir.path(), CONTROL_PLANE_TOOL, ENGINE_KEY, "b-uuid")
                 .expect("retry attempt");
-        let retry_dump = retry.host_path(SIDECAR_DUMP_GZ);
+        let retry_dump = retry.host_path(HOST_DUMP_GZ);
         assert!(retry.host_dir().starts_with(backup_dir.path()));
         assert!(!retry_dump.exists(), "a retry starts from a clean path");
         assert_ne!(retry_dump, legacy_dump);
-        assert_ne!(retry_dump, earlier.host_path(SIDECAR_DUMP_GZ));
+        assert_ne!(retry_dump, earlier.host_path(HOST_DUMP_GZ));
         std::fs::write(&retry_dump, b"retry").expect("retry dump");
         let retry_dir = retry.host_dir().to_path_buf();
         drop(retry);
@@ -1081,7 +1035,7 @@ mod dump_tests {
             b"stale stderr"
         );
         assert_eq!(
-            std::fs::read(earlier.host_path(SIDECAR_DUMP_GZ)).expect("kept"),
+            std::fs::read(earlier.host_path(HOST_DUMP_GZ)).expect("kept"),
             b"earlier"
         );
     }
@@ -1132,21 +1086,6 @@ mod dump_tests {
         );
         assert!(matches!(
             BackupError::from(export),
-            BackupError::Failed { .. }
-        ));
-
-        let unreadable = DumpCaptureError::DumpUnreadable {
-            tool: CONTROL_PLANE_TOOL,
-            container: "temps-cp-backup-b-a".into(),
-            container_path: "/tmp/temps-backup/a/backup.sql.gz".into(),
-            host_path: "/data/backups/tmp/x/backup.sql.gz".into(),
-            reason: "the Docker archive download failed: 404".into(),
-        };
-        assert!(unreadable.to_string().starts_with(
-            "Control-plane PostgreSQL exported the backup, but Temps could not read the temporary file"
-        ));
-        assert!(matches!(
-            BackupError::from(unreadable),
             BackupError::Failed { .. }
         ));
 
@@ -1437,17 +1376,18 @@ mod dump_tests {
         sql
     }
 
-    fn request(attempt: &DumpAttempt, spec: OneShotSpec) -> CaptureRequest {
-        CaptureRequest {
-            tool: CONTROL_PLANE_TOOL,
-            spec,
-            container_path: attempt.container_path(SIDECAR_DUMP_GZ),
-            host_path: attempt.host_path(SIDECAR_DUMP_GZ),
-            failure_log: Some((
-                attempt.container_path(SIDECAR_STDERR),
-                attempt.host_path(SIDECAR_STDERR),
-            )),
-        }
+    /// Run `spec` through the streaming path and return the SQL it dumped.
+    async fn dump_sql(
+        docker: &bollard::Docker,
+        spec: OneShotSpec,
+    ) -> Result<String, DumpCaptureError> {
+        use std::io::Read;
+        let dump = collect_dump(docker, CONTROL_PLANE_TOOL, spec).await?;
+        let mut sql = String::new();
+        flate2::read::GzDecoder::new(dump.as_slice())
+            .read_to_string(&mut sql)
+            .expect("gunzip dump");
+        Ok(sql)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1462,23 +1402,8 @@ mod dump_tests {
         let run_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let cp = seeded_control_plane(&docker, &run_id).await;
 
-        // The OS temp dir, whatever TMPDIR says: on macOS it is not shared
-        // with the Colima / Docker Desktop VM, which the old bind mount
-        // needed. Nothing here depends on it being shared.
-        let backup_dir = tempfile::tempdir().expect("backup tmpdir");
-        println!(
-            "control-plane attempt parent dir: {}",
-            backup_dir.path().display()
-        );
-        let attempt = DumpAttempt::new_in(
-            backup_dir.path(),
-            CONTROL_PLANE_TOOL,
-            ENGINE_KEY,
-            &format!("roundtrip-{run_id}"),
-        )
-        .expect("attempt");
         let spec = control_plane_dump_spec(
-            &attempt,
+            &format!("roundtrip-{run_id}"),
             0,
             &sidecar_image,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
@@ -1491,23 +1416,15 @@ mod dump_tests {
             containers: vec![sidecar.clone()],
         };
 
-        let size = capture_dump(
-            &docker,
-            request(&attempt, spec),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .expect("capture the control-plane dump through the Docker API");
+        let sql = dump_sql(&docker, spec)
+            .await
+            .expect("stream the control-plane dump through the Docker API");
 
-        let host_path = attempt.host_path(SIDECAR_DUMP_GZ);
-        assert!(size > 0);
-        assert_eq!(std::fs::metadata(&host_path).expect("dump").len(), size);
         assert!(
             container_is_gone(&docker, &sidecar).await,
             "sidecar {sidecar} was not removed"
         );
 
-        let sql = gunzip_to_string(&host_path);
         assert!(
             sql.contains("CREATE ROLE temps_test_reader"),
             "globals (roles) missing from the dump"
@@ -1529,10 +1446,6 @@ mod dump_tests {
             .find("CREATE TABLE public.projects")
             .expect("pg_dump body");
         assert!(globals < database, "globals must come first");
-
-        let host_dir = attempt.host_dir().to_path_buf();
-        drop(attempt);
-        assert!(!host_dir.exists(), "attempt dir not cleaned up");
     }
 
     /// Temps in a container: the dump container joins Temps' network
@@ -1546,16 +1459,8 @@ mod dump_tests {
         };
         let run_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let _cp = seeded_control_plane(&docker, &run_id).await;
-        let backup_dir = tempfile::tempdir().expect("backup tmpdir");
-        let attempt = DumpAttempt::new_in(
-            backup_dir.path(),
-            CONTROL_PLANE_TOOL,
-            ENGINE_KEY,
-            &format!("own-network-{run_id}"),
-        )
-        .expect("attempt");
         let spec = control_plane_dump_spec(
-            &attempt,
+            &format!("own-network-{run_id}"),
             0,
             &sidecar_image,
             &target("127.0.0.1", 5432, TEST_PASSWORD),
@@ -1567,15 +1472,9 @@ mod dump_tests {
             containers: vec![spec.name.clone()],
         };
 
-        capture_dump(
-            &docker,
-            request(&attempt, spec),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .expect("dump over the other container's network");
-
-        let sql = gunzip_to_string(&attempt.host_path(SIDECAR_DUMP_GZ));
+        let sql = dump_sql(&docker, spec)
+            .await
+            .expect("dump over the other container's network");
         assert!(sql.contains("kept-project-row"), "table data missing");
     }
 
@@ -1662,22 +1561,14 @@ mod dump_tests {
             );
         }
 
-        let backup_dir = tempfile::tempdir().expect("backup tmpdir");
         let dump = |globals: ClusterGlobals, label: &str| {
-            let attempt = DumpAttempt::new_in(
-                backup_dir.path(),
-                CONTROL_PLANE_TOOL,
-                ENGINE_KEY,
-                &format!("{label}-{run_id}"),
-            )
-            .expect("attempt");
             let plane = ControlPlaneTarget {
                 database: "plane_a_db".to_string(),
                 username: "plane_a".to_string(),
                 ..target("127.0.0.1", cp.port, TEST_PASSWORD)
             };
             let spec = control_plane_dump_spec(
-                &attempt,
+                &format!("{label}-{run_id}"),
                 0,
                 &sidecar_image,
                 &plane,
@@ -1691,13 +1582,7 @@ mod dump_tests {
             let docker = docker.clone();
             async move {
                 let _leftover = leftover;
-                let captured = capture_dump(
-                    &docker,
-                    request(&attempt, spec),
-                    &tokio_util::sync::CancellationToken::new(),
-                )
-                .await;
-                captured.map(|_| gunzip_to_string(&attempt.host_path(SIDECAR_DUMP_GZ)))
+                dump_sql(&docker, spec).await
             }
         };
 
@@ -1765,7 +1650,7 @@ mod dump_tests {
         .expect("attempt");
         let target = target("127.0.0.1", cp.port, TEST_PASSWORD);
         let excludes = vec!["public.proxy_logs".to_string()];
-        let host_path = attempt.host_path(SIDECAR_DUMP_GZ);
+        let host_path = attempt.host_path(HOST_DUMP_GZ);
 
         let size = run_host_dump(
             HostDumpRequest {
@@ -1774,9 +1659,9 @@ mod dump_tests {
                 target: &target,
                 exclude_patterns: &excludes,
                 globals: ClusterGlobals::Include,
-                sql_path: attempt.host_path(SIDECAR_DUMP_SQL),
+                sql_path: attempt.host_path(HOST_DUMP_SQL),
                 gz_path: host_path.clone(),
-                stderr_path: attempt.host_path(SIDECAR_STDERR),
+                stderr_path: attempt.host_path(HOST_STDERR),
                 workdir: attempt.workdir_guard(),
             },
             &tokio_util::sync::CancellationToken::new(),
@@ -1786,7 +1671,7 @@ mod dump_tests {
 
         assert!(size > 0);
         assert_eq!(std::fs::metadata(&host_path).expect("dump").len(), size);
-        assert!(!attempt.host_path(SIDECAR_DUMP_SQL).exists());
+        assert!(!attempt.host_path(HOST_DUMP_SQL).exists());
         let sql = gunzip_to_string(&host_path);
         assert!(
             sql.contains("CREATE ROLE temps_test_reader"),
@@ -1822,9 +1707,9 @@ mod dump_tests {
                 target: &wrong,
                 exclude_patterns: &[],
                 globals: ClusterGlobals::Include,
-                sql_path: retry.host_path(SIDECAR_DUMP_SQL),
-                gz_path: retry.host_path(SIDECAR_DUMP_GZ),
-                stderr_path: retry.host_path(SIDECAR_STDERR),
+                sql_path: retry.host_path(HOST_DUMP_SQL),
+                gz_path: retry.host_path(HOST_DUMP_GZ),
+                stderr_path: retry.host_path(HOST_STDERR),
                 workdir: retry.workdir_guard(),
             },
             &tokio_util::sync::CancellationToken::new(),
@@ -1860,11 +1745,9 @@ mod dump_tests {
         let run_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let cp = seeded_control_plane(&docker, &run_id).await;
         let backup_uuid = format!("retry-{run_id}");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let backup_dir = tempfile::tempdir().expect("backup tmpdir");
 
-        // What an older binary left after a failed run: the per-backup
-        // container name and the per-backup files in the shared tmpdir.
+        // What an older binary left after a failed run: a container with the
+        // per-backup name.
         let legacy_container = format!("temps-cp-backup-{backup_uuid}");
         let mut leftovers = DockerLeftovers {
             containers: vec![legacy_container.clone()],
@@ -1884,21 +1767,9 @@ mod dump_tests {
             )
             .await
             .expect("create legacy leftover container");
-        let legacy_dump = backup_dir.path().join(format!("{backup_uuid}.sql.gz"));
-        let legacy_stderr = backup_dir.path().join(format!("{backup_uuid}.stderr"));
-        std::fs::write(&legacy_dump, b"stale dump").expect("legacy dump");
-        std::fs::write(&legacy_stderr, b"stale stderr").expect("legacy stderr");
-
         // Attempt 1: the database is unreachable (nothing listens on port 1).
-        let first = DumpAttempt::new_in(
-            backup_dir.path(),
-            CONTROL_PLANE_TOOL,
-            ENGINE_KEY,
-            &backup_uuid,
-        )
-        .expect("attempt 1");
         let spec = control_plane_dump_spec(
-            &first,
+            &backup_uuid,
             0,
             &sidecar_image,
             &target("127.0.0.1", 1, TEST_PASSWORD),
@@ -1908,7 +1779,7 @@ mod dump_tests {
         );
         let first_sidecar = spec.name.clone();
         leftovers.containers.push(first_sidecar.clone());
-        let error = capture_dump(&docker, request(&first, spec), &cancel)
+        let error = dump_sql(&docker, spec)
             .await
             .expect_err("unreachable database");
         match &error {
@@ -1918,7 +1789,7 @@ mod dump_tests {
                 assert_ne!(*exit_code, 0);
                 assert!(
                     stderr.contains("pg_dumpall: error: could not connect"),
-                    "the redirected pg_dumpall stderr must reach the error: {stderr}"
+                    "pg_dumpall's stderr must reach the error: {stderr}"
                 );
             }
             other => panic!("expected an export failure, got {other}"),
@@ -1928,21 +1799,11 @@ mod dump_tests {
             BackupError::Failed { .. }
         ));
         assert!(container_is_gone(&docker, &first_sidecar).await);
-        let first_dir = first.host_dir().to_path_buf();
-        drop(first);
-        assert!(!first_dir.exists(), "failed attempt dir not cleaned up");
 
-        // Attempt 2: same backup, reachable database. Neither the legacy
-        // container name nor the legacy files get in the way.
-        let second = DumpAttempt::new_in(
-            backup_dir.path(),
-            CONTROL_PLANE_TOOL,
-            ENGINE_KEY,
-            &backup_uuid,
-        )
-        .expect("attempt 2");
+        // Attempt 2: same backup, reachable database. The legacy container
+        // name does not get in the way.
         let spec = control_plane_dump_spec(
-            &second,
+            &backup_uuid,
             0,
             &sidecar_image,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
@@ -1952,22 +1813,13 @@ mod dump_tests {
         );
         let second_sidecar = spec.name.clone();
         leftovers.containers.push(second_sidecar.clone());
-        let size = capture_dump(&docker, request(&second, spec), &cancel)
-            .await
-            .expect("retry succeeds");
-        assert!(size > 0);
-        assert!(gunzip_to_string(&second.host_path(SIDECAR_DUMP_GZ)).contains("kept-project-row"));
+        let sql = dump_sql(&docker, spec).await.expect("retry succeeds");
+        assert!(sql.contains("kept-project-row"));
         assert!(container_is_gone(&docker, &second_sidecar).await);
-        drop(second);
 
         assert!(
             container_exists(&docker, &legacy_container).await,
             "an attempt must not remove a container it did not create"
-        );
-        assert_eq!(std::fs::read(&legacy_dump).expect("kept"), b"stale dump");
-        assert_eq!(
-            std::fs::read(&legacy_stderr).expect("kept"),
-            b"stale stderr"
         );
     }
 }

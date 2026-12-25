@@ -150,8 +150,9 @@ impl From<ImageAutomationError> for Problem {
                     .with_detail("An internal database error occurred")
             }
 
-            // Only a scan deploys; no handler produces this one or the next,
-            // but the mapping stays explicit.
+            // Only a scan deploys; no handler produces this one or the next
+            // two, but the mapping stays explicit.
+            ImageAutomationError::SourceRefused { source, .. } => Problem::from(source),
             ImageAutomationError::NeedsSecondPerson { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Environment Needs Approval")

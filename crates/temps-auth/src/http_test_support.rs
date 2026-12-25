@@ -88,7 +88,7 @@ impl temps_core::AuditLogger for RecordingAudit {
     }
 }
 
-struct NoopNotifications;
+pub(crate) struct NoopNotifications;
 
 #[async_trait::async_trait]
 impl temps_core::notifications::NotificationService for NoopNotifications {
@@ -190,16 +190,63 @@ pub(crate) fn auth_state_with(
     audit: Arc<dyn temps_core::AuditLogger>,
     notifications: temps_core::notifications::DynNotificationService,
 ) -> Arc<AuthState> {
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+        "auth-http-test",
+    ));
     Arc::new(AuthState::new(
-        db,
+        db.clone(),
         audit,
-        Arc::new(temps_core::EncryptionService::new_from_password(
-            "auth-http-test",
-        )),
+        encryption.clone(),
         Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])),
         notifications,
         Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+        oidc_service(db, encryption),
     ))
+}
+
+pub(crate) fn oidc_service(
+    db: Arc<DatabaseConnection>,
+    encryption: Arc<temps_core::EncryptionService>,
+) -> Arc<crate::oidc_service::OidcService> {
+    let users = Arc::new(crate::UserService::new(db.clone(), encryption.clone()));
+    Arc::new(crate::oidc_service::OidcService::new(db, encryption, users))
+}
+
+/// A key an identity provider signs its tokens with.
+pub(crate) fn rsa_key(kid: &str) -> openidconnect::core::CoreRsaPrivateSigningKey {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("rsa key");
+    let pem = private
+        .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+        .expect("pem");
+    openidconnect::core::CoreRsaPrivateSigningKey::from_pem(
+        &pem,
+        Some(openidconnect::JsonWebKeyId::new(kid.to_string())),
+    )
+    .expect("signing key")
+}
+
+/// `claims` as a token signed with `key`.
+pub(crate) fn jwt(
+    key: &openidconnect::core::CoreRsaPrivateSigningKey,
+    header: serde_json::Value,
+    claims: &serde_json::Value,
+) -> String {
+    use base64::Engine;
+    use openidconnect::PrivateSigningKey;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let input = format!(
+        "{}.{}",
+        engine.encode(serde_json::to_vec(&header).unwrap()),
+        engine.encode(serde_json::to_vec(claims).unwrap())
+    );
+    let signature = key
+        .sign(
+            &openidconnect::core::CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            input.as_bytes(),
+        )
+        .expect("sign");
+    format!("{input}.{}", engine.encode(signature))
 }
 
 pub(crate) async fn insert_request_metadata(request: Request<Body>, next: Next) -> Response {

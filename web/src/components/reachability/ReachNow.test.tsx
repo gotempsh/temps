@@ -54,6 +54,21 @@ test('an app on the network says so, links where it opened, and is said not to b
   expect(view.getByText('Not open from the internet')).toBeTruthy()
 })
 
+test('an address for listed tailnet users is not said to be open from the internet', async () => {
+  const { view } = show([
+    {
+      ...address,
+      audience: 'tailnet_users',
+      network: 'Tailscale',
+      state: 'reachable',
+      internal: undefined,
+    },
+  ])
+  await view.findByText('Reachable on your network')
+  expect(view.getByText('Listed tailnet users only')).toBeTruthy()
+  expect(view.queryByText('Open from the internet')).toBeNull()
+})
+
 test('a public app that broke says that, and where it still opens', async () => {
   const { view } = show([
     { ...address, lost_internet_at: '2026-12-01T10:00:00Z' },

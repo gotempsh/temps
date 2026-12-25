@@ -544,6 +544,10 @@ pub enum SandboxError {
         source: temps_config::ConfigServiceError,
     },
 
+    /// A plugin refuses the image of a new sandbox, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
+
     /// The platform settings holding the sandbox limits could not be read, so
     /// a create request cannot be checked against them. Fails closed rather
     /// than creating a sandbox no limit was applied to. Mapped to 500.

@@ -798,6 +798,14 @@ pub(super) fn create_deployment_service_for_test(
     create_deployment_service_for_test_with(db, ControlPlaneImages::Held)
 }
 
+/// A Docker client for a service whose test sends Docker nothing: without a
+/// local socket it is one that would only fail when used.
+fn lazy_docker_client() -> bollard::Docker {
+    bollard::Docker::connect_with_local_defaults()
+        .or_else(|_| bollard::Docker::connect_with_http_defaults())
+        .expect("create a Docker client")
+}
+
 /// [`create_deployment_service_for_test`], whose deployer answers image
 /// checks with `images`.
 pub(super) fn create_deployment_service_for_test_with(
@@ -911,7 +919,7 @@ pub(super) fn create_deployment_service_for_test_with(
 
     // Create real docker log service for testing
     // For tests, we'll create a basic Docker connection (may fail but that's OK for tests)
-    let docker = Arc::new(bollard::Docker::connect_with_local_defaults().unwrap());
+    let docker = Arc::new(lazy_docker_client());
     let docker_handle = Arc::new(temps_core::DockerHandle::available(docker.clone()));
     let docker_log_service = Arc::new(temps_deployment_logs::DockerLogService::new(
         docker_handle.clone(),
@@ -944,6 +952,7 @@ pub(super) fn create_deployment_service_for_test_with(
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
+        workload_sources: temps_core::WorkloadSources::default(),
     }
 }
 
@@ -1037,6 +1046,7 @@ pub(crate) fn create_cleanup_service_for_test(
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
+        workload_sources: temps_core::WorkloadSources::default(),
     }
 }
 
@@ -5198,6 +5208,7 @@ fn create_deployment_service_for_rebuild(
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
+        workload_sources: temps_core::WorkloadSources::default(),
     }
 }
 
@@ -7982,12 +7993,12 @@ async fn test_get_deployment_jobs_enforces_project_ownership(
 
     let service = create_deployment_service_for_test(db.clone());
     let own_jobs = service
-        .get_deployment_jobs(deployment.project_id, deployment.id)
+        .get_deployment_jobs(deployment.project_id, deployment.id, None)
         .await?;
     assert_eq!(own_jobs.len(), 1);
 
     let foreign_result = service
-        .get_deployment_jobs(deployment.project_id + 999, deployment.id)
+        .get_deployment_jobs(deployment.project_id + 999, deployment.id, None)
         .await;
     assert!(matches!(foreign_result, Err(DeploymentError::NotFound(_))));
 

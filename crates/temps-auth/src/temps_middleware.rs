@@ -229,12 +229,16 @@ impl AuthMiddleware {
                     .map(|session_id| (plugin.to_string(), session_id))
                 },
             );
+            let session_use = crate::session_idle::SessionUse::of(req.headers());
             // The session behind the request, and the plugin whose page
             // ticket named it, when a ticket did.
             let mut verified = None;
             if let Some((plugin, session_id)) = page_ticket {
-                let lookup =
-                    bounded_lookup(self.auth_service.verify_session_by_id(session_id)).await;
+                let lookup = bounded_lookup(
+                    self.auth_service
+                        .verify_session_by_id(session_id, session_use),
+                )
+                .await;
                 match classify_session_lookup(lookup) {
                     CredentialLookup::Valid(session) => verified = Some((session, Some(plugin))),
                     // The session ended and the ticket with it. A cookie
@@ -250,9 +254,11 @@ impl AuthMiddleware {
             }
             if verified.is_none() {
                 if let Some(session_token) = &cookie_token {
-                    let lookup =
-                        bounded_lookup(self.auth_service.verify_session_details(session_token))
-                            .await;
+                    let lookup = bounded_lookup(
+                        self.auth_service
+                            .verify_session_details(session_token, session_use),
+                    )
+                    .await;
                     match classify_session_lookup(lookup) {
                         CredentialLookup::Valid(session) => verified = Some((session, None)),
                         CredentialLookup::Rejected => {}
@@ -551,8 +557,9 @@ fn classify_session_lookup<T>(
         Ok(Ok(verified)) => CredentialLookup::Valid(verified),
         Ok(Err(E::DatabaseError { reason })) => CredentialLookup::Unavailable(reason),
         Ok(Err(E::DatabaseConnectionError(reason))) => CredentialLookup::Unavailable(reason),
-        // Session verification only reads two rows; every other variant
-        // (not found, expired, deleted user) means the session is refused.
+        // Every other variant (not found, expired, idle for too long, no
+        // second factor where one is required, deleted user) means the
+        // session is refused.
         Ok(Err(_)) => CredentialLookup::Rejected,
         Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
     }

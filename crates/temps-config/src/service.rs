@@ -84,6 +84,7 @@ pub enum TrustedProxyRangesIntent {
 pub struct SecuritySettingValues {
     pub require_mfa_for_admins: bool,
     pub require_mfa_for_all_users: bool,
+    pub require_mfa_for_sensitive_actions: bool,
     pub require_mtls: bool,
     pub legacy_shared_token_enabled: bool,
 }
@@ -93,6 +94,7 @@ impl SecuritySettingValues {
         Self {
             require_mfa_for_admins: settings.require_mfa_for_admins,
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
+            require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
             require_mtls: settings.multi_node.require_mtls,
             legacy_shared_token_enabled: settings.multi_node.legacy_shared_token_enabled,
         }

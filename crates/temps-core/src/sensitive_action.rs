@@ -162,7 +162,17 @@ pub enum SensitiveAction {
     DeleteGitConnection {
         connection_id: i32,
     },
+    /// Create a token that calls the API for a project.
+    CreateDeploymentToken {
+        project_id: i32,
+    },
     RotateDeploymentToken {
+        project_id: i32,
+        token_id: i32,
+    },
+    /// Make a deployment token usable again or for longer, or change what it
+    /// may do.
+    WidenDeploymentToken {
         project_id: i32,
         token_id: i32,
     },
@@ -265,9 +275,118 @@ pub enum SensitiveAction {
         project_id: i32,
         environment_id: i32,
     },
+    /// Loosen a rule for signing in: stop requiring a second factor, or let
+    /// a console session last longer.
+    RelaxSignInRules,
+    /// Change which addresses and hostnames may reach the console.
+    ChangeConsoleAccess,
+    /// Create a token that lets a machine join the cluster.
+    CreateNodeToken,
 }
 
 impl SensitiveAction {
+    /// Whether the action hands out access, or decides who gets it: a stolen
+    /// credential could use it to keep or widen its access. An installation
+    /// that requires a second factor for sensitive actions does not let a
+    /// credential without one (an API key) do these.
+    pub fn grants_access(&self) -> bool {
+        match self {
+            Self::CreateApiKey
+            | Self::RotateApiKey { .. }
+            | Self::WidenApiKeyNetworks { .. }
+            | Self::CreateUser
+            | Self::RestoreUser { .. }
+            | Self::ChangeUserEmail { .. }
+            // Who the linked organization's sign-in admits, and where the
+            // links that reset a password are sent and lead.
+            | Self::EnableCloudConsoleAccess
+            | Self::ChangeAccountMailServer
+            | Self::ChangeExternalUrl
+            | Self::AssignRole { .. }
+            | Self::ResetUserPassword { .. }
+            | Self::ResetUserMfa { .. }
+            | Self::ResetUserSsoLink { .. }
+            | Self::AllowOwnSsoLink
+            | Self::UpdateAccountEmail
+            | Self::CreateOidcProvider
+            | Self::UpdateOidcProvider { .. }
+            | Self::CreateOidcRoleMapping { .. }
+            | Self::DeleteOidcRoleMapping { .. }
+            | Self::InstallExternalPlugin { .. }
+            | Self::ChangeExternalPluginGrants { .. }
+            | Self::CreateDeploymentToken { .. }
+            | Self::RotateDeploymentToken { .. }
+            | Self::WidenDeploymentToken { .. }
+            | Self::ChangeConsoleAccess
+            // Who can reach what an address serves.
+            | Self::ChangeAddressAudience { .. }
+            | Self::ChangeTailnetPrincipals { .. }
+            | Self::PublishEnvironmentHosts { .. }
+            // A new node is given the secrets of the workloads placed on it.
+            | Self::CreateNodePairing
+            | Self::AddNodeOverSsh
+            | Self::CreateNodeToken
+            // Each gives a project a way onto the host it runs on.
+            | Self::ClaimDockerSocketSlug { .. }
+            | Self::ChangeDockerSocketHealth { .. }
+            | Self::AllowContainerCapabilities { .. }
+            | Self::UpdateComposeSecurityPolicy { .. }
+            | Self::RelaxSignInRules => true,
+            Self::UninstallExternalPlugin { .. }
+            | Self::DeleteEnvironment { .. }
+            | Self::DrainNode { .. }
+            | Self::RemoveNode { .. }
+            | Self::EnableWireguardMesh
+            | Self::DisableWireguardMesh
+            | Self::SetWireguardMeshHub
+            | Self::ChangeClusterComputePool
+            | Self::ChangeClusterNetworkId
+            | Self::EvictNodeSandboxes { .. }
+            | Self::RotateClusterCa
+            | Self::RestoreExternalService { .. }
+            | Self::ReplaceServiceDatabase { .. }
+            | Self::DeleteBackup { .. }
+            | Self::RollbackPgUpgrade { .. }
+            | Self::DeleteTeam { .. }
+            | Self::DeleteDomain { .. }
+            | Self::DeleteGitProvider { .. }
+            | Self::ReauthorizeGitConnection
+            | Self::DeleteGitConnection { .. }
+            | Self::DeleteDeploymentToken { .. }
+            | Self::RetentionRetroactiveApply { .. }
+            | Self::ReleaseDockerSocketSlug { .. }
+            | Self::DeleteTailscaleService { .. }
+            | Self::DisableOidcProvider { .. }
+            // What a project runs and where, not who may do what.
+            | Self::CreateProject
+            | Self::ChangeProjectSource { .. }
+            | Self::DeployToProtectedEnvironment { .. }
+            | Self::PromoteToProtectedEnvironment { .. }
+            | Self::RollbackProtectedEnvironment { .. }
+            | Self::UnprotectEnvironment { .. }
+            // Held for a second person whenever it matters: while approvals
+            // are on.
+            | Self::ChangeApprovalSettings => false,
+        }
+    }
+
+    /// Whether the action asks for a second factor only where the
+    /// installation requires one for sensitive actions. The others always
+    /// ask a user who has one.
+    pub fn asks_only_when_required(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateUser
+                | Self::RestoreUser { .. }
+                | Self::ChangeUserEmail { .. }
+                | Self::RelaxSignInRules
+                | Self::CreateDeploymentToken { .. }
+                | Self::WidenDeploymentToken { .. }
+                | Self::ChangeConsoleAccess
+                | Self::CreateNodeToken
+        )
+    }
+
     /// Stable identifier suitable for API responses, policy matching, and
     /// audit records.
     pub fn as_str(&self) -> &'static str {
@@ -315,6 +434,8 @@ impl SensitiveAction {
             Self::DeleteDomain { .. } => "delete_domain",
             Self::DeleteGitProvider { .. } => "delete_git_provider",
             Self::ReauthorizeGitConnection => "reauthorize_git_connection",
+            Self::WidenDeploymentToken { .. } => "widen_deployment_token",
+            Self::CreateNodeToken => "create_node_token",
             Self::DeleteGitConnection { .. } => "delete_git_connection",
             Self::RotateDeploymentToken { .. } => "rotate_deployment_token",
             Self::DeleteDeploymentToken { .. } => "delete_deployment_token",
@@ -335,6 +456,9 @@ impl SensitiveAction {
             Self::PromoteToProtectedEnvironment { .. } => "promote_to_protected_environment",
             Self::RollbackProtectedEnvironment { .. } => "rollback_protected_environment",
             Self::UnprotectEnvironment { .. } => "unprotect_environment",
+            Self::RelaxSignInRules => "relax_sign_in_rules",
+            Self::CreateDeploymentToken { .. } => "create_deployment_token",
+            Self::ChangeConsoleAccess => "change_console_access",
         }
     }
 

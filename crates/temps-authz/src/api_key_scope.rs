@@ -45,6 +45,20 @@ const PROJECT_READ_ROUTES: &[&str] = &[
     "incidents/{id}/updates",
 ];
 
+/// Read routes an environment key may call with `GET` or `HEAD` although
+/// their path names no environment: how a deployment it started is going.
+/// Exactly these routes, so whatever is added below a deployment stays
+/// refused until it is reviewed here. The path cannot say which environment
+/// the deployment belongs to, so each route's handler looks it up with
+/// `AuthContext::api_key_environment` in the query, and a deployment of
+/// another environment is a 404 like one that does not exist. A source scan
+/// in this module's tests checks the handlers.
+const ENVIRONMENT_READ_ROUTES: &[&str] = &[
+    "projects/{project}/deployments/{id}",
+    "projects/{project}/deployments/{id}/jobs",
+    "projects/{project}/deployments/{id}/jobs/{id}/logs",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
     pub project_id: i32,
@@ -103,29 +117,35 @@ impl ApiKeyScope {
 
     /// Whether a scoped key may send `method` to `path`. Instance-wide and
     /// by-ID APIs without a project path are refused, apart from the reviewed
-    /// read routes in `PROJECT_READ_ROUTES`. This also prevents a scoped key
+    /// read routes in `PROJECT_READ_ROUTES` (project keys) and
+    /// `ENVIRONMENT_READ_ROUTES` (environment keys). This also prevents a scoped key
     /// from minting, rotating or widening API keys. The key's permissions
     /// still apply: the scope only confines, it never grants.
     pub fn allows_request(&self, method: &Method, path: &str) -> bool {
         let path = relative_api_path(path);
         self.allows_path(path)
             || follows_own_approvals(method, path)
-            || (matches!(*method, Method::GET | Method::HEAD) && self.allows_project_read(path))
+            || (matches!(*method, Method::GET | Method::HEAD) && self.allows_read(path))
     }
 
-    /// A read of the scope's project for a project key; environment keys are
-    /// refused because `project_scope_guard!` checks the project, not the
-    /// environment, so they would read their project's other environments.
-    fn allows_project_read(&self, path: &str) -> bool {
-        if self.environment_id.is_some() {
-            return false;
-        }
-        PROJECT_READ_ROUTES
+    /// The reviewed reads whose path does not say on its own what they are
+    /// confined to. An environment key gets its own, shorter list: the
+    /// handlers of `PROJECT_READ_ROUTES` check the project, not the
+    /// environment, so it would read its project's other environments there.
+    fn allows_read(&self, path: &str) -> bool {
+        self.read_routes()
             .iter()
-            .any(|route| self.allows_project_read_route(route, path))
+            .any(|route| self.allows_read_route(route, path))
     }
 
-    fn allows_project_read_route(&self, route: &str, path: &str) -> bool {
+    fn read_routes(&self) -> &'static [&'static str] {
+        match self.environment_id {
+            None => PROJECT_READ_ROUTES,
+            Some(_) => ENVIRONMENT_READ_ROUTES,
+        }
+    }
+
+    fn allows_read_route(&self, route: &str, path: &str) -> bool {
         let mut segments = path.split('/');
         route.split('/').all(|expected| {
             segments.next().is_some_and(|segment| match expected {
@@ -207,10 +227,7 @@ impl ApiKeyScope {
             },
             // Both project and environment keys use the same reviewed route
             // namespaces. In particular, workflows/credential is never admitted.
-            Some(
-                "variables" | "domains" | "ip-access" | "deployments" | "logs" | "resource-limits"
-                | "scaling",
-            ) => true,
+            Some("variables" | "domains" | "ip-access" | "resource-limits" | "scaling") => true,
             // The image the environment follows in a registry (ADR-140), and
             // asking for a scan of it: exactly these two routes. What the key
             // may do there is still its permissions' to say: reading needs
@@ -811,6 +828,84 @@ mod tests {
         }
     }
 
+    /// How a deployment is going, on exactly three routes, and nothing else
+    /// about it. Whether the deployment is the key's own is the handler's
+    /// query to say, which the source scan below checks.
+    #[test]
+    fn environment_keys_read_a_deployment_its_jobs_and_their_logs_only() {
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: Some(9),
+        };
+        let admitted = [
+            "/api/projects/7/deployments/42",
+            "/api/projects/7/deployments/42/jobs",
+            "/api/projects/7/deployments/42/jobs/build_image/logs",
+        ];
+        for path in admitted {
+            assert!(scope.allows_request(&Method::GET, path), "{path}");
+            assert!(scope.allows_request(&Method::HEAD, path), "{path}");
+            for method in WRITES.into_iter().chain([Method::OPTIONS]) {
+                assert!(!scope.allows_request(&method, path), "{method} {path}");
+            }
+            let other = path.replace("/7/", "/8/");
+            assert!(!scope.allows_request(&Method::GET, &other), "{other}");
+        }
+        for path in [
+            // The lists of the project's deployments.
+            "/api/projects/7/deployments",
+            "/api/projects/7/deployments/",
+            "/api/projects/7/last-deployment",
+            "/api/deployments/latest-media",
+            "/api/deployments/activity-graph",
+            // Everything else below one deployment.
+            "/api/projects/7/deployments/42/",
+            "/api/projects/7/deployments/42/cancel",
+            "/api/projects/7/deployments/42/rollback",
+            "/api/projects/7/deployments/42/promote",
+            "/api/projects/7/deployments/42/pause",
+            "/api/projects/7/deployments/42/resume",
+            "/api/projects/7/deployments/42/teardown",
+            "/api/projects/7/deployments/42/container-logs",
+            "/api/projects/7/deployments/42/container-logs/3",
+            "/api/projects/7/deployments/42/jobs/",
+            "/api/projects/7/deployments/42/jobs/build_image",
+            "/api/projects/7/deployments/42/jobs//logs",
+            "/api/projects/7/deployments/42/jobs/build_image/logs/",
+            "/api/projects/7/deployments/42/jobs/build_image/logs/tail",
+            "/api/projects/7/deployments/42/jobs/build_image/failure-report",
+            "/api/projects/7/deployments/42/new-unreviewed-feature",
+            "/api/projects/7/deployments//jobs",
+            "/api/deployments/42",
+        ] {
+            for method in WRITES.into_iter().chain([Method::GET, Method::HEAD]) {
+                assert!(!scope.allows_request(&method, path), "{method} {path}");
+            }
+        }
+    }
+
+    /// No route exists under these two names, so neither kind of key has a
+    /// blanket permission for whatever is added there.
+    #[test]
+    fn unregistered_environment_namespaces_are_refused() {
+        for environment_id in [None, Some(9)] {
+            let scope = ApiKeyScope {
+                project_id: 7,
+                environment_id,
+            };
+            for path in [
+                "/api/projects/7/environments/9/deployments",
+                "/api/projects/7/environments/9/deployments/42",
+                "/api/projects/7/environments/9/logs",
+                "/api/projects/7/environments/9/logs/tail",
+            ] {
+                for method in WRITES.into_iter().chain([Method::GET]) {
+                    assert!(!scope.allows_request(&method, path), "{method} {path}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn environment_keys_cannot_use_the_project_read_routes() {
         let scope = ApiKeyScope {
@@ -863,20 +958,31 @@ mod tests {
     }
 
     /// A route is admitted for scoped keys only because its handler confines
-    /// the read to the key's project. This scan finds every `.route(..)`
-    /// registration in the workspace whose `GET` path the read rule admits
-    /// for project 7 (every placeholder set to 7, so a project in any
-    /// position matches) and checks that its handler calls
-    /// `project_scope_guard!`. It also fails when an admitted route no longer
-    /// matches any registration.
+    /// the read to the key's project, and for an environment key also to its
+    /// environment.
     #[test]
     fn every_admitted_read_route_is_confined_by_its_handler() {
+        // Split so the companion-guard scan does not count this file.
+        let project_guard = concat!("project_scope_guard", "!(");
+        assert_handlers_confine(None, &[project_guard]);
+        // The lookup itself takes the environment; reading it for anything
+        // else in the handler does not confine the query.
+        let lookup = "(project_id, deployment_id, auth.api_key_environment())";
+        assert_handlers_confine(Some(7), &[project_guard, lookup]);
+    }
+
+    /// Finds every `.route(..)` registration in the workspace whose `GET`
+    /// path the read rule admits for a key of project 7 (every placeholder
+    /// set to 7, so a project in any position matches) and checks that its
+    /// handler contains each of `required`. It also fails when an admitted
+    /// route no longer matches any registration.
+    fn assert_handlers_confine(environment_id: Option<i32>, required: &[&str]) {
         let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("crates directory");
         let scope = ApiKeyScope {
             project_id: 7,
-            environment_id: None,
+            environment_id,
         };
         let mut matched = std::collections::BTreeSet::new();
         let mut violations = Vec::new();
@@ -897,33 +1003,37 @@ mod tests {
             };
             for (template, handler) in get_routes(&source) {
                 let path = placeholders_to(&template, "7");
-                if !scope.allows_project_read(path.trim_start_matches('/')) {
+                let path = path.trim_start_matches('/');
+                if !scope.allows_read(path) {
                     continue;
                 }
                 matched.extend(
-                    PROJECT_READ_ROUTES
+                    scope
+                        .read_routes()
                         .iter()
-                        .filter(|route| {
-                            scope.allows_project_read_route(route, path.trim_start_matches('/'))
-                        })
+                        .filter(|route| scope.allows_read_route(route, path))
                         .copied(),
                 );
-                match handler_body(file, &handler) {
-                    // Split so the companion-guard scan does not count this file.
-                    Some(body) if body.contains(concat!("project_scope_guard", "!(")) => {}
-                    Some(_) => violations.push(format!(
-                        "{}: GET {template} -> {handler} has no project_scope_guard!",
-                        file.display()
-                    )),
-                    None => violations.push(format!(
+                let Some(body) = handler_body(file, &handler) else {
+                    violations.push(format!(
                         "{}: GET {template} -> {handler} not found",
                         file.display()
-                    )),
+                    ));
+                    continue;
+                };
+                for call in required {
+                    if !body.contains(call) {
+                        violations.push(format!(
+                            "{}: GET {template} -> {handler} has no {call}",
+                            file.display()
+                        ));
+                    }
                 }
             }
         }
         assert!(violations.is_empty(), "{}", violations.join("\n"));
-        let unmatched: Vec<_> = PROJECT_READ_ROUTES
+        let unmatched: Vec<_> = scope
+            .read_routes()
             .iter()
             .filter(|route| !matched.contains(*route))
             .collect();

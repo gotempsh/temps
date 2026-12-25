@@ -10,6 +10,7 @@ import type {
   SetupField,
 } from '@/api/client'
 import {
+  bestAddress,
   addressAccessLabel,
   applyValues,
   idList,
@@ -756,6 +757,35 @@ describe('private addresses (ADR 064 D5)', () => {
       network: 'Tailscale',
     })
     expect(wayInLabel('private:homelab')).toBe('Private listener on homelab')
+  })
+
+  test('an address for listed tailnet users is private too, and a public one comes first', () => {
+    const listed = address({
+      address: 'app.tailnet.example.com',
+      audience: 'tailnet_users',
+      network: 'Tailscale',
+      state: 'reachable',
+      way_in: 'private:homelab',
+      extent: 'network',
+    })
+    expect(
+      reachabilityHeadline(
+        environment({ state: 'reachable', addresses: [listed] })
+      )
+    ).toEqual({
+      kind: 'private',
+      address: 'app.tailnet.example.com',
+      url: 'https://app.tailnet.example.com',
+      network: 'Listed tailnet users',
+    })
+    const open = address({
+      address: 'app-production.example.com',
+      source: 'generated',
+      state: 'reachable',
+    })
+    expect(
+      bestAddress([{ ...listed, source: 'generated' }, open])?.address
+    ).toBe('app-production.example.com')
   })
 
   test('Domains names the network a private address is for', () => {

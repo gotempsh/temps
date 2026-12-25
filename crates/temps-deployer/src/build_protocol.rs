@@ -16,7 +16,7 @@ use std::path::{Component, Path};
 use crate::BuildResult;
 
 mod pulled_images;
-pub use pulled_images::{dockerfile_pulled_images, PulledImages};
+pub use pulled_images::{dockerfile_pulled_images, PulledImages, PulledImagesError};
 
 // Internal opt-in for generated Dockerfiles whose app context was widened.
 // Archive builders evaluate root exclusions independently of app-specific rules;

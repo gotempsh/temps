@@ -187,6 +187,7 @@ fn session(step_up_expires_at: Option<chrono::DateTime<Utc>>) -> sessions::Model
         mfa_pending_origin: None,
         mfa_failed_attempts: 0,
         created_at: None,
+        last_seen_at: Utc::now(),
     }
 }
 

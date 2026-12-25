@@ -24,9 +24,12 @@
 //!   network interfaces, loopback, and what the hosts an administrator set
 //!   for the instance resolve to. A name that resolves to any other machine
 //!   is not dialed, and the answer says only that it was not checked;
-//! - it dials only the ports Temps itself listens on, and 80 and 443;
-//! - the addresses are pinned, no proxy is used, a redirect is followed only
-//!   to HTTPS on the same host and only once, and no body is read;
+//! - it dials only a fixed list of ports: the ones Temps itself listens on,
+//!   the external URL's, which an administrator set, and 80 and 443;
+//! - the addresses are pinned, no proxy is used, and no body is read;
+//! - no redirect is ever followed. A redirect to HTTPS on the same host only
+//!   says that the URL it names decides, and only when that URL is one of the
+//!   list, which is asked anyway. What a `Location` names never adds a port;
 //! - the request is signed for the host ([`temps_core::probe_auth`]), and
 //!   only this instance's proxy can say that the app answered. What another
 //!   server on those ports says is never repeated.
@@ -49,10 +52,11 @@ use super::model::{
 use super::probe_cache::ProbeMode;
 
 /// How long one URL may take to answer. The server asks itself, so an answer
-/// that takes longer is one a visitor would not wait for either.
+/// that takes longer is one a visitor would not wait for either. All the URLs
+/// of one address take twice this at most: the first is asked alone, and the
+/// others together, so a port that swallows packets does not keep the next
+/// one from being asked.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-/// How long all the URLs of one address may take together.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 /// Right after a deployment the route can be a moment behind it.
 const ROUTE_RETRIES: u32 = 2;
 const ROUTE_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -88,6 +92,10 @@ pub struct Targets {
 pub struct Question {
     pub host: String,
     pub ips: Vec<IpAddr>,
+    /// The name also resolves to private addresses of other machines, which
+    /// are not dialed: what does not open here may open there.
+    pub elsewhere: bool,
+    /// The only URLs that are ever requested.
     pub urls: Vec<String>,
     /// Only a sign-in page in front of the app is a right answer.
     pub signed_in: bool,
@@ -97,9 +105,10 @@ impl Question {
     /// What tells this question from another about the same host.
     pub fn key(&self) -> String {
         format!(
-            "{}\n{:?}\n{}\n{}",
+            "{}\n{:?}\n{}\n{}\n{}",
             self.host,
             self.ips,
+            self.elsewhere,
             self.urls.join(" "),
             self.signed_in
         )
@@ -286,6 +295,7 @@ pub fn question(
     }
     Some(Ok(Question {
         host: host.to_string(),
+        elsewhere: own.len() < ips.len(),
         ips: own,
         urls: candidate_urls(host, targets),
         signed_in: audience == Audience::SignedIn,
@@ -340,7 +350,7 @@ fn candidate_urls(host: &str, targets: &Targets) -> Vec<String> {
 /// What one URL answered.
 enum Answer {
     Opens,
-    /// A redirect to HTTPS on the same host.
+    /// A redirect to this URL, HTTPS on the same host.
     UseHttps(String),
     Fails(Failure),
     /// A rule of this instance refused the check: it says nothing about who
@@ -448,15 +458,7 @@ async fn probe_with(
     };
     let mut left = attempts;
     loop {
-        let answer = tokio::time::timeout(CHECK_TIMEOUT, ask_all(client, question, key))
-            .await
-            .unwrap_or_else(|_| {
-                InternalProbe::Unchecked(format!(
-                    "it did not answer within {} seconds",
-                    CHECK_TIMEOUT.as_secs()
-                ))
-            });
-        match answer {
+        match ask_all(client, question, key).await {
             InternalProbe::Fails(Failure::NoRoute { .. }) if left > 0 => {
                 left -= 1;
                 tokio::time::sleep(ROUTE_RETRY_DELAY).await;
@@ -466,34 +468,50 @@ async fn probe_with(
     }
 }
 
+/// Every URL of the list, each asked once. The first is the one apps are
+/// linked with and usually settles it; the others are asked only when it does
+/// not, at the same time.
 async fn ask_all(client: &reqwest::Client, question: &Question, key: &str) -> InternalProbe {
+    let Some((first, others)) = question.urls.split_first() else {
+        return InternalProbe::Unchecked("there was no URL to open".to_string());
+    };
+    let answer = ask(client, question, key, first).await;
+    if matches!(answer, Answer::Opens) {
+        return InternalProbe::Opens { url: first.clone() };
+    }
+    let mut answers = vec![answer];
+    answers.extend(
+        futures::future::join_all(others.iter().map(|url| ask(client, question, key, url))).await,
+    );
+    settle(&question.urls, answers)
+}
+
+/// What the answers of `urls`, in the same order, say together.
+fn settle(urls: &[String], answers: Vec<Answer>) -> InternalProbe {
     let mut worst: Option<Failure> = None;
     let mut refused: Option<String> = None;
-    let mut asked: Vec<String> = Vec::new();
-    for first in &question.urls {
-        let mut url = first.clone();
-        // At most one redirect, to HTTPS on the same host.
-        for followed in [false, true] {
-            if asked.contains(&url) {
-                break;
+    for (url, answer) in urls.iter().zip(answers) {
+        match answer {
+            Answer::Opens => return InternalProbe::Opens { url: url.clone() },
+            // It says no more than the URL it leads to, which has an answer
+            // of its own here.
+            Answer::UseHttps(to) if to != *url && urls.contains(&to) => {}
+            // A visitor is sent there and may well get in, but it is a port
+            // this check does not dial. Which one is not repeated: the
+            // `Location` is not proof that Temps wrote it.
+            Answer::UseHttps(to) if to != *url => {
+                refused.get_or_insert(format!(
+                    "{url} redirects to a port that is not one of this instance's, so Temps did \
+                     not open it"
+                ));
             }
-            asked.push(url.clone());
-            match ask(client, question, key, &url).await {
-                Answer::Opens => return InternalProbe::Opens { url },
-                Answer::UseHttps(to) if !followed => url = to,
-                Answer::UseHttps(_) => {
-                    worst = heavier(worst, Failure::Redirects { url: url.clone() });
-                    break;
-                }
-                Answer::Refused(why) => {
-                    refused.get_or_insert(why);
-                    break;
-                }
-                Answer::Fails(failure) => {
-                    worst = heavier(worst, failure);
-                    break;
-                }
+            Answer::UseHttps(_) => {
+                refused.get_or_insert(format!("{url} redirects to itself"));
             }
+            Answer::Refused(why) => {
+                refused.get_or_insert(why);
+            }
+            Answer::Fails(failure) => worst = heavier(worst, failure),
         }
     }
     if let Some(why) = refused {
@@ -501,7 +519,7 @@ async fn ask_all(client: &reqwest::Client, question: &Question, key: &str) -> In
     }
     match worst {
         Some(failure) => InternalProbe::Fails(failure),
-        None => InternalProbe::Unchecked("there was no URL to open".to_string()),
+        None => InternalProbe::Unchecked("its URLs only redirect to each other".to_string()),
     }
 }
 
@@ -564,16 +582,33 @@ pub fn judged(
         .strip_suffix(UNCHECKED_FROM_HERE)
         .unwrap_or(&verdict.reason)
         .to_string();
-    let (extent, found) = match question {
+    let (extent, elsewhere, found) = match question {
         Ok(question) => (
             Some(question.extent()),
+            question.elsewhere,
             probe.unwrap_or_else(|| InternalProbe::Unchecked("it was not asked".to_string())),
         ),
-        Err(why) => (None, InternalProbe::Unchecked(why)),
+        Err(why) => (None, false, InternalProbe::Unchecked(why)),
+    };
+    let found = match found {
+        // An address without its sign-in is wrong wherever else it opens.
+        InternalProbe::Fails(failure)
+            if elsewhere && !matches!(failure, Failure::NoSignIn { .. }) =>
+        {
+            InternalProbe::Unchecked(format!(
+                "{}, and it also resolves to addresses of other machines, which Temps does not \
+                 open",
+                failure.why()
+            ))
+        }
+        found => found,
     };
     match (found, extent) {
         (InternalProbe::Opens { url }, Some(extent)) => {
-            let reason = match extent {
+            let mut reason = match extent {
+                ReachExtent::ThisComputer if elsewhere => {
+                    format!("{host} opens on the computer Temps runs on: Temps opened {url} on it.")
+                }
                 ReachExtent::ThisComputer => format!(
                     "{host} opens on the computer Temps runs on, and only there: Temps opened \
                      {url} on it."
@@ -591,6 +626,11 @@ pub fn judged(
                     )
                 }
             };
+            if elsewhere {
+                reason.push_str(
+                    " It also resolves to addresses of other machines, which were not checked.",
+                );
+            }
             verdict.reason.clone_from(&reason);
             // Nothing is missing: making it public is an offer.
             verdict.action = Some(ReachAction::new(

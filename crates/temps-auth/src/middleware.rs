@@ -245,7 +245,11 @@ async fn validate_session_cookie(
     let session_token = extract_session_from_cookies(req.headers(), crypto)?;
 
     if let Some(token) = session_token {
-        match auth_service.verify_session_details(&token).await {
+        let session_use = crate::session_idle::SessionUse::of(req.headers());
+        match auth_service
+            .verify_session_details(&token, session_use)
+            .await
+        {
             Ok(verified) => {
                 let user_role = determine_user_role(&verified.user, user_service)
                     .await
@@ -267,6 +271,8 @@ async fn validate_session_cookie(
             // Nor is a session its owner must replace by signing in again and
             // setting up the second factor everybody now needs.
             Err(crate::auth_service::AuthError::MfaEnrolmentRequired { .. }) => return Ok(None),
+            // Nor is one nobody used for longer than the idle limit.
+            Err(crate::auth_service::AuthError::SessionIdle { .. }) => return Ok(None),
             Err(e) => return Err(e.into()),
         }
     }

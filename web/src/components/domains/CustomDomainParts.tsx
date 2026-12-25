@@ -43,11 +43,20 @@ export function CustomDomainNotes({
 export function AddressLink({
   address,
   href,
+  linked = true,
 }: {
   address: string
   /** Where it opens, when that is known better than from its name. */
   href?: string
+  /** Off for an address that does not open from where the reader sits. */
+  linked?: boolean
 }) {
+  if (!linked)
+    return (
+      <span className="min-w-0 font-medium [overflow-wrap:anywhere]">
+        {address}
+      </span>
+    )
   return (
     <a
       href={href ?? addressUrl(address)}

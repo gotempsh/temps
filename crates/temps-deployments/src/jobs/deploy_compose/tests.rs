@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod image_admission;
+mod sources;
 
 use super::*;
 use std::collections::BTreeMap;

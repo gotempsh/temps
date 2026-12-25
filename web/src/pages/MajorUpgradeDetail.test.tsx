@@ -8,26 +8,20 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { shouldRetryQuery } from '@/lib/query-retry'
 import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { MajorUpgradeDetail } from './MajorUpgradeDetail'
 
 installBrowserWindow()
 
-const originalFetch = globalThis.fetch
-afterEach(() => {
-  cleanup()
-  globalThis.fetch = originalFetch
-})
+afterEach(cleanup)
 
-function respondWith(status: number, body: unknown) {
-  const requested: string[] = []
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    requested.push(String(input))
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: { 'Content-Type': 'application/json' },
-    })
-  }) as typeof fetch
-  return requested
+const UPGRADE = '/external-services/3/upgrades'
+
+function respondWith(upgradeId: number, status: number, body: unknown) {
+  return mockApi({
+    [`GET ${UPGRADE}/${upgradeId}`]: () => jsonResponse(body, status),
+    [`GET ${UPGRADE}/${upgradeId}/logs`]: () => jsonResponse(body, status),
+  })
 }
 
 function renderAt(
@@ -54,7 +48,7 @@ function renderAt(
 }
 
 test('an unknown upgrade id shows a not-found state instead of loading forever', async () => {
-  respondWith(404, { title: 'Not Found', detail: 'Upgrade 77 not found' })
+  respondWith(77, 404, { title: 'Not Found', detail: 'Upgrade 77 not found' })
   const view = renderAt('/storage/3/upgrades/77')
   expect(await view.findByText('Upgrade not found')).toBeTruthy()
   expect(
@@ -63,26 +57,21 @@ test('an unknown upgrade id shows a not-found state instead of loading forever',
 })
 
 test('a non-numeric id is reported as invalid without any request', async () => {
-  const requested = respondWith(200, {})
+  const api = respondWith(77, 200, {})
   const view = renderAt('/storage/3/upgrades/abc')
   expect(await view.findByText('Invalid upgrade')).toBeTruthy()
-  expect(requested).toHaveLength(0)
+  expect(api.calls).toHaveLength(0)
 })
 
 test('Retry also re-reads the logs when both reads failed and the upgrade has since finished', async () => {
   let healthy = false
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = String(input)
-    const json = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    if (!healthy) return json({ title: 'Service Unavailable' }, 503)
-    if (url.endsWith('/logs')) {
-      return json({ content: 'migration finished ok' })
-    }
-    return json({
+  const answer = (body: unknown) => () =>
+    healthy
+      ? jsonResponse(body)
+      : jsonResponse({ title: 'Service Unavailable' }, 503)
+  mockApi({
+    [`GET ${UPGRADE}/5/logs`]: answer({ content: 'migration finished ok' }),
+    [`GET ${UPGRADE}/5`]: answer({
       id: 5,
       service_id: 3,
       from_version: '16',
@@ -99,8 +88,8 @@ test('Retry also re-reads the logs when both reads failed and the upgrade has si
       started_at: '2026-10-12T00:00:00Z',
       finished_at: '2026-10-12T00:05:00Z',
       created_at: '2026-10-12T00:00:00Z',
-    })
-  }) as typeof fetch
+    }),
+  })
   const view = renderAt('/storage/3/upgrades/5', false)
   const retry = await view.findByRole('button', { name: 'Retry' })
   healthy = true

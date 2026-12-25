@@ -186,7 +186,7 @@ pub async fn list_operations(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -197,7 +197,7 @@ mod tests {
     use temps_entities::users;
     use tower::ServiceExt;
 
-    fn test_user() -> users::Model {
+    pub(crate) fn test_user() -> users::Model {
         let now = Utc::now();
         users::Model {
             id: 7,

@@ -41,12 +41,22 @@ export type ReachabilityHeadline =
       reason: string
       opens: 'network' | 'this_computer' | null
     }
-  /** Reachable only from a private network: `network` is `Tailscale` or
-   * the range (ADR 064 D7). */
+  /** Reachable only from a private network: `network` says for whom, as
+   * `Tailscale`, the range (ADR 064 D7) or the listed tailnet users. */
   | { kind: 'private'; address: string; url: string; network: string | null }
   | { kind: 'not_reachable'; reason: string; canFix: boolean }
   | { kind: 'unknown'; reason: string }
   | { kind: 'checking'; reason: string }
+
+/**
+ * Whether an address is for a private network only, whoever on it may use it.
+ * The same rule as the server's `Audience::is_private`.
+ */
+export function isPrivateAudience(
+  audience: AddressReachability['audience']
+): boolean {
+  return audience === 'private' || audience === 'tailnet_users'
+}
 
 /** The address a visitor opens, as a URL. */
 export function addressUrl(address: string): string {
@@ -71,7 +81,7 @@ export function bestAddress(
     reachable.find((a) => a.source === 'custom_domain') ??
     reachable.find((a) => a.source === 'environment_domain') ??
     reachable.find((a) => a.source === 'tunnel_host') ??
-    reachable.find((a) => a.audience !== 'private') ??
+    reachable.find((a) => !isPrivateAudience(a.audience)) ??
     reachable[0]
   )
 }
@@ -160,12 +170,15 @@ export function reachabilityHeadline(
     reachability.addresses,
     reachability.primary_address?.address
   )
-  if (best?.audience === 'private')
+  if (best && isPrivateAudience(best.audience))
     return {
       kind: 'private',
       address: best.address,
       url: addressUrl(best.address),
-      network: best.network ?? null,
+      network:
+        best.audience === 'tailnet_users'
+          ? AUDIENCE_LABELS.tailnet_users
+          : (best.network ?? null),
     }
   if (best)
     return {
