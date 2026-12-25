@@ -153,6 +153,9 @@ describe('lookups that are not refused behave as before', () => {
 
   test('says which project and environment were found, and where the project was named', async () => {
     const before = process.env.TEMPS_PROJECT
+    const directory = process.cwd()
+    // A project linked to the checkout would win over the variable.
+    process.chdir(site)
     process.env.TEMPS_PROJECT = '7'
     try {
       for (const project of [visible['GET /projects/7'], { data: visible['GET /projects/7'] }]) {
@@ -164,6 +167,7 @@ describe('lookups that are not refused behave as before', () => {
         expect(deploys(result)).toEqual(['POST /projects/7/environments/9/deploy/image'])
       }
     } finally {
+      process.chdir(directory)
       if (before === undefined) delete process.env.TEMPS_PROJECT
       else process.env.TEMPS_PROJECT = before
     }
