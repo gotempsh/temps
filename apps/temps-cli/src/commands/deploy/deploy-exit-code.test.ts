@@ -114,6 +114,12 @@ describe('temps deploy (git) exit status', () => {
     const unlisted = await up({ 'GET /projects/7/deployments': refused })
     expect(unlisted.requests).toContain('POST /projects/7/trigger-pipeline')
     expect(unlisted.exitCode).toBe(3)
+    let listed = 0
+    const lost = await up({
+      'GET /projects/7/deployments': () => (listed++ === 0 ? { deployments: [{ id: 41 }] } : refused()),
+    })
+    expect(lost.stdout + lost.stderr).toContain('its status could not be read')
+    expect(lost.exitCode).toBe(3)
     const unread = await up({ 'GET /projects/7/deployments/42': refused })
     expect(unread.requests).toContain('GET /projects/7/deployments/42')
     expect(unread.exitCode).toBe(3)

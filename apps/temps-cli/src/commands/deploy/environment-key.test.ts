@@ -147,6 +147,38 @@ describe('lookups that are not refused behave as before', () => {
     expect(deploys(unknown)).toEqual([])
   })
 
+  test('an empty --environment means production, or else the first one', async () => {
+    const listed = (names: string[]) =>
+      confined({
+        ...visible,
+        'GET /projects/7/environments': names.map((name, index) => ({ id: 8 + index, name })),
+        'POST /projects/7/environments/8/deploy/image': { id: 42, slug: 'd-42' },
+      })
+    const production = await run([...image, '-p', '7', '--environment', ''], listed(['staging', 'production']))
+    expect(deploys(production)).toEqual(['POST /projects/7/environments/9/deploy/image'])
+    const first = await run([...image, '-p', '7', '--environment', ''], listed(['staging', 'preview']))
+    expect(deploys(first)).toEqual(['POST /projects/7/environments/8/deploy/image'])
+  })
+
+  for (const [name, answer, reason] of [
+    ['cannot be listed', problem(500, 'Internal Server Error', 'database unavailable'), 'Could not list the environments of project "web": database unavailable'],
+    ['are none', [], 'No environments found for this project'],
+  ] satisfies [string, MockRoute, string][]) {
+    test(`environments that ${name} start nothing`, async () => {
+      const result = await run([...image, '-p', '7'], confined({ ...visible, 'GET /projects/7/environments': answer }))
+      expect(result.stdout + result.stderr).toContain(reason)
+      expect(deploys(result)).toEqual([])
+      expect(result.exitCode).toBe(1)
+    })
+  }
+
+  test('a project answer without an ID starts nothing', async () => {
+    const result = await run([...image, '-p', '7'], confined({ 'GET /projects/7': { name: 'web' } }))
+    expect(result.stdout + result.stderr).toContain('Unexpected project response format')
+    expect(deploys(result)).toEqual([])
+    expect(result.exitCode).toBe(1)
+  })
+
   test('an --environment-id that is not a whole number starts nothing', async () => {
     const result = await run([...image, '-p', '7', '--environment-id', '9abc'])
     expect(result.error?.message).toContain('--environment-id must be a whole number')
