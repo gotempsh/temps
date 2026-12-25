@@ -307,7 +307,8 @@ impl OidcService {
     }
 
     /// Delete Cloud-issued sessions of the users linked to `subjects` through
-    /// managed provider `provider_id` (all of them for `None`), and revoke
+    /// managed provider `provider_id`, whichever provider they signed in with
+    /// last (all of them for `None`), and revoke
     /// those users' ingress login grants, in one transaction. A first-login
     /// password change they have pending ends too, with or without a session:
     /// it is what a sign-in gets instead of one. Returns how many sessions
@@ -320,23 +321,18 @@ impl OidcService {
         // Before anything is cleared, until it is committed or has failed.
         let _logout = self.cloud_logouts.start();
         let txn = self.db.begin().await?;
-        super::provider_change::lock_provider_users(&txn, provider_id, subjects).await?;
+        let linked =
+            super::provider_change::lock_provider_users(&txn, provider_id, subjects).await?;
         Self::clear_first_login_credentials(&txn, provider_id, subjects).await?;
         let session_origin = origin(provider_id);
         let users: Vec<i32> = match subjects {
-            Some(subjects) => {
+            Some(_) => {
                 let rows = txn
                     .query_all(Statement::from_sql_and_values(
                         DatabaseBackend::Postgres,
-                        "SELECT DISTINCT s.user_id FROM sessions s
-                         JOIN users u ON u.id = s.user_id
-                         WHERE s.mfa_pending_origin = $1
-                           AND u.oidc_provider_id = $2 AND u.oidc_subject = ANY($3)",
-                        vec![
-                            session_origin.clone().into(),
-                            provider_id.into(),
-                            subjects.to_vec().into(),
-                        ],
+                        "SELECT DISTINCT user_id FROM sessions
+                         WHERE mfa_pending_origin = $1 AND user_id = ANY($2)",
+                        vec![session_origin.clone().into(), linked.into()],
                     ))
                     .await?;
                 rows.iter()

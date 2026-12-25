@@ -4450,6 +4450,92 @@ mod tests {
         }
     }
 
+    /// Someone linked to Cloud whose latest sign-in was at another provider
+    /// has a Cloud session as well. A logout that names them ends that one and
+    /// their ingress login grants, and neither their other session nor anything
+    /// of a colleague.
+    #[tokio::test]
+    async fn a_cloud_logout_ends_the_cloud_session_of_someone_who_last_signed_in_elsewhere() {
+        use crate::ingress_grants::test_support::{is_revoked, live_grant};
+        use temps_entities::sessions;
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let conn = db.db.as_ref();
+        let cloud = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let other = service
+            .create_provider(ordinary_provider_request(
+                "Other",
+                "https://other.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        let mut grants = Vec::new();
+        for name in ["leaver", "colleague"] {
+            let user_id = users::ActiveModel {
+                name: Set(name.to_string()),
+                email: Set(format!("{name}@example.com")),
+                email_verified: Set(true),
+                oidc_provider_id: Set(Some(other.id)),
+                oidc_subject: Set(Some(format!("{name}-at-other"))),
+                ..Default::default()
+            }
+            .insert(conn)
+            .await
+            .expect("test user must insert")
+            .id;
+            user_oidc_identities::ActiveModel {
+                user_id: Set(user_id),
+                provider_id: Set(cloud.id),
+                subject: Set(name.to_string()),
+                ..Default::default()
+            }
+            .insert(conn)
+            .await
+            .expect("identity must insert");
+            for provider in [&cloud, &other] {
+                sessions::ActiveModel {
+                    user_id: Set(user_id),
+                    session_token: Set(format!("{name}-{}", provider.id)),
+                    expires_at: Set(Utc::now() + ChronoDuration::hours(1)),
+                    mfa_pending: Set(false),
+                    mfa_pending_origin: Set(Some(format!("oidc:{}", provider.id))),
+                    ..Default::default()
+                }
+                .insert(conn)
+                .await
+                .expect("test session must insert");
+            }
+            grants.push(live_grant(&db.db, user_id).await);
+        }
+
+        let ended = service
+            .end_cloud_sessions(cloud.id, Some(&["leaver".to_string()]))
+            .await
+            .expect("logout must succeed");
+        assert_eq!(ended, 1);
+        let mut left: Vec<String> = sessions::Entity::find()
+            .all(conn)
+            .await
+            .expect("query must succeed")
+            .into_iter()
+            .map(|session| session.session_token)
+            .collect();
+        left.sort();
+        let mut expected = [
+            format!("leaver-{}", other.id),
+            format!("colleague-{}", cloud.id),
+            format!("colleague-{}", other.id),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+        assert!(is_revoked(&db.db, grants[0]).await);
+        assert!(!is_revoked(&db.db, grants[1]).await);
+    }
+
     /// A Cloud logout clears the credentials it can see. One issued right
     /// after it, by a sign-in that was already in progress, is discarded.
     #[tokio::test]
