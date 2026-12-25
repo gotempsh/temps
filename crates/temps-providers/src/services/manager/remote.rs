@@ -9,6 +9,7 @@ use crate::externalsvc::{
         mariadb_server_command, validate_mariadb_image, BinlogArchiveInterval, MariaDbSizeProfile,
         MARIADB_DEFAULT_IMAGE,
     },
+    postgres::ALLOWED_POSTGRES_DOCKER_IMAGES,
     rustfs::DEFAULT_RUSTFS_IMAGE,
     ServiceType,
 };
@@ -419,12 +420,26 @@ impl ExternalServiceManager {
                     .cloned()
                     .unwrap_or_else(|| "100".to_string());
 
-                let env = HashMap::from([
+                let mut env = HashMap::from([
                     ("POSTGRES_USER".to_string(), username),
                     ("POSTGRES_PASSWORD".to_string(), password),
                     ("POSTGRES_DB".to_string(), database),
                     ("POSTGRES_HOST_AUTH_METHOD".to_string(), "md5".to_string()),
                 ]);
+                // Some images keep data outside this volume by default, and lose it with the container.
+                // Built-in images only: `timescaledb:2.28.0-pg18` parses as major 2, and a wrong path
+                // starts an empty database beside the existing one.
+                if ALLOWED_POSTGRES_DOCKER_IMAGES.contains(&image.as_str()) {
+                    let pgdata = PostgresService::get_pgdata_path(&image).map_err(|e| {
+                        ExternalServiceError::ParameterValidationFailed {
+                            service_id,
+                            reason: format!(
+                                "Cannot determine PGDATA for built-in image '{image}': {e}"
+                            ),
+                        }
+                    })?;
+                    env.insert("PGDATA".to_string(), pgdata);
+                }
                 // archive_mode=off until enable_wal_archiving() flips it on
                 // together with archive_command. See externalsvc/postgres.rs
                 // for the same invariant on the create-container path.
@@ -2083,6 +2098,36 @@ mod tests {
                 params.name, expected_name,
                 "wrong name for {service_type} with {parameters:?}"
             );
+        }
+    }
+
+    #[test]
+    fn remote_postgres_keeps_pgdata_on_the_volume_for_every_allowed_image() {
+        let manager = control_plane_manager();
+        for &image in ALLOWED_POSTGRES_DOCKER_IMAGES {
+            let parameters = HashMap::from([("docker_image".into(), image.into())]);
+            let params = manager
+                .build_remote_create_params(7, "orders", &ServiceType::Postgres, &parameters)
+                .unwrap_or_else(|e| panic!("{image}: {e}"));
+            let expected = PostgresService::get_pgdata_path(image).unwrap();
+            assert_eq!(params.environment.get("PGDATA"), Some(&expected), "{image}");
+            let mount = params.volumes.values().next().expect("a data volume");
+            assert!(
+                expected.starts_with(&format!("{mount}/")),
+                "{image}: {expected} outside {mount}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_postgres_preserves_pgdata_defaults_for_custom_images() {
+        let manager = control_plane_manager();
+        for image in ["timescale/timescaledb:2.28.0-pg18", "postgres:latest"] {
+            let parameters = HashMap::from([("docker_image".into(), image.into())]);
+            let params = manager
+                .build_remote_create_params(7, "orders", &ServiceType::Postgres, &parameters)
+                .unwrap_or_else(|e| panic!("{image}: {e}"));
+            assert!(!params.environment.contains_key("PGDATA"), "{image}");
         }
     }
 

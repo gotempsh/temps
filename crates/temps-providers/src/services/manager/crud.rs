@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
@@ -1090,18 +1091,29 @@ impl ExternalServiceManager {
         if existing_params.get("docker_image") != previous_image.as_ref() {
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
                 .await?;
-        } else if let Some(port) =
-            parameter_strategies::changed_port_parameter(&stored_params, &existing_params)
-        {
-            // So does an edited host port (#2454). Refused here, before it is
-            // saved, so an edit the container cannot take is reported as
-            // refused instead of stored and never applied.
-            self.ensure_recreate_keeps_data(
-                &service,
-                &existing_params,
-                &format!("changing its '{port}'"),
-            )
-            .await?;
+        } else {
+            // So does a host port the container is not published on (#2454).
+            // Refused here, before anything is saved, so an edit the container
+            // cannot take is not stored and never applied. What the container
+            // publishes decides, not what this request edits: a port stored
+            // earlier and never applied would otherwise be reported as applied
+            // by every later save, and putting back the port the container
+            // uses, which replaces nothing, would be refused.
+            let operation = match self.published_host_ports(&service, &existing_params).await {
+                PublishedHostPorts::Match => None,
+                PublishedHostPorts::Differ(ports) => Some(format!(
+                    "moving it to its host port: {ports}; to leave the container in place, save \
+                     the port it uses now"
+                )),
+                PublishedHostPorts::Unknown => {
+                    parameter_strategies::changed_port_parameter(&stored_params, &existing_params)
+                        .map(|port| format!("changing its '{port}'"))
+                }
+            };
+            if let Some(operation) = operation {
+                self.ensure_recreate_keeps_data(&service, &existing_params, &operation)
+                    .await?;
+            }
         }
         // Enabling a MongoDB replica set also means a new container (the
         // flag is on its command line): refuse before saving when the data

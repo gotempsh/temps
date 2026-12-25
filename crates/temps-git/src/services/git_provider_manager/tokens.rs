@@ -8,6 +8,14 @@ use super::token_refresh::BlockedConnection;
 use super::*;
 use sea_orm::sea_query::Expr;
 
+/// A connection whose token was replaced, and who could use it before.
+#[derive(Clone, Debug)]
+pub struct TokenReplacement {
+    pub previous_scope: git_provider_connections::GitConnectionScope,
+    /// The connection as the write left it.
+    pub connection: git_provider_connections::Model,
+}
+
 impl GitProviderManager {
     fn url_has_origin(url: &str, expected_host: &str) -> bool {
         let Ok(url) = Url::parse(url) else {
@@ -863,8 +871,13 @@ impl GitProviderManager {
     /// This waits up to 30 seconds for the provider and writes nothing. Await it
     /// in the request itself, never on a detached task: a check that outlives
     /// its request could store its token over one the user entered later.
+    ///
+    /// An App installation given a token becomes that token's connection:
+    /// `replaced_by` owns it, and it is personal until they share it. So does
+    /// a connection nobody owns, which is how one is taken over.
     pub async fn check_replacement_token(
         &self,
+        replaced_by: i32,
         connection_id: i32,
         new_access_token: String,
         new_refresh_token: Option<String>,
@@ -914,6 +927,7 @@ impl GitProviderManager {
                         );
                         return Ok(CheckedReplacementToken {
                             connection_id,
+                            replaced_by,
                             access_token: new_access_token,
                             refresh_token: new_refresh_token,
                             // Only GitHub connections have an installation.
@@ -1014,20 +1028,22 @@ impl GitProviderManager {
 
         Ok(CheckedReplacementToken {
             connection_id,
+            replaced_by,
             access_token: new_access_token,
             refresh_token: new_refresh_token,
             clear_installation_id,
         })
     }
 
-    /// Store a checked token and return the connection as this write left it:
-    /// what was read before the check may be out of date.
+    /// Store a checked token, and return the connection as this write left it
+    /// with what that did to who may use it.
     pub async fn store_replacement_token(
         &self,
         checked: CheckedReplacementToken,
-    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
+    ) -> Result<TokenReplacement, GitProviderManagerError> {
         let CheckedReplacementToken {
             connection_id,
+            replaced_by,
             access_token: new_access_token,
             refresh_token: new_refresh_token,
             clear_installation_id,
@@ -1052,9 +1068,37 @@ impl GitProviderManager {
             update.refresh_token = Set(encrypted_refresh);
         }
 
+        // The caller's read is older than the validation request. The scope
+        // the connection had is read from the row as locked by this write, so
+        // a change made meanwhile is not misreported in the audit log.
+        let txn = self.db.begin().await?;
+        let not_found = || {
+            GitProviderManagerError::ConnectionNotFound(format!(
+                "no git connection with id {connection_id} to store its new token on"
+            ))
+        };
+        let locked = git_provider_connections::Entity::find_by_id(connection_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(not_found)?;
+
         // Clear installation_id if switching from GitHub App to PAT
         if clear_installation_id {
             update.installation_id = Set(None);
+        }
+        let app_stays = !clear_installation_id
+            && locked
+                .installation_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        let takes_over = clear_installation_id || (locked.owner_id().is_none() && !app_stays);
+        if takes_over {
+            // The connection was the organisation's or nobody's. The token is
+            // the person's who entered it, so sharing it is their choice.
+            // Without an owner nobody could use or share it.
+            update.user_id = Set(Some(replaced_by));
+            update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
         }
 
         // A token entered by the user replaces the grant, so a refresh still in
@@ -1069,19 +1113,19 @@ impl GitProviderManager {
                 Expr::col(git_provider_connections::Column::CredentialGeneration).add(1),
             )
             .filter(git_provider_connections::Column::Id.eq(connection_id))
-            .exec_with_returning(self.db.as_ref())
+            .exec_with_returning(&txn)
             .await?;
-        let Some(updated) = updated.into_iter().next() else {
-            return Err(GitProviderManagerError::ConnectionNotFound(format!(
-                "no git connection with id {connection_id} to store its new token on"
-            )));
-        };
+        let connection = updated.into_iter().next().ok_or_else(not_found)?;
+        txn.commit().await?;
 
         tracing::info!(
             "Successfully updated and validated access token for connection {}",
             connection_id
         );
-        Ok(updated)
+        Ok(TokenReplacement {
+            previous_scope: locked.scope,
+            connection,
+        })
     }
 
     /// Mark a connection as expired or not expired
@@ -1446,6 +1490,8 @@ mod tests {
             credential_generation: 0,
             token_refresh_lease_id: None,
             token_refresh_lease_expires_at: None,
+            scope: temps_entities::git_provider_connections::GitConnectionScope::Personal,
+            team_id: None,
             created_at: now,
             updated_at: now,
         };

@@ -577,6 +577,19 @@ struct RemotePullImageRequest {
 #[derive(Deserialize)]
 struct RemotePullImageResponse {
     image_id: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// What a worker holds after a pull.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePulledImage {
+    pub image_id: String,
+    /// The registry digest the worker reports for it (`sha256:…`). A worker
+    /// that also holds the image under another repository may report that
+    /// one's, on an agent of an earlier release: check that the worker knows
+    /// the image by this digest before relying on it.
+    pub digest: Option<String>,
 }
 
 /// Wire body for `POST /agent/images/remove`: images the control plane
@@ -647,6 +660,9 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
+    /// Set when the worker's own host policy refused the request (ADR-135).
+    #[serde(default)]
+    host_policy_denied: Option<temps_host_policy::HostPolicyDenialBody>,
 }
 
 /// Deploys containers to a remote node by calling its agent HTTP API.
@@ -1073,6 +1089,16 @@ impl RemoteNodeDeployer {
             ))
         })?;
 
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
+
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {
                 return Err(DeployerError::ContainerNotFound(format!(
@@ -1205,6 +1231,16 @@ impl RemoteNodeDeployer {
                 self.node_name, url, e
             ))
         })?;
+
+        // ADR-135: the worker's own host policy refused. Kept typed, so the
+        // caller answers with the same 403 a control plane refusal gives.
+        if let Some(source) = body
+            .host_policy_denied
+            .clone()
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(DeployerError::HostPolicyDenied { source });
+        }
 
         if status == reqwest::StatusCode::NOT_FOUND {
             if let Some(container_id) = missing_container_id {
@@ -1421,8 +1457,8 @@ impl RemoteNodeDeployer {
     /// This is the path used for registry-sourced deploys so a control-plane
     /// process with no Docker client of its own (the control-plane serve
     /// profile) can still get an image onto a worker node — the worker does
-    /// all the Docker work itself. Returns the resolved image ID reported by
-    /// the worker's Docker daemon.
+    /// all the Docker work itself. Returns the image ID and registry digest
+    /// the worker's Docker daemon reports.
     ///
     /// Uses a request-scoped timeout matching the worker's own 30-minute pull
     /// deadline, mirroring [`Self::import_image`]'s handling of its long-running
@@ -1431,7 +1467,7 @@ impl RemoteNodeDeployer {
         &self,
         image: &str,
         credentials: Option<RemotePullCredentials>,
-    ) -> Result<String, DeployerError> {
+    ) -> Result<RemotePulledImage, DeployerError> {
         self.pull_image(image, credentials, false).await
     }
 
@@ -1443,7 +1479,7 @@ impl RemoteNodeDeployer {
         &self,
         image: &str,
         credentials: Option<RemotePullCredentials>,
-    ) -> Result<String, DeployerError> {
+    ) -> Result<RemotePulledImage, DeployerError> {
         self.pull_image(image, credentials, true).await
     }
 
@@ -1452,7 +1488,7 @@ impl RemoteNodeDeployer {
         image: &str,
         credentials: Option<RemotePullCredentials>,
         replace_cached: bool,
-    ) -> Result<String, DeployerError> {
+    ) -> Result<RemotePulledImage, DeployerError> {
         tracing::info!(
             node = %self.node_name,
             image = %image,
@@ -1527,7 +1563,10 @@ impl RemoteNodeDeployer {
             "Image pulled successfully on remote node"
         );
 
-        Ok(data.image_id)
+        Ok(RemotePulledImage {
+            image_id: data.image_id,
+            digest: data.digest,
+        })
     }
 }
 
@@ -1921,6 +1960,19 @@ impl RemoteNodeDeployer {
     }
 }
 
+/// `error` followed by its causes. A request that fails because its own body
+/// broke off says so only in a cause.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
+}
+
 #[async_trait]
 impl ImageBuilder for RemoteNodeDeployer {
     async fn fetch_registry_image(
@@ -2266,8 +2318,9 @@ impl ImageBuilder for RemoteNodeDeployer {
             .await
             .map_err(|error| {
                 BuilderError::Other(format!(
-                    "Failed to stream image '{tag}' to node {} at {url}: {error}",
-                    self.node_name
+                    "Failed to stream image '{tag}' to node {} at {url}: {}",
+                    self.node_name,
+                    with_causes(&error)
                 ))
             })?;
         let status = response.status();
@@ -2356,6 +2409,9 @@ impl ImageBuilder for RemoteNodeDeployer {
             .json(&ImageScanRequest {
                 image: image_name.to_string(),
                 expected_image_id: expected_image_id.map(str::to_string),
+                // This control plane stores and shows such a scan as what it
+                // is (`vulnerability_scans.database_refresh_error`).
+                accepts_stale_database: true,
             })
             .send()
             .await
@@ -2441,6 +2497,17 @@ impl ImageBuilder for RemoteNodeDeployer {
         Err(BuilderError::Other(
             "Remove image not supported on remote nodes".into(),
         ))
+    }
+
+    async fn image_identity(
+        &self,
+        image_name: &str,
+    ) -> Result<crate::LocalImageIdentity, BuilderError> {
+        let info = self.inspect_image(image_name).await?;
+        Ok(crate::LocalImageIdentity {
+            id: info.id,
+            repo_digests: info.repo_digests,
+        })
     }
 
     async fn inspect_image(&self, image_name: &str) -> Result<ImageInfo, BuilderError> {
@@ -3509,6 +3576,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_carries_the_registry_digests_the_node_reports() {
+        for (body, digests) in [
+            (
+                br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":[],"created":null,"working_dir":null,"repo_digests":["registry.example.test/app@sha256:abc"]}"#.as_slice(),
+                vec!["registry.example.test/app@sha256:abc".to_string()],
+            ),
+            // An agent that predates the field.
+            (
+                br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":[],"created":null,"working_dir":null}"#.as_slice(),
+                Vec::new(),
+            ),
+        ] {
+            let (url, _server) = spawn_one_shot_agent("200 OK", "application/json", body).await;
+            let remote = RemoteNodeDeployer::new(url, "test-token".into(), "worker".into()).unwrap();
+            let identity = remote.image_identity("app:1").await.unwrap();
+            assert_eq!(identity.id, "sha256:test");
+            assert_eq!(identity.repo_digests, digests);
+        }
+    }
+
+    #[tokio::test]
     async fn inspection_carries_the_image_config_the_node_reports() {
         let (url, _server) = spawn_one_shot_agent("200 OK", "application/json", br#"{"id":"sha256:test","architecture":"arm64","os":"linux","platform":"linux/arm64","size_bytes":1,"tags":["app:1"],"created":null,"working_dir":"/app","config":{"exposed_ports":[8080],"user":"app","env":["A=1"],"entrypoint":["/app/server"]}}"#).await;
         let remote = RemoteNodeDeployer::new(url, "test-token".into(), "builder".into()).unwrap();
@@ -3525,6 +3613,10 @@ mod tests {
             image_id: "sha256:built".into(),
             scanner: "trivy".into(),
             scanner_version: Some("0.58.1".into()),
+            database_updated_at: None,
+            database_refresh_error: None,
+            stale_database: None,
+            java_database_updated_at: None,
             findings: Vec::new(),
         })
         .unwrap();
@@ -3548,6 +3640,11 @@ mod tests {
         assert!(
             request.contains(r#""expected_image_id":"sha256:built""#),
             "{request}"
+        );
+        assert!(
+            request.contains(r#""accepts_stale_database":true"#),
+            "the node fails a scan made with an old database for a caller that does not say \
+             it can record one: {request}"
         );
     }
 
@@ -4874,12 +4971,13 @@ mod tests {
         let deployer =
             RemoteNodeDeployer::new(url, "token".to_string(), "worker-1".to_string()).unwrap();
 
-        let image_id = deployer
+        let pulled = deployer
             .pull_image_from_registry("ghcr.io/acme/app:v1", None)
             .await
             .expect("pull should succeed against a mock agent reporting success");
 
-        assert_eq!(image_id, "sha256:abc123");
+        assert_eq!(pulled.image_id, "sha256:abc123");
+        assert_eq!(pulled.digest.as_deref(), Some("sha256:def456"));
     }
 
     /// Serves one pull with success and returns the raw request it received.
@@ -5101,5 +5199,40 @@ mod tests {
             Err(DeployerError::ExecTimeout { .. })
         ));
         server.abort();
+    }
+
+    /// ADR-135: a worker that denies `container_exec` refuses exec health
+    /// probes too. The probe fails with the typed refusal naming the worker
+    /// and the capability, not a generic exec error.
+    #[tokio::test]
+    async fn an_exec_health_probe_refused_by_the_workers_host_policy_says_why() {
+        let (url, server) = spawn_one_shot_agent(
+            "403 Forbidden",
+            "application/json",
+            br#"{"success":false,"data":null,"error":"refused","host_policy_denied":{"capability":"container_exec","node":"worker-1"}}"#,
+        )
+        .await;
+        let remote = RemoteNodeDeployer::new(url, "token".into(), "worker-1".into())
+            .unwrap()
+            .with_sealing(test_node_key().1);
+        let result = remote
+            .exec_in_container(
+                "worker-container",
+                vec!["check".into()],
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+        match result {
+            Err(DeployerError::HostPolicyDenied { source }) => {
+                assert_eq!(
+                    source.capability,
+                    temps_host_policy::HostCapability::ContainerExec
+                );
+                assert_eq!(source.node, "worker-1");
+            }
+            other => panic!("expected the worker's host policy refusal, got {other:?}"),
+        }
+        let request = server.await.unwrap();
+        assert!(request.contains("/agent/containers/worker-container/health-exec"));
     }
 }

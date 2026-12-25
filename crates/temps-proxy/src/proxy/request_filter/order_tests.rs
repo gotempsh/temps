@@ -225,6 +225,7 @@ pub(in crate::proxy) fn project(id: i32) -> projects::Model {
         instantiation_token: None,
         allowed_capabilities: Vec::new(),
         read_only_root_paths: None,
+        refuse_root_images: false,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }
@@ -258,6 +259,7 @@ pub(in crate::proxy) fn environment(id: i32, project_id: i32) -> environments::M
         last_activity_at: None,
         ingress_mode: IngressMode::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }
@@ -298,6 +300,7 @@ pub(in crate::proxy) fn deployment(
         docker_socket_mounted: false,
         runs_as_root: false,
         image_user: None,
+        resolved_image: None,
     }
 }
 

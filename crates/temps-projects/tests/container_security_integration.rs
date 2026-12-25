@@ -4,7 +4,8 @@
 //! `projects.allowed_capabilities` against a real PostgreSQL: the migration,
 //! the service SQL, the CHECK constraint that refuses anything outside the
 //! allow-list even for a direct write, and the down migration. And the same
-//! for `projects.read_only_root_paths`, which has no constraint.
+//! for `projects.read_only_root_paths` and `projects.refuse_root_images`,
+//! which have no constraint.
 
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use temps_workload::{ContainerCapability, ReadOnlyRoot};
 
 const MIGRATION: &str = "m20261122_000001_add_allowed_capabilities_to_projects";
 const ROOT_MIGRATION: &str = "m20261224_000003_project_read_only_root";
+const REFUSE_MIGRATION: &str = "m20261224_000020_project_refuse_root_images";
 
 async fn column_exists(db: &DatabaseConnection, column: &str) -> Result<bool, sea_orm::DbErr> {
     Ok(db
@@ -49,7 +51,7 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
     db.execute_unprepared(
         "CREATE TABLE projects (id INTEGER PRIMARY KEY, is_deleted BOOLEAN NOT NULL DEFAULT false, \
          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()); \
-         INSERT INTO projects (id) VALUES (7); \
+         INSERT INTO projects (id) VALUES (6), (7); \
          INSERT INTO projects (id, is_deleted) VALUES (8, true)",
     )
     .await
@@ -62,12 +64,18 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
     };
     let migration = named(MIGRATION);
     let root_migration = named(ROOT_MIGRATION);
+    let refuse_migration = named(REFUSE_MIGRATION);
     let manager = SchemaManager::new(db);
     migration.up(&manager).await.expect("migration up");
     // Idempotent: a re-run after a partial apply does not fail.
     migration.up(&manager).await.expect("migration up again");
     root_migration.up(&manager).await.expect("root up");
     root_migration.up(&manager).await.expect("root up again");
+    refuse_migration.up(&manager).await.expect("refuse up");
+    refuse_migration
+        .up(&manager)
+        .await
+        .expect("refuse up again");
 
     let service = ContainerSecurityService::new(database.db.clone() as Arc<DatabaseConnection>);
     let existing = service.get(7).await.expect("read");
@@ -78,6 +86,10 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
     assert_eq!(
         existing.read_only_root, None,
         "existing projects keep a writable root filesystem"
+    );
+    assert!(
+        !existing.refuse_root_images,
+        "existing projects keep deploying images that run as root"
     );
 
     let nbs = vec!["NET_BIND_SERVICE".to_string()];
@@ -167,9 +179,34 @@ async fn allowed_capabilities_migration_service_constraint_and_rollback() {
         .expect("writable again");
     assert_eq!(service.get(7).await.expect("read").read_only_root, None);
 
+    // Refusing root images changes this project only, and only once.
+    for (id, refuse, changes) in [
+        (7, true, true),
+        (7, true, false),
+        (7, false, true),
+        (7, true, true),
+        (8, true, false),
+    ] {
+        assert_eq!(
+            service
+                .update_refuse_root_images(id, refuse)
+                .await
+                .expect("refuse root images"),
+            changes,
+            "project {id}, refuse {refuse}"
+        );
+    }
+    assert!(service.get(7).await.expect("read").refuse_root_images);
+    assert!(!service.get(6).await.expect("read").refuse_root_images);
+
+    refuse_migration.down(&manager).await.expect("refuse down");
     root_migration.down(&manager).await.expect("root down");
     migration.down(&manager).await.expect("migration down");
-    for column in ["allowed_capabilities", "read_only_root_paths"] {
+    for column in [
+        "allowed_capabilities",
+        "read_only_root_paths",
+        "refuse_root_images",
+    ] {
         assert!(
             !column_exists(db, column)
                 .await

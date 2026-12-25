@@ -1264,8 +1264,11 @@ fn bootstrap_cloud_enrollment_from_env(
     // by the audit plugin, and a build without one must still be able to
     // enroll -- the missing trail is reported loudly inside the task.
     let audit_logger = service_context.get_service::<dyn temps_core::AuditLogger>();
+    let security_destination =
+        service_context.get_service::<dyn temps_core::security_events::CloudSecurityDestination>();
 
     Some(tokio::spawn(async move {
+        let link_audit_service = cloud_service.clone();
         let already_linked_service = cloud_service.clone();
         let apply_backend_url_service = cloud_service.clone();
         let enroll_service = cloud_service.clone();
@@ -1303,9 +1306,20 @@ fn bootstrap_cloud_enrollment_from_env(
             move || async move {
                 match &link_audit {
                     Some(audit_logger) => {
+                        // Usually `false`, on a first boot. An instance linked
+                        // again after a disconnect may have approved Cloud.
+                        let receives_security_events = match security_destination {
+                            Some(destination) => {
+                                temps_cloud::CloudSecurityRecipient::new(destination)
+                                    .receives(link_audit_service.feature_switches())
+                                    .await
+                            }
+                            None => false,
+                        };
                         temps_cloud::record_link_connected_audit(
                             audit_logger.as_ref(),
                             CloudEnrollmentActor::UnattendedBootstrap,
+                            receives_security_events,
                         )
                         .await;
                     }
@@ -2146,6 +2160,9 @@ pub struct ConsoleApiParams {
     /// further objects to the shared-slot pattern without their own review.
     pub project_ip_gate_slot: Arc<temps_core::ProjectIpGateSlot>,
     pub request_policy_gate_slot: Arc<temps_core::RequestPolicyGateSlot>,
+    /// What this process knows about where it runs, for the topology status
+    /// (ADR-134). Built by the caller, the only code that knows the role.
+    pub control_plane_process: Arc<temps_core::topology::ControlPlaneProcess>,
     /// Resolver address published by the proxy-owned DNS listener. The
     /// deployer reads this slot for each new container and never assumes that
     /// an enabled setting means a listener actually started.
@@ -2167,6 +2184,12 @@ pub struct ConsoleApiParams {
     /// resolved exactly once per process; registered below for ConfigPlugin's
     /// `GET/POST /settings/update`.
     pub self_updater: Arc<crate::commands::serve::self_update::BinarySelfUpdater>,
+    /// What this machine refuses whatever the API is asked (ADR-135). Loaded
+    /// once by the caller (`commands/serve/mod.rs`) from the host policy file,
+    /// before anything it governs is built, and registered below so every
+    /// plugin resolves the same immutable policy and passes it to the
+    /// services it constructs. Nothing writes to it.
+    pub host_policy: Arc<temps_host_policy::HostPolicy>,
     /// Startup-resolved state of Traefik label discovery. Built by
     /// `commands/serve/mod.rs` (which decides whether the watcher actually
     /// runs) and registered into the service registry below so

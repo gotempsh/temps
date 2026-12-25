@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_core::notifications::{
-    NotificationData, NotificationPriority, NotificationService, NotificationType,
+    NotificationData, NotificationPriority, NotificationService, NotificationSource,
+    NotificationType,
 };
 use temps_core::{AutopilotTriggerJob, Job, JobQueue, JobReceiver, SavedStatusCheck};
 use temps_entities::{
@@ -1051,6 +1052,10 @@ impl OutageDetectionService {
             .into_iter()
             .collect(),
             bypass_throttling: severity == IncidentSeverity::Critical,
+            project_id: Some(event.project_id),
+            environment_id: event.environment_id,
+            source: Some(NotificationSource::Uptime),
+            extra_sources: Vec::new(),
         };
 
         self.notification_service
@@ -1095,6 +1100,10 @@ impl OutageDetectionService {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            project_id: Some(event.project_id),
+            environment_id: event.environment_id,
+            source: Some(NotificationSource::Uptime),
+            extra_sources: Vec::new(),
         };
 
         self.notification_service
@@ -2021,6 +2030,7 @@ pub(crate) mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }
@@ -2090,6 +2100,7 @@ pub(crate) mod tests {
             serves_own_temps_api: false,
             allowed_capabilities: Vec::new(),
             read_only_root_paths: None,
+            refuse_root_images: false,
             identical_build_mode: Default::default(),
             identical_build_scope: Default::default(),
         }
@@ -2126,6 +2137,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
         }
     }
 

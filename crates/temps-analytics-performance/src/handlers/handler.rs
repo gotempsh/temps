@@ -1203,6 +1203,7 @@ mod tests {
             cloud_telemetry_attribute_allowlist: Vec::new(),
             allowed_capabilities: Vec::new(),
             read_only_root_paths: None,
+            refuse_root_images: false,
             identical_build_mode: Default::default(),
             identical_build_scope: Default::default(),
         }
@@ -1235,6 +1236,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }
@@ -1271,6 +1273,7 @@ mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
         }
     }
 

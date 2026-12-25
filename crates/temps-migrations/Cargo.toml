@@ -20,6 +20,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 # Only to assert the CHECK bound matches the one the API enforces.
 temps-workload = { path = "../temps-workload" }
+# Only to assert the sources CHECK lists every notification source.
+temps-core = { path = "../temps-core" }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 bollard = { workspace = true }

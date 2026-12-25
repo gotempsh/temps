@@ -9,6 +9,7 @@ pub mod compose_check_service;
 pub use temps_nodes::services::compose_placement;
 pub mod container_operations;
 pub mod container_ownership;
+mod continued_deployment;
 pub use container_operations::*;
 
 pub mod types;
@@ -23,13 +24,21 @@ pub use temps_nodes::services::node_ssh_enrollment;
 pub use temps_nodes::services::wireguard_mesh;
 pub use temps_nodes::services::worker_metrics_collector;
 
+pub mod credential_delivery;
+pub mod deployment_failure_alarms;
+pub use deployment_failure_alarms::{
+    DeploymentFailureAlarmError, DeploymentFailureAlarmOutcome, DeploymentFailureAlarms,
+};
 pub mod egress_recording;
 pub mod failover_recovery_alarms;
 pub use failover_recovery_alarms::{FailoverRecoveryAlarmError, FailoverRecoveryAlarms};
 pub mod identical_builds;
+mod image_attempt;
+mod image_trigger_context;
 
 pub mod job_processor;
 pub use job_processor::*;
+mod job_processor_error;
 
 mod linked_service_addresses;
 pub mod lost_node_members;
@@ -64,6 +73,7 @@ pub(crate) mod uploaded_source;
 pub mod cron_jobs;
 pub mod cron_workflows;
 pub mod database_cron_service;
+pub mod image_check;
 pub use database_cron_service::*;
 
 pub mod database_metric_alert_service;

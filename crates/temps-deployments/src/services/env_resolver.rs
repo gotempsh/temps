@@ -25,6 +25,7 @@ use temps_entities::{
 use thiserror::Error;
 use tracing::{debug, info};
 
+use super::credential_delivery::SecretVariables;
 use super::deployment_token_service::{
     DeploymentTokenForDeploy, DeploymentTokenService, DeploymentTokenServiceError,
 };
@@ -141,6 +142,7 @@ pub enum DeploymentEnvResolutionError {
 
 async fn apply_secrets_manager_layer(
     resolved: &mut HashMap<String, String>,
+    secrets: &mut SecretVariables,
     resolver: Option<Arc<dyn SecretsManagerResolver>>,
     project_id: i32,
     environment_id: i32,
@@ -179,7 +181,10 @@ async fn apply_secrets_manager_layer(
             );
         }
     }
-    resolved.extend(secret_bindings);
+    for (key, value) in secret_bindings {
+        secrets.mark(key.clone(), value.clone());
+        resolved.insert(key, value);
+    }
     Ok(())
 }
 
@@ -306,7 +311,7 @@ pub(super) fn insert_deployment_token(
 /// explicit hex transport header so Unicode and delimiter characters cannot
 /// corrupt the header-list grammar. Authentication still relies only on the
 /// token.
-pub(super) fn otel_exporter_headers(
+fn otel_exporter_headers(
     token: Option<&str>,
     existing_headers: Option<&str>,
     project_slug: &str,
@@ -327,6 +332,26 @@ pub(super) fn otel_exporter_headers(
             .map(|headers| format!("{headers},{slug_header}"))
             .unwrap_or(slug_header),
     }
+}
+
+/// Puts the exporter's headers in `env_vars`: [`otel_exporter_headers`] over
+/// what the project set there. Extending the project's own headers changes the
+/// value it marked secret, so the mark moves to the new value. Headers built
+/// from a token are always secret: the token is percent-encoded in them, so
+/// looking for its value would not find it.
+pub(super) fn apply_otel_exporter_headers(
+    env_vars: &mut HashMap<String, String>,
+    secrets: &mut SecretVariables,
+    token: Option<&str>,
+    project_slug: &str,
+) {
+    const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+    let existing = env_vars.get(HEADERS).map(String::as_str);
+    let headers = otel_exporter_headers(token, existing, project_slug);
+    if token.is_some() || existing.is_some_and(|value| secrets.is_marked(HEADERS, value)) {
+        secrets.mark(HEADERS, headers.clone());
+    }
+    env_vars.insert(HEADERS.to_string(), headers);
 }
 
 /// Applies environment-variable layers in increasing precedence order.
@@ -529,6 +554,15 @@ pub(super) fn apply_plugin_secret(
     );
 }
 
+/// What [`DeploymentEnvResolver::resolve`] gives a container. Carries secret
+/// values: never log them.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedVariables {
+    pub values: HashMap<String, String>,
+    /// Which of them were marked secret.
+    pub secrets: SecretVariables,
+}
+
 /// The variable a deployed app compares a cron call's `Authorization`
 /// header with.
 pub(crate) const CRON_SECRET_ENV: &str = "CRON_SECRET";
@@ -590,11 +624,12 @@ impl DeploymentEnvResolver {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-    ) -> Result<HashMap<String, String>, DeploymentEnvResolutionError> {
+    ) -> Result<ResolvedVariables, DeploymentEnvResolutionError> {
         use temps_entities::project_services;
 
         let mut env_vars_map = HashMap::new();
         let mut explicit_project_vars = HashMap::new();
+        let mut secrets = SecretVariables::default();
 
         // Add default HOST environment variable
         // This ensures containers bind to all network interfaces (0.0.0.0)
@@ -660,6 +695,9 @@ impl DeploymentEnvResolver {
             } else {
                 env_var.value
             };
+            if env_var.is_secret {
+                secrets.mark(env_var.key.clone(), value.clone());
+            }
             explicit_project_vars.insert(env_var.key, value);
         }
 
@@ -677,6 +715,7 @@ impl DeploymentEnvResolver {
             environment,
         )
         .await?;
+        secrets.mark_inherited(&explicit_project_vars, &inherited);
         // Promotion and rollback run no build, so which values are public
         // is of no use here.
         crate::services::group_env::merge_inherited_beneath(&mut explicit_project_vars, inherited);
@@ -793,6 +832,7 @@ impl DeploymentEnvResolver {
         };
         apply_secrets_manager_layer(
             &mut env_vars_map,
+            &mut secrets,
             maybe_secrets_resolver,
             project.id,
             environment.id,
@@ -950,12 +990,12 @@ impl DeploymentEnvResolver {
             // Always include the project slug so authentication failures retain
             // project context. Authorization is added when the deployment
             // token was provided and may write telemetry.
-            let existing_headers = env_vars_map
-                .get("OTEL_EXPORTER_OTLP_HEADERS")
-                .map(String::as_str);
-            let otel_headers =
-                otel_exporter_headers(otel_token.as_deref(), existing_headers, &project.slug);
-            env_vars_map.insert("OTEL_EXPORTER_OTLP_HEADERS".to_string(), otel_headers);
+            apply_otel_exporter_headers(
+                &mut env_vars_map,
+                &mut secrets,
+                otel_token.as_deref(),
+                &project.slug,
+            );
 
             env_vars_map.insert("OTEL_SERVICE_NAME".to_string(), project.name.clone());
 
@@ -986,7 +1026,10 @@ impl DeploymentEnvResolver {
             env_vars_map.len(),
             env_vars_map.keys().cloned().collect::<Vec<_>>().join(", ")
         );
-        Ok(env_vars_map)
+        Ok(ResolvedVariables {
+            values: env_vars_map,
+            secrets,
+        })
     }
 }
 
@@ -999,13 +1042,14 @@ mod tests {
     use temps_core::SecretsManagerResolver;
     use temps_entities::preset::Preset;
 
+    use super::super::credential_delivery::SecretVariables;
     use super::{
         apply_cron_secret, apply_deployment_owned_variables, apply_managed_service_bindings,
-        apply_secrets_manager_layer, cron_secret, insert_deployment_token,
-        merge_environment_variable_layers, merge_managed_service_environment,
-        otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
-        without_deployment_token, DeploymentEnvResolutionError, InjectedDeploymentToken,
-        CRON_SECRET_ENV,
+        apply_otel_exporter_headers, apply_secrets_manager_layer, cron_secret,
+        insert_deployment_token, merge_environment_variable_layers,
+        merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
+        select_effective_environment_variables, without_deployment_token,
+        DeploymentEnvResolutionError, InjectedDeploymentToken, CRON_SECRET_ENV,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
@@ -1624,9 +1668,15 @@ services:
             ])),
         });
 
-        apply_secrets_manager_layer(&mut resolved, Some(resolver), 41, 52)
+        let mut secrets = SecretVariables::default();
+        apply_secrets_manager_layer(&mut resolved, &mut secrets, Some(resolver), 41, 52)
             .await
             .expect("the test secrets resolver should succeed");
+        // Everything a secrets manager supplies is a secret, whatever its name.
+        assert_eq!(
+            secrets.names_in(&resolved),
+            ["API_KEY".to_string(), "DATABASE_URL".to_string()].into()
+        );
 
         assert_eq!(
             resolved.get("DATABASE_URL").map(String::as_str),
@@ -1641,9 +1691,15 @@ services:
             result: Err("provider unavailable".to_string()),
         });
 
-        let error = apply_secrets_manager_layer(&mut HashMap::new(), Some(resolver), 41, 52)
-            .await
-            .expect_err("secret resolution must fail closed");
+        let error = apply_secrets_manager_layer(
+            &mut HashMap::new(),
+            &mut SecretVariables::default(),
+            Some(resolver),
+            41,
+            52,
+        )
+        .await
+        .expect_err("secret resolution must fail closed");
 
         assert!(matches!(
             error,
@@ -1660,7 +1716,7 @@ services:
     async fn missing_secrets_manager_is_a_no_op() {
         let mut resolved = HashMap::from([("DATABASE_URL".to_string(), "tenant".to_string())]);
 
-        apply_secrets_manager_layer(&mut resolved, None, 41, 52)
+        apply_secrets_manager_layer(&mut resolved, &mut SecretVariables::default(), None, 41, 52)
             .await
             .expect("an unconfigured optional secrets manager should be a no-op");
 
@@ -1803,6 +1859,78 @@ services:
             ),
             "Authorization=Bearer%20manual-token,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
         );
+    }
+
+    /// The headers a container gets when the project set `headers`, marked
+    /// secret or not, delivered as `file` delivery does.
+    fn delivered_headers(
+        headers: Option<(&str, bool)>,
+        token: Option<&str>,
+    ) -> temps_workload_env::Delivered {
+        let mut values = HashMap::new();
+        let mut secrets = SecretVariables::default();
+        if let Some((headers, is_secret)) = headers {
+            values.insert(
+                "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+                headers.to_string(),
+            );
+            if is_secret {
+                secrets.mark("OTEL_EXPORTER_OTLP_HEADERS", headers);
+            }
+        }
+        if let Some(token) = token {
+            values.insert("TEMPS_API_TOKEN".to_string(), token.to_string());
+        }
+        apply_otel_exporter_headers(&mut values, &mut secrets, token, "example-project");
+        let secret_names = secrets.names_in(&values);
+        super::super::credential_delivery::deliver(
+            temps_workload_env::CredentialDelivery::File,
+            values,
+            HashMap::new(),
+            &secret_names,
+        )
+        .expect("file delivery")
+    }
+
+    #[test]
+    fn marked_otel_headers_stay_secret_once_the_project_header_is_added() {
+        let delivered =
+            delivered_headers(Some(("Authorization=Bearer%20manual-token", true)), None);
+        assert_eq!(
+            delivered.secret_files["OTEL_EXPORTER_OTLP_HEADERS"],
+            "Authorization=Bearer%20manual-token,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        assert!(!delivered.env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+        assert!(!delivered.env.values().any(|v| v.contains("manual-token")));
+    }
+
+    #[test]
+    fn otel_headers_built_from_a_token_are_secret_however_it_is_encoded() {
+        // A token the project set itself may need percent-encoding.
+        for token in ["dt_0123456789abcdef", "own+token/0123456789==", "short"] {
+            let delivered = delivered_headers(None, Some(token));
+            assert!(
+                delivered.secret_files["OTEL_EXPORTER_OTLP_HEADERS"]
+                    .contains(&*urlencoding::encode(token)),
+                "{token}"
+            );
+            assert!(!delivered.env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+        }
+    }
+
+    #[test]
+    fn otel_headers_nobody_marked_and_the_project_header_alone_stay_variables() {
+        let unmarked = delivered_headers(Some(("x-tenant=example", false)), None);
+        assert_eq!(
+            unmarked.env["OTEL_EXPORTER_OTLP_HEADERS"],
+            "x-tenant=example,X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        let alone = delivered_headers(None, None);
+        assert_eq!(
+            alone.env["OTEL_EXPORTER_OTLP_HEADERS"],
+            "X-Temps-Project-Slug-Hex=6578616d706c652d70726f6a656374"
+        );
+        assert!(unmarked.secret_files.is_empty() && alone.secret_files.is_empty());
     }
 
     // ── Group-layer merge-precedence tests (ADR 050) ───────────────────────

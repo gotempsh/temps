@@ -227,6 +227,18 @@ function describeField(field: NormalizedField, where: 'body' | 'query'): string 
   return parts.join(' ')
 }
 
+/**
+ * What a required field asks of the options that set it: `flag` when that one
+ * flag must be passed, `value` when the value can also come from another flag
+ * (stdin or a file, `--no-…`) or, for a body field, from --from-file or --set.
+ */
+const inputNeeds = new WeakMap<Option, 'flag' | 'value'>()
+
+/** What a required field needs of this option; nothing when it is optional or not a field's. */
+export function inputNeed(option: Option): 'flag' | 'value' | undefined {
+  return inputNeeds.get(option)
+}
+
 function addFieldOptions(
   cmd: Command,
   fields: NormalizedField[],
@@ -235,34 +247,49 @@ function addFieldOptions(
   onConflict: 'prefix' | 'throw' = 'prefix',
 ): void {
   for (const field of fields) {
-    let flag = flagName(field.name)
-    if (RESERVED_FLAGS.has(flag) || taken.has(flag)) {
-      if (onConflict === 'throw') throw new Error(`"${cmd.name()}" already has --${flag}; it cannot also set ${where} field ${field.name}`)
-      flag = `${where}-${flag}`
-    }
-    if (taken.has(flag)) throw new Error(`Two inputs of "${cmd.name()}" map to the flag --${flag}`)
-    taken.add(flag)
-    const description = describeField(field, where)
-    if (field.kind === 'bool') {
-      cmd.option(`--${flag}`, description)
-      cmd.option(`--no-${flag}`, `Set ${field.name} to false`)
-      field.option = cmd.options.find((o) => o.long === `--${flag}`)
-      continue
-    }
-    if (field.kind === 'secret') {
-      cmd.option(`--${flag}-stdin`, `${description} (read from stdin)`)
-      cmd.option(`--${flag}-file <path>`, `${description} (read from a file)`)
-      field.stdinOption = cmd.options.find((o) => o.long === `--${flag}-stdin`)
-      field.fileOption = cmd.options.find((o) => o.long === `--${flag}-file`)
-      continue
-    }
-    if (field.kind === 'strings' || field.kind === 'ints') {
-      cmd.option(`--${flag} ${placeholder(field)}`, description, collect)
-    } else {
-      cmd.option(`--${flag} ${placeholder(field)}`, description)
-    }
-    field.option = cmd.options.find((o) => o.long === `--${flag}`)
+    const before = cmd.options.length
+    addFieldOption(cmd, field, where, taken, onConflict)
+    if (!field.required) continue
+    const added = cmd.options.slice(before)
+    const need = where === 'query' && added.length === 1 ? 'flag' : 'value'
+    for (const option of added) inputNeeds.set(option, need)
   }
+}
+
+function addFieldOption(
+  cmd: Command,
+  field: NormalizedField,
+  where: 'body' | 'query',
+  taken: Set<string>,
+  onConflict: 'prefix' | 'throw',
+): void {
+  let flag = flagName(field.name)
+  if (RESERVED_FLAGS.has(flag) || taken.has(flag)) {
+    if (onConflict === 'throw') throw new Error(`"${cmd.name()}" already has --${flag}; it cannot also set ${where} field ${field.name}`)
+    flag = `${where}-${flag}`
+  }
+  if (taken.has(flag)) throw new Error(`Two inputs of "${cmd.name()}" map to the flag --${flag}`)
+  taken.add(flag)
+  const description = describeField(field, where)
+  if (field.kind === 'bool') {
+    cmd.option(`--${flag}`, description)
+    cmd.option(`--no-${flag}`, `Set ${field.name} to false`)
+    field.option = cmd.options.find((o) => o.long === `--${flag}`)
+    return
+  }
+  if (field.kind === 'secret') {
+    cmd.option(`--${flag}-stdin`, `${description} (read from stdin)`)
+    cmd.option(`--${flag}-file <path>`, `${description} (read from a file)`)
+    field.stdinOption = cmd.options.find((o) => o.long === `--${flag}-stdin`)
+    field.fileOption = cmd.options.find((o) => o.long === `--${flag}-file`)
+    return
+  }
+  if (field.kind === 'strings' || field.kind === 'ints') {
+    cmd.option(`--${flag} ${placeholder(field)}`, description, collect)
+  } else {
+    cmd.option(`--${flag} ${placeholder(field)}`, description)
+  }
+  field.option = cmd.options.find((o) => o.long === `--${flag}`)
 }
 
 function parseNumber(raw: string, flag: string): number {

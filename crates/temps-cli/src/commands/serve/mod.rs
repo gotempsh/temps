@@ -16,6 +16,7 @@ mod shutdown;
 pub(crate) mod startup_failure;
 pub(crate) mod stateless;
 mod static_files;
+mod topology;
 mod tunnel_connectors;
 pub(crate) mod upgrade_telemetry;
 
@@ -442,6 +443,22 @@ pub struct ServeCommand {
     )]
     pub disable_self_update: bool,
 
+    /// Path of this machine's host policy file: the capabilities and Compose
+    /// security exceptions it refuses whatever the API is asked (ADR-135).
+    ///
+    /// Without the flag, /etc/temps/host-policy.toml is read if it exists and
+    /// its absence means no restrictions. With the flag, the file must exist.
+    /// A file this binary cannot understand in full (a parse error, an unknown
+    /// key, capability or Compose check, a newer `version`, or one that group
+    /// or others can write) stops the server from starting. The file is read
+    /// once: a change takes effect at the next restart. Test one first with
+    /// `temps host-policy check`.
+    ///
+    /// A flag only, with no environment variable: the file itself is the one
+    /// place host-level denials live.
+    #[arg(long, value_name = "PATH")]
+    pub host_policy: Option<PathBuf>,
+
     /// Before applying pending database migrations, dump the database to
     /// `<data dir>/backups/pre-migration/` so you can roll back to the
     /// previous release, and refuse to migrate if that dump fails.
@@ -600,6 +617,12 @@ impl ServeCommand {
         ip_gate_builder: Option<crate::commands::proxy::FallibleProjectIpGateBuilder>,
         request_policy_gate_builder: Option<crate::commands::proxy::RequestPolicyGateBuilder>,
     ) -> anyhow::Result<()> {
+        // ADR-135: read once, before anything the policy governs exists. A
+        // file that cannot be understood in full stops the server here.
+        let host_policy = crate::commands::host_policy::load_for_process(
+            self.host_policy.as_deref(),
+            "temps serve",
+        )?;
         // Only this process's own sources: the server never adopts another
         // service definition's URL. Missing, this lists what was checked.
         let database_url = crate::database_url_source::resolve_database_url(
@@ -943,22 +966,49 @@ impl ServeCommand {
         // upgrade. This runs for BOTH ServeRole::All and ServeRole::Console —
         // the role branches happen later, so this single write covers both.
         // Best-effort: skew detection is advisory and must never fail startup.
+        //
+        // The serve profile is recorded first, on its own: that proxy reads it
+        // before it wakes or sleeps a local container (ADR-134). Under
+        // `control-plane` a stale `full` left in the row would let it start
+        // workloads here, so there a failed write stops the start.
         {
             let db_for_version = db.clone();
             let serve_config_for_version = serve_config.clone();
             let console_version = crate::commands::upgrade::current_version_tag();
+            let profile = self.profile;
             rt.block_on(async move {
                 let config_service =
                     temps_config::ConfigService::new(serve_config_for_version, db_for_version);
+                if let Err(e) = config_service.record_serve_profile(profile.as_str()).await {
+                    if !profile.local_workloads_enabled() {
+                        return Err(anyhow::anyhow!(
+                            "Failed to record the serve profile '{}': {}. A separate `temps proxy` \
+                             could still start application containers on this machine. Check the \
+                             database and start again.",
+                            profile.as_str(),
+                            e
+                        ));
+                    }
+                    tracing::warn!(
+                        "Failed to record the serve profile: {}. A separate `temps proxy` keeps \
+                         following the last recorded profile",
+                        e
+                    );
+                }
                 if let Err(e) = config_service
                     .update_setting_field(|settings| {
                         settings.console_version = Some(console_version);
                     })
                     .await
                 {
-                    tracing::warn!("Failed to record console version for skew detection: {}", e);
+                    tracing::warn!(
+                        "Failed to record the console version: {}. A separate `temps proxy` \
+                         cannot warn about a version difference",
+                        e
+                    );
                 }
-            });
+                Ok(())
+            })?;
         }
 
         info!(
@@ -1283,6 +1333,7 @@ impl ServeCommand {
         let self_updater = Arc::new(self_update::BinarySelfUpdater::new(
             serve_config.data_dir.clone(),
             self.disable_self_update,
+            temps_host_policy::LocalHostPolicy::control_plane(host_policy.clone()),
             self_update_caveat,
             update_status.clone(),
             database_url.clone(),
@@ -1791,9 +1842,14 @@ impl ServeCommand {
             dns_policy_slot: dns_policy_slot.clone(),
             update_status,
             self_updater,
+            host_policy: host_policy.clone(),
             traefik_discovery: traefik_discovery_handle,
             external_plugin_registry,
             profile: self.profile,
+            control_plane_process: Arc::new(topology::control_plane_process(
+                self.role,
+                &serve_config,
+            )),
             startup_state: console_startup_state.clone(),
             control_plane_tunnels,
             control_plane_private_ingress: private_ingress.clone(),

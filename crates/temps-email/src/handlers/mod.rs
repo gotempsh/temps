@@ -11,7 +11,7 @@ mod providers;
 pub mod tracking;
 #[cfg(test)]
 mod tracking_tests;
-mod types;
+pub(crate) mod types;
 mod validation;
 
 pub use types::AppState;

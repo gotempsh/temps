@@ -16,8 +16,8 @@ use tracing::{debug, info, warn};
 
 use super::credentials::CloudflareCredentials;
 use super::traits::{
-    DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
-    DnsRecordRequest, DnsRecordType, DnsZone,
+    decode_txt_presentation, DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord,
+    DnsRecordContent, DnsRecordRequest, DnsRecordType, DnsZone,
 };
 use crate::errors::DnsError;
 use cloudflare::framework::endpoint::{serialize_query, spec::EndpointSpec, Method};
@@ -36,6 +36,16 @@ fn map_cf_error(context: &str, error: ApiFailure) -> DnsError {
         }
     }
     DnsError::ApiError(format!("{context}: {error:?}"))
+}
+
+/// Map the failure of a write: [`DnsError::WriteUnconfirmed`] when no usable
+/// answer to it came back.
+fn map_cf_write_error(context: &str, error: ApiFailure) -> DnsError {
+    let unconfirmed = match &error {
+        ApiFailure::Error(status, _) => status.is_server_error(),
+        ApiFailure::Invalid(error) => !error.is_connect(),
+    };
+    DnsError::unanswered(unconfirmed, format!("{context}: {error:?}"))
 }
 
 /// Query string for listing the records of one type at one name.
@@ -312,8 +322,15 @@ impl CloudflareProvider {
             dns::dns::DnsContent::CNAME { content } => Some(DnsRecordContent::CNAME {
                 target: content.clone(),
             }),
+            // Cloudflare returns TXT content as it was entered: bare, or as
+            // quoted character-strings.
             dns::dns::DnsContent::TXT { content } => Some(DnsRecordContent::TXT {
-                content: content.clone(),
+                content: if content.len() >= 2 && content.starts_with('"') && content.ends_with('"')
+                {
+                    decode_txt_presentation(content)
+                } else {
+                    content.clone()
+                },
             }),
             dns::dns::DnsContent::MX { content, priority } => Some(DnsRecordContent::MX {
                 priority: *priority,
@@ -667,10 +684,16 @@ impl DnsProvider for CloudflareProvider {
             .client
             .request(&endpoint)
             .await
-            .map_err(|e| DnsError::ApiError(format!("Failed to create record: {:?}", e)))?;
+            .map_err(|e| map_cf_write_error("Failed to create record", e))?;
 
-        Self::convert_cf_record(&response.result, &zone.name)
-            .ok_or_else(|| DnsError::ApiError("Failed to convert created record".to_string()))
+        Self::convert_cf_record(&response.result, &zone.name).ok_or_else(|| {
+            DnsError::unanswered(true, format!(
+                "Cloudflare answered the creation of {} '{}' in zone {} with a record temps cannot read",
+                request.content.record_type(),
+                request.name,
+                zone.name
+            ))
+        })
     }
 
     async fn update_record(
@@ -706,7 +729,7 @@ impl DnsProvider for CloudflareProvider {
             .client
             .request(&endpoint)
             .await
-            .map_err(|e| DnsError::ApiError(format!("Failed to update record: {:?}", e)))?;
+            .map_err(|e| map_cf_write_error("Failed to update record", e))?;
 
         Self::convert_cf_record(&response.result, &zone.name)
             .ok_or_else(|| DnsError::ApiError("Failed to convert updated record".to_string()))
@@ -736,7 +759,10 @@ impl DnsProvider for CloudflareProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::RecordAddition;
     use cloudflare::framework::response::ApiErrors;
+
+    mod addition;
 
     #[test]
     fn delete_not_found_is_typed_for_idempotent_callers() {
@@ -904,6 +930,93 @@ mod tests {
             )))
             .mount(server)
             .await;
+    }
+
+    /// Each value has its own ID here: adding is a create, and no request
+    /// touches the values already at the name.
+    #[tokio::test]
+    async fn adding_a_txt_value_next_to_others_only_creates() {
+        let spf = "v=spf1 include:mail.example.net ~all";
+        let txt = |id: &str, content: &str| {
+            let mut record = record_json(id, "example.com");
+            record["type"] = json!("TXT");
+            record["content"] = json!(content);
+            record
+        };
+        let request = || DnsRecordRequest {
+            name: "@".into(),
+            content: DnsRecordContent::TXT {
+                content: spf.into(),
+            },
+            ttl: Some(300),
+            proxied: false,
+        };
+        for (existing, creates) in [
+            (vec!["\"site-verification=abc123\"", "other=def456"], 1),
+            // Cloudflare returns TXT content with or without quotes.
+            (
+                vec![
+                    "site-verification=abc123",
+                    "\"v=spf1 include:mail.example.net ~all\"",
+                ],
+                0,
+            ),
+            (vec!["\"v=spf1 mx -all\""], 0),
+        ] {
+            let server = MockServer::start().await;
+            mount_zone(
+                &server,
+                "example.com",
+                vec![zone_json("zone-1", "example.com", "active")],
+            )
+            .await;
+            let count = existing.len();
+            let records = existing
+                .iter()
+                .enumerate()
+                .map(|(index, content)| txt(&format!("theirs-{index}"), content))
+                .collect();
+            Mock::given(method("GET"))
+                .and(path("/zones/zone-1/dns_records"))
+                .and(query_param("type", "TXT"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(envelope(
+                    records,
+                    json!({"page":1,"per_page":100,"count":count,"total_count":count,"total_pages":1}),
+                )))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/zones/zone-1/dns_records"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "messages": [], "result": txt("ours", spf)
+                })))
+                .expect(creates)
+                .mount(&server)
+                .await;
+
+            let result = mock_provider(&server)
+                .add_record_keeping_existing("example.com", request())
+                .await;
+
+            match creates {
+                1 => assert!(matches!(result, Ok(RecordAddition::Added(_))), "{result:?}"),
+                _ if existing.len() == 2 => assert!(
+                    matches!(result, Ok(RecordAddition::AlreadyPresent(_))),
+                    "{result:?}"
+                ),
+                _ => assert!(
+                    matches!(result, Err(DnsError::RecordConflict { .. })),
+                    "{result:?}"
+                ),
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| matches!(r.method.as_str(), "GET" | "POST")),
+                "an existing record was written to"
+            );
+        }
     }
 
     /// A token Cloudflare rejects fails the connection test as invalid

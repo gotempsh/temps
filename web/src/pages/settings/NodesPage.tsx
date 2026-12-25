@@ -51,12 +51,17 @@ import {
   sharedJoinTokenAccepted,
 } from '@/lib/node-transport'
 import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
+import { HostPolicyCard } from '@/components/nodes/HostPolicyCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
 import { LabelRequestBadge } from '@/components/nodes/NodeLabelRequest'
 import { NodeRowActions } from '@/components/nodes/NodeRowActions'
 import { useNodeRemoval } from '@/components/nodes/useNodeRemoval'
-import { NODE_ROLE_BADGE, nodeSchedulingRole } from '@/lib/node-role'
+import {
+  NODE_ROLE_BADGE,
+  nodeSchedulingRole,
+  topologyRoleSignature,
+} from '@/lib/node-role'
 import { canManageSandboxPlacement } from '@/components/sandboxes/helpers'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageTabStrip } from '@/components/navigation/PageTabStrip'
@@ -100,6 +105,7 @@ import {
   adminListNodesOptions,
   adminListNodesQueryKey,
   clusterNetworkGetQueryKey,
+  getHostPolicyQueryKey,
   wireguardMeshStatusGetQueryKey,
   adminDrainStatusOptions,
   adminGetNodeOptions,
@@ -107,6 +113,7 @@ import {
   listNodeSandboxesOptions,
   getJoinTokenStatusOptions,
   getSettingsOptions,
+  getTopologyQueryKey,
   generateJoinTokenMutation,
   revokeJoinTokenMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -149,6 +156,7 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { isForbiddenRead, isVerifiedNotFound } from '@/lib/read-failure'
+import { NODE_LIST_REFRESH_MS } from '@/lib/node-list-refresh'
 import { refetchUnlessRefused } from '@/lib/query-retry'
 import {
   AlertDialog,
@@ -175,6 +183,7 @@ import {
   type NodeSection,
 } from '@/lib/node-detail'
 import { NodeStateStreamStatus } from '@/components/nodes/NodeStateStreamStatus'
+import { TopologyStatement } from '@/components/nodes/TopologyStatement'
 import { NodeAlertRules } from '@/components/monitoring/NodeAlertRules'
 import { ServerMonitoring } from '@/components/monitoring/ServerMonitoring'
 import { scrollToElementId } from '@/lib/scroll-to-element'
@@ -1867,6 +1876,7 @@ function ClusterTrustCard() {
 // ── Main Page ──
 
 export function NodesPage() {
+  const queryClient = useQueryClient()
   const { setBreadcrumbs } = useBreadcrumbs()
   const {
     data,
@@ -1877,7 +1887,7 @@ export function NodesPage() {
   } = useQuery({
     ...adminListNodesOptions(),
     // A refused read (a role without settings:read) is not asked again.
-    refetchInterval: refetchUnlessRefused(30_000),
+    refetchInterval: refetchUnlessRefused(NODE_LIST_REFRESH_MS),
   })
   const { data: capability } = useNodeCapability()
   const {
@@ -1932,6 +1942,13 @@ export function NodesPage() {
   useEffect(() => {
     invalidateCapability()
   }, [nodeCount, invalidateCapability])
+  // Where roles run also changes when a node's role label, state, public
+  // ingress or placement block changes without the count changing (an edge relabelled as a
+  // worker), so it follows every fact the status counts.
+  const roleSignature = topologyRoleSignature(nodes)
+  useEffect(() => {
+    void queryClient.invalidateQueries({ queryKey: getTopologyQueryKey() })
+  }, [roleSignature, queryClient])
 
   useEffect(() => {
     setBreadcrumbs([{ label: 'Worker nodes' }])
@@ -2013,6 +2030,11 @@ export function NodesPage() {
                 // The mesh and overlay badges and network warnings in the table.
                 wireguardMeshStatusGetQueryKey(),
                 clusterNetworkGetQueryKey(),
+                // The host policy card: a worker that joins or restarts with
+                // another file changes it.
+                getHostPolicyQueryKey(),
+                // Where roles run follows the roster.
+                getTopologyQueryKey(),
                 // Which nodes are on mutual TLS, after one re-enrolls.
                 nodeTransportQueryKey,
               ]}
@@ -2031,6 +2053,7 @@ export function NodesPage() {
             )}
 
             <NodeStateStreamStatus />
+            <TopologyStatement />
             {noWayIn && (
               <Alert className="border-amber-500/30 bg-amber-500/5">
                 <AlertTriangle className="h-4 w-4 text-amber-500" />
@@ -2144,6 +2167,8 @@ export function NodesPage() {
             )}
           </CardContent>
         </Card>
+
+        <HostPolicyCard />
 
         <div id="node-transport" className="scroll-mt-20">
           <NodeTransportCard />

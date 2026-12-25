@@ -44,6 +44,35 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// Hold the keys this state issues (the one `temps login` receives) to
+    /// what `provider` returns. Without it the default limits apply.
+    pub fn with_credential_limits(
+        mut self,
+        provider: Arc<dyn temps_core::CredentialLimitsProvider>,
+    ) -> Self {
+        self.api_key_service =
+            Arc::new(ApiKeyService::new(self.db.clone()).with_credential_limits(provider));
+        self
+    }
+
+    /// Whether `user_id` holds an administrator role, for the audit row of a
+    /// sign-in or of a change to the account. `None`, logged, when it cannot
+    /// be read: the operation goes ahead and the row says nothing about it.
+    /// A deleted account keeps its roles, so this also answers for one.
+    pub(crate) async fn is_administrator_for_audit(&self, user_id: i32) -> Option<bool> {
+        match self.user_service.holds_administrator_role(user_id).await {
+            Ok(administrator) => Some(administrator),
+            Err(error) => {
+                tracing::warn!(
+                    user_id,
+                    error = %error,
+                    "could not record whether an audited account is an administrator's"
+                );
+                None
+            }
+        }
+    }
+
     /// Create new AuthState with all services
     pub fn new(
         db: Arc<DatabaseConnection>,

@@ -107,6 +107,11 @@ export function touchedSections(assignments: Assignment[], document: JsonObject 
  * document, so starting from the current one keeps every other setting.
  */
 export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefined, assignments: Assignment[]): JsonObject {
+  // The server keeps its own value and reports success, so refuse it here.
+  const recorded = [...Object.keys(fromFile ?? {}), ...assignments.map((a) => a.path[0] as string)].find((name) =>
+    SERVER_RECORDED_SETTINGS.has(name),
+  )
+  if (recorded) throw new ValidationError(`"${recorded}" is recorded by Temps itself and cannot be set`)
   if (fromFile) {
     rejectUnknownSectionFields(fromFile)
     rejectOwnCommandChanges(current, fromFile)
@@ -154,6 +159,13 @@ export const WRITE_ONLY_SETTINGS: Record<string, readonly string[]> = {
 }
 
 /**
+ * Whole settings a starting server records about itself. A write never
+ * changes them and no response shows them, so a file saved from
+ * `temps settings get` does not carry them.
+ */
+export const SERVER_RECORDED_SETTINGS: ReadonlySet<string> = new Set(['console_version', 'serve_profile'])
+
+/**
  * What the server records about itself. A response shows them and a settings
  * file may carry them, but a write never changes them.
  */
@@ -167,6 +179,10 @@ export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
  */
 export const OWN_COMMAND_SETTINGS: Record<string, Readonly<Record<string, string>>> = {
   preview_gateway: { enabled: 'temps preview-gateway configure --enable | --disable' },
+  private_server: {
+    enabled: 'temps settings outbound --private | --public',
+    public_address: 'temps settings outbound --public-address <ip>',
+  },
 }
 
 /**
@@ -296,7 +312,25 @@ export function registerAdvancedSettingsCommands(settings: Command): void {
     .command('weekly-digest')
     .description('Generate and send the weekly digest now')
     .option('--json', 'Output in JSON format')
-    .action(simpleRead('weekly digest', () => triggerWeeklyDigest({ client }), 'Weekly digest triggered'))
+    .action(sendWeeklyDigest)
+}
+
+/**
+ * Send the weekly digest now. The server answers 200 also when it sent none
+ * (no section had anything to include, or no destination received it), and says
+ * why: that is a failure here, so that a script can tell.
+ */
+async function sendWeeklyDigest(options: JsonOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const result = await withSpinner('Sending the weekly digest...', async () => {
+    const { data, error } = await triggerWeeklyDigest({ client })
+    if (error || !data) fail('Could not send the weekly digest', error)
+    return data
+  })
+  if (options.json) json(result)
+  if (!result.success) throw new Error(`The weekly digest was not sent: ${result.message}`)
+  if (!options.json) success(result.message)
 }
 
 /** An action that calls one endpoint and prints its response as fields, or JSON. */

@@ -83,9 +83,28 @@ async fn capture(
     runtime: impl FnOnce(Arc<bollard::Docker>) -> DockerRuntime,
     req: DeployRequest,
 ) -> serde_json::Value {
+    capture_with_image_user(runtime, req, None).await
+}
+
+/// [`capture`], with the image inspect answering `Config.User` =
+/// `image_user` when given: a request with secrets decides the owner of
+/// its secret files from it, and is refused when it cannot.
+async fn capture_with_image_user(
+    runtime: impl FnOnce(Arc<bollard::Docker>) -> DockerRuntime,
+    req: DeployRequest,
+    image_user: Option<&str>,
+) -> serde_json::Value {
     let fake = FakeDocker::start()
         .await
         .expect("start the fake Engine API");
+    if let Some(user) = image_user {
+        fake.respond(
+            Method::GET,
+            "/images/",
+            200,
+            json!({ "Id": "sha256:4f2a9c1", "Config": { "User": user } }),
+        );
+    }
     // The network already exists, as on any running install.
     fake.respond(Method::GET, "/networks", 200, json!([{ "Name": NETWORK }]));
     fake.respond(
@@ -189,13 +208,14 @@ async fn golden_deployment_with_secrets_and_a_socket_grant() {
     req.control_plane_grants_socket = true;
     req.port_mappings[0].host_ip = Some("10.100.0.2".to_string());
     req.port_mappings[0].host_port = 41000;
-    let golden = capture(
+    let golden = capture_with_image_user(
         move |docker| {
             DockerRuntime::new(docker, false, NETWORK.to_string())
                 .with_secrets_root(path)
                 .with_docker_socket_grant(DockerSocketGrant::from_slugs(["infra-agent"]))
         },
         req,
+        Some("1000:1000"),
     )
     .await;
     let golden = without_secrets_root(golden, root.path());
@@ -205,6 +225,92 @@ async fn golden_deployment_with_secrets_and_a_socket_grant() {
         "secret values must never reach the create request: {text}"
     );
     assert_golden(&fixture("deployer-deployment-secrets-socket"), &golden);
+}
+
+/// A request with secrets whose image cannot be inspected is refused
+/// before any secret file is written or any container created: the owner
+/// of the files cannot be decided, and root-owned files may be unreadable.
+#[tokio::test]
+async fn a_deployment_with_secrets_whose_image_cannot_be_inspected_is_refused() {
+    data_dir();
+    let root = secrets_root();
+    let fake = FakeDocker::start()
+        .await
+        .expect("start the fake Engine API");
+    fake.respond(Method::GET, "/networks", 200, json!([{ "Name": NETWORK }]));
+    let runtime = DockerRuntime::new(Arc::new(fake.docker()), false, NETWORK.to_string())
+        .with_secrets_root(root.path().to_path_buf());
+    let mut req = request("infra-agent-production-8");
+    req.secrets = HashMap::from([("API_TOKEN".to_string(), "seeded".to_string())]);
+    let error = runtime
+        .deploy_container(req)
+        .await
+        .expect_err("refused without an owner");
+    let text = error.to_string();
+    assert!(text.contains("inspecting image"), "{text}");
+    assert!(
+        !text.contains(CAPTURED_MESSAGE),
+        "no create was attempted: {text}"
+    );
+    assert!(fake.creates().is_empty(), "{:?}", fake.calls());
+    assert!(!root.path().join("infra-agent-production-8").exists());
+}
+
+/// A create that fails leaves no secret file behind: no container exists
+/// whose removal would delete them. When the name turned out to be taken, the
+/// directory is mounted in the container that has it, and stays.
+#[tokio::test]
+async fn a_failed_create_removes_its_secret_files_unless_the_name_is_taken() {
+    data_dir();
+    const NAME: &str = "infra-agent-production-9";
+    for (inspect_status, inspect_body, kept) in [
+        (404, json!({ "message": "No such container" }), false),
+        (
+            200,
+            json!({ "Id": "c0ffee", "Name": format!("/{NAME}") }),
+            true,
+        ),
+    ] {
+        let root = secrets_root();
+        let fake = FakeDocker::start()
+            .await
+            .expect("start the fake Engine API");
+        fake.respond(
+            Method::GET,
+            "/images/",
+            200,
+            json!({ "Id": "sha256:4f2a9c1", "Config": { "User": "1000" } }),
+        );
+        fake.respond(Method::GET, "/networks", 200, json!([{ "Name": NETWORK }]));
+        fake.respond(
+            Method::GET,
+            "/networks/bridge",
+            200,
+            json!({ "Name": "bridge" }),
+        );
+        fake.respond(
+            Method::GET,
+            &format!("/containers/{NAME}/json"),
+            inspect_status,
+            inspect_body,
+        );
+        let runtime = DockerRuntime::new(Arc::new(fake.docker()), false, NETWORK.to_string())
+            .with_secrets_root(root.path().to_path_buf());
+        let mut req = request(NAME);
+        req.secrets = HashMap::from([("API_TOKEN".to_string(), "seeded".to_string())]);
+        let error = runtime
+            .deploy_container(req)
+            .await
+            .expect_err("the fake fails every create");
+        assert!(error.to_string().contains(CAPTURED_MESSAGE), "{error}");
+        assert_eq!(fake.creates().len(), 1, "{:?}", fake.calls());
+        assert_eq!(
+            root.path().join(NAME).join("API_TOKEN").exists(),
+            kept,
+            "container inspect answered {inspect_status}"
+        );
+        assert_eq!(root.path().join(NAME).exists(), kept);
+    }
 }
 
 #[tokio::test]

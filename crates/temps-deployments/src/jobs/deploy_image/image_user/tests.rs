@@ -10,7 +10,7 @@ use temps_deployer::{BuilderError, ImageBuilder, ImageConfig, ImageImportStream,
 use temps_docker_util::image_user::ImageUserError;
 
 use super::*;
-use crate::jobs::deploy_image::tests::TrackingMockContainerDeployer;
+use crate::jobs::deploy_image::tests::{spawn_sequenced_agent, TrackingMockContainerDeployer};
 use crate::jobs::{DeployImageJobBuilder, DeploymentTarget};
 use crate::workflow::{LogWriter, WorkflowError};
 
@@ -24,6 +24,12 @@ struct FakeImageStore {
     exported: Mutex<Vec<String>>,
     /// The image reference each export named.
     exported_from: Mutex<Vec<String>>,
+    /// The image is not here until it is pulled, as after image retention.
+    absent: Mutex<bool>,
+    /// The id every tag names once the user of an image was read: another
+    /// deployment pulled a newer version of it in between.
+    moves_to: Option<&'static str>,
+    inspections: Mutex<usize>,
 }
 
 impl FakeImageStore {
@@ -34,6 +40,9 @@ impl FakeImageStore {
             files: HashMap::new(),
             exported: Mutex::new(Vec::new()),
             exported_from: Mutex::new(Vec::new()),
+            absent: Mutex::new(false),
+            moves_to: None,
+            inspections: Mutex::new(0),
         }
     }
 
@@ -72,6 +81,16 @@ impl ImageBuilder for FakeImageStore {
         _request: temps_deployer::BuildRequestWithCallback,
     ) -> Result<temps_deployer::BuildResult, BuilderError> {
         unimplemented!("not used")
+    }
+
+    async fn fetch_registry_image(
+        &self,
+        _reference: &str,
+        _tag: &str,
+        _credentials: Option<temps_deployer::remote::RemotePullCredentials>,
+    ) -> Result<(), BuilderError> {
+        *self.absent.lock().unwrap() = false;
+        Ok(())
     }
 
     async fn import_image(&self, _image_path: PathBuf, _tag: &str) -> Result<String, BuilderError> {
@@ -124,11 +143,17 @@ impl ImageBuilder for FakeImageStore {
             // A node that never answers.
             return std::future::pending().await;
         }
-        if image_name == "missing:1" {
+        if image_name == "missing:1" || *self.absent.lock().unwrap() {
             return Err(BuilderError::ImageNotFound(image_name.to_string()));
         }
+        let mut inspections = self.inspections.lock().unwrap();
+        *inspections += 1;
+        let id = match self.moves_to {
+            Some(other) if *inspections > 1 => other.to_string(),
+            _ => format!("sha256:{image_name}"),
+        };
         Ok(ImageInfo {
-            id: format!("sha256:{image_name}"),
+            id,
             architecture: "amd64".to_string(),
             os: "linux".to_string(),
             platform: "linux/amd64".to_string(),
@@ -141,6 +166,7 @@ impl ImageBuilder for FakeImageStore {
                 .get(image_name)
                 .cloned()
                 .or_else(|| self.config.clone()),
+            repo_digests: Vec::new(),
         })
     }
 
@@ -442,7 +468,8 @@ async fn a_root_image_is_warned_about_once_and_recorded_on_the_row() {
         .unwrap();
 
     job.check_and_record_image_user(&image_output(), &context)
-        .await;
+        .await
+        .unwrap();
 
     let lines = log.0.lock().unwrap().clone();
     let warnings: Vec<_> = lines
@@ -471,7 +498,8 @@ async fn a_non_root_image_is_recorded_with_its_user_and_not_warned_about() {
     let context = WorkflowContext::new("run-42".to_string(), 42, 3, 4, log.clone());
 
     job.check_and_record_image_user(&image_output(), &context)
-        .await;
+        .await
+        .unwrap();
 
     let lines = log.0.lock().unwrap().clone();
     assert!(
@@ -503,7 +531,8 @@ async fn an_image_that_was_not_checked_leaves_the_row_alone() {
     let context = WorkflowContext::new("run-42".to_string(), 42, 3, 4, log.clone());
 
     job.check_and_record_image_user(&image_output(), &context)
-        .await;
+        .await
+        .unwrap();
 
     assert!(log
         .0
@@ -532,7 +561,9 @@ async fn a_root_image_for_another_architecture_is_warned_about() {
         ("linux/arm64".to_string(), "my-app:1-arm64".to_string()),
     ]);
 
-    job.check_and_record_image_user(&output, &context).await;
+    job.check_and_record_image_user(&output, &context)
+        .await
+        .unwrap();
 
     let lines = log.0.lock().unwrap().clone();
     let warnings: Vec<_> = lines
@@ -571,7 +602,8 @@ async fn a_root_verdict_survives_another_image_timing_out() {
         ),
     )
     .await;
-    assert!(finished.is_ok(), "the step outlived its deadline");
+    let finished = finished.expect("the step ends at its deadline");
+    finished.expect("without the project setting nothing is refused");
 
     let lines = log.0.lock().unwrap().clone();
     assert!(
@@ -615,7 +647,8 @@ async fn the_whole_advisory_step_is_bounded_by_one_deadline() {
         ),
     )
     .await;
-    assert!(finished.is_ok(), "the step outlived its deadline");
+    let finished = finished.expect("the step ends at its deadline");
+    finished.expect("without the project setting nothing is refused");
 }
 
 #[test]
@@ -643,4 +676,390 @@ fn the_origin_follows_what_built_the_image() {
         built.image_origin(&context),
         ImageOrigin::Preset("go".to_string())
     );
+}
+
+fn refusing(mut job: DeployImageJob) -> DeployImageJob {
+    job.config.refuse_root_images = true;
+    job
+}
+
+fn context_with(log: Arc<dyn LogWriter>) -> WorkflowContext {
+    WorkflowContext::new("run-42".to_string(), 42, 3, 4, log)
+}
+
+/// A project that refuses root images: the deployment fails, says why in its
+/// log instead of the warning, and still records the user.
+#[tokio::test]
+async fn a_project_can_refuse_an_image_that_runs_as_root() {
+    let db = mock_db();
+    let job = refusing(job(
+        FakeImageStore::with_user(None),
+        Some(db.clone()),
+        false,
+    ));
+    let log = Arc::new(CapturedLog::default());
+
+    let error = job
+        .check_and_record_image_user(&image_output(), &context_with(log.clone()))
+        .await
+        .expect_err("refused")
+        .to_string();
+
+    for part in ["'my-app:1' runs as root", "USER app", "Container security"] {
+        assert!(error.contains(part), "{error}");
+    }
+    let lines = log.0.lock().unwrap().clone();
+    assert!(
+        lines.iter().all(|line| !line.contains("continues")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("ERROR: ")),
+        "{lines:?}"
+    );
+    drop(job);
+    let updates = deployment_updates(db);
+    assert!(updates[0].contains("Bool(Some(true))"), "{updates:?}");
+}
+
+#[tokio::test]
+async fn a_project_that_refuses_root_deploys_an_image_with_a_user() {
+    let store = FakeImageStore::with_user(Some("nodejs")).file("/etc/passwd", PASSWD);
+    refusing(job(store, Some(mock_db()), true))
+        .check_and_record_image_user(
+            &image_output(),
+            &context_with(Arc::new(CapturedLog::default())),
+        )
+        .await
+        .expect("uid 1001 is accepted");
+}
+
+/// What the first check cannot tell does not decide: the control plane may
+/// hold no copy of the image, or none that any node will run.
+#[tokio::test]
+async fn a_project_that_refuses_root_leaves_what_the_first_check_cannot_tell_to_the_nodes() {
+    let older_agent = FakeImageStore {
+        config: None,
+        ..FakeImageStore::with_user(None)
+    };
+    let absent = FakeImageStore {
+        absent: Mutex::new(true),
+        ..FakeImageStore::with_user(None)
+    };
+    for store in [older_agent, absent] {
+        let log = Arc::new(CapturedLog::default());
+        refusing(job(store, Some(mock_db()), true))
+            .check_and_record_image_user(&image_output(), &context_with(log.clone()))
+            .await
+            .expect("each node decides on its own copy");
+        let lines = log.0.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|line| line.contains("its own copy")),
+            "{lines:?}"
+        );
+    }
+}
+
+/// A slow write after the check does not lose a refusal.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_log_does_not_hide_that_an_image_runs_as_root() {
+    let step = std::time::Duration::from_secs(2);
+    for (user, refused) in [(None, true), (Some("1000"), false)] {
+        let result = refusing(job(FakeImageStore::with_user(user), None, false))
+            .check_and_record_image_user_within(
+                &image_output(),
+                &context_with(Arc::new(StalledLog)),
+                step,
+            )
+            .await;
+        assert_eq!(result.is_err(), refused, "{user:?}: {result:?}");
+    }
+}
+
+/// How one replica ended: why it failed (an accepted one waits in vain for
+/// an app no test runs), and whether its container may be kept for its logs.
+struct Replica {
+    error: String,
+    may_be_kept: bool,
+    deployer: Arc<TrackingMockContainerDeployer>,
+}
+
+impl Replica {
+    fn created(&self) -> usize {
+        self.deployer.deployed_containers.lock().unwrap().len()
+    }
+}
+
+/// Deploy one replica on a node whose image store is `store`, with a job
+/// whose control plane holds a version of the image that runs as uid 1000.
+async fn deploy_replica(refuse: bool, store: Option<FakeImageStore>) -> Replica {
+    let mut job = job(FakeImageStore::with_user(Some("1000")), None, true);
+    job.config.refuse_root_images = refuse;
+    deploy_replica_of(job, store).await
+}
+
+/// Deploy one replica of `job` on a node whose image store is `store`.
+async fn deploy_replica_of(mut job: DeployImageJob, store: Option<FakeImageStore>) -> Replica {
+    let deployer = Arc::new(TrackingMockContainerDeployer::new());
+    job.config.health_check_timeout_secs = 1;
+    let created: Arc<dyn temps_deployer::ContainerDeployer> = deployer.clone();
+    let context = context_with(Arc::new(CapturedLog::default()));
+    let error = job
+        .deploy_single_replica(
+            "my-app:1",
+            &context,
+            0,
+            None,
+            &created,
+            crate::jobs::deploy_image::ReplicaTarget {
+                assignment: &crate::services::NodeAssignment::Local,
+                docker_socket_required: false,
+                image_store: store.map(|store| Arc::new(store) as Arc<dyn ImageBuilder>),
+            },
+        )
+        .await
+        .expect_err("no app answers")
+        .to_string();
+    Replica {
+        error,
+        may_be_kept: !job.retention_forbidden.load(Ordering::Acquire),
+        deployer,
+    }
+}
+
+/// The copy on the node that creates the replica decides, not the one the
+/// control plane holds: the node may have another version of the tag.
+#[tokio::test]
+async fn a_replica_is_refused_over_its_own_nodes_copy_before_it_is_created() {
+    let unlisted = FakeImageStore::with_user(Some("ghost")).file("/etc/passwd", PASSWD);
+    let older_agent = FakeImageStore {
+        config: None,
+        ..FakeImageStore::with_user(None)
+    };
+    for (store, reason) in [
+        (Some(FakeImageStore::with_user(None)), "runs as root"),
+        (Some(unlisted), "could not tell which user"),
+        (Some(older_agent), "could not tell which user"),
+        (None, "no image store"),
+    ] {
+        let replica = deploy_replica(true, store).await;
+        assert!(replica.error.contains(reason), "{}", replica.error);
+        assert!(replica.error.contains("Container security"), "{reason}");
+        assert_eq!(replica.created(), 0, "{reason}");
+    }
+
+    // Off, nothing is inspected and the same image starts.
+    assert_eq!(deploy_replica(false, None).await.created(), 1);
+    // On, an image with a user starts.
+    let store = FakeImageStore::with_user(Some("nodejs")).file("/etc/passwd", PASSWD);
+    let replica = deploy_replica(true, Some(store)).await;
+    assert_eq!(replica.created(), 1, "{}", replica.error);
+    assert!(replica.may_be_kept);
+}
+
+/// Lets every image through, as a plugin whose rule the image meets does.
+struct Admits;
+
+#[async_trait]
+impl temps_deployer::image_admission::ImageAdmission for Admits {
+    async fn admit(
+        &self,
+        _request: &temps_deployer::image_admission::ImageAdmissionRequest,
+    ) -> Result<
+        temps_deployer::image_admission::ImageAdmissionDecision,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Ok(temps_deployer::image_admission::ImageAdmissionDecision::Admit)
+    }
+}
+
+/// A replica whose image was admitted is created from the image ID that was
+/// checked, not from its tag. The user that counts is that image's: what the
+/// tag names by then says nothing about the container.
+#[tokio::test]
+async fn an_admitted_replica_is_refused_over_the_image_it_is_created_from() {
+    // The ID the control plane's store gives the tag, which is admitted.
+    const ADMITTED: &str = "sha256:my-app:1";
+    let admitted_job = || {
+        let mut job = refusing(job(FakeImageStore::with_user(Some("1000")), None, true));
+        job.image_admission = Some(Arc::new(Admits));
+        job
+    };
+
+    // The admitted image runs as root; the tag has come to name one that
+    // does not.
+    let node = FakeImageStore::with_user(Some("nodejs"))
+        .file("/etc/passwd", PASSWD)
+        .image_with_user(ADMITTED, None);
+    let replica = deploy_replica_of(admitted_job(), Some(node)).await;
+    assert!(replica.error.contains("runs as root"), "{}", replica.error);
+    assert!(replica.error.contains(ADMITTED), "{}", replica.error);
+    assert_eq!(replica.created(), 0);
+
+    // The other way round, the admitted image is the one that starts.
+    let node = FakeImageStore::with_user(None)
+        .file("/etc/passwd", PASSWD)
+        .image_with_user(ADMITTED, Some("nodejs"));
+    let replica = deploy_replica_of(admitted_job(), Some(node)).await;
+    assert_eq!(replica.created(), 1, "{}", replica.error);
+    assert!(replica.may_be_kept);
+}
+
+/// A worker answers for its own copy through its agent, whatever this
+/// control plane holds, if anything.
+#[tokio::test]
+async fn a_workers_agent_answers_for_its_own_copy() {
+    for (user, refused) in [("0", true), ("1000", false)] {
+        let answer = serde_json::to_string(&ImageInfo {
+            id: "sha256:on-the-worker".to_string(),
+            architecture: "arm64".to_string(),
+            os: "linux".to_string(),
+            platform: "linux/arm64".to_string(),
+            size_bytes: 1,
+            tags: vec!["my-app:1".to_string()],
+            created: None,
+            working_dir: None,
+            config: Some(ImageConfig::from_raw(&[], Some(user), &[], &[])),
+            repo_digests: Vec::new(),
+        })
+        .expect("image info is JSON");
+        let url = spawn_sequenced_agent(1, move |request| {
+            assert!(
+                request.starts_with("GET /agent/images/inspect?"),
+                "{request}"
+            );
+            ("200 OK", answer.clone())
+        })
+        .await;
+        let worker: Arc<dyn ImageBuilder> = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                url,
+                "token".to_string(),
+                "worker-1".to_string(),
+            )
+            .expect("agent client"),
+        );
+        let result = refusing(job(FakeImageStore::with_user(Some("1000")), None, true))
+            .require_non_root_image(
+                Some(worker),
+                "my-app:1",
+                "worker-1",
+                &context_with(Arc::new(CapturedLog::default())),
+            )
+            .await;
+        match result {
+            Ok(Some(checked)) => {
+                assert!(!refused, "USER {user}");
+                assert_eq!(checked.id, "sha256:on-the-worker");
+            }
+            Ok(None) => panic!("the project refuses root images"),
+            Err(error) => assert!(refused, "USER {user}: {error}"),
+        }
+    }
+}
+
+/// A node that never answers does not hold the deployment up for ever, and
+/// is not taken for a yes.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_does_not_answer_is_refused_at_the_deadline() {
+    let node: Arc<dyn ImageBuilder> = Arc::new(FakeImageStore::with_user(Some("1000")));
+    let result = refusing(job(FakeImageStore::with_user(Some("1000")), None, true))
+        .require_non_root_image(
+            Some(node),
+            "my-app:1-stalled",
+            "worker-1",
+            &context_with(Arc::new(CapturedLog::default())),
+        )
+        .await;
+    let Err(error) = result else {
+        panic!("nothing is known about this image");
+    };
+    let error = error.to_string();
+    assert!(error.contains("took longer than"), "{error}");
+    assert!(error.contains("worker-1"), "{error}");
+}
+
+/// A container is created by tag: when the tag moved after the check, the
+/// container may run something else, so it is not kept for its logs.
+#[tokio::test]
+async fn a_replica_of_a_tag_that_moved_after_the_check_is_not_kept() {
+    let store = FakeImageStore {
+        moves_to: Some("sha256:another"),
+        ..FakeImageStore::with_user(Some("1000"))
+    };
+    let replica = deploy_replica(true, Some(store)).await;
+    assert!(
+        replica.error.contains("sha256:another"),
+        "{}",
+        replica.error
+    );
+    assert_eq!(replica.created(), 1);
+    assert!(!replica.may_be_kept);
+}
+
+/// A project's job that refuses root images, deploying a registry image here.
+fn executed_job(
+    store: FakeImageStore,
+    deployer: Arc<TrackingMockContainerDeployer>,
+) -> DeployImageJob {
+    DeployImageJobBuilder::new(
+        "my-app",
+        temps_core::docker_socket_grant::DeployCaller::Platform,
+    )
+    .job_id("deploy".to_string())
+    .build_job_id("build".to_string())
+    .target(DeploymentTarget::Docker {
+        registry_url: "local".to_string(),
+        network: None,
+    })
+    .service_name("my-app".to_string())
+    .image_builder(Arc::new(store))
+    .external_image_tag("example.com/my-app:1".to_string())
+    .refuse_root_images(true)
+    .health_check_timeout_secs(1)
+    .build(deployer)
+    .expect("valid deploy job")
+}
+
+/// An image that image retention removed is pulled again before it is judged.
+#[tokio::test]
+async fn an_image_pulled_again_for_the_deployment_is_checked_after_the_pull() {
+    use crate::workflow::WorkflowTask;
+
+    for (user, refused) in [(None, true), (Some("1000"), false)] {
+        let deployer = Arc::new(TrackingMockContainerDeployer::new());
+        let store = FakeImageStore {
+            absent: Mutex::new(true),
+            ..FakeImageStore::with_user(user)
+        };
+        let Err(error) = executed_job(store, deployer.clone())
+            .execute(context_with(Arc::new(CapturedLog::default())))
+            .await
+        else {
+            panic!("no app answers");
+        };
+        let error = error.to_string();
+        assert_eq!(error.contains("runs as root"), refused, "{error}");
+        let created = deployer.deployed_containers.lock().unwrap().len();
+        assert_eq!(created, usize::from(!refused), "{error}");
+    }
+}
+
+/// The refusal comes before the job starts any container.
+#[tokio::test]
+async fn a_refused_image_starts_no_container() {
+    use crate::workflow::WorkflowTask;
+
+    let deployer = Arc::new(TrackingMockContainerDeployer::new());
+    let job = executed_job(FakeImageStore::with_user(None), deployer.clone());
+
+    let error = match job
+        .execute(context_with(Arc::new(CapturedLog::default())))
+        .await
+    {
+        Ok(_) => panic!("the image must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("runs as root"), "{error}");
+    assert!(deployer.deployed_containers.lock().unwrap().is_empty());
 }

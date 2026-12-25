@@ -3,15 +3,18 @@
 
 //! Completions of `http` cron calls that the database could not take when
 //! the call ended: the answer (or failure) of a call whose row is still
-//! `running`, and the alarm of a failed call. A row left `running` skips the
-//! cron's next occurrences on every server, so each sweep writes these again
-//! before it claims anything, whoever claims the cron's next occurrence and
-//! whenever that is. The HTTP request itself is never made again.
+//! `running`, and the alarm of a failed call. Also why a claimed `job`
+//! occurrence did not start, when that could not be written to its row. A
+//! row left `running` skips the cron's next occurrences on every server, so
+//! each sweep writes these again before it claims anything, whoever claims
+//! the cron's next occurrence and whenever that is. The HTTP request itself
+//! is never made again.
 //!
-//! The store is bounded: at most [`MAX_PENDING_COMPLETIONS`] entries, and an
-//! entry whose call started longer ago than [`HTTP_CALL_STALE_AFTER`] is
-//! dropped (the next claim closes its row as interrupted). Every drop is
-//! logged and counted.
+//! The store is bounded: at most [`MAX_PENDING_COMPLETIONS`] entries, and
+//! the entry of an `http` call that started longer ago than
+//! [`HTTP_CALL_STALE_AFTER`] is dropped (the next claim closes its row as
+//! interrupted). Every drop is logged and counted. Why a `job` occurrence
+//! did not start is written however late: only this server knows it.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -25,6 +28,7 @@ use temps_monitoring::alarm_service::{AlarmError, AlarmService, FireAlarmRequest
 use tokio::time;
 use tracing::{error, info, warn};
 
+use super::job_dispatch::write_undecided;
 use super::{is_transient_db_error, ALARM_DELIVERY_TIMEOUT, HTTP_CALL_STALE_AFTER};
 
 /// Most completions kept at once. Each is one call of one cron, and a cron
@@ -40,8 +44,12 @@ pub(super) struct PendingCompletion {
     pub(super) execution: Option<cron_executions::ActiveModel>,
     /// The alarm of a failed call, raised under the usual cooldown.
     pub(super) alarm: Option<FireAlarmRequest>,
-    /// When the call started.
+    /// When the call started, or the occurrence was claimed.
     pub(super) at: DateTime<Utc>,
+    /// The row is a `job` occurrence's, and `execution` why it did not
+    /// start: written only while the row is still undecided
+    /// ([`write_undecided`]), and never given up for its age.
+    pub(super) job: bool,
 }
 
 /// The completions this server could not write, by execution id.
@@ -148,7 +156,7 @@ pub(super) async fn flush(
         - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).unwrap_or(chrono::Duration::MAX);
     let mut taken = store.take(cron_id).into_iter();
     while let Some((execution_id, mut completion)) = taken.next() {
-        if completion.at <= stale_before {
+        if !completion.job && completion.at <= stale_before {
             store.record_drop(
                 execution_id,
                 completion.cron_id,
@@ -157,8 +165,15 @@ pub(super) async fn flush(
             continue;
         }
         if let Some(execution) = completion.execution.take() {
-            match execution.clone().update(db).await {
-                Ok(_) => info!(
+            let written = if completion.job {
+                write_undecided(db, execution_id, execution.clone()).await
+            } else {
+                execution.clone().update(db).await.map(|_| true)
+            };
+            match written {
+                // The occurrence was recorded as interrupted meanwhile.
+                Ok(false) => {}
+                Ok(true) => info!(
                     cron_id = completion.cron_id,
                     execution_id,
                     "Recorded the result of a cron call that could not be written when it ended"
@@ -245,6 +260,7 @@ pub(super) fn spawn_alarm(
                             execution: None,
                             alarm: Some(request),
                             at,
+                            job: false,
                         },
                     );
                 }
@@ -278,6 +294,7 @@ mod tests {
             }),
             alarm: None,
             at,
+            job: false,
         }
     }
 
@@ -312,5 +329,49 @@ mod tests {
             .unwrap_or_else(|_| panic!("db still has owners"))
             .into_transaction_log();
         assert!(log.is_empty(), "nothing written: {log:?}");
+    }
+
+    /// Why a `job` occurrence did not start is known to this server only.
+    /// It is written however long the database took to take it, and only to
+    /// a row that is still undecided.
+    #[tokio::test]
+    async fn why_a_job_did_not_start_is_written_however_late() {
+        let store = Arc::new(PendingCompletions::default());
+        let long_ago = Utc::now()
+            - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).expect("duration")
+            - chrono::Duration::hours(3);
+        let mut skipped = completion(long_ago);
+        skipped.job = true;
+        skipped.execution = Some(cron_executions::ActiveModel {
+            state: sea_orm::Set(Some(cron_executions::STATE_SKIPPED.to_string())),
+            ..Default::default()
+        });
+        store.keep(1, skipped);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+
+        flush(&store, db.as_ref(), None, None).await;
+
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.dropped(), 0, "written, not given up");
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        let [written] = log.as_slice() else {
+            panic!("one write: {log:?}");
+        };
+        // As the log prints it, with the quotes of its identifiers escaped.
+        let written = format!("{written:?}");
+        assert!(
+            written.contains(r#"UPDATE \"cron_executions\" SET \"state\""#)
+                && written.contains(r#"\"workload_id\" IS NULL"#),
+            "{written}"
+        );
     }
 }

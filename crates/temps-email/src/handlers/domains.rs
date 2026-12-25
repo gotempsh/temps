@@ -18,7 +18,6 @@ use temps_core::{
     problemdetails::{self, Problem},
     AuditContext, RequestMetadata,
 };
-use temps_dns::providers::{DnsProvider, DnsRecordContent, DnsRecordRequest};
 use tracing::{error, info, warn};
 
 use super::audit::{
@@ -28,11 +27,11 @@ use super::audit::{
 };
 use super::types::{
     AppState, AuthorizedEmailDomainProjectResponse, CreateEmailDomainRequest, DeleteDomainQuery,
-    DnsRecordResponse, DnsRecordSetupResult, EmailDomainResponse, EmailDomainWithDnsResponse,
-    ImportEmailDomainRequest, ListDomainsQuery, SetupDnsRequest, SetupDnsResponse,
+    DnsRecordResponse, EmailDomainResponse, EmailDomainWithDnsResponse, ImportEmailDomainRequest,
+    ListDomainsQuery, SetupDnsRequest, SetupDnsResponse,
 };
 use crate::errors::EmailError;
-use crate::services::{CreateDomainRequest, ImportDomainRequest};
+use crate::services::{set_up_dns_records, CreateDomainRequest, ImportDomainRequest};
 
 /// Turn a domain-service failure into its Problem Details, logging a caller
 /// mistake (a missing provider or domain, rejected credentials) as a warning
@@ -1128,156 +1127,20 @@ pub async fn setup_dns(
     // provider-authorization check above (derived from the caller-verified
     // DNS zone, not re-derived here) — do not shadow them.
 
-    // Create each DNS record — except DMARC. Unlike SPF/DKIM/MX, DMARC isn't
-    // additive: publishing `_dmarc.<root-domain>` sets a `p=quarantine`
-    // policy for the *entire* domain, which can affect mail from senders
-    // other than Temps (e.g. the company's regular Google Workspace/M365
-    // mail) if their SPF/DKIM alignment isn't already clean. Bundling that
-    // into the same "create all records" click as the purely-additive
-    // records would be exactly the kind of silent-on-the-user's-behalf
-    // change CLAUDE.md's operator-control rule warns against, so DMARC stays
-    // informational-only here — surfaced for the operator to add manually
-    // once they've confirmed it's safe for their domain.
-    let auto_creatable_records: Vec<_> = domain_with_dns
-        .dns_records
-        .iter()
-        .filter(|r| !r.name.starts_with("_dmarc."))
-        .collect();
-
     info!(
-        "Setting up {} DNS records for {} using provider {}",
-        auto_creatable_records.len(),
-        email_domain,
-        dns_provider.name
+        "Setting up DNS records for {} using provider {}",
+        email_domain, dns_provider.name
     );
 
-    let mut results = Vec::new();
-    let mut records_created: u32 = 0;
+    let setup = set_up_dns_records(
+        provider_instance.as_ref(),
+        &base_domain,
+        email_domain,
+        &domain_with_dns.dns_records,
+    )
+    .await;
 
-    for dns_record in auto_creatable_records {
-        let result = create_dns_record(provider_instance.as_ref(), &base_domain, dns_record).await;
-
-        if result.success {
-            records_created += 1;
-        }
-
-        results.push(result);
-    }
-
-    let total_records = results.len() as u32;
-    let all_success = records_created == total_records;
-
-    let message = if all_success {
-        format!(
-            "Successfully created all {} DNS records for {}",
-            total_records, email_domain
-        )
-    } else {
-        format!(
-            "Created {} of {} DNS records for {}. Some records may need manual configuration.",
-            records_created, total_records, email_domain
-        )
-    };
-
-    info!("{}", message);
-
-    let response = SetupDnsResponse {
-        success: all_success,
-        records_created,
-        total_records,
-        results,
-        message,
-    };
-
-    Ok(Json(response))
-}
-
-/// Create a single DNS record using the provider
-async fn create_dns_record(
-    provider: &dyn DnsProvider,
-    base_domain: &str,
-    record: &crate::providers::DnsRecord,
-) -> DnsRecordSetupResult {
-    // Convert the record type and value to DNS provider format
-    let content = match record.record_type.to_uppercase().as_str() {
-        "TXT" => DnsRecordContent::TXT {
-            content: record.value.clone(),
-        },
-        "CNAME" => DnsRecordContent::CNAME {
-            target: record.value.clone(),
-        },
-        "MX" => DnsRecordContent::MX {
-            priority: record.priority.unwrap_or(10),
-            target: record.value.clone(),
-        },
-        _ => {
-            warn!(
-                "Unsupported record type for automatic setup: {}",
-                record.record_type
-            );
-            return DnsRecordSetupResult {
-                record_type: record.record_type.clone(),
-                name: record.name.clone(),
-                success: false,
-                automatic: false,
-                message: format!(
-                    "Unsupported record type: {}. Please configure manually.",
-                    record.record_type
-                ),
-            };
-        }
-    };
-
-    // Convert the record name to relative format (remove base domain suffix if present)
-    let relative_name = if record.name.ends_with(base_domain) {
-        let without_suffix = record
-            .name
-            .trim_end_matches(base_domain)
-            .trim_end_matches('.');
-        if without_suffix.is_empty() {
-            "@".to_string()
-        } else {
-            without_suffix.to_string()
-        }
-    } else {
-        record.name.clone()
-    };
-
-    let request = DnsRecordRequest {
-        name: relative_name.clone(),
-        content,
-        ttl: Some(300), // 5 minutes TTL
-        proxied: false,
-    };
-
-    match provider.set_record(base_domain, request).await {
-        Ok(_) => {
-            info!(
-                "Successfully created {} record for {} in {}",
-                record.record_type, record.name, base_domain
-            );
-            DnsRecordSetupResult {
-                record_type: record.record_type.clone(),
-                name: record.name.clone(),
-                success: true,
-                automatic: true,
-                message: format!("Successfully created {} record", record.record_type),
-            }
-        }
-        Err(e) => {
-            warn!(
-                "Failed to create {} record for {}: {}",
-                record.record_type, record.name, e
-            );
-            DnsRecordSetupResult {
-                record_type: record.record_type.clone(),
-                name: record.name.clone(),
-                success: false,
-                automatic: false,
-                message: format!("Failed to create record: {}", e),
-            }
-        }
-    }
+    Ok(Json(SetupDnsResponse::from(setup)))
 }
 
 #[cfg(test)]

@@ -83,6 +83,9 @@ pub struct UpstreamResolver {
 
 struct Upstream {
     addr: SocketAddr,
+    /// A public server Temps added, not one the host names. A private server
+    /// does not ask it.
+    added_public: bool,
     resolver: TokioResolver,
     /// Lookups in a row that timed out. From [`SILENT_AFTER`] on, lookups
     /// started, so concurrent ones cannot all miss their turn for a full wait.
@@ -121,11 +124,25 @@ impl Upstream {
     }
 }
 
+/// Whether the public servers Temps added are to be left out now. Without the
+/// `sync` feature there is no settings source, so they never are.
+fn skip_added_public() -> bool {
+    #[cfg(feature = "sync")]
+    {
+        temps_core::outbound::permit(temps_core::outbound::OutboundCall::PublicDnsFallback).is_err()
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        false
+    }
+}
+
 impl UpstreamResolver {
     /// Build a resolver that asks `upstreams` in the given order. Returns
     /// `None` if the upstream list is empty (caller should treat this
-    /// as "forwarding disabled" rather than as an error).
-    pub fn new(upstreams: &[SocketAddr]) -> Option<Self> {
+    /// as "forwarding disabled" rather than as an error). While the private
+    /// server setting is on, `added_public` are not asked.
+    pub fn new(upstreams: &[SocketAddr], added_public: &[SocketAddr]) -> Option<Self> {
         if upstreams.is_empty() {
             return None;
         }
@@ -135,6 +152,7 @@ impl UpstreamResolver {
             .map(|addr| {
                 Some(Upstream {
                     addr: *addr,
+                    added_public: added_public.contains(addr),
                     resolver: single_server_resolver(*addr)?,
                     timeouts: AtomicU32::new(0),
                 })
@@ -143,11 +161,19 @@ impl UpstreamResolver {
         Some(Self { upstreams })
     }
 
+    /// The upstreams to ask. The setting is read as each public one's turn
+    /// comes, so it applies at once.
+    fn allowed(&self) -> impl Iterator<Item = &Upstream> {
+        self.upstreams
+            .iter()
+            .filter(|upstream| !(upstream.added_public && skip_added_public()))
+    }
+
     /// The first answer, positive or negative, in upstream order. When no
     /// upstream answers, the last one's error.
     async fn lookup(&self, qname: &Name, qtype: RecordType) -> Result<Lookup, NetError> {
         let mut last_error = NetError::NoConnections;
-        for upstream in &self.upstreams {
+        for upstream in self.allowed() {
             match upstream.lookup(qname, qtype).await {
                 Ok(lookup) => return Ok(lookup),
                 Err(error) if is_negative_answer(qname, qtype, &error) => return Err(error),
@@ -230,7 +256,12 @@ impl UpstreamResolver {
                         (Vec::new(), ResponseCode::NXDomain)
                     } else {
                         let code = upstream_error_response_code(&e);
-                        if code == ResponseCode::ServFail {
+                        if self.allowed().next().is_none() {
+                            debug!(
+                                qname = %qname,
+                                "private server whose host names no DNS server; answering SERVFAIL"
+                            );
+                        } else if code == ResponseCode::ServFail {
                             warn!(qname = %qname, qtype = ?qtype, error = %e, "upstream lookup failed");
                         } else {
                             trace!(qname = %qname, qtype = ?qtype, ?code, "upstream negative answer");
@@ -388,13 +419,46 @@ mod tests {
 
     #[test]
     fn empty_upstream_returns_none() {
-        assert!(UpstreamResolver::new(&[]).is_none());
+        assert!(UpstreamResolver::new(&[], &[]).is_none());
     }
 
     #[test]
     fn single_upstream_constructs() {
-        let upstream = UpstreamResolver::new(&["1.1.1.1:53".parse().unwrap()]);
+        let upstream = UpstreamResolver::new(&["1.1.1.1:53".parse().unwrap()], &[]);
         assert!(upstream.is_some());
+    }
+
+    /// Without `sync` there is no settings source: nothing is left out.
+    #[cfg(not(feature = "sync"))]
+    #[test]
+    fn without_a_settings_source_every_server_is_asked() {
+        let public: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let only_public = UpstreamResolver::new(&[public], &[public]).unwrap();
+        assert_eq!(only_public.allowed().count(), 1);
+    }
+
+    #[cfg(feature = "sync")]
+    #[tokio::test]
+    async fn a_private_server_asks_only_the_hosts_own_servers() {
+        let failing = Fake::Code(ResponseCode::ServFail);
+        let (host, host_queries) = fake_upstream(failing, Duration::ZERO).await;
+        let (public, public_queries) = fake_upstream(Fake::Has(PUBLIC_IP), Duration::ZERO).await;
+        let both = UpstreamResolver::new(&[host, public], &[public]).unwrap();
+        let only_public = UpstreamResolver::new(&[public], &[public]).unwrap();
+        let name = Name::from_ascii("api.example.com.").unwrap();
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            for resolver in [&both, &only_public] {
+                let error = resolver.lookup(&name, RecordType::A).await.unwrap_err();
+                assert_eq!(upstream_error_response_code(&error), ResponseCode::ServFail);
+            }
+            assert!(host_queries.load(Ordering::SeqCst) > 0);
+            assert_eq!(public_queries.load(Ordering::SeqCst), 0);
+        }
+        let _open = temps_core::outbound::testing::private_server(false);
+        for resolver in [&both, &only_public] {
+            assert!(resolver.lookup(&name, RecordType::A).await.is_ok());
+        }
     }
 
     #[test]
@@ -551,7 +615,7 @@ mod tests {
             public_queries.push(queries);
         }
 
-        let resolver = UpstreamResolver::new(&upstreams).unwrap();
+        let resolver = UpstreamResolver::new(&upstreams, &[]).unwrap();
         let name = Name::from_ascii(name).unwrap();
         let result = tokio::time::timeout(
             UPSTREAM_LOOKUP_BUDGET,
@@ -645,7 +709,7 @@ mod tests {
     async fn a_dead_server_stops_slowing_every_lookup() {
         let (dead, _) = fake_upstream(Fake::Silent, Duration::ZERO).await;
         let (public, _) = fake_upstream(Fake::Has(PUBLIC_IP), Duration::ZERO).await;
-        let resolver = UpstreamResolver::new(&[dead, public]).unwrap();
+        let resolver = UpstreamResolver::new(&[dead, public], &[]).unwrap();
         let name = Name::from_ascii("api.example.com.").unwrap();
         let timeouts = &resolver.upstreams[0].timeouts;
         timeouts.store(SILENT_AFTER - 1, Ordering::Relaxed);
@@ -664,7 +728,7 @@ mod tests {
         let (host, _) = fake_upstream(Fake::Has(HOST_IP), Duration::ZERO).await;
         let (public, public_queries) =
             fake_upstream(Fake::Code(ResponseCode::NXDomain), Duration::ZERO).await;
-        let resolver = UpstreamResolver::new(&[host, public]).unwrap();
+        let resolver = UpstreamResolver::new(&[host, public], &[]).unwrap();
         let timeouts = &resolver.upstreams[0].timeouts;
         timeouts.store(SILENT_AFTER, Ordering::Relaxed);
 
@@ -678,7 +742,7 @@ mod tests {
     async fn a_silent_server_that_is_back_but_slow_is_used_again() {
         let (host, _) = fake_upstream(Fake::Has(HOST_IP), SILENT_SERVER_WAIT * 2).await;
         let (public, _) = fake_upstream(Fake::Code(ResponseCode::NXDomain), Duration::ZERO).await;
-        let resolver = UpstreamResolver::new(&[host, public]).unwrap();
+        let resolver = UpstreamResolver::new(&[host, public], &[]).unwrap();
         resolver.upstreams[0]
             .timeouts
             .store(SILENT_AFTER, Ordering::Relaxed);
@@ -701,7 +765,7 @@ mod tests {
     #[tokio::test]
     async fn a_cached_answer_does_not_make_a_dead_server_look_alive() {
         let (host, _) = fake_upstream(Fake::Has(HOST_IP), Duration::ZERO).await;
-        let resolver = UpstreamResolver::new(&[host]).unwrap();
+        let resolver = UpstreamResolver::new(&[host], &[]).unwrap();
         let name = Name::from_ascii("api.example.com.").unwrap();
         assert!(resolver.lookup(&name, RecordType::A).await.is_ok());
 

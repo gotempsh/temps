@@ -1,0 +1,198 @@
+{/*
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+*/}
+
+export const metadata = {
+  title: 'Follow an Image in a Registry',
+  description:
+    'Have an environment redeploy by itself when a new image appears in a registry, without a webhook or a CI step that calls Temps.',
+  alternates: {
+    canonical: '/docs/follow-an-image-in-a-registry',
+  },
+}
+
+export const sections = [
+  { title: 'When to use it', id: 'when-to-use-it' },
+  { title: 'Follow an image', id: 'follow-an-image' },
+  { title: 'Choose which tag is deployed', id: 'choose-which-tag-is-deployed' },
+  { title: 'What a scan does', id: 'what-a-scan-does' },
+  { title: 'Rollbacks and failed deployments', id: 'rollbacks-and-failed-deployments' },
+  { title: 'Private registries', id: 'private-registries' },
+  { title: 'Pause or stop', id: 'pause-or-stop' },
+  { title: 'Troubleshooting', id: 'troubleshooting' },
+]
+
+# Follow an Image in a Registry
+
+An environment can follow an image in a container registry. Temps reads the registry on an interval and deploys the image when it changes, so your CI only has to push the image. Nothing has to reach Temps from outside. {{ className: 'lead' }}
+
+---
+
+## When to use it {{ anchor: true, id: 'when-to-use-it' }}
+
+- Your CI builds and pushes images and should not hold a Temps API key.
+- Temps is on a private network your CI cannot call.
+- Several Temps instances should each pick up the same image on their own.
+
+Pushing a deployment through the API or the CLI keeps working on an environment that follows an image. The two can be used together.
+
+Preview environments and projects hosted outside Temps cannot follow an image.
+
+---
+
+## Follow an image {{ anchor: true, id: 'follow-an-image' }}
+
+In the console, open the project, go to **Environments**, choose the environment, open its **Settings** view and find **Image source**. Enter the image without a tag (`ghcr.io/your-org/your-app`), choose which tag to deploy, and click **Follow image**. The first scan runs within seconds and deploys what it finds.
+
+With the CLI:
+
+```bash
+temps environments image-source set production --project web \
+  --image ghcr.io/your-org/your-app --tag latest
+
+temps environments image-source show production --project web
+```
+
+With the API:
+
+```bash
+curl -X PUT "https://your-temps-instance/api/projects/{project_id}/environments/{environment_id}/image-source" \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"image": "ghcr.io/your-org/your-app", "policy": "tag", "tag": "latest", "interval_seconds": 300}'
+```
+
+Reading the source needs the `deployments:read` permission; changing it, or asking for a scan, needs `deployments:create`. An API key limited to one project, or to one of its environments, can manage the image source of the environments it reaches. Such a key cannot look names up, so give the CLI the project and the environment by their numeric IDs: `temps environments image-source show 7 --project 4`. Every change is in the audit log, and so is every deployment a scan requests.
+
+### Changes made at the same time
+
+Every answer carries a `version`, which changes whenever the configuration does. Removing the source and asking for a scan must name the version you read, and a `PUT` may. A `PUT` with `"version": "none"` creates the source only while the environment still follows nothing:
+
+```bash
+curl -X POST "https://your-temps-instance/api/projects/{project_id}/environments/{environment_id}/image-source/sync" \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"version": "12.3", "redeploy": false}'
+
+curl -X DELETE "https://your-temps-instance/api/projects/{project_id}/environments/{environment_id}/image-source?version=12.3" \
+  -H "Authorization: Bearer YOUR_TOKEN"
+```
+
+If somebody created, changed or replaced the source since, the answer is `409` with the title `Image Source Changed` and nothing is written. The console and the CLI send the version they showed: after such an answer they load the source again and tell you what it follows now, so you never pause, scan or remove something other than what you were looking at.
+
+---
+
+## Choose which tag is deployed {{ anchor: true, id: 'choose-which-tag-is-deployed' }}
+
+| Policy | Deploys | Use it for |
+|---|---|---|
+| `tag` | The image one tag points to, again whenever the tag moves | `latest`, `stable`, `main` |
+| `semver` | The highest version inside a range | Releases tagged `1.4.2` or `v1.4.2` |
+| `numerical` | The tag with the highest number | Build numbers, Unix timestamps |
+| `alphabetical` | The last tag in alphabetical order | Sortable dates such as `2026-12-23` |
+
+A `semver` range uses the Cargo syntax: `>=1.0.0, <2.0.0`, `~1.4`, `^2`, or `*` for any version. Pre-releases (`1.5.0-rc.1`) are chosen only when the range names a pre-release.
+
+Every policy except `tag` can be narrowed with a tag pattern: a regular expression the whole tag must match. If the pattern has a group in parentheses, that group is what is compared. For tags such as `main-3f2a91c-42`, the pattern `main-[0-9a-f]+-(\d+)` with the `numerical` policy deploys the highest build number of the `main` branch:
+
+```bash
+temps environments image-source set production --project web \
+  --image ghcr.io/your-org/your-app \
+  --policy numerical --tag-pattern "main-[0-9a-f]+-(\d+)"
+```
+
+The interval is how often the registry is read: 60 seconds to one day, 5 minutes by default. A shorter interval applies at once: the next scan happens within one new interval, or when a wait the registry asked for ends (one hour at most), whichever is later. A longer interval applies after the next scan.
+
+---
+
+## What a scan does {{ anchor: true, id: 'what-a-scan-does' }}
+
+1. Reads the registry: one request for the `tag` policy, the tag list and one more request for the others.
+2. Resolves the chosen tag to its digest (`sha256:…`).
+3. If that digest is not the one it last asked a deployment for, queues a deployment of `image@sha256:…`.
+
+The deployment is pinned to the digest, so what runs is exactly what the scan saw even if the tag moves again while it is being deployed. It is an ordinary deployment: it appears in the deployment list, runs the same health checks, replaces the previous one without downtime, and can be rolled back.
+
+If the environment already runs exactly that image and no other deployment is on its way, nothing is deployed. When a tag moves to another image and back while the other one is still being deployed, the image it moved back to is deployed again and replaces it.
+
+When the tag moves several times in a row, only the request for the newest image creates a deployment. A request for an older one that arrives late is dropped, and so is one for a source that was paused, removed or pointed at another image in the meantime. Deployment numbers can skip when that happens.
+
+---
+
+## Rollbacks and failed deployments {{ anchor: true, id: 'rollbacks-and-failed-deployments' }}
+
+A scan deploys only when the registry shows a digest other than the one it last asked a deployment for, whether that deployment succeeded or not. Two consequences:
+
+- **A rollback stays.** After you roll back, the next scans find the same digest as before and do nothing. The environment moves forward again when a new image is pushed.
+- **A failed deployment is not retried in a loop.** An image that fails its health check is not deployed again every interval.
+- **A deployment that was asked for and never started is asked for once more.** If Temps restarts between asking for a deployment and giving it its jobs, the request is lost, and a deployment that was already created stays pending and is never run. A scan that finds the same image ten minutes or more after the request asks again, one time, and the new deployment cancels the one left behind. If that is lost too, the Image source section still shows the image that was asked for, and **Deploy again** asks once more.
+
+To deploy what the registry serves now anyway, click **Deploy again** in the Image source section, or:
+
+```bash
+temps environments image-source sync production --project web --redeploy
+```
+
+If the environment already runs exactly that image and no other deployment is on its way, nothing is deployed. `sync` without `--redeploy` (the **Scan now** button) only reads the registry now instead of waiting for the interval.
+
+Both act on the saved image. While the form in the console has unsaved changes, the two buttons are disabled and the section names the image they would read: save or discard the changes first.
+
+---
+
+## Private registries {{ anchor: true, id: 'private-registries' }}
+
+Scans authenticate with the registry login the project pulls the image with: the project's own login for the image's registry, or else the login for every project. Logins are kept under **Settings → Docker registry**, or with `temps registry-logins`. An image on a registry the project has no login for is read anonymously, which works for public images.
+
+The registry must be served over HTTPS. A registry on a private network address is read only when that network is listed under **Settings → Security → Trusted private networks**.
+
+### Registries inside a private or disconnected network
+
+An installation with no route to the internet can follow an image in a registry it does reach, such as a Harbor, GitLab, Artifactory or Nexus instance in the same network. Scans only ever contact the registry of the followed image and the token service that registry names. They are listed under **Settings → Outgoing connections** with the other registry calls, and the private server setting does not stop them: you set them up, and pausing or removing the image source ends them.
+
+1. List the registry's network under **Settings → Security → Trusted private networks**.
+2. When the image is private, add a login for the registry under **Settings → Docker registry**.
+3. Follow the image by its full name, for example `registry.internal.example/team/api`.
+
+A registry signed by a private CA is read when the server Temps runs on trusts that CA, as the container engine that pulls the image has to. The platform's `docker_registry` setting can also name a CA certificate for its registry through the settings API.
+
+A registry whose token service is on another host, as a self-managed GitLab's is, needs that host to be served over HTTPS inside a trusted network too. A CA certificate set for the registry is also trusted for its token service.
+
+Pulling the image for the deployment authenticates the way every image deployment does; see [Pre-built images](/docs/docker-containers#pre-built-images).
+
+---
+
+## Pause or stop {{ anchor: true, id: 'pause-or-stop' }}
+
+Pausing keeps the configuration and stops reading the registry:
+
+```bash
+temps environments image-source pause production --project web
+temps environments image-source resume production --project web
+```
+
+Removing the source leaves the environment running its current deployment:
+
+```bash
+temps environments image-source remove production --project web
+```
+
+Deleting an environment removes its image source. An environment created later with the same name starts without one.
+
+---
+
+## Troubleshooting {{ anchor: true, id: 'troubleshooting' }}
+
+The Image source section and `temps environments image-source show` report the last scan and the image a deployment was last requested for. How that deployment went is in the deployment list.
+
+| Last scan | Meaning | What to do |
+|---|---|---|
+| No tag matches the policy | The registry was read, and no tag is in the range or matches the pattern | Check the range and the pattern against the tags that exist |
+| `refused access to repository` | The registry answered 401 or 403 | Add a login for the registry that this project may use, under **Settings → Docker registry**, or make the image public |
+| `has no '<tag>' in repository` | The repository or the tag does not exist on that registry | Check the image name and the tag |
+| `is rate limiting requests` | The registry asked Temps to slow down | Nothing: the next scan of every source on that registry waits as long as the registry asked, up to one hour (five minutes when it named no time), whatever the interval is changed to, and so does a scan asked for with **Scan now**. A registry that asks for longer is read again after the hour. A longer interval avoids it |
+| `is not an allowed destination` | The registry is not served over HTTPS at a public address | Add its network under **Settings → Security → Trusted private networks** |
+| `has more than 30000 tags`, or `the tag list did not end within 300 pages` | The repository has too many tags to list on every scan | Follow one tag with the `tag` policy |
+| `sent an unusable response` | The registry answered with something that is not a tag list or an image manifest: an empty body, an error page, a tag list that never ends, or a manifest that does not match its digest | Check the registry, or a proxy in front of it. Nothing is deployed from such an answer |
+
+After repeated failures scans slow down, up to once every six hours, and return to the configured interval after the first success. **Scan now** scans immediately at any time, except while a wait the registry asked for lasts (one hour at most): then it scans when the wait ends.

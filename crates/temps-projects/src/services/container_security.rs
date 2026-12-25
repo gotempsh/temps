@@ -13,6 +13,9 @@
 //!
 //! And whether they run with a read-only root filesystem, and which folders
 //! then stay writable (`projects.read_only_root_paths`), written the same way.
+//!
+//! And whether an image that runs as root is refused
+//! (`projects.refuse_root_images`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -92,6 +95,7 @@ pub struct ReadOnlyRootChange {
 pub struct ContainerSecurity {
     pub allowed_capabilities: Vec<ContainerCapability>,
     pub read_only_root: Option<ReadOnlyRoot>,
+    pub refuse_root_images: bool,
 }
 
 fn db_error(
@@ -165,6 +169,25 @@ impl ContainerSecurityService {
         update_root(self.db.as_ref(), project_id, requested, expected).await
     }
 
+    /// Refuse images that run as root, or accept them again. Returns
+    /// whether that changed anything.
+    pub async fn update_refuse_root_images(
+        &self,
+        project_id: i32,
+        refuse: bool,
+    ) -> Result<bool, ContainerSecurityError> {
+        let changed = projects::Entity::update_many()
+            .col_expr(projects::Column::RefuseRootImages, Expr::value(refuse))
+            .col_expr(projects::Column::UpdatedAt, Expr::value(chrono::Utc::now()))
+            .filter(projects::Column::Id.eq(project_id))
+            .filter(projects::Column::IsDeleted.eq(false))
+            .filter(projects::Column::RefuseRootImages.ne(refuse))
+            .exec(self.db.as_ref())
+            .await
+            .map_err(|e| db_error(project_id, "save", e))?;
+        Ok(changed.rows_affected > 0)
+    }
+
     /// Replace the project's allowed capabilities; see [`update`].
     pub async fn update_allowed_capabilities(
         &self,
@@ -190,12 +213,13 @@ async fn read(
     db: &temps_database::DbConnection,
     project_id: i32,
 ) -> Result<ContainerSecurity, ContainerSecurityError> {
-    let (capabilities, root) = projects::Entity::find_by_id(project_id)
+    let (capabilities, root, refuse_root_images) = projects::Entity::find_by_id(project_id)
         .filter(projects::Column::IsDeleted.eq(false))
         .select_only()
         .column(projects::Column::AllowedCapabilities)
         .column(projects::Column::ReadOnlyRootPaths)
-        .into_tuple::<(Vec<String>, Option<Vec<String>>)>()
+        .column(projects::Column::RefuseRootImages)
+        .into_tuple::<(Vec<String>, Option<Vec<String>>, bool)>()
         .one(db)
         .await
         .map_err(|e| db_error(project_id, "read", e))?
@@ -206,6 +230,7 @@ async fn read(
             .into_iter()
             .collect(),
         read_only_root: root.as_deref().map(ReadOnlyRoot::from_stored),
+        refuse_root_images,
     })
 }
 
@@ -354,6 +379,7 @@ mod tests {
                 Value::from(values.iter().map(|v| v.to_string()).collect::<Vec<_>>()),
             ),
             ("read_only_root_paths", Value::from(None::<Vec<String>>)),
+            ("refuse_root_images", Value::from(false)),
         ])
     }
 

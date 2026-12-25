@@ -1115,6 +1115,14 @@ impl DoctorCommand {
                     )),
                 );
             }
+            (Some(temps_config::GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER), _) => report.add(
+                "GeoLite2 last check",
+                CheckResult::Info(
+                    "Skipped, because the server was private at that time (Settings -> \
+                     Outgoing connections). Lookups use the database on disk, if there is one."
+                        .to_string(),
+                ),
+            ),
             (Some(_), Some(checked_at)) => report.add(
                 "GeoLite2 last check",
                 CheckResult::Pass(format!("Succeeded at {}", iso8601(checked_at))),

@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -351,6 +352,69 @@ class ProviderBoundaryTests(unittest.TestCase):
         found = counts(self.root)
         self.assertEqual(found["temps-ingress"].get("provider_named_outside_module"), 3)
         self.assertNotIn("provider_named_outside_module", found.get("temps-other", {}))
+
+    def test_settings_row_writes_outside_the_funnel_are_counted(self) -> None:
+        funnel = "fn store() { settings::ActiveModel { id: Set(1) }; }\n"
+        write_crate(self.root, "temps-config", {"src/lib.rs": "", "src/settings_guard.rs": funnel})
+        writes = [
+            "temps_entities::settings::ActiveModel { id: Set(1) };",
+            "settings::Entity::update_many();",
+            'db.execute("UPDATE settings SET data = $1 WHERE id = 1");',
+            'db.execute(r#"update "settings" set data = $1"#);',
+            'db.execute("DELETE FROM settings");',
+            'db.execute("/* clean up */ DELETE FROM settings");',
+            'db.execute("WITH old AS (SELECT 1)\\n    DELETE FROM settings");',
+            'db.execute("SELECT 1; DELETE FROM settings");',
+            'db.execute("INSERT INTO settings VALUES (1, $1, now(), now())");',
+            'db.execute("INSERT INTO settings SELECT * FROM old");',
+            'db.execute("INSERT INTO settings AS s (id, data) VALUES (1, $1)");',
+            'db.execute("UPDATE settings AS s SET data = $1");',
+            'db.execute("UPDATE ONLY public.settings s SET \\"data\\" = $1");',
+            'db.execute("/* why */ UPDATE settings SET data = $1");',
+            'db.execute("-- why\\nUPDATE settings SET data = $1");',
+            'let (a, b) = ("/api/*", "UPDATE settings SET data = $1 /* why */");',
+            'db.execute("UPDATE settings AS s SET (data, updated_at) = ($1, now())");',
+            "db.execute(\"WITH m AS (SELECT '--') UPDATE settings SET data = $1\");",
+            "db.execute(\"WITH m AS (SELECT '/*') UPDATE settings SET data = '*/'\");",
+            'db.execute("SELECT 1 AS \\"--\\"; DELETE FROM settings");',
+            "db.execute(r#\"WITH m AS (SELECT '--') UPDATE settings SET data = $1\"#);",
+            'db.execute("-- why\\r UPDATE settings SET data = $1");',
+            'db.execute("SELECT $$ -- $$; UPDATE settings SET data = $1");',
+            "db.execute(\"SELECT E'it\\\\'s -- x'; UPDATE settings SET data = $1\");",
+            # A comment counts too. What is one is not worth a parser here.
+            'db.execute("SELECT 1 -- UPDATE settings SET data = 1");',
+        ]
+        others = [
+            "project_settings::ActiveModel { id: Set(1) };",
+            "settings::Entity::find_by_id(1);",
+            'error!("Failed to update settings: {}", e);',
+            'error!("Failed to delete from settings: {}", e);',
+            'db.execute("DELETE FROM settings_history");',
+            'db.execute("UPDATE settings_history SET data = $1");',
+            'db.execute("INSERT INTO settings_history VALUES (1)");',
+            "// UPDATE settings SET data = $1 WHERE id = 1",
+            "/* DELETE FROM settings */",
+            'error!("Could not update settings and set up the server");',
+            'error!("Could not update settings and set (the defaults)");',
+            'error!("Could not update settings values");',
+        ]
+        lines = [*writes, *others, 'db.execute(r#"', "    DELETE FROM settings", '"#);']
+        tests = "#[cfg(test)]\nmod tests { fn g() { settings::ActiveModel::new(); } }"
+        write_crate(self.root, "temps-demo", {"src/lib.rs": "\n".join([*lines, tests, ""])})
+        results = rule_drift.collect(self.root)
+        found = [
+            lines[finding.line - 1]
+            for finding in results["temps-demo"].findings
+            if finding.metric == "settings_row_written_directly"
+        ]
+        self.assertEqual(found, [*writes, 'db.execute(r#"'])
+        self.assertNotIn("settings_row_written_directly", counts(self.root).get("temps-config", {}))
+
+    def test_blank_lines_do_not_slow_the_settings_check_down(self) -> None:
+        # A stripped test module leaves thousands of them.
+        started = time.perf_counter()
+        self.assertIsNone(rule_drift._SETTINGS_ROW_WRITE_SQL.search("\n" * 40_000))
+        self.assertLess(time.perf_counter() - started, 1)
 
 
 class BaselineTests(unittest.TestCase):

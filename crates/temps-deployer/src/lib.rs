@@ -68,6 +68,7 @@ pub type LogCallback =
     std::sync::Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 pub mod docker;
+pub mod image_admission;
 pub mod image_scan;
 pub mod runtime_health;
 mod runtime_health_coordination;
@@ -272,6 +273,12 @@ pub enum BuilderError {
 
 #[derive(Error, Debug)]
 pub enum DeployerError {
+    /// The worker's own host policy file refused the request (ADR-135).
+    #[error("{source}")]
+    HostPolicyDenied {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
     #[error("Exec in container {container_id} failed: {reason}")]
     ExecFailed {
         container_id: String,
@@ -795,6 +802,11 @@ pub struct ImageInfo {
     /// different from an image that declares none of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<ImageConfig>,
+    /// Registry digests of this image (`repository@sha256:...`). Empty for an
+    /// image that never touched a registry, and when the agent that answered
+    /// predates this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_digests: Vec<String>,
 }
 
 /// Bounds on [`ImageConfig`], so an image's configuration cannot inflate the
@@ -1517,6 +1529,13 @@ pub trait ImageBuilder: Send + Sync {
         drop(archive_file);
 
         self.import_image(archive.path().to_path_buf(), tag).await
+    }
+
+    /// Give the image `source` names here the additional name `tag`.
+    async fn tag_image(&self, source: &str, tag: &str) -> Result<(), BuilderError> {
+        Err(BuilderError::Other(format!(
+            "Cannot tag image '{source}' as '{tag}' on this builder"
+        )))
     }
 
     /// Export (save) an image to a tar archive file.

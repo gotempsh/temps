@@ -1854,7 +1854,9 @@ async fn persist_provider_credential_and_invalidate(
         .await
 }
 
-fn provider_credential_persist_problem(error: temps_config::ConfigServiceError) -> Problem {
+pub(super) fn provider_credential_persist_problem(
+    error: temps_config::ConfigServiceError,
+) -> Problem {
     match error {
         temps_config::ConfigServiceError::ProviderCredentialChanged { provider_id } =>
             problemdetails::new(StatusCode::CONFLICT)
@@ -1864,6 +1866,7 @@ fn provider_credential_persist_problem(error: temps_config::ConfigServiceError) 
             problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid AI provider settings")
                 .with_detail(details),
+        temps_config::ConfigServiceError::ChangeRefused(refusal) => refusal.to_problem(),
         other => {
             tracing::error!(error_kind = ?std::mem::discriminant(&other), "AI credential settings update failed");
             problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)

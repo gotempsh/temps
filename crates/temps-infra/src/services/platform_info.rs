@@ -5,6 +5,7 @@ use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use temps_core::outbound::OutboundCall;
 use temps_core::{DockerHandle, DockerUnavailable};
 use tracing::{debug, error, info};
 
@@ -12,6 +13,13 @@ use crate::types::{
     NetworkInterface, PlatformFeatures, PlatformInfo, PlatformVersion, PrivateIpInfo, PublicIpInfo,
     ServerMode,
 };
+
+/// Who is asked for this server's public address, in this order.
+const PUBLIC_IP_SERVICES: [&str; 3] = [
+    "https://api.ipify.org?format=json",
+    "https://ipinfo.io/json",
+    "https://api.myip.com",
+];
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -174,6 +182,16 @@ impl PlatformInfoService {
     }
 
     pub async fn get_public_ip(&self) -> PublicIpInfo {
+        // The address an administrator entered wins over the cache, which may
+        // hold what a third party answered before.
+        if let Some(address) = temps_core::outbound::public_address() {
+            return PublicIpInfo {
+                ip: Some(address.to_string()),
+                source: Some("setting".to_string()),
+                error: None,
+            };
+        }
+
         // Check cache first
         if let Some(cached) = self.get_cached_network_info() {
             if let Some(public_ip) = cached.public_ip {
@@ -185,8 +203,11 @@ impl PlatformInfoService {
             }
         }
 
-        info!("Fetching public IP address from external service");
+        self.look_up_public_ip(&PUBLIC_IP_SERVICES).await
+    }
 
+    /// Ask `services` in turn for this server's public address.
+    async fn look_up_public_ip(&self, services: &[&str]) -> PublicIpInfo {
         // Create HTTP client with timeout to prevent hanging
         let client = match temps_core::http_client::client_builder()
             .connect_timeout(Duration::from_secs(5))
@@ -204,14 +225,20 @@ impl PlatformInfoService {
             }
         };
 
-        // Try multiple services to get the public IP
-        let services = vec![
-            "https://api.ipify.org?format=json",
-            "https://ipinfo.io/json",
-            "https://api.myip.com",
-        ];
-
-        for service in services {
+        for service in services.iter().copied() {
+            // Before every request: one can wait ten seconds, long enough for
+            // an administrator to make the server private meanwhile.
+            if let Err(blocked) = temps_core::outbound::permit(OutboundCall::PublicIpLookup) {
+                return PublicIpInfo {
+                    ip: None,
+                    source: None,
+                    error: Some(format!("{blocked}. Enter the public address there")),
+                };
+            }
+            debug!(
+                service,
+                "Asking an external service for the public IP address"
+            );
             match client.get(service).send().await {
                 Ok(response) => {
                     if let Ok(json) = response.json::<serde_json::Value>().await {
@@ -379,7 +406,12 @@ impl PlatformInfoService {
         let cached_info = self.get_cached_network_info();
 
         if let Some(info) = cached_info {
-            self.determine_mode_from_ips(&info.public_ip, &info.private_ip)
+            // The entered address wins here too: a private server never has a
+            // looked-up one, which would read as a server without any.
+            let public_ip = temps_core::outbound::public_address()
+                .map(|address| address.to_string())
+                .or(info.public_ip);
+            self.determine_mode_from_ips(&public_ip, &info.private_ip)
         } else {
             // Default to Direct if we can't determine
             ServerMode::Direct
@@ -474,6 +506,12 @@ impl PlatformInfoService {
 
     /// Get public IP with automatic cache refresh if needed
     pub async fn get_public_ip_with_fallback(&self) -> Option<String> {
+        // The entered address wins here too, or DNS records would keep the
+        // one looked up before it was entered.
+        if let Some(address) = temps_core::outbound::public_address() {
+            return Some(address.to_string());
+        }
+
         // Try cache first
         if let Some(ip) = self.get_cached_public_ip() {
             return Some(ip);
@@ -712,5 +750,88 @@ mod tests {
             service.get_cached_public_ip().as_deref(),
             Some("203.0.113.6")
         );
+    }
+
+    #[tokio::test]
+    async fn a_private_server_asks_nobody_for_its_public_address() {
+        let service = PlatformInfoService::with_handle(Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )));
+        let _private = temps_core::outbound::testing::private_server(true);
+        let unknown = service.get_public_ip().await;
+        assert_eq!(unknown.ip, None);
+        let error = unknown.error.expect("says why");
+        assert!(error.contains("Outgoing connections"), "{error}");
+
+        // The entered address answers, over one a third party gave before.
+        service.update_cache_public_ip(Some("198.51.100.1".to_string()));
+        let _address =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        let entered = service.get_public_ip().await;
+        assert_eq!(entered.ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(entered.source.as_deref(), Some("setting"));
+        // Also for what creates DNS records.
+        assert_eq!(
+            service.get_public_ip_with_fallback().await.as_deref(),
+            Some("203.0.113.7")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_entered_address_decides_the_access_mode() {
+        let service = PlatformInfoService::with_handle(Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )));
+        let _private = temps_core::outbound::testing::private_server(true);
+        // Only the private address was read, as after a restart.
+        service.update_cache_private_ip(Some("10.0.0.5".to_string()));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", "console.example.com".parse().unwrap());
+        assert_eq!(
+            service.get_server_mode_from_headers(&headers).await,
+            ServerMode::Local
+        );
+        let _address =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(
+            service.get_server_mode_from_headers(&headers).await,
+            ServerMode::Nat
+        );
+    }
+
+    /// The setting applies to a lookup that is already running: the next
+    /// service is not asked.
+    #[tokio::test]
+    async fn a_lookup_stops_when_the_server_becomes_private_meanwhile() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let service = PlatformInfoService::with_handle(Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )));
+        let _open = temps_core::outbound::testing::private_server(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]).await;
+                // On this test's thread, for the rest of it.
+                std::mem::forget(temps_core::outbound::testing::private_server(true));
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 503 Busy\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let answer = service.look_up_public_ip(&[&url, &url]).await;
+        assert_eq!(answer.ip, None);
+        let error = answer.error.expect("says why");
+        assert!(error.contains("Outgoing connections"), "{error}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

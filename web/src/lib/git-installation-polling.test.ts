@@ -36,6 +36,8 @@ const installation: ConnectionResponse = {
   installation_id: '456',
   account_name: 'Example account',
   account_type: 'Organization',
+  scope: 'team',
+  access: { read: true, write: true },
   consecutive_health_failures: 0,
   has_authenticated_credentials: true,
   health_status: 'healthy',

@@ -84,6 +84,7 @@ fn row() -> TokenRow {
         permissions: Some(serde_json::json!(["analytics:read"])),
         is_active: true,
         expires_at: None,
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,

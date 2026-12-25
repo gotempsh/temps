@@ -27,7 +27,6 @@ use crate::ai_cli::{self, AiCliStatus};
 use crate::error::AgentError;
 use crate::handlers::runs::AgentRunResponse;
 use crate::handlers::AppState;
-use crate::services::agent_token_service::AgentTokenService;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct TriggerAgentRequest {
@@ -1108,7 +1107,7 @@ pub async fn save_agent_token(
 
     run_to_completion("save the Claude CLI agent token", async move {
         store_agent_token(
-            &AgentTokenService::new(app_state.db.clone(), app_state.encryption_service.clone()),
+            app_state.encryption_service.as_ref(),
             app_state.platform_config_service.as_ref(),
             app_state.ai_service.as_ref(),
             app_state.audit_service.as_ref(),
@@ -1126,7 +1125,7 @@ pub async fn save_agent_token(
 /// Store the Claude CLI token, stop using the old one, and record who
 /// replaced it.
 async fn store_agent_token(
-    agent_tokens: &AgentTokenService,
+    encryption_service: &temps_core::EncryptionService,
     platform_config_service: &temps_config::ConfigService,
     ai_service: Option<&Arc<dyn temps_ai::AiService>>,
     audit_service: &dyn temps_core::AuditLogger,
@@ -1134,7 +1133,15 @@ async fn store_agent_token(
     metadata: &RequestMetadata,
     token: &str,
 ) -> Result<(), Problem> {
-    agent_tokens.save(token).await?;
+    let encrypted = encryption_service.encrypt_string(token).map_err(|e| {
+        Problem::from(AgentError::EncryptionError {
+            message: format!("Failed to encrypt token: {}", e),
+        })
+    })?;
+    platform_config_service
+        .set_legacy_agent_token(encrypted)
+        .await
+        .map_err(super::ai_providers::provider_credential_persist_problem)?;
     // Legacy settings still feed `provider_config("claude_cli")`. Make this
     // writer the same hard freshness boundary as the provider-specific route
     // so the next turn cannot reuse the old decrypted token or model catalog.
@@ -1154,7 +1161,7 @@ async fn store_agent_token(
 
 #[cfg(test)]
 mod tests {
-    use super::{invalidate_legacy_agent_token_caches, webhook_token_matches, AgentTokenService};
+    use super::{invalidate_legacy_agent_token_caches, webhook_token_matches};
     use crate::services::config_service::stored_webhook_token;
     use async_trait::async_trait;
     use futures::stream;
@@ -1326,12 +1333,7 @@ mod tests {
             };
             let db = Arc::new(db);
             super::store_agent_token(
-                &AgentTokenService::new(
-                    db.clone(),
-                    Arc::new(temps_core::EncryptionService::new_from_password(
-                        "agent-token-test",
-                    )),
-                ),
+                &temps_core::EncryptionService::new_from_password("agent-token-test"),
                 &temps_config::ConfigService::new(test_server_config(), db),
                 Some(&ai_service),
                 &audit,

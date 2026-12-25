@@ -1074,13 +1074,7 @@ impl AlertEvaluator {
             rule.metric_name, value, rule.comparator, rule.threshold, rule.name
         );
 
-        // Case-insensitive severity match to avoid silently defaulting to Warning
-        // when the stored value is e.g. "Critical" or "CRITICAL".
-        let severity = match rule.severity.to_lowercase().as_str() {
-            "critical" => AlarmSeverity::Critical,
-            "info" => AlarmSeverity::Info,
-            _ => AlarmSeverity::Warning,
-        };
+        let severity = AlarmSeverity::of_rule(&rule.severity);
 
         let (project_id, environment_id, deployment_id, service_id) = ctx;
 

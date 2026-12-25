@@ -511,22 +511,12 @@ impl ImageBuilder for DockerRuntime {
                 )));
             }
         }
-        let (repo, image_tag) = split_repository_and_tag(tag);
-        docker
-            .tag_image(
-                reference,
-                Some(TagImageOptions {
-                    repo: Some(repo.into()),
-                    tag: Some(image_tag.into()),
-                }),
-            )
-            .await
-            .map_err(|error| {
-                BuilderError::Other(format!(
-                    "Cannot tag registry image '{reference}' as '{tag}': {error}"
-                ))
-            })?;
-        Ok(())
+        // The pull itself stored the image under `reference`. A digest cannot
+        // be used as a tag, so tagging it as itself would fail.
+        if tag == reference {
+            return Ok(());
+        }
+        self.tag_image(reference, tag).await
     }
 
     async fn build_image(&self, request: BuildRequest) -> Result<BuildResult, BuilderError> {
@@ -1093,6 +1083,22 @@ impl ImageBuilder for DockerRuntime {
         ))
     }
 
+    async fn tag_image(&self, source: &str, tag: &str) -> Result<(), BuilderError> {
+        let (repo, image_tag) = split_repository_and_tag(tag);
+        self.require_docker_for_build()?
+            .tag_image(
+                source,
+                Some(TagImageOptions {
+                    repo: Some(repo.into()),
+                    tag: Some(image_tag.into()),
+                }),
+            )
+            .await
+            .map_err(|error| {
+                BuilderError::Other(format!("Cannot tag image '{source}' as '{tag}': {error}"))
+            })
+    }
+
     async fn save_image(&self, image_name: &str, output_path: &Path) -> Result<(), BuilderError> {
         info!("Exporting image '{}' to {:?}", image_name, output_path);
 
@@ -1427,6 +1433,7 @@ impl ImageBuilder for DockerRuntime {
             created,
             working_dir,
             config,
+            repo_digests: inspect.repo_digests.unwrap_or_default(),
         })
     }
 

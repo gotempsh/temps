@@ -488,7 +488,7 @@ pub fn postgres_default_seeds() -> Vec<RuleSeed> {
         // Always 0 while archiving is off.
         RuleSeed {
             name: PG_ARCHIVING_FAILING_RULE,
-            metric_name: "pg.archiver_failing",
+            metric_name: PG_ARCHIVING_FAILING_METRIC,
             threshold: 0.5,
             comparator: ">",
             severity: "critical",
@@ -500,7 +500,7 @@ pub fn postgres_default_seeds() -> Vec<RuleSeed> {
         // replication slot).
         RuleSeed {
             name: PG_WAL_BACKLOG_RULE,
-            metric_name: "pg.wal_dir_to_max_wal_size_ratio",
+            metric_name: PG_WAL_BACKLOG_METRIC,
             threshold: PG_WAL_BACKLOG_RATIO,
             comparator: ">",
             severity: "critical",
@@ -511,6 +511,12 @@ pub fn postgres_default_seeds() -> Vec<RuleSeed> {
 
 /// Name of the default "WAL archiving failing" rule.
 pub const PG_ARCHIVING_FAILING_RULE: &str = "WAL archiving failing";
+/// Metric the "WAL archiving failing" rule watches. A service has at most
+/// one rule per metric, so this is what identifies the rule: its name and
+/// severity can be changed.
+pub const PG_ARCHIVING_FAILING_METRIC: &str = "pg.archiver_failing";
+/// Metric the "WAL backlog" rule watches.
+pub const PG_WAL_BACKLOG_METRIC: &str = "pg.wal_dir_to_max_wal_size_ratio";
 /// How long archiving must keep failing or stalled before it fires.
 pub const PG_ARCHIVING_FAILING_FOR_SECS: i32 = 600;
 /// Name of the default "WAL backlog" rule.

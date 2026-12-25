@@ -76,6 +76,7 @@ LAYERS: dict[str, str] = {
     "temps-config-handlers": "foundation",
     "temps-auth": "foundation",
     "temps-authz": "foundation",
+    "temps-host-policy": "foundation",
     "temps-clickhouse": "foundation",
     # library
     "libsqlite3-sys": "library",
@@ -145,6 +146,7 @@ LAYERS: dict[str, str] = {
     "temps-environments": "domain",
     "temps-external-plugins": "domain",
     "temps-flags": "domain",
+    "temps-image-automation": "domain",
     "temps-surveys": "domain",
     "temps-service-access": "domain",
     "temps-geo": "domain",

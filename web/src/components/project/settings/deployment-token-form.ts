@@ -1,6 +1,26 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { CredentialLimits, DeploymentTokenResponse } from '@/api/client'
+import {
+  dayCount,
+  expiryRequired,
+  unusedNote,
+  withinLifetime,
+} from '@/lib/credential-limits'
+
+/**
+ * The note under the status of a token the server marks unused: somebody
+ * made it, it works, and nobody used it for the warning period. `null` for
+ * every other token.
+ */
+export function unusedTokenNote(
+  token: Pick<DeploymentTokenResponse, 'unused'>,
+  unusedWarningDays?: number | null
+): string | null {
+  return token.unused ? unusedNote(unusedWarningDays) : null
+}
+
 export const DEPLOYMENT_TOKEN_PERMISSIONS = [
   {
     value: '*',
@@ -69,13 +89,19 @@ export const DEPLOYMENT_TOKEN_PERMISSIONS = [
 export function validateDeploymentTokenInput(
   name: string,
   expiresAt: string,
-  permissions: string[]
+  permissions: string[],
+  limits?: CredentialLimits
 ) {
   if (!name.trim()) return 'Name is required.'
+  if (!expiresAt && expiryRequired(limits)) return 'Expiration is required.'
   if (expiresAt) {
     const expirationTime = new Date(expiresAt).getTime()
     if (!Number.isFinite(expirationTime) || expirationTime <= Date.now()) {
       return 'Expiration must be in the future.'
+    }
+    const days = (expirationTime - Date.now()) / (24 * 60 * 60 * 1000)
+    if (limits?.max_lifetime_days != null && !withinLifetime(limits, days)) {
+      return `Expiration must be within ${dayCount(limits.max_lifetime_days)}.`
     }
   }
   if (permissions.length === 0) return 'Select at least one permission.'

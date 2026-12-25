@@ -29,6 +29,7 @@ import { ComposeSecuritySettings } from './ComposeSecuritySettings'
 import { FollowedRepositoryNotice } from '@/components/project-groups/FollowedRepositoryNotice'
 import { DockerfileRuntimeSettings } from './DockerfileRuntimeSettings'
 import { useComposeSecurityPolicy } from '@/hooks/useComposeSecurityPolicy'
+import { useEffectiveComposePreview } from '@/hooks/useEffectiveComposePreview'
 import { RepositorySelector } from '@/components/repositories/RepositorySelector'
 import { BranchSelector } from '@/components/deployments/BranchSelector'
 import { Badge } from '@/components/ui/badge'
@@ -90,7 +91,6 @@ import {
   composePreviewErrorMessage,
   composePreviewFailedCheck,
   composePreviewPolicyCheck,
-  fetchComposePreview,
   isPublicRepositoryRateLimitError,
 } from '@/lib/compose-preview'
 import { composeValidationWarning } from '@/lib/compose-check'
@@ -134,13 +134,16 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import { useTheme } from 'next-themes'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { TimeAgo } from '@/components/utils/TimeAgo'
 import { FrameworkSelector } from '../FrameworkSelector'
 import { ProviderLogo } from '@/components/git/ProviderLogo'
+import { projectConnectionFlag } from '@/components/git/connection-scope'
+import { Callout } from '@temps-sdk/ds'
+import { AuthContext } from '@/contexts/AuthContext-shared'
 import {
   repositoryConnectionBasePath,
   repositoryConnectionPath,
@@ -202,6 +205,10 @@ function GitSettingsInline({
   const currentProvider = providers.find(
     (p) => p.id === currentConnection?.provider_id
   )
+  // A project on someone else's personal connection keeps deploying; say
+  // whose it is and how to stop depending on it.
+  const viewerId = useContext(AuthContext)?.user?.id
+  const connectionFlag = projectConnectionFlag(currentConnection, viewerId)
 
   const {
     data: branchesData,
@@ -481,57 +488,30 @@ function GitSettingsInline({
   const [focusedComposeCheck, setFocusedComposeCheck] = useState<string | null>(
     null
   )
-  const composePreviewQuery = useQuery({
-    queryKey: [
-      'effective-compose-preview',
-      // Connected previews check against this project's saved environment,
-      // so two projects on the same repository must not share a result.
-      project.id,
-      repositoryData?.id,
-      publicProvider,
-      publicRepository?.instanceUrl,
-      project.repo_owner,
-      project.repo_name,
-      project.main_branch,
-      composeRepositoryPath,
-      debouncedOverrideDraft,
-      excludedComposeServices,
-      composeSecurityQuery.data?.policy.disabled_checks,
-    ],
-    queryFn: ({ signal }) =>
-      fetchComposePreview(
-        isPublicRepo
-          ? {
-              kind: 'public',
-              provider: publicProvider,
-              owner: project.repo_owner || '',
-              repo: project.repo_name || '',
-              baseUrl: publicRepository?.instanceUrl,
-            }
-          : {
-              kind: 'connected',
-              repositoryId: repositoryData!.id,
-            },
-        {
-          branch: project.main_branch,
-          path: composeRepositoryPath,
-          composeOverride: debouncedOverrideDraft || undefined,
-          excludedServices: excludedComposeServices,
-          previewPolicy: composeSecurityQuery.data?.policy,
-          // Connected repositories run the deploy-time check with the saved
-          // policy and the production environment's variables.
-          projectId: isPublicRepo ? undefined : project.id,
-        },
-        signal
-      ),
+  const composePreviewQuery = useEffectiveComposePreview({
+    projectId: project.id,
+    repository: isPublicRepo
+      ? project.repo_owner && project.repo_name
+        ? {
+            kind: 'public',
+            provider: publicProvider,
+            owner: project.repo_owner,
+            repo: project.repo_name,
+            baseUrl: publicRepository?.instanceUrl,
+          }
+        : null
+      : repositoryData?.id
+        ? { kind: 'connected', repositoryId: repositoryData.id }
+        : null,
+    request: {
+      branch: project.main_branch,
+      path: composeRepositoryPath,
+      composeOverride: debouncedOverrideDraft || undefined,
+      excludedServices: excludedComposeServices,
+    },
+    security: composeSecurityQuery.data,
     enabled:
-      advancedComposeOpen &&
-      isComposePreset &&
-      composeSecurityQuery.isSuccess &&
-      (isPublicRepo
-        ? !!project.repo_owner && !!project.repo_name
-        : !!repositoryData?.id),
-    retry: false,
+      advancedComposeOpen && isComposePreset && composeSecurityQuery.isSuccess,
   })
   const composePreviewRateLimited =
     isPublicRepo && isPublicRepositoryRateLimitError(composePreviewQuery.error)
@@ -801,6 +781,11 @@ function GitSettingsInline({
                 </Button>
               </div>
             </div>
+            {connectionFlag && (
+              <Callout tone="warning" title="Someone else's connection">
+                {connectionFlag}
+              </Callout>
+            )}
           </CardContent>
         </Card>
       )}

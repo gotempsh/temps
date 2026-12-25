@@ -16,6 +16,8 @@ pub struct DeletedGitProvider {
 /// plaintext, so it has no `Debug`.
 pub struct CheckedReplacementToken {
     pub(super) connection_id: i32,
+    /// Who entered the token.
+    pub(super) replaced_by: i32,
     pub(super) access_token: String,
     pub(super) refresh_token: Option<String>,
     pub(super) clear_installation_id: bool,

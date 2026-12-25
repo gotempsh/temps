@@ -10,11 +10,17 @@ use temps_core::{
 };
 use utoipa::ToSchema;
 
+use crate::private_server::PrivateServerSettings;
+
 mod env_migration;
 mod error_ingest;
 mod ip_names;
 mod on_demand_zone;
 mod otel_backup;
+mod security_headers;
+mod serve_profile;
+mod session_rules;
+mod shield;
 #[cfg(test)]
 mod tests;
 mod unrouted_hosts;
@@ -33,6 +39,12 @@ pub use otel_backup::{
     DEFAULT_OTEL_RATE_LIMIT_WINDOW_SECS, DEFAULT_OTEL_S3_ARCHIVE_PREFIX,
     MAX_BACKUP_EXECUTOR_MAX_CONCURRENT,
 };
+pub use security_headers::SecurityHeadersSettings;
+use session_rules::default_session_lifetime_hours;
+pub use session_rules::{
+    DEFAULT_SESSION_LIFETIME_HOURS, SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
+};
+pub use shield::ShieldSettings;
 pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
 
 /// Application settings stored in the database
@@ -343,18 +355,41 @@ pub struct AppSettings {
     pub setup_complete: bool,
 
     /// When `true`, any user holding the `Admin` role must have MFA enrolled
-    /// (`users.mfa_enabled = true`) to complete a **password** login. Users
-    /// without MFA enrolled are rejected with a typed error instructing them
-    /// to enroll before retrying. This only gates the password-login path
-    /// (`AuthService::login`) -- SSO/OIDC logins are handled by a separate
-    /// code path (`OidcService::resolve_user` + `oidc_handler`) and are
-    /// intentionally unaffected, since federating identity to a
-    /// properly-hardened IdP is itself an acceptable alternative to local
-    /// TOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so
-    /// an operator can flip it at runtime via the Settings API without
+    /// (`users.mfa_enabled = true`) to sign in. A **password** login without
+    /// it is refused (enrolment there would let a stolen password claim the
+    /// second factor). An **SSO/OIDC** login without it does not get a
+    /// session: the callback opens a pending challenge from which the
+    /// administrator enrols (`POST /auth/mfa-enrollment`) and confirms with a
+    /// code (`POST /auth/verify-mfa`) before the session is issued, so the
+    /// sign-in can be used for nothing else until then. Defaults to off.
+    /// Modeled as a settings row (not an env var) per CLAUDE.md so an
+    /// operator can flip it at runtime via the Settings API without
     /// restarting the binary.
     #[serde(default)]
     pub require_mfa_for_admins: bool,
+
+    /// When `true`, every person needs a second factor to sign in, whatever
+    /// their role. One who has none sets it up while signing in, with a
+    /// password or through single sign-on, before a session is issued. A
+    /// session that began without a second factor stops working, and its
+    /// owner signs in again. API keys, deployment tokens and existing CLI
+    /// logins are not sign-ins and keep working; a new one approved in the
+    /// browser needs the second factor too. Defaults to off.
+    ///
+    /// `require_mfa_for_admins` stays the stricter rule for administrators:
+    /// with both on, an administrator without a second factor cannot set one
+    /// up with a password alone.
+    #[serde(default)]
+    pub require_mfa_for_all_users: bool,
+
+    /// How long a console session lasts after sign-in, in hours. Applies to
+    /// sessions issued after a change; existing sessions keep the expiry
+    /// they were issued with. Defaults to 168 (7 days). Values outside
+    /// [`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are
+    /// refused by the settings API and clamped on read
+    /// ([`AppSettings::effective_session_lifetime_hours`]).
+    #[serde(default = "default_session_lifetime_hours")]
+    pub session_lifetime_hours: u32,
 
     /// Share verified external-plugin installation counts with the official
     /// registry. Defaults to off; each plugin receives an unlinkable ID.
@@ -377,6 +412,12 @@ pub struct AppSettings {
     /// an older client round-tripping the whole document cannot flip it.
     #[serde(default)]
     pub anonymous_telemetry_enabled: Option<bool>,
+
+    /// Whether this server stops the calls it makes on its own, and its public
+    /// address. Owned by `PUT /settings/private-server`, which validates and
+    /// audits it; the generic settings update preserves the stored value.
+    #[serde(default)]
+    pub private_server: PrivateServerSettings,
 
     /// One-click "Update now" from the console. Enabled by default; an admin
     /// can turn it off here to keep upgrades on the CLI/config-management path.
@@ -416,6 +457,13 @@ pub struct AppSettings {
     /// accidentally overwrite the self-recorded value.
     #[serde(default)]
     pub console_version: Option<String>,
+
+    /// Serve profile (`full` or `control-plane`) the console last started
+    /// with. A standalone `temps proxy` reads it before it starts or stops a
+    /// local container; `None` (never recorded) restricts nothing.
+    /// Self-recorded like `console_version`: never in or through the API.
+    #[serde(default)]
+    pub serve_profile: Option<String>,
 }
 
 /// Non-secret managed control-plane settings stored with application settings.
@@ -1629,20 +1677,6 @@ pub struct DockerRegistrySettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
-pub struct SecurityHeadersSettings {
-    pub enabled: bool,
-    pub preset: String,
-    pub content_security_policy: Option<String>,
-    pub x_frame_options: String,
-    pub x_content_type_options: String,
-    pub x_xss_protection: String,
-    pub strict_transport_security: String,
-    pub referrer_policy: String,
-    pub permissions_policy: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
 pub struct RateLimitSettings {
     pub enabled: bool,
     pub max_requests_per_minute: u32,
@@ -2348,6 +2382,10 @@ pub const GEO_CHECK_STATUS_ERROR: &str = "error";
 /// being refreshed by design, and the status endpoint, `temps doctor` and the
 /// settings UI all render this as "add a license key to enable refreshes".
 pub const GEO_CHECK_STATUS_SKIPPED_NO_LICENSE_KEY: &str = "skipped_no_license_key";
+/// `GeoSettings::last_check_status` when the scheduled job downloaded nothing
+/// because the private server setting stops it. Not a failure: the database
+/// on disk stays in use, and downloads resume when the setting is off.
+pub const GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER: &str = "skipped_private_server";
 
 /// Whether a settings write intended to change the stored MaxMind license key.
 ///
@@ -2649,6 +2687,7 @@ impl Default for MonitoringSettings {
 }
 
 const DEFAULT_LOCAL_DOMAIN: &str = "localho.st";
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -2717,10 +2756,14 @@ impl Default for AppSettings {
             shield: ShieldSettings::default(),
             setup_complete: false,
             require_mfa_for_admins: false,
+            require_mfa_for_all_users: false,
+            session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
+            private_server: PrivateServerSettings::default(),
             self_update: None,
             console_version: None,
+            serve_profile: None,
         }
     }
 }
@@ -2836,24 +2879,6 @@ impl Default for DockerRegistrySettings {
     }
 }
 
-impl Default for SecurityHeadersSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            preset: "moderate".to_string(),
-            content_security_policy: Some(
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'".to_string()
-            ),
-            x_frame_options: "SAMEORIGIN".to_string(),
-            x_content_type_options: "nosniff".to_string(),
-            x_xss_protection: "1; mode=block".to_string(),
-            strict_transport_security: "max-age=31536000; includeSubDomains".to_string(),
-            referrer_policy: "strict-origin-when-cross-origin".to_string(),
-            permissions_policy: Some("geolocation=(), microphone=(), camera=()".to_string()),
-        }
-    }
-}
-
 impl Default for RateLimitSettings {
     fn default() -> Self {
         Self {
@@ -2873,57 +2898,6 @@ impl Default for DiskSpaceAlertSettings {
             threshold_percent: 80,       // Alert at 80% usage
             check_interval_seconds: 300, // Check every 5 minutes
             monitor_path: None,          // Monitor all mounted disks by default
-        }
-    }
-}
-
-impl SecurityHeadersSettings {
-    /// Strict preset for maximum security
-    pub fn strict() -> Self {
-        Self {
-            enabled: true,
-            preset: "strict".to_string(),
-            content_security_policy: Some(
-                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'".to_string()
-            ),
-            x_frame_options: "DENY".to_string(),
-            x_content_type_options: "nosniff".to_string(),
-            x_xss_protection: "1; mode=block".to_string(),
-            strict_transport_security: "max-age=63072000; includeSubDomains; preload".to_string(),
-            referrer_policy: "no-referrer".to_string(),
-            permissions_policy: Some("geolocation=(), microphone=(), camera=(), payment=(), usb=()".to_string()),
-        }
-    }
-
-    /// Permissive preset for development/compatibility
-    pub fn permissive() -> Self {
-        Self {
-            enabled: true,
-            preset: "permissive".to_string(),
-            content_security_policy: Some(
-                "default-src *; script-src * 'unsafe-inline' 'unsafe-eval'; style-src * 'unsafe-inline'; img-src * data:; font-src * data:".to_string()
-            ),
-            x_frame_options: "SAMEORIGIN".to_string(),
-            x_content_type_options: "nosniff".to_string(),
-            x_xss_protection: "1; mode=block".to_string(),
-            strict_transport_security: "max-age=31536000".to_string(),
-            referrer_policy: "no-referrer-when-downgrade".to_string(),
-            permissions_policy: None,
-        }
-    }
-
-    /// Disabled preset (no security headers)
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            preset: "disabled".to_string(),
-            content_security_policy: None,
-            x_frame_options: String::new(),
-            x_content_type_options: String::new(),
-            x_xss_protection: String::new(),
-            strict_transport_security: String::new(),
-            referrer_policy: String::new(),
-            permissions_policy: None,
         }
     }
 }
@@ -2999,8 +2973,13 @@ impl AppSettings {
                     serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // Another section that does not parse must not reopen a server an
+            // administrator made private.
+            let private_server = PrivateServerSettings::from_document(&value);
             Self {
+                serve_profile: serve_profile::recorded(&value),
                 anonymous_telemetry_enabled,
+                private_server,
                 expose_platform_identity,
                 clickhouse,
                 on_demand_tls,
@@ -3008,7 +2987,7 @@ impl AppSettings {
                 managed_service_healthchecks,
                 preview_gateway,
                 vault_agent_proxy,
-                ..Self::default()
+                ..session_rules::readable_sign_in_rules(&value)
             }
         })
     }
@@ -3370,24 +3349,5 @@ mod cloudflare_new_project_tests {
         let restored = AppSettings::from_json(settings.to_json());
         assert!(restored.bunny_new_projects);
         assert!(!restored.cloudflare_new_projects);
-    }
-}
-
-/// Platform-wide Shield settings (ADR 066, I10).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
-pub struct ShieldSettings {
-    /// Whether what one environment's visitors did counts for every
-    /// environment (D9): addresses and fingerprints learned from events are
-    /// proposed, and an approved proposal applies fleet-wide. Nothing
-    /// applies without an approval. Off, nothing is proposed or applied.
-    pub share_observations: bool,
-}
-
-impl Default for ShieldSettings {
-    fn default() -> Self {
-        Self {
-            share_observations: true,
-        }
     }
 }

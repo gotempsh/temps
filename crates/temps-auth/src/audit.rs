@@ -4,12 +4,30 @@
 use serde::Serialize;
 use temps_core::{AuditContext, AuditOperation};
 
+/// The step a sign-in stopped at, still to be completed before the account
+/// is signed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingLoginStep {
+    SecondFactor,
+    PasswordChange,
+}
+
 // Login audit
 #[derive(Debug, Clone, Serialize)]
 pub struct LoginAudit {
     pub context: AuditContext,
     pub success: bool,
     pub login_method: String,
+    /// Set while the sign-in is not complete, so a reader (the new-network
+    /// check of security notifications) does not take it for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_step: Option<PendingLoginStep>,
+    /// Whether the account held an administrator role when it signed in:
+    /// the role may be gone by the time the row is read. Absent for a pending
+    /// sign-in and when it could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub administrator: Option<bool>,
 }
 
 /// A user refused a pending device login, so the CLI that asked gets no key.
@@ -66,6 +84,13 @@ pub struct UserCreatedAudit {
     pub target_user_id: i32,
     pub username: String,
     pub assigned_roles: Vec<String>,
+    /// How the account came to exist when no administrator created it:
+    /// `oidc_sign_in` for an account created on its first single sign-on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The OIDC provider that signed the account in, for `oidc_sign_in`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +99,14 @@ pub struct UserUpdatedAudit {
     pub target_user_id: i32,
     pub username: String,
     pub new_values: UpdatedFields,
+    /// The address before, when the update changed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_email: Option<String>,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role and its address changed. Absent
+    /// when the roles could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +122,11 @@ pub struct UserDeletedAudit {
     pub username: String,
     pub email: String,
     pub name: String,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role. Absent when that could not be
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +136,11 @@ pub struct UserRestoredAudit {
     pub username: String,
     pub email: String,
     pub name: String,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role. Absent when that could not be
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 // Role management audits
@@ -107,6 +150,13 @@ pub struct RoleAssignedAudit {
     pub username: String,
     pub target_user_id: i32,
     pub role: String,
+    /// How the role was given when no administrator assigned it:
+    /// `oidc_sign_in` for a role an OIDC role mapping gave at sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The OIDC provider whose role mapping gave the role, for `oidc_sign_in`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +165,12 @@ pub struct RoleRemovedAudit {
     pub username: String,
     pub target_user_id: i32,
     pub role: String,
+    /// See [`RoleAssignedAudit::source`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// See [`RoleAssignedAudit::provider_name`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
 }
 
 // MFA audits
@@ -142,6 +198,9 @@ pub struct MfaSetupStartedAudit {
 pub struct MfaVerifiedAudit {
     pub context: AuditContext,
     pub username: String,
+    /// See [`LoginAudit::administrator`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub administrator: Option<bool>,
 }
 
 /// Records attempts to elevate an authenticated browser session before a
@@ -174,6 +233,11 @@ pub struct AdminPasswordResetAudit {
     pub context: AuditContext,
     pub target_user_id: i32,
     pub username: String,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role. Absent when that could not be
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 // An administrator removed another user's second factor (the user lost both
@@ -220,6 +284,8 @@ pub struct ApiKeyCreatedAudit {
     pub environment_id: Option<i32>,
     pub role_type: String,
     pub permissions: Option<Vec<String>>,
+    /// The source networks the key may be used from; `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key rotation audit. Rotation invalidates the old secret and mints a new
@@ -230,6 +296,14 @@ pub struct ApiKeyRotatedAudit {
     pub context: AuditContext,
     pub api_key_id: i32,
     pub api_key_name: String,
+    pub role_type: String,
+    pub permissions: Option<Vec<String>>,
+    /// The key's expiry after the rotation, which an API key that rotates it
+    /// can bring forward to its own.
+    pub expires_at: Option<temps_core::UtcDateTime>,
+    /// The source networks the key may be used from after the rotation, which
+    /// an API key that rotates it can narrow to its own; `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key update audit. A rename, deactivation or new expiry changes how
@@ -240,10 +314,14 @@ pub struct ApiKeyUpdatedAudit {
     pub context: AuditContext,
     pub api_key_id: i32,
     pub api_key_name: String,
-    /// The fields the request set: `name`, `is_active`, `expires_at`.
+    /// The fields the request set: `name`, `is_active`, `expires_at`,
+    /// `allowed_cidrs`.
     pub changed_fields: Vec<&'static str>,
     pub is_active: bool,
     pub expires_at: Option<temps_core::UtcDateTime>,
+    /// The source networks the key may be used from after the change;
+    /// `None`: any address.
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 // API key deletion audit. Deleting a key revokes it permanently; the id, name
@@ -278,6 +356,9 @@ pub struct OidcProviderCreatedAudit {
     /// non-Okta user get an account auto-linked?" should be able to
     /// answer it from this payload alone.
     pub trust_idp_email: bool,
+    /// Whether a privileged role from this provider's claims waits for an
+    /// administrator's confirmation instead of being granted at sign-in.
+    pub confirm_privileged_roles: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -292,6 +373,13 @@ pub struct OidcProviderUpdatedAudit {
     /// reveals whether `client_secret` was rotated, which is the
     /// single most interesting forensic question.
     pub fields_changed: Vec<String>,
+    /// Users who must link again because the edit pointed the provider at
+    /// another issuer.
+    pub identities_unlinked: u64,
+    /// Role requests the edit withdrew (provider disabled or re-pointed).
+    pub role_requests_withdrawn: u64,
+    /// Sessions and sign-in challenges the edit ended, for the same reasons.
+    pub sessions_revoked: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1097,8 +1185,15 @@ mod failure_audit_tests {
             },
             success: true,
             login_method: "password".to_string(),
+            pending_step: None,
+            administrator: Some(true),
         };
         assert_eq!(audit.user_id(), Some(42));
+        // A completed sign-in says who signed in and names no missing step.
+        let stored: serde_json::Value =
+            serde_json::from_str(&AuditOperation::serialize(&audit).unwrap()).unwrap();
+        assert_eq!(stored["administrator"], true);
+        assert!(stored.get("pending_step").is_none(), "{stored}");
     }
 
     #[test]

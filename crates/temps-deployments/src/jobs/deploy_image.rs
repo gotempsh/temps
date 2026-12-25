@@ -7,6 +7,7 @@
 
 use super::image_source::{DeployImageSource, ExpectedImageIdentity};
 use super::node_image::{copy_node_built_image, NodeImageCopy};
+use super::pull_external_image::RESOLVED_IMAGE_OUTPUT;
 use crate::services::entrypoint_capability::{detect_exec_eperm, EntrypointCapabilityFailure};
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
@@ -22,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use temps_database::DbConnection;
+use temps_deployer::image_admission::ImageAdmission;
 use temps_deployer::{
     ContainerDeployer, ContainerLogConfig, ContainerStatus as DeployerContainerStatus,
     DeployRequest, ImageBuilder, PortMapping, Protocol, ResourceLimits, RestartPolicy,
@@ -32,6 +34,7 @@ use temps_entities::environment_workload_mode::EnvironmentWorkloadMode;
 use tokio::time::{sleep, Duration};
 
 mod image_user;
+mod pinned_image;
 mod replica;
 
 /// An image a node holds under a tag, resolved for a platform the node does
@@ -593,6 +596,9 @@ pub struct DeploymentJobConfig {
     /// (`projects.read_only_root_paths`). `None`, the default, is a writable
     /// one.
     pub read_only_root: Option<temps_workload::ReadOnlyRoot>,
+    /// Whether an image that runs as root fails the deployment
+    /// (`projects.refuse_root_images`) instead of being warned about.
+    pub refuse_root_images: bool,
     /// Environment variables with connection strings rewritten for remote nodes.
     /// Used instead of `environment_variables` when a replica deploys to a worker node
     /// (linked-service container names are replaced with their internal
@@ -619,6 +625,15 @@ pub struct DeploymentJobConfig {
     /// egress recorder, from the environment's `egress_recording`. Replicas
     /// on a worker are never given this host's recorder.
     pub recorded_egress: crate::services::egress_recording::RecordedEgress,
+    /// How replicas receive the variables that hold credentials, from the
+    /// environment's `credential_delivery` (ADR-137). `Env` (the default)
+    /// is the request exactly as before; `File` moves them out of the
+    /// container's configured environment into `/run/secrets`, whichever
+    /// host or runtime creates the container.
+    pub credential_delivery: temps_workload_env::CredentialDelivery,
+    /// The variables whose owner marked them secret. Under `File` they are
+    /// delivered as files whatever they are called. Names only.
+    pub secret_variables: std::collections::BTreeSet<String>,
     /// Anti-affinity: avoid placing two replicas on the same node.
     /// When true, the scheduler spreads replicas across different nodes.
     pub anti_affinity: bool,
@@ -651,11 +666,14 @@ pub struct DeploymentJobConfig {
 /// (ADR 045) is not a detail of the deploy call, it is the thing the executing
 /// host's self-report is checked against, and a bare `bool` at a seven-argument
 /// call site is exactly how that check would end up inverted.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReplicaTarget<'a> {
     assignment: &'a crate::services::NodeAssignment,
     /// Whether the scheduler gated this placement on the host Docker socket.
     docker_socket_required: bool,
+    /// The image store of the node that creates the replica, `None` when that
+    /// is a control plane without one.
+    image_store: Option<Arc<dyn ImageBuilder>>,
 }
 
 fn has_explicit_placement_constraints(
@@ -692,10 +710,13 @@ impl Default for DeploymentJobConfig {
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
             read_only_root: None,
+            refuse_root_images: false,
             remote_environment_variables: None,
             cross_node_service_blockers: Vec::new(),
             cluster_dns_hosts: Default::default(),
             recorded_egress: Default::default(),
+            credential_delivery: Default::default(),
+            secret_variables: Default::default(),
             anti_affinity: true,
             exclude_node_ids: Vec::new(),
             workload_mode: Default::default(),
@@ -739,6 +760,8 @@ pub struct DeployImageJob {
     /// This host's egress recorder, told about a steered replica as soon as
     /// it is created so its first connection already finds it.
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on the image, asked before every create.
+    image_admission: Option<Arc<dyn ImageAdmission>>,
     /// ADR-055: set for `shadow`/`enforce` environments only.
     workload_plane: Option<WorkloadPlaneDeploy>,
     log_id: Option<String>,
@@ -1431,13 +1454,20 @@ async fn wait_for_non_http_probe_observing(
                             }
                             // Runtime errors can contain command diagnostics too. Keep
                             // those in the authorized log, never in a persisted reason.
-                            let reason = if matches!(
-                                error,
-                                temps_deployer::DeployerError::ExecTimeout { .. }
-                            ) {
-                                "timeout; candidate requires stop-only cleanup"
-                            } else {
-                                "runtime could not complete the command; inspect authorized job logs"
+                            // A host policy refusal holds only the machine and the
+                            // capability, and is the one cause the operator must act
+                            // on elsewhere, so it is stated (ADR-135).
+                            let reason = match &error {
+                                temps_deployer::DeployerError::ExecTimeout { .. } => {
+                                    "timeout; candidate requires stop-only cleanup".to_string()
+                                }
+                                temps_deployer::DeployerError::HostPolicyDenied { source } => {
+                                    format!(
+                                        "{source} Use an http, tcp or process health check on this machine."
+                                    )
+                                }
+                                _ => "runtime could not complete the command; inspect authorized job logs"
+                                    .to_string(),
                             };
                             return Err(WorkflowError::JobExecutionFailed(format!(
                                 "Container {container_id} exec probe failed: {reason}"
@@ -1610,6 +1640,7 @@ impl DeployImageJob {
             container_deployer,
             node_scheduler: None,
             egress_recorder: None,
+            image_admission: None,
             workload_plane: None,
             log_id: None,
             log_service: None,
@@ -1695,6 +1726,11 @@ impl DeployImageJob {
         recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
     ) -> Self {
         self.egress_recorder = recorder;
+        self
+    }
+
+    pub fn with_image_admission(mut self, admission: Option<Arc<dyn ImageAdmission>>) -> Self {
+        self.image_admission = admission;
         self
     }
 
@@ -2412,8 +2448,8 @@ impl DeployImageJob {
         )
         .await;
         match copied {
-            Ok(NodeImageCopy::AlreadyPresent) => Ok(()),
-            Ok(NodeImageCopy::Transferred) => {
+            Ok(NodeImageCopy::AlreadyPresent(_)) => Ok(()),
+            Ok(NodeImageCopy::Transferred(_)) => {
                 self.log(
                     context,
                     format!(
@@ -2499,7 +2535,7 @@ impl DeployImageJob {
         context: &WorkflowContext,
         builder_node_id: Option<i32>,
         target_node_id: Option<i32>,
-    ) -> Result<(), WorkflowError> {
+    ) -> Result<String, WorkflowError> {
         self.ensure_worker_image_on_remote(
             image_tag,
             None,
@@ -2528,6 +2564,11 @@ impl DeployImageJob {
     /// builder, and a builder that now serves something else under the tag
     /// (a node re-registered by another machine, a tag rebuilt since) is
     /// refused rather than trusted.
+    ///
+    /// Returns the name the node knows the image by. That is `image_tag`,
+    /// except for an image asked for by digest that the node could not pull
+    /// and received from this server: an archive carries no digest, only a
+    /// tag.
     #[allow(clippy::too_many_arguments)]
     async fn ensure_worker_image_on_remote(
         &self,
@@ -2538,7 +2579,8 @@ impl DeployImageJob {
         context: &WorkflowContext,
         builder_node_id: Option<i32>,
         target_node_id: Option<i32>,
-    ) -> Result<(), WorkflowError> {
+    ) -> Result<String, WorkflowError> {
+        let held = || image_tag.to_string();
         if let (Some(_), Some(expected)) = (builder_node_id, expected_image_id) {
             if let Ok(cached) = remote.inspect_image(image_tag).await {
                 if super::node_image::same_image_id(&cached.id, expected) {
@@ -2551,7 +2593,8 @@ impl DeployImageJob {
                         &cached.platform,
                         platform.as_deref(),
                         node_name,
-                    );
+                    )
+                    .map(|()| held());
                 }
             }
         }
@@ -2591,7 +2634,7 @@ impl DeployImageJob {
                 node_name,
             )?;
             if Some(builder_id) == target_node_id {
-                return Ok(());
+                return Ok(held());
             }
             // Existence is insufficient: a cached tag can refer to a stale
             // image or another architecture. Only reuse the inspected identity.
@@ -2602,7 +2645,8 @@ impl DeployImageJob {
                         &cached.platform,
                         platform.as_deref(),
                         node_name,
-                    );
+                    )
+                    .map(|()| held());
                 }
             }
             self.transfer_node_built_image(image_tag, builder_id, remote, node_name, context)
@@ -2622,7 +2666,8 @@ impl DeployImageJob {
                 &imported.platform,
                 platform.as_deref(),
                 node_name,
-            );
+            )
+            .map(|()| held());
         }
         // Refuse to ship an image the node cannot execute. Without this the
         // tar transfers fine, `docker load` succeeds, and the container dies
@@ -2652,7 +2697,7 @@ impl DeployImageJob {
                             ),
                         )
                         .await?;
-                        return Ok(());
+                        return Ok(held());
                     }
                     Some(mismatch) => {
                         self.log_at(
@@ -2670,6 +2715,17 @@ impl DeployImageJob {
                 }
             }
             Ok(false) => {
+                if let Some(name) = self.sent_copy_on_node(image_tag, remote, context).await {
+                    self.log(
+                        context,
+                        format!(
+                            "Image '{image_tag}' was sent to node '{node_name}' before; using \
+                             that copy ('{name}')"
+                        ),
+                    )
+                    .await?;
+                    return Ok(name);
+                }
                 self.log(
                     context,
                     format!(
@@ -2731,9 +2787,10 @@ impl DeployImageJob {
                                 .verify_replaced_image_platform(
                                     image_tag, remote, node_name, context,
                                 )
-                                .await;
+                                .await
+                                .map(|()| held());
                         }
-                        return Ok(());
+                        return Ok(held());
                     }
                     Err(e) => e,
                 };
@@ -2763,15 +2820,22 @@ impl DeployImageJob {
                     ),
                 )
                 .await?;
+                let exported = self.name_to_export(image_tag, node_name, context).await?;
+                // A digest cannot name an imported image, and the exported
+                // tag would become another image with the next one sent.
+                let held_as = temps_docker_util::image_reference::transferred_name(image_tag)
+                    .unwrap_or_else(|| exported.clone());
                 return self
                     .transfer_image_via_import(
-                        image_tag,
+                        &exported,
+                        &held_as,
                         Some(&verified_image_id),
                         remote,
                         node_name,
                         context,
                     )
-                    .await;
+                    .await
+                    .map(|()| held_as);
             }
             DeployImageSource::ControlPlaneLocal => {
                 if let Some(reason) = self.control_plane_export_blocker(image_tag).await {
@@ -2797,8 +2861,93 @@ impl DeployImageJob {
             }
         }
 
-        self.transfer_image_via_import(image_tag, None, remote, node_name, context)
+        self.transfer_image_via_import(image_tag, image_tag, None, remote, node_name, context)
             .await
+            .map(|()| held())
+    }
+
+    /// The name of the copy of `image_tag` an earlier transfer left on the
+    /// node. The node does not know that copy by its registry digest, and a
+    /// tag of that name can also come from the registry, so the copy counts
+    /// only when its content is the image asked for. `None` when there is no
+    /// such copy, or none the node can run.
+    async fn sent_copy_on_node(
+        &self,
+        image_tag: &str,
+        remote: &Arc<temps_deployer::remote::RemoteNodeDeployer>,
+        context: &WorkflowContext,
+    ) -> Option<String> {
+        use temps_docker_util::image_reference::{is_content_of, transferred_name};
+
+        let name = transferred_name(image_tag)?;
+        if !matches!(remote.image_exists(&name).await, Ok(true)) {
+            return None;
+        }
+        let held = remote.image_identity(&name).await.ok()?;
+        let is_the_image = is_content_of(image_tag, &held.id, &held.repo_digests)
+            || self
+                .expected_image_identity(context)
+                .is_some_and(|expected| expected.matches(&held));
+        if !is_the_image {
+            tracing::warn!(
+                image = %image_tag,
+                node = %remote.node_name(),
+                held_as = %name,
+                held_id = %held.id,
+                "Not using the node's copy: nothing but its name says it is this image"
+            );
+            return None;
+        }
+        self.node_image_platform_mismatch(&name, remote)
+            .await
+            .is_none()
+            .then_some(name)
+    }
+
+    /// The name this server's copy of `image_tag` can be sent to a node under.
+    async fn name_to_export(
+        &self,
+        image_tag: &str,
+        node_name: &str,
+        context: &WorkflowContext,
+    ) -> Result<String, WorkflowError> {
+        let tags = match self.image_builder.as_ref() {
+            Some(image_builder) if image_tag.contains('@') => image_builder
+                .inspect_image(image_tag)
+                .await
+                .map(|image| image.tags)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if let Some(name) = temps_docker_util::image_reference::name_to_export(image_tag, &tags) {
+            return Ok(name);
+        }
+        // The copy here has a digest but no tag, for example once its tag was
+        // pulled again and names a newer image. A node cannot load an archive
+        // that names nothing, so the copy gets the name the node will use.
+        let named = match (
+            self.image_builder.as_ref(),
+            temps_docker_util::image_reference::transferred_name(image_tag),
+        ) {
+            (Some(image_builder), Some(name)) => image_builder
+                .tag_image(image_tag, &name)
+                .await
+                .map(|()| name)
+                .map_err(|error| error.to_string()),
+            _ => Err("no name can be made for it".to_string()),
+        };
+        let reason = match named {
+            Ok(name) => return Ok(name),
+            Err(reason) => reason,
+        };
+        let msg = format!(
+            "Image '{image_tag}' cannot be sent to node '{node_name}' from this server: the copy \
+             here has a digest but no tag, and naming it failed ({reason}). Make sure the node \
+             can reach the registry"
+        );
+        self.log_at(context, LogLevel::Error, format!("ERROR: {msg}"))
+            .await?;
+        Err(WorkflowError::JobExecutionFailed(msg))
     }
 
     /// After a control-plane image is imported on a worker, the image the
@@ -2896,11 +3045,14 @@ impl DeployImageJob {
     /// image: the tag is re-resolved by `docker save`, so a re-point between
     /// verification and export would otherwise ship a different image.
     ///
+    /// The node keeps the image as `held_as`.
+    ///
     /// Every import ends with [`Self::verify_imported_image_platform`], so no
     /// caller can deliver an image the node cannot run.
     async fn transfer_image_via_import(
         &self,
         image_tag: &str,
+        held_as: &str,
         expected_image_id: Option<&str>,
         remote: &Arc<temps_deployer::remote::RemoteNodeDeployer>,
         node_name: &str,
@@ -2967,7 +3119,7 @@ impl DeployImageJob {
         )
         .await?;
 
-        let import_result = remote.import_image(tar_path.clone(), image_tag).await;
+        let import_result = remote.import_image(tar_path.clone(), held_as).await;
 
         if let Err(error) = scratch.remove().await {
             tracing::warn!(%error, "Failed to remove the archive of a transferred image");
@@ -2991,7 +3143,7 @@ impl DeployImageJob {
         )
         .await?;
 
-        self.verify_imported_image_platform(image_tag, remote, node_name, context)
+        self.verify_imported_image_platform(held_as, remote, node_name, context)
             .await
     }
 
@@ -3870,6 +4022,7 @@ impl DeployImageJob {
             None
         };
 
+        let mut image_output = std::borrow::Cow::Borrowed(image_output);
         for (replica_index, assignment) in node_assignments.iter().enumerate() {
             // The tag this replica deploys. Reassigned below for remote nodes
             // whose architecture only becomes known after querying the agent.
@@ -3886,6 +4039,8 @@ impl DeployImageJob {
             )
             .await?;
 
+            // The image store of the node that creates this replica.
+            let image_store: Option<Arc<dyn ImageBuilder>>;
             // Select deployer based on node assignment
             let deployer: Arc<dyn ContainerDeployer> = match assignment {
                 crate::services::NodeAssignment::Local => {
@@ -3918,6 +4073,7 @@ impl DeployImageJob {
                         context,
                     )
                     .await?;
+                    image_store = self.image_builder.clone();
                     match plane_deployer.as_ref() {
                         Some(plane_deployer) => plane_deployer.clone(),
                         None => self.container_deployer.clone(),
@@ -4001,18 +4157,37 @@ impl DeployImageJob {
                         .tag_for_platform(node_platform.as_deref())
                         .to_string();
 
+                    // The first worker to pull a tag nobody looked up yet
+                    // settles which image it names, for every replica.
+                    if let Some(pinned) = self
+                        .pin_on_worker(
+                            &replica_image_tag,
+                            replica_index,
+                            &remote,
+                            node_name,
+                            context,
+                        )
+                        .await?
+                    {
+                        image_output.to_mut().image_tag = pinned.clone();
+                        replica_image_tag = pinned;
+                    }
                     // Transfer image to remote node if it doesn't already exist there
-                    self.ensure_worker_image_on_remote(
-                        &replica_image_tag,
-                        image_output.expected_image_id_for_tag(&replica_image_tag),
-                        &remote,
-                        node_name,
-                        context,
-                        image_output.builder_node_for_tag(&replica_image_tag),
-                        assignment.node_id(),
-                    )
-                    .await?;
+                    let builder_node_id = image_output.builder_node_for_tag(&replica_image_tag);
+                    let held = self
+                        .ensure_worker_image_on_remote(
+                            &replica_image_tag,
+                            image_output.expected_image_id_for_tag(&replica_image_tag),
+                            &remote,
+                            node_name,
+                            context,
+                            builder_node_id,
+                            assignment.node_id(),
+                        )
+                        .await?;
+                    replica_image_tag = held;
 
+                    image_store = Some(remote.clone());
                     if enforce {
                         // The worker's agent stays the deployer of every
                         // operation after the create.
@@ -4033,6 +4208,7 @@ impl DeployImageJob {
                     ReplicaTarget {
                         assignment,
                         docker_socket_required,
+                        image_store,
                     },
                 )
                 .await
@@ -4292,10 +4468,13 @@ impl WorkflowTask for DeployImageJob {
             BuildImageOutput::from_context(&context, &self.build_job_id)?
         };
 
-        // Advisory, once per deployment, before any replica starts: which
-        // user the image runs as, warned about when it is root.
+        let image_output = self.pin_registry_image(image_output, &context).await?;
+
+        // Once per deployment, before any replica starts: which user the
+        // image runs as. Root is warned about, or refused by the project,
+        // which also has each node's own copy checked before a replica starts.
         self.check_and_record_image_user(&image_output, &context)
-            .await;
+            .await?;
 
         // Apply .temps.yaml health config if the build job found one.
         // The BuildImageJob reads .temps.yaml and stores health_check_path as an output.
@@ -4882,6 +5061,8 @@ pub struct DeployImageJobBuilder {
     config: DeploymentJobConfig,
     node_scheduler: Option<Arc<crate::services::NodeScheduler>>,
     egress_recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on the image, asked before every create.
+    image_admission: Option<Arc<dyn ImageAdmission>>,
     workload_plane: Option<WorkloadPlaneDeploy>,
     log_id: Option<String>,
     log_service: Option<Arc<LogService>>,
@@ -4978,6 +5159,7 @@ impl DeployImageJobBuilder {
             },
             node_scheduler: None,
             egress_recorder: None,
+            image_admission: None,
             workload_plane: None,
             log_id: None,
             log_service: None,
@@ -5223,6 +5405,13 @@ impl DeployImageJobBuilder {
         self
     }
 
+    /// Whether the project refuses images that run as root
+    /// (`projects.refuse_root_images`).
+    pub fn refuse_root_images(mut self, refuse: bool) -> Self {
+        self.config.refuse_root_images = refuse;
+        self
+    }
+
     /// The isolation `enforce` replicas request (ADR-055 Phase 10).
     pub fn workload_isolation(mut self, isolation: temps_workload::Isolation) -> Self {
         self.config.workload_isolation = isolation;
@@ -5276,6 +5465,23 @@ impl DeployImageJobBuilder {
         self
     }
 
+    /// Set how replicas receive credentials (the environment's
+    /// `credential_delivery`).
+    pub fn credential_delivery(
+        mut self,
+        delivery: temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery,
+    ) -> Self {
+        self.config.credential_delivery =
+            crate::services::credential_delivery::workload_delivery(delivery);
+        self
+    }
+
+    /// Name the variables whose owner marked them secret.
+    pub fn secret_variables(mut self, names: std::collections::BTreeSet<String>) -> Self {
+        self.config.secret_variables = names;
+        self
+    }
+
     /// Set this host's egress recorder, which a steered replica is
     /// announced to when it is created.
     pub fn egress_recorder(
@@ -5283,6 +5489,13 @@ impl DeployImageJobBuilder {
         recorder: Option<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
     ) -> Self {
         self.egress_recorder = recorder;
+        self
+    }
+
+    /// Set the plugin asked before a container is created, when one is
+    /// registered. See [`ImageAdmission`].
+    pub fn image_admission(mut self, admission: Option<Arc<dyn ImageAdmission>>) -> Self {
+        self.image_admission = admission;
         self
     }
 
@@ -5351,7 +5564,9 @@ impl DeployImageJobBuilder {
         if let Some(scheduler) = self.node_scheduler {
             job = job.with_node_scheduler(scheduler);
         }
-        job = job.with_egress_recorder(self.egress_recorder);
+        job = job
+            .with_egress_recorder(self.egress_recorder)
+            .with_image_admission(self.image_admission);
         if let Some(workload_plane) = self.workload_plane {
             job = job.with_workload_plane(workload_plane);
         }
