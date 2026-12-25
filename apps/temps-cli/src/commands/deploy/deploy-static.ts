@@ -230,7 +230,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
     } else {
       newline()
       info('Deployment running in background')
-      info(`Check status with: temps deployments status --project ${projectName} --deployment-id ${deployment.id}`)
+      info(`Check status with: temps deployments status --project ${projectId} --deployment-id ${deployment.id}`)
       newline()
       success('Static deployment initiated successfully!')
       newline()

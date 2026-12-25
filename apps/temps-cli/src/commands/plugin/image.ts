@@ -12,10 +12,8 @@ import {
 } from "../../api/sdk.gen.js";
 import { requireAuth } from "../../config/store.js";
 import { client, setupClient, getErrorMessage } from "../../lib/api-client.js";
-import {
-  markDeploymentResult,
-  watchDeployment,
-} from "../../lib/deployment-watcher.jsx";
+import { watchDeployment } from "../../lib/deployment-watcher.jsx";
+import { EXIT_FAILURE, EXIT_OUTCOME_UNKNOWN } from "../../utils/exit-status.js";
 import { normalizeEnvironmentsResponse } from "../deploy/target.js";
 import {
   checkImageExists,
@@ -437,12 +435,11 @@ async function addFromImage(options: PluginImageOptions) {
       projectName: found.slug,
       plugin: true,
     });
-    if (deployed.statusUnknown) {
-      markDeploymentResult(deployed);
+    if (deployed.statusUnknown)
       throw new PluginCommandError(
         `Deployment ${deployment.id} of ${found.slug} was started, but its status could not be read${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. Once the deployment is live, run this again with --project ${found.slug}.`,
+        EXIT_OUTCOME_UNKNOWN,
       );
-    }
     if (!deployed.success)
       throw new PluginCommandError(
         `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and run this again with --project ${found.slug}.`,
@@ -498,6 +495,7 @@ async function addFromImage(options: PluginImageOptions) {
       setAside
         ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. Run this again with --project ${setAside.slug}, or give the service back with temps plugin release-service --project ${setAside.id}.`
         : message,
+      error instanceof PluginCommandError ? error.exitCode : EXIT_FAILURE,
     );
   }
 }

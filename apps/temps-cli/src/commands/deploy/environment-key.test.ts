@@ -179,9 +179,9 @@ describe('where to follow a deployment in the background', () => {
     expect(status.requests).toEqual(['GET /projects/7/deployments/42'])
   })
 
-  test('names the project by its slug when the key may read it', async () => {
+  test('names the project by ID when the key may read it, but not by its slug', async () => {
     const started = await run(args, confined({ 'GET /projects/7': { id: 7, slug: 'web', name: 'web' } }))
-    expect(started.stdout).toContain('temps deployments status --project web --deployment-id 42')
+    expect(started.stdout).toContain('temps deployments status --project 7 --deployment-id 42')
   })
 
   test('deployments status says a refusal is one', async () => {
@@ -211,5 +211,23 @@ describe('a deployment that was started and cannot be followed', () => {
     const background = await run([...args, '--no-wait'], routes)
     expect(background.requests).not.toContain('GET /projects/7/deployments/42')
     expect(background.exitCode).toBe(0)
+  })
+
+  test('drop exits 3 too, and keeps the project it created', async () => {
+    const candidate = { preset: 'static', label: 'Static', directory: '.', confidence: 'high', reason: 'index.html', isStatic: true }
+    const status = (answer: MockRoute) => ({
+      'POST /drop/inspect': { suggestedName: 'web', candidates: [candidate] },
+      'POST /projects': { id: 7, slug: 'web' },
+      'GET /projects/7/environments': [{ id: 9, name: 'production' }],
+      'POST /projects/7/upload/static': { id: 5 },
+      'POST /projects/7/environments/9/deploy/static': { id: 42, slug: 'web-1' },
+      'GET /projects/7/deployments/42': answer,
+    })
+    const refused = await run(['drop', site], status(outOfScope))
+    expect(refused.error).toBeUndefined()
+    expect(refused.requests).toContain('GET /projects/7/deployments/42')
+    expect(refused.requests.filter((request) => request.startsWith('DELETE'))).toEqual([])
+    expect(refused.exitCode).toBe(3)
+    expect((await run(['drop', site], status({ id: 42, status: 'failed' }))).exitCode).toBe(1)
   })
 })

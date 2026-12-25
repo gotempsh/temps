@@ -661,7 +661,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   } else {
     newline()
     info('Deployment running in background')
-    info(`Check status with: temps deployments status --project ${projectName} --deployment-id ${deployment.id}`)
+    info(`Check status with: temps deployments status --project ${projectId} --deployment-id ${deployment.id}`)
     newline()
     success('Local image deployment initiated successfully!')
     newline()

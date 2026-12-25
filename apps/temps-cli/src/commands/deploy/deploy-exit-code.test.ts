@@ -13,6 +13,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerDeployCommands } from './index.js'
+import { registerUpCommand } from '../up/index.js'
 import { runWithApi, type MockRoute } from '../../lib/mock-api.js'
 
 const GIT_PROJECT = {
@@ -103,6 +104,20 @@ describe('temps deploy (git) exit status', () => {
     )
     expect(after.stdout + after.stderr).toContain('its status could not be read')
     expect(after.exitCode).toBe(3)
+  }, 90_000)
+
+  test('temps up exits like temps deploy: 3 when unknown, 1 when failed', async () => {
+    const up = (extra: Record<string, MockRoute> = {}, status = 'failed') =>
+      runWithApi(registerUpCommand, ['up', '-p', 'web', '--yes', '--branch', 'main'], gitDeployRoutes(status, extra))
+    const refused = () => problem(403, 'not allowed')
+
+    const unlisted = await up({ 'GET /projects/7/deployments': refused })
+    expect(unlisted.requests).toContain('POST /projects/7/trigger-pipeline')
+    expect(unlisted.exitCode).toBe(3)
+    const unread = await up({ 'GET /projects/7/deployments/42': refused })
+    expect(unread.requests).toContain('GET /projects/7/deployments/42')
+    expect(unread.exitCode).toBe(3)
+    expect((await up()).exitCode).toBe(1)
   }, 90_000)
 
   test('an --environment the project does not have exits 1 without deploying anywhere', async () => {

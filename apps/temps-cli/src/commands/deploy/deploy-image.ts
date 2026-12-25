@@ -178,7 +178,7 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
     } else {
       newline()
       info('Deployment running in background')
-      info(`Check status with: temps deployments status --project ${projectName} --deployment-id ${deployment.id}`)
+      info(`Check status with: temps deployments status --project ${projectId} --deployment-id ${deployment.id}`)
       newline()
       success('Docker image deployment initiated successfully!')
       newline()
