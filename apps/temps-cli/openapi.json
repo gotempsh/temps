@@ -232404,6 +232404,7 @@
     },
     "/v1/sandboxes/{id}/runtime-environment": {
       "post": {
+        "description": "Needs `sandboxes:runtime_environment` (or `secrets:read`) on top of running\ncommands in the sandbox, and a role on its project that includes it.",
         "operationId": "sandbox_issue_runtime_environment",
         "parameters": [
           {
@@ -232430,7 +232431,7 @@
             "description": "Sandbox has no attached project"
           },
           "403": {
-            "description": "Plaintext secret access is not permitted"
+            "description": "Neither sandboxes:runtime_environment nor secrets:read is held, or the caller's role on the project does not include it"
           },
           "404": {
             "description": "Sandbox or project environment not found"

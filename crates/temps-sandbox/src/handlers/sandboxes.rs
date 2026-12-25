@@ -35,7 +35,10 @@ use temps_sandbox_providers::ExecStream;
 use tokio_stream::wrappers::BroadcastStream;
 use utoipa::ToSchema;
 
-use temps_auth::{permissions::Permission, project_access_guard, project_scope_guard, RequireAuth};
+use temps_auth::{
+    permissions::Permission, project_access_guard, project_permission_guard, project_scope_guard,
+    RequireAuth,
+};
 use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::secret_string::SecretString;
@@ -3381,6 +3384,9 @@ impl std::fmt::Debug for SandboxRuntimeEnvironmentResponse {
 
 /// Issue the same scoped service variables used by a deployment runtime for
 /// the project attached to this sandbox.
+///
+/// Needs `sandboxes:runtime_environment` (or `secrets:read`) on top of running
+/// commands in the sandbox, and a role on its project that includes it.
 #[utoipa::path(
     tag = "Sandboxes",
     operation_id = "sandbox_issue_runtime_environment",
@@ -3389,7 +3395,7 @@ impl std::fmt::Debug for SandboxRuntimeEnvironmentResponse {
     responses(
         (status = 200, description = "Runtime variables issued", body = SandboxRuntimeEnvironmentResponse),
         (status = 400, description = "Sandbox has no attached project"),
-        (status = 403, description = "Plaintext secret access is not permitted"),
+        (status = 403, description = "Neither sandboxes:runtime_environment nor secrets:read is held, or the caller's role on the project does not include it"),
         (status = 404, description = "Sandbox or project environment not found"),
         (status = 409, description = "Linked services expose ambiguous variables"),
         (status = 503, description = "Runtime credential provider unavailable")
@@ -3403,13 +3409,21 @@ pub async fn issue_runtime_environment(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
-    if !auth.has_permission(&Permission::SecretsRead) {
+    let reads_secrets = auth.has_permission(&Permission::SecretsRead);
+    if !reads_secrets && !auth.has_permission(&Permission::SandboxesRuntimeEnvironment) {
         return Err(
             temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
                 .type_("https://temps.sh/probs/insufficient-permissions")
                 .title("Insufficient Permissions")
-                .detail("Issuing sandbox runtime variables requires the secrets:read permission")
-                .value("required_permission", Permission::SecretsRead.to_string())
+                .detail(
+                    "Issuing sandbox runtime variables requires the \
+                     sandboxes:runtime_environment permission (or secrets:read)",
+                )
+                .value(
+                    "required_permission",
+                    Permission::SandboxesRuntimeEnvironment.to_string(),
+                )
+                .value("accepted_fallback", Permission::SecretsRead.to_string())
                 .value("user_role", auth.effective_role.to_string())
                 .build(),
         );
@@ -3421,6 +3435,16 @@ pub async fn issue_runtime_environment(
     if let Some(project_id) = sandbox.project_id {
         project_scope_guard!(auth, project_id);
         project_access_guard!(auth, project_id, state.project_access_checker);
+        // Reading a project is enough to own a sandbox attached to it, but not
+        // to receive its credentials: that takes a role that works in it.
+        if !reads_secrets {
+            project_permission_guard!(
+                auth,
+                SandboxesRuntimeEnvironment,
+                project_id,
+                state.project_access_checker
+            );
+        }
     }
     let user_id = auth.user_id();
     let authorized_project = sandbox.project_id;
