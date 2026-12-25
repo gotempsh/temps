@@ -329,7 +329,7 @@ impl DeploymentService {
                 job_id: Set("deploy_container".to_string()),
                 job_type: Set("DeployImageJob".to_string()),
                 name: Set("Deploy Container".to_string()),
-                description: Set(Some(format!("Promote: deploy image {}", image_name))),
+                description: Set(Some(crate::jobs::describe_taken_over_image("Promote", &image_name))),
                 status: Set(JobStatus::Running),
                 log_id: Set(deploy_log_id.clone()),
                 job_config: Set(None),

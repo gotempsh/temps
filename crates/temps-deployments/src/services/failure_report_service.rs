@@ -269,7 +269,9 @@ impl FailureReportService {
     ) -> Result<Vec<deployment_jobs::Model>, FailureReportError> {
         let jobs = self
             .deployment_service
-            .get_deployment_jobs(project_id, deployment_id)
+            // Not confined to an environment: `ApiKeyScope` refuses the
+            // failure-report routes to environment keys.
+            .get_deployment_jobs(project_id, deployment_id, None)
             .await?;
 
         let idx = jobs
