@@ -74,7 +74,7 @@ impl ExternalService for PostgresService {
     /// - **WAL-G available**: Uses `wal-g backup-push` inside the container. Zero data flows
     ///   through the Temps process. Before the base backup, verifies continuous WAL archiving for PITR.
     /// - **WAL-G not available** (legacy images like `postgres:18-alpine`): Falls back to
-    ///   pg_dump via a sidecar container, streaming to a temp file and uploading to S3.
+    ///   pg_dumpall in a sidecar container, streamed to S3 without a file on the way.
     async fn backup_to_s3(
         &self,
         s3_client: &aws_sdk_s3::Client,

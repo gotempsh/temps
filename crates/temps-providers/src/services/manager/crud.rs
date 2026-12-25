@@ -53,6 +53,8 @@ fn worker_image_change_refusal(service_name: &str, node_id: i32) -> String {
 /// A creation request resolved before anything is written; see
 /// [`ExternalServiceManager::validate_create_request`].
 struct CreationPlan {
+    /// Names the engine that will run, which decides the default image.
+    strategy_key: String,
     strategy: Box<dyn parameter_strategies::ParameterStrategy>,
     /// The validated backend of an S3-compatible service.
     backend_selection: Option<ManagedS3BackendSelection>,
@@ -136,10 +138,13 @@ impl ExternalServiceManager {
         let service_slug = Self::generate_slug(&request.name);
 
         let CreationPlan {
+            strategy_key,
             strategy,
             backend_selection,
             mut parameters,
         } = Self::plan_creation(&request)?;
+        self.check_image_parameter(&strategy_key, &parameters)
+            .await?;
         strategy
             .auto_generate_missing(&mut parameters)
             .map_err(|reason| ExternalServiceError::InternalError { reason })?;
@@ -389,12 +394,15 @@ impl ExternalServiceManager {
     /// engine. Writes nothing and starts nothing, so a caller creating several
     /// resources at once can refuse a bad request before creating any of
     /// them. Name and container conflicts are still only known at creation.
-    pub fn validate_create_request(
+    /// [`ExternalServiceError::SourceRefused`] when its image may not run.
+    pub async fn validate_create_request(
         &self,
         request: &CreateExternalServiceRequest,
     ) -> Result<(), ExternalServiceError> {
         self.ensure_local_placement_allowed(request)?;
-        Self::plan_creation(request).map(|_| ())
+        let plan = Self::plan_creation(request)?;
+        self.check_image_parameter(&plan.strategy_key, &plan.parameters)
+            .await
     }
 
     /// Resolve what a creation request runs and validate its parameters,
@@ -501,6 +509,7 @@ impl ExternalServiceManager {
             &mut parameters,
         )?;
         Ok(CreationPlan {
+            strategy_key,
             strategy,
             backend_selection,
             parameters,
@@ -901,6 +910,11 @@ impl ExternalServiceManager {
         }
         self.ensure_unambiguous_service_name(&service).await?;
         let old_parameters = self.get_service_parameters(service_id).await?;
+        self.check_service_image(
+            &Self::update_strategy_key(&service.service_type, &old_parameters),
+            &new_docker_image,
+        )
+        .await?;
 
         // Get old configuration
         let old_config = ServiceConfig {
@@ -1089,6 +1103,8 @@ impl ExternalServiceManager {
         // or stopping the service when that container would not see the
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
+            self.check_image_parameter(&strategy_key, &existing_params)
+                .await?;
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
                 .await?;
         } else {

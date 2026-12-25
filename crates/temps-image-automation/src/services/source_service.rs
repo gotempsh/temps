@@ -133,11 +133,23 @@ struct RolloutRow {
 
 pub struct ImageSourceService {
     db: Arc<DatabaseConnection>,
+    /// Asked whether an image a scan found may be deployed.
+    workload_sources: temps_core::WorkloadSources,
 }
 
 impl ImageSourceService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+        Self {
+            db,
+            workload_sources: temps_core::WorkloadSources::default(),
+        }
+    }
+
+    /// Ask about the images scans find through `sources`. Without this nothing
+    /// is asked.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
     }
 
     /// The image source of an environment, or `None` when it follows none.
@@ -1048,6 +1060,33 @@ WHERE environment.id = $1
             });
         }
         Ok(())
+    }
+
+    /// Refuse to ask for the deployment of `image` when it may not run in this
+    /// environment, to say why on the source. The deployment itself is asked
+    /// about again when it starts.
+    pub(crate) async fn refuse_disallowed(
+        &self,
+        source: &sources::Model,
+        image: &str,
+    ) -> Result<(), ImageAutomationError> {
+        let scope = temps_core::WorkloadSourceScope {
+            project_id: Some(source.project_id),
+            environment_id: Some(source.environment_id),
+        };
+        let requested = temps_core::WorkloadSource::Image {
+            reference: image.to_string(),
+            role: temps_core::ImageRole::Application,
+        };
+        self.workload_sources
+            .check(scope, &[requested])
+            .await
+            .map_err(|refusal| ImageAutomationError::SourceRefused {
+                project_id: source.project_id,
+                environment_id: source.environment_id,
+                image: image.to_string(),
+                source: refusal,
+            })
     }
 
     /// What the environment runs now and what a new deployment of it should

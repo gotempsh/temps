@@ -30,7 +30,8 @@ use temps_entities::{deployments, environments, projects};
 
 use super::docker_socket::guard_deploy;
 use super::remote_deployments::{
-    deployment_target_problem, load_deployment_project, DeployFromImageRequest,
+    deployment_target_problem, load_deployment_project, resolve_deploy_image,
+    DeployFromImageRequest,
 };
 use super::types::AppState;
 use crate::services::{rebuild_state, DeploymentInsertError};
@@ -379,6 +380,26 @@ impl HandlerCall<'_> {
         saved: Option<&ImageRuntimeConfig>,
         held: ReplayableRequest,
     ) -> Result<Clearance, Problem> {
+        // Nobody is asked to approve an image that is refused anyway. Only a
+        // request that would be held: any other is asked about by the
+        // handler. An uploaded image cannot be held at all.
+        if environment.protected
+            && self.call.approved.is_none()
+            && !request.claim_local
+            && self.state.deployment_service.asks_about_sources()
+        {
+            let (image, _) = resolve_deploy_image(
+                &self.state.remote_deployment_service,
+                environment.project_id,
+                request,
+                saved.map(|saved| saved.image_ref.as_str()),
+            )
+            .await?;
+            self.state
+                .deployment_service
+                .check_requested_image(environment.project_id, environment.id, &image)
+                .await?;
+        }
         let runs = Runs::Named {
             details: image_details(request, saved),
             precondition: image_precondition(request, saved),
@@ -410,6 +431,14 @@ impl HandlerCall<'_> {
         // the same check where the deployment is made.
         if self.call.approved.is_none() {
             guard_deploy(&project.slug, self.call.auth)?;
+            // Nor is anybody asked to approve what a plugin refuses.
+            if let Runs::Again(deployment) = &runs {
+                let rollback = operation == ProtectedOperation::Rollback;
+                self.state
+                    .deployment_service
+                    .check_reuse(&project, deployment, environment.id, rollback)
+                    .await?;
+            }
         }
         let (mut details, precondition) = match runs {
             Runs::Named {
@@ -1379,6 +1408,32 @@ mod tests {
                 "{handler} asks before its permission checks"
             );
             assert!(asked < acted, "{handler} acts before it asks");
+        }
+    }
+
+    /// Nobody is asked to approve an image or a source that a plugin refuses.
+    #[test]
+    fn a_deployment_is_checked_for_its_sources_before_it_is_held() {
+        let source = include_str!("protected_environment.rs");
+        for (function, check, held) in [
+            (
+                "pub(crate) async fn deploy_image(",
+                ".check_requested_image(",
+                "self.ask(ProtectedOperation::Deploy",
+            ),
+            (
+                "    async fn ask(",
+                ".check_reuse(",
+                "require(self.call, operation",
+            ),
+        ] {
+            let start = source
+                .find(function)
+                .unwrap_or_else(|| panic!("{function}"));
+            let body = &source[start..];
+            let checked = body.find(check).unwrap_or_else(|| panic!("{check}"));
+            let asked = body.find(held).unwrap_or_else(|| panic!("{held}"));
+            assert!(checked < asked, "{function}");
         }
     }
 }

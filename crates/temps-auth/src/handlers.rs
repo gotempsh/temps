@@ -2121,6 +2121,7 @@ async fn assign_role(
         (status = 400, description = "Invalid input"),
         (status = 403, description = "users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`); with a `password` it cannot wait and is refused (`APPROVAL_NOT_AVAILABLE`)"),
         (status = 409, description = "An account already uses that email address, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 428, description = "This installation asks for the second factor before creating a user"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2466,6 +2467,7 @@ async fn update_self(
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Invalid input, including an email that is not a valid address"),
         (status = 409, description = "Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 428, description = "This installation asks for the second factor before changing somebody's email address (`STEP_UP_REQUIRED`)"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2590,6 +2592,7 @@ async fn update_user(
         (status = 404, description = "User not found"),
         (status = 400, description = "User is not deleted"),
         (status = 409, description = "The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 428, description = "This installation asks for the second factor before restoring a user (`STEP_UP_REQUIRED`)"),
         (status = 403, description = "Forbidden - Non-admin attempt, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Internal server error")
@@ -2811,7 +2814,7 @@ async fn reset_user_password(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa), or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User not found"),
-        (status = 409, description = "User is deleted, has no MFA enrolled, or is the only administrator who can sign in, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 409, description = "User is deleted, has no MFA enrolled, or is the only administrator who has MFA while require_mfa_for_all_users and require_mfa_for_admins are on, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -4045,6 +4048,69 @@ mod tests {
                 Err(problem) => assert_problem_status(problem, StatusCode::FORBIDDEN),
             }
         }
+    }
+
+    /// Where the second factor is asked for before a user is created, none is
+    /// until it is given.
+    #[tokio::test]
+    async fn creating_a_user_waits_for_the_second_factor() {
+        struct AskFirst;
+
+        #[async_trait]
+        impl temps_core::SensitiveActionAuthorizer for AskFirst {
+            async fn authorize(
+                &self,
+                action: &temps_core::SensitiveAction,
+                _principal: &temps_core::SensitiveActionPrincipal,
+            ) -> Result<
+                temps_core::SensitiveActionDecision,
+                temps_core::SensitiveActionAuthorizationError,
+            > {
+                assert_eq!(*action, temps_core::SensitiveAction::CreateUser);
+                Ok(temps_core::SensitiveActionDecision::RequireVerification {
+                    mfa_setup_required: false,
+                })
+            }
+        }
+
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let state = AuthState::new(
+            db.clone(),
+            Arc::new(NoopAuditLogger),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "handler-regression-test",
+            )),
+            Arc::new(temps_core::CookieCrypto::from_bytes(&[7; 32])),
+            Arc::new(NoopNotificationService),
+            Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+        )
+        .with_sensitive_action_authorizer(Arc::new(AskFirst));
+        let result = create_user(
+            State(Arc::new(state)),
+            RequireAuth(AuthContext::new_persisted_session(
+                test_user(1),
+                Role::Admin,
+                11,
+            )),
+            Extension(request_metadata()),
+            None,
+            held_json(CreateUserRequest {
+                username: "provisioned-user".to_string(),
+                email: Some("provisioned@example.com".to_string()),
+                password: Some("a-valid-passphrase".to_string()),
+                roles: vec!["user".to_string()],
+                must_change_password: true,
+            }),
+        )
+        .await;
+        match result {
+            Ok(_) => panic!("a user was created without the second factor"),
+            Err(problem) => assert_problem_status(problem, StatusCode::PRECONDITION_REQUIRED),
+        }
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the state was dropped"))
+            .into_transaction_log();
+        assert!(log.is_empty(), "the database was reached: {log:?}");
     }
 
     #[tokio::test]

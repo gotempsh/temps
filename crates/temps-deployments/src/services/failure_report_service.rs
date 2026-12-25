@@ -269,7 +269,9 @@ impl FailureReportService {
     ) -> Result<Vec<deployment_jobs::Model>, FailureReportError> {
         let jobs = self
             .deployment_service
-            .get_deployment_jobs(project_id, deployment_id)
+            // Not confined to an environment: `ApiKeyScope` refuses the
+            // failure-report routes to environment keys.
+            .get_deployment_jobs(project_id, deployment_id, None)
             .await?;
 
         let idx = jobs
@@ -620,7 +622,7 @@ async fn post_report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -784,7 +786,7 @@ mod tests {
 
     /// Collects what a `fmt` subscriber writes, so a test can assert a log line.
     #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct CapturedLogs(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for CapturedLogs {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -815,7 +817,7 @@ mod tests {
     /// nothing. With a second dispatcher registered, `tracing-core` combines
     /// every registered dispatcher, under its lock, and each event is checked
     /// against the emitting thread's subscriber.
-    fn keep_dispatchers_from_being_alone() {
+    pub(crate) fn keep_dispatchers_from_being_alone() {
         static SECOND_DISPATCHER: std::sync::OnceLock<tracing::Dispatch> =
             std::sync::OnceLock::new();
         SECOND_DISPATCHER

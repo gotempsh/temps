@@ -1365,3 +1365,88 @@ async fn a_connection_deleted_during_validation_is_named_in_the_error() {
             if message.contains(&CONNECTION_ID.to_string())
     ));
 }
+
+/// Storing a token turns the connection on. One that was turned off after the
+/// token was checked is connected anew, which needs git to be accepted.
+#[tokio::test]
+async fn a_token_does_not_turn_on_a_connection_that_was_turned_off_meanwhile() {
+    let Some(mut harness) = Harness::start().await else {
+        return;
+    };
+    harness.manager =
+        harness
+            .manager
+            .clone()
+            .with_workload_sources(temps_core::WorkloadSources::gated_by(Arc::new(
+                |_: temps_core::WorkloadSourceScope, _: &[temps_core::WorkloadSource]| {
+                    temps_core::GateDecision::Block {
+                        reason: "Git is off".to_string(),
+                    }
+                },
+            )));
+    let checked = harness
+        .manager
+        .check_replacement_token(7001, CONNECTION_ID, "new-access".to_string(), None)
+        .await
+        .map_err(|error| error.to_string())
+        .expect("renewing the token of a connection in use");
+
+    let mut row = harness.row().await.into_active_model();
+    row.is_active = Set(false);
+    row.update(harness.db.as_ref()).await.unwrap();
+    let outcome = harness.manager.store_replacement_token(checked).await;
+
+    assert!(
+        matches!(outcome, Err(GitProviderManagerError::SourceRefused(_))),
+        "it must be refused"
+    );
+    let row = harness.row().await;
+    assert!(!row.is_active);
+    assert_eq!(harness.decrypt(row.access_token.as_deref()), STORED_ACCESS);
+}
+
+/// The answer can take a while, so nobody waits for the connection's row
+/// meanwhile. This gate accepts git only if it can lock that row itself.
+#[tokio::test]
+async fn the_connection_is_not_locked_while_a_plugin_is_asked() {
+    struct NeedsTheRow(Arc<sea_orm::DatabaseConnection>);
+
+    #[async_trait::async_trait]
+    impl temps_core::WorkloadSourceGate for NeedsTheRow {
+        async fn check(
+            &self,
+            _: temps_core::WorkloadSourceScope,
+            _: &[temps_core::WorkloadSource],
+        ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>> {
+            self.0
+                .execute_unprepared(&format!(
+                    "SELECT id FROM git_provider_connections WHERE id = {CONNECTION_ID} \
+                     FOR UPDATE NOWAIT"
+                ))
+                .await?;
+            Ok(temps_core::GateDecision::Allow)
+        }
+    }
+
+    let Some(mut harness) = Harness::start().await else {
+        return;
+    };
+    let gate = temps_core::WorkloadSources::gated_by(Arc::new(NeedsTheRow(harness.db.clone())));
+    harness.manager = harness.manager.clone().with_workload_sources(gate);
+    let checked = harness
+        .manager
+        .check_replacement_token(7001, CONNECTION_ID, "new-access".to_string(), None)
+        .await
+        .map_err(|error| error.to_string())
+        .expect("renewing the token of a connection in use");
+    let mut row = harness.row().await.into_active_model();
+    row.is_active = Set(false);
+    row.update(harness.db.as_ref()).await.unwrap();
+
+    let stored = harness.manager.store_replacement_token(checked).await;
+
+    assert!(stored.is_ok(), "{:?}", stored.err());
+    let row = harness.row().await;
+    assert!(row.is_active);
+    assert_eq!(harness.decrypt(row.access_token.as_deref()), "new-access");
+}

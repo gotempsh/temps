@@ -29,7 +29,8 @@ use super::audit::{
 };
 use crate::services::deployment_token_service::{
     CreateDeploymentTokenRequest, CreateDeploymentTokenResponse, DeploymentTokenListResponse,
-    DeploymentTokenResponse, DeploymentTokenService, UpdateDeploymentTokenRequest,
+    DeploymentTokenResponse, DeploymentTokenService, DeploymentTokenServiceError,
+    UpdateDeploymentTokenRequest,
 };
 use temps_core::problemdetails::Problem;
 
@@ -221,6 +222,7 @@ async fn list_deployment_tokens(
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "The project, or the requested environment or deployment in it, was not found"),
         (status = 409, description = "Token with this name already exists"),
+        (status = 428, description = "This installation asks for the second factor before a token is created; nothing was created"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -235,6 +237,12 @@ async fn create_deployment_token(
     permission_guard!(auth, DeploymentTokensCreate);
     project_access_guard!(auth, project_id, app_state.project_access_checker);
     enforce_create_ceiling(&auth, request.permissions.as_deref())?;
+    require_sensitive_action(
+        app_state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        SensitiveAction::CreateDeploymentToken { project_id },
+    )
+    .await?;
 
     let context = audit_context(&auth, &metadata);
     let operation = format!("create a deployment token in project {project_id}");
@@ -320,6 +328,7 @@ async fn get_deployment_token(
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Deployment token not found"),
         (status = 409, description = "Token with this name already exists"),
+        (status = 428, description = "This installation asks for the second factor before a token can do more or last longer; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -334,24 +343,58 @@ async fn update_deployment_token(
     permission_guard!(auth, DeploymentTokensWrite);
     project_access_guard!(auth, project_id, app_state.project_access_checker);
     enforce_update_ceiling(&auth, request.permissions.as_deref())?;
-
-    let context = audit_context(&auth, &metadata);
-    let operation = format!("update deployment token {token_id} of project {project_id}");
-    let updated = run_to_completion(operation, async move {
-        let update = app_state
-            .deployment_token_service
-            .update_token(project_id, token_id, request)
-            .await
-            .map_err(|e| {
-                error!("Failed to update deployment token: {}", e);
-                e.to_problem()
-            })?;
-        if let Some(audit) = DeploymentTokenUpdatedAudit::new(context, &update) {
-            record_audit(&app_state, &audit, project_id, token_id).await;
+    // On its own task, so that a client that disconnects cannot stop it
+    // between the change and its audit entry.
+    let apply = |may_widen: bool| {
+        let app_state = app_state.clone();
+        let context = audit_context(&auth, &metadata);
+        let request = request.clone();
+        let operation = format!("update deployment token {token_id} of project {project_id}");
+        run_to_completion(operation, async move {
+            let tokens = &app_state.deployment_token_service;
+            let update = if may_widen {
+                tokens.update_token(project_id, token_id, request).await
+            } else {
+                tokens
+                    .update_token_without_widening(project_id, token_id, request)
+                    .await
+            };
+            let update = match update {
+                Err(DeploymentTokenServiceError::WideningNotApproved { .. }) => return Ok(None),
+                update => update.map_err(|e| {
+                    error!("Failed to update deployment token: {}", e);
+                    e.to_problem()
+                })?,
+            };
+            if let Some(audit) = DeploymentTokenUpdatedAudit::new(context, &update) {
+                record_audit(&app_state, &audit, project_id, token_id).await;
+            }
+            Ok(Some(update.current))
+        })
+    };
+    // Only a change that gives the token more than it has is asked about, and
+    // what it has is known once its row is locked.
+    let updated = match apply(false).await? {
+        Some(updated) => updated,
+        None => {
+            require_sensitive_action(
+                app_state.sensitive_action_authorizer.as_ref(),
+                &auth,
+                SensitiveAction::WidenDeploymentToken {
+                    project_id,
+                    token_id,
+                },
+            )
+            .await?;
+            apply(true).await?.ok_or_else(|| {
+                DeploymentTokenServiceError::WideningNotApproved {
+                    project_id,
+                    token_id,
+                }
+                .to_problem()
+            })?
         }
-        Ok(update.current)
-    })
-    .await?;
+    };
 
     Ok(Json(updated))
 }
@@ -544,7 +587,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        AuthContext::new_session(user, role)
+        AuthContext::new_persisted_session(user, role, 11)
     }
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -746,5 +789,265 @@ mod tests {
             .into_response();
             assert_eq!(response.status(), 200, "requested {requested}");
         }
+    }
+
+    fn metadata() -> RequestMetadata {
+        RequestMetadata {
+            ip_address: "192.0.2.1".to_string(),
+            user_agent: "test".to_string(),
+            headers: Default::default(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://localhost".to_string(),
+            scheme: "http".to_string(),
+            host: "localhost".to_string(),
+            is_secure: false,
+        }
+    }
+
+    /// Asks for the second factor before the one action it expects.
+    struct AskFirst(SensitiveAction);
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for AskFirst {
+        async fn authorize(
+            &self,
+            action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            assert_eq!(*action, self.0);
+            Ok(temps_core::SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false,
+            })
+        }
+    }
+
+    /// Where the second factor is asked for first, no token is created until
+    /// it is given: the database would refuse any statement here.
+    #[tokio::test]
+    async fn creating_a_token_waits_for_the_second_factor() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let state = Arc::new(DeploymentTokenAppState {
+            deployment_token_service: Arc::new(DeploymentTokenService::new(
+                Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "test-only-key",
+                )),
+            )),
+            audit_service: Arc::new(NoAudit),
+            project_access_checker: None,
+            sensitive_action_authorizer: Arc::new(AskFirst(
+                SensitiveAction::CreateDeploymentToken { project_id: 5 },
+            )),
+        });
+        let request: CreateDeploymentTokenRequest =
+            serde_json::from_value(serde_json::json!({ "name": "pipeline" })).unwrap();
+        let response = create_deployment_token(
+            RequireAuth(auth_with(Role::Admin)),
+            State(state),
+            Extension(metadata()),
+            Path(5),
+            Json(request),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+    }
+
+    /// Only what gives the stored token more than it has waits for the second
+    /// factor, and then nothing is written. Taking something away, or sending
+    /// back what is stored, does not wait.
+    #[tokio::test]
+    async fn only_widening_a_token_waits_for_the_second_factor() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use serde_json::json;
+        let at = |text: &str| -> chrono::DateTime<chrono::Utc> { text.parse().unwrap() };
+        let stored = temps_entities::deployment_tokens::Model {
+            id: 9,
+            project_id: 5,
+            environment_id: None,
+            deployment_id: None,
+            name: "pipeline".to_string(),
+            token_hash: "hash".to_string(),
+            token_prefix: "dt_examp".to_string(),
+            encrypted_token: None,
+            permissions: Some(json!(["emails:send", "kv:read"])),
+            is_active: true,
+            expires_at: Some(at("2098-01-01T00:00:00Z")),
+            rotated_at: None,
+            last_used_at: None,
+            created_at: at("2026-01-01T00:00:00Z"),
+            updated_at: at("2026-01-01T00:00:00Z"),
+            created_by: None,
+            sandbox_id: None,
+            auto_injected: false,
+        };
+        let off = temps_entities::deployment_tokens::Model {
+            is_active: false,
+            ..stored.clone()
+        };
+        let full = temps_entities::deployment_tokens::Model {
+            permissions: Some(json!(["*"])),
+            expires_at: None,
+            ..stored.clone()
+        };
+        for (token, change, asked) in [
+            (&off, json!({ "is_active": true }), true),
+            (&stored, json!({ "expires_at": null }), true),
+            (
+                &stored,
+                json!({ "expires_at": "2099-01-01T00:00:00Z" }),
+                true,
+            ),
+            (&stored, json!({ "permissions": ["kv:write"] }), true),
+            (&stored, json!({ "permissions": ["*"] }), true),
+            (
+                &stored,
+                json!({ "name": "renamed", "permissions": ["emails:send", "kv:read", "kv:delete"] }),
+                true,
+            ),
+            (&stored, json!({ "is_active": false }), false),
+            (&stored, json!({ "name": "renamed" }), false),
+            (&stored, json!({ "permissions": ["kv:read"] }), false),
+            (
+                &stored,
+                json!({ "expires_at": "2097-01-01T00:00:00Z" }),
+                false,
+            ),
+            // The whole token sent back, with a new name.
+            (
+                &stored,
+                json!({
+                    "name": "renamed",
+                    "is_active": true,
+                    "permissions": ["kv:read", "emails:send"],
+                    "expires_at": "2098-01-01T00:00:00Z"
+                }),
+                false,
+            ),
+            (
+                &full,
+                json!({ "permissions": ["kv:write"], "expires_at": "2099-01-01T00:00:00Z" }),
+                false,
+            ),
+        ] {
+            // The row, then either the check for a taken name and the updated
+            // row, or nothing more.
+            let mut answers = vec![vec![token.clone()]];
+            if change.get("name").is_some() {
+                answers.push(vec![]);
+            }
+            answers.push(vec![token.clone()]);
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(answers)
+                    .into_connection(),
+            );
+            let state = Arc::new(DeploymentTokenAppState {
+                deployment_token_service: Arc::new(DeploymentTokenService::new(
+                    db.clone(),
+                    Arc::new(temps_core::EncryptionService::new_from_password(
+                        "test-only-key",
+                    )),
+                )),
+                audit_service: Arc::new(NoAudit),
+                project_access_checker: None,
+                sensitive_action_authorizer: Arc::new(AskFirst(
+                    SensitiveAction::WidenDeploymentToken {
+                        project_id: 5,
+                        token_id: 9,
+                    },
+                )),
+            });
+            let request: UpdateDeploymentTokenRequest =
+                serde_json::from_value(change.clone()).unwrap();
+            let response = update_deployment_token(
+                RequireAuth(auth_with(Role::Admin)),
+                State(state),
+                Extension(metadata()),
+                Path((5, 9)),
+                Json(request),
+            )
+            .await
+            .into_response();
+            let expected = if asked {
+                StatusCode::PRECONDITION_REQUIRED
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(response.status(), expected, "{change}");
+            let written = Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the service was dropped"))
+                .into_transaction_log()
+                .iter()
+                // The log's debug form escapes the quotes around identifiers.
+                .any(|statement| {
+                    format!("{statement:?}").contains("UPDATE \\\"deployment_tokens\\\"")
+                });
+            assert_eq!(written, !asked, "{change}");
+        }
+    }
+
+    /// Once the second factor is given, the change that needed it is made.
+    #[tokio::test]
+    async fn an_approved_change_widens_the_token() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let now = chrono::Utc::now();
+        let stored = temps_entities::deployment_tokens::Model {
+            id: 9,
+            project_id: 5,
+            environment_id: None,
+            deployment_id: None,
+            name: "pipeline".to_string(),
+            token_hash: "hash".to_string(),
+            token_prefix: "dt_examp".to_string(),
+            encrypted_token: None,
+            permissions: None,
+            is_active: false,
+            expires_at: None,
+            rotated_at: None,
+            last_used_at: None,
+            created_at: now,
+            updated_at: now,
+            created_by: None,
+            sandbox_id: None,
+            auto_injected: false,
+        };
+        let on = temps_entities::deployment_tokens::Model {
+            is_active: true,
+            ..stored.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![stored.clone()], vec![stored], vec![on]])
+                .into_connection(),
+        );
+        let state = Arc::new(DeploymentTokenAppState {
+            deployment_token_service: Arc::new(DeploymentTokenService::new(
+                db,
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "test-only-key",
+                )),
+            )),
+            audit_service: Arc::new(NoAudit),
+            project_access_checker: None,
+            sensitive_action_authorizer: Arc::new(AllowAll),
+        });
+        let response = update_deployment_token(
+            RequireAuth(auth_with(Role::Admin)),
+            State(state),
+            Extension(metadata()),
+            Path((5, 9)),
+            Json(UpdateDeploymentTokenRequest {
+                is_active: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

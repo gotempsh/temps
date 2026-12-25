@@ -56,6 +56,11 @@ pub struct GitPushEventJob {
     /// treats them as ordinary deployments.
     #[serde(default)]
     pub recovery_of_deployment_id: Option<i32>,
+    /// The deployment whose running workload this one moves to another node,
+    /// after a drain or the loss of its node. Set only by Temps itself; `None`
+    /// for a push or a request, and in a job queued before this field existed.
+    #[serde(default)]
+    pub continues_deployment_id: Option<i32>,
     /// The commits the push carried, newest last, when the provider's webhook
     /// lists them. Error tracking reads their messages for "Fixes SLUG-12".
     /// Empty for manual triggers and for providers that list none.

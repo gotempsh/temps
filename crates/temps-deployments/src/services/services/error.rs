@@ -13,6 +13,10 @@ pub enum DeploymentError {
     #[error("Deployment not found")]
     NotFound(String),
 
+    /// The deployment may not come from where it does.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
+
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 
