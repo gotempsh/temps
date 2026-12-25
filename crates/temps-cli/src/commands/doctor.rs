@@ -1764,8 +1764,8 @@ fn auth_secret_result(
 }
 
 /// Like [`auth_secret_result`], except that a missing key on an installation
-/// that already has its auth secret is a failure: the key serve would
-/// generate cannot decrypt the credentials stored with the old one.
+/// that already has its auth secret is a failure: a new key cannot decrypt
+/// the credentials stored with the old one.
 fn encryption_key_result(
     inspected: &Result<temps_config::InspectedSecret, temps_config::ConfigServiceError>,
     initialized: bool,
@@ -1786,8 +1786,9 @@ fn encryption_key_result(
         Ok(temps_config::InspectedSecret::NotCreatedYet { path }) if initialized => {
             CheckResult::Fail(format!(
                 "{} is missing, but this data directory already has an auth secret: \
-                 `temps serve` would generate a new key that cannot decrypt the credentials \
-                 stored with the old one. Restore the original encryption_key",
+                 a new key cannot decrypt the credentials stored with the old one, so \
+                 `temps serve` refuses to start while the database holds any. Restore the \
+                 original encryption_key",
                 path.display()
             ))
         }

@@ -1913,7 +1913,7 @@ async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()>
             None => get_data_dir(&None)?,
         },
     };
-    let key = crate::server_secrets::encryption_key(&data_dir, &database)?;
+    let key = crate::server_secrets::encryption_key(&data_dir, &database).await?;
     key.announce();
     let encryption_service = key.into_encryption()?;
 

@@ -765,11 +765,17 @@ impl ServeCommand {
 
         let external_plugin_registry = temps_external_plugins::catalog::RegistryConfig::default();
 
-        let serve_config = temps_config::ServerConfig::new(
-            effective_proxy_address,
-            database_url.clone(),
-            effective_proxy_tls_address,
-            self.console_address.clone(),
+        let serve_config = crate::server_secrets::checking_for_a_missing_key(
+            &database_url,
+            std::time::Duration::from_secs(self.database_startup_wait),
+            || {
+                temps_config::ServerConfig::new(
+                    effective_proxy_address,
+                    database_url.clone(),
+                    effective_proxy_tls_address,
+                    self.console_address.clone(),
+                )
+            },
         )?;
         // ADR-051: the in-process proxy is handed the public-only listener's
         // address directly, so it can live on a random loopback port. A split
