@@ -199,6 +199,45 @@ pub enum DeploymentError {
         image: String,
     },
 
+    /// A host policy file denies the action (ADR-135): this control plane's
+    /// own, or the worker's that was asked to perform it.
+    #[error("{source}")]
+    HostPolicyDenied {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
+
+    /// A worker answered `403` to a terminal the control plane relays, with a
+    /// reason this binary cannot read (a capability it does not know). On the
+    /// agent's terminal route a `403` comes only from the worker's host policy
+    /// gate (ADR-135); bad credentials are `401`.
+    #[error(
+        "Worker {node} refused to open a terminal in container {container_id}. If its host \
+         policy denies container_exec, Settings → Nodes → Host policy shows which machines do."
+    )]
+    WorkerTerminalRefused { container_id: String, node: String },
+
+    /// A worker could not open a terminal the control plane relays: it was
+    /// unreachable, or answered something other than an accepted terminal.
+    /// `reason` never carries the worker's address or its token.
+    #[error("Worker {node} could not open a terminal in container {container_id}: {reason}")]
+    WorkerTerminalUnavailable {
+        container_id: String,
+        node: String,
+        reason: String,
+    },
+
+    /// A worker did not answer a terminal request in time.
+    #[error(
+        "Worker {node} did not answer within {timeout_seconds} seconds when asked to open a \
+         terminal in container {container_id}"
+    )]
+    WorkerTerminalTimeout {
+        container_id: String,
+        node: String,
+        timeout_seconds: u64,
+    },
+
     /// A container created outside a fresh plan (a job cron run, a
     /// promotion, a rollback) in an environment that delivers credentials
     /// as files (ADR-137) needs the environment's declared secrets, and they

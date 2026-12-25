@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::services::continued_deployment::continued_image;
 use crate::services::workflow_execution_service::WorkflowExecutionService;
 use crate::services::workflow_planner::WorkflowPlanner;
 use sea_orm::{
@@ -1328,18 +1329,14 @@ WHERE d.id = a.deployment_id
 
             // Snapshot the merged project+env deployment config (port, resources)
             // so the planner/deployer resolve the routed container port.
-            let merged_config = if let Some(project_config) = &project.deployment_config {
-                if let Some(env_config) = &environment.deployment_config {
-                    Some(project_config.merge(env_config))
-                } else {
-                    Some(project_config.clone())
-                }
-            } else {
-                environment.deployment_config.clone()
+            let merged_config = match (&project.deployment_config, &environment.deployment_config) {
+                (Some(project_config), Some(env_config)) => Some(project_config.merge(env_config)),
+                (project_config, env_config) => project_config.clone().or(env_config.clone()),
             };
             let deployment_config_snapshot = merged_config
                 .map(|config| DeploymentConfigSnapshot::from_config(&config, HashMap::new()));
 
+            let resolved_image = continued_image(db.as_ref(), environment.id, &job).await?;
             let trigger_context = super::image_trigger_context::image_deployment_trigger_context(
                 &job,
                 durable_job_id,
@@ -1352,6 +1349,7 @@ WHERE d.id = a.deployment_id
                 metadata: Set(Some(metadata)),
                 context_vars: Set(Some(trigger_context)),
                 image_name: Set(Some(job.image_ref.clone())),
+                resolved_image: Set(resolved_image),
                 deployment_config: Set(deployment_config_snapshot),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
@@ -2779,6 +2777,7 @@ async fn process_git_push_event(
             // The deploy job records the image's user once it has checked it.
             runs_as_root: sea_orm::Set(false),
             image_user: sea_orm::Set(None),
+            resolved_image: sea_orm::Set(None),
             created_at: sea_orm::Set(Utc::now()),
             updated_at: sea_orm::Set(Utc::now()),
         };
@@ -3164,6 +3163,7 @@ mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

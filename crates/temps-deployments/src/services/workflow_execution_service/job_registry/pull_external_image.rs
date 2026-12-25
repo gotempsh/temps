@@ -38,6 +38,12 @@ impl FromJobRecord for PullExternalImageJob {
             external_image_id,
             service.docker_handle.clone(),
         )
+        .with_recorded_image(
+            config
+                .get("recorded_image")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        )
         .with_log_service(service.log_service.clone(), db_job.log_id.clone());
 
         if let Some(credentials) = credentials {

@@ -73,10 +73,20 @@ pub struct SettingsState {
     /// meaningfully restart themselves (e.g. the standalone proxy) — the
     /// update endpoints then report the feature as unsupported here rather
     /// than pretending it is merely misconfigured.
-    pub self_updater: Option<Arc<dyn temps_core::SelfUpdater>>,
+    pub self_updater: Option<ConsoleSelfUpdater>,
     /// Last result of the background ClickHouse preflight probe. `None` when
     /// ClickHouse is not configured on this instance.
     pub clickhouse_health: Option<Arc<temps_clickhouse::ClickHouseHealth>>,
+}
+
+/// The updater of a process that owns the Temps binary, with that machine's
+/// host policy (ADR-135). The two come together: a process that can replace
+/// its binary has loaded a host policy file at startup, and the handler
+/// checks it before asking the updater to start.
+#[derive(Clone)]
+pub struct ConsoleSelfUpdater {
+    pub updater: Arc<dyn temps_core::SelfUpdater>,
+    pub host_policy: temps_host_policy::LocalHostPolicy,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2519,7 +2529,7 @@ async fn check_for_update(
     // already see, so it sits with the rest of the settings reads.
     permission_guard!(auth, SettingsRead);
 
-    let Some(updater) = app_state.self_updater.as_ref() else {
+    let Some(updater) = app_state.self_updater.as_ref().map(|s| &s.updater) else {
         return Err(ErrorBuilder::new(StatusCode::NOT_IMPLEMENTED)
             .title("Update Checks Not Supported Here")
             .detail("This process does not track temps releases.")
@@ -2562,7 +2572,7 @@ async fn get_update_capability(
 
     let allowed = auth.has_permission(&temps_auth::Permission::PlatformUpdate);
 
-    let Some(updater) = app_state.self_updater.as_ref() else {
+    let Some(updater) = app_state.self_updater.as_ref().map(|s| &s.updater) else {
         return Ok(Json(updater_unavailable_response(allowed)));
     };
 
@@ -2618,7 +2628,7 @@ async fn get_update_capability(
     responses(
         (status = 202, description = "Update accepted; the server will restart", body = StartUpdateResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or this server's host policy denies `self_update` (`code`: `host_policy_denied`)", body = temps_core::ProblemDetails),
         (status = 409, description = "Update unavailable or already running", body = temps_core::ProblemDetails),
         (status = 501, description = "This process cannot apply updates", body = temps_core::ProblemDetails)
     ),
@@ -2635,7 +2645,7 @@ async fn start_update(
     // value, so it carries its own permission.
     permission_guard!(auth, PlatformUpdate);
 
-    let Some(updater) = app_state.self_updater.as_ref() else {
+    let Some(self_update) = app_state.self_updater.as_ref() else {
         return Err(ErrorBuilder::new(StatusCode::NOT_IMPLEMENTED)
             .title("Self-Update Not Supported Here")
             .detail(
@@ -2644,6 +2654,14 @@ async fn start_update(
             )
             .build());
     };
+    // ADR-135: a host whose policy file denies `self_update` never replaces
+    // its binary from the console. Refused here with the typed 403 naming the
+    // capability and the machine; the updater refuses again on its own.
+    self_update
+        .host_policy
+        .ensure_allowed(temps_host_policy::HostCapability::SelfUpdate)
+        .map_err(Problem::from)?;
+    let updater = &self_update.updater;
 
     let started = updater
         .start(
@@ -2714,9 +2732,9 @@ fn self_update_error_to_problem(error: temps_core::SelfUpdateError) -> Problem {
             .build();
     };
     let title = match blocker {
-        SelfUpdateBlocker::DisabledByFlag | SelfUpdateBlocker::DisabledBySetting => {
-            "Self-Update Disabled"
-        }
+        SelfUpdateBlocker::DisabledByFlag
+        | SelfUpdateBlocker::DisabledByHostPolicy
+        | SelfUpdateBlocker::DisabledBySetting => "Self-Update Disabled",
         SelfUpdateBlocker::InProgress => "Update Already Running",
         SelfUpdateBlocker::NotSupported => "Self-Update Not Supported Here",
         SelfUpdateBlocker::BinaryNotWritable => "Binary Not Writable",
@@ -2859,13 +2877,15 @@ async fn get_disk_status(
 /// be writable through the public `PUT /settings` API, copying them from the
 /// current DB state onto the incoming payload.
 ///
-/// Currently just `console_version` (ADR-017 Phase 3): a starting console
-/// process records its binary version so a sibling `temps proxy` can warn on
-/// version skew. The GET response never carries it, so without this an operator
-/// round-trip would either spoof it or silently wipe it (`#[serde(default)]` →
+/// `console_version` (ADR-017 Phase 3) and `serve_profile` (ADR-134): a
+/// starting console process records its binary version, so a sibling `temps
+/// proxy` can warn on version skew, and its profile, so that proxy knows
+/// whether it may wake local containers. The GET response never carries them, so without this an operator
+/// round-trip would either spoof them or silently wipe them (`#[serde(default)]` →
 /// `None`). Kept as a small pure helper so the invariant is unit-testable.
 fn preserve_self_recorded_fields(incoming: &mut AppSettings, current: &AppSettings) {
     incoming.console_version = current.console_version.clone();
+    incoming.serve_profile = current.serve_profile.clone();
 }
 
 /// Keep security-relevant settings the client did not mention.
@@ -5306,6 +5326,9 @@ async fn get_public_ingress_status(
 }
 
 #[cfg(test)]
+mod self_update_host_policy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6077,6 +6100,7 @@ mod tests {
         let mut s = AppSettings {
             external_url: Some("https://temps.example.test".into()),
             console_version: Some("v9.9.9".into()),
+            serve_profile: Some("control-plane".into()),
             plugin_installation_reporting_enabled: true,
             anonymous_telemetry_enabled: Some(false),
             trust_loopback_forwarded_ip: Some(true),
@@ -6424,7 +6448,7 @@ mod tests {
 
     // ── ADR-042 §6.3 review, Finding 2: the bulk-activation money guard ──
 
-    fn guard_principal(role: temps_auth::Role) -> temps_auth::AuthContext {
+    pub(super) fn guard_principal(role: temps_auth::Role) -> temps_auth::AuthContext {
         temps_auth::AuthContext::new_session(rotation_test_user(false), role)
     }
 
@@ -8386,6 +8410,28 @@ mod tests {
         );
     }
 
+    /// A saved settings page must neither wipe the profile the console
+    /// recorded nor set it: the standalone proxy decides from it whether it
+    /// may start containers on the control plane (ADR-134).
+    #[test]
+    fn a_settings_save_can_neither_wipe_nor_change_the_recorded_serve_profile() {
+        let current = AppSettings {
+            serve_profile: Some("control-plane".into()),
+            ..Default::default()
+        };
+        for sent in [None, Some("full".to_string())] {
+            let mut incoming = AppSettings {
+                serve_profile: sent,
+                ..Default::default()
+            };
+            preserve_self_recorded_fields(&mut incoming, &current);
+            assert_eq!(incoming.serve_profile.as_deref(), Some("control-plane"));
+        }
+        let json =
+            serde_json::to_string(&AppSettingsResponse::from(current)).expect("serialize response");
+        assert!(!json.contains("serve_profile"));
+    }
+
     // ADR-024: cluster_dns must be visible in the GET /settings response so
     // operators can read and toggle the feature flag. No masking — it's a
     // plain bool with no sensitive content.
@@ -8478,7 +8524,7 @@ mod tests {
 
     // ── authentication through the router ───────────────────────────────
 
-    struct NoopAuditLogger;
+    pub(super) struct NoopAuditLogger;
 
     #[temps_core::async_trait::async_trait]
     impl AuditLogger for NoopAuditLogger {
@@ -8531,7 +8577,7 @@ mod tests {
         ))
     }
 
-    fn settings_test_state(
+    pub(super) fn settings_test_state(
         db: Arc<sea_orm::DatabaseConnection>,
         audit: Arc<dyn AuditLogger>,
     ) -> Arc<SettingsState> {
@@ -8685,12 +8731,13 @@ mod tests {
         // Written by their own endpoints or by the system; the generic save
         // keeps the stored values (`update_settings_checked`,
         // `preserve_self_recorded_fields`).
-        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 8] = [
+        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 9] = [
             "anonymous_telemetry_enabled",
             "blob",
             "console_version",
             "kv",
             "managed_service_healthchecks",
+            "serve_profile",
             // Written only by PATCH /settings/private-server.
             "private_server",
             "shield",

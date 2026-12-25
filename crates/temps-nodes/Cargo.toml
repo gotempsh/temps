@@ -18,8 +18,11 @@ zeroize = { workspace = true }
 temps-auth = { path = "../temps-auth" }
 temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
+# This server's host policy (ADR-135): refuses adding a server over SSH when it is denied.
+temps-host-policy = { path = "../temps-host-policy" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }
+temps-docker-util = { path = "../temps-docker-util" }
 temps-dns = { path = "../temps-dns" }
 # ADR-095: DNS report wire types and test resolution against a resolver.
 temps-node-dns = { path = "../temps-node-dns" }
@@ -67,6 +70,9 @@ test-support = ["dep:tower"]
 temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 temps-migrations = { path = "../temps-migrations" }
+# The real audit writer, to check that events nobody caused become rows.
+temps-audit = { path = "../temps-audit" }
+temps-geo = { path = "../temps-geo" }
 mockall = { workspace = true }
 tower = { workspace = true }
 tracing-subscriber = { workspace = true }

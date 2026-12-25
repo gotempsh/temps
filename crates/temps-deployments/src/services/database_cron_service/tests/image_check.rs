@@ -963,3 +963,61 @@ async fn a_checked_run_gets_the_read_only_root_the_project_has_after_the_check()
         run.spec.process
     );
 }
+
+/// A deployment made by tag runs the digest it resolved, and so do its runs:
+/// the tag may name another image by the time a cron is due. A deployment
+/// without a digest, one from before it was recorded or of an image built
+/// here, keeps running by name.
+#[tokio::test]
+async fn a_run_uses_the_digest_its_deployment_resolved() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Allow).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let deployment_id = environments::Entity::find_by_id(cron.environment_id)
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("environment")
+        .current_deployment_id
+        .expect("deployed");
+    let pinned = format!("registry.example.test/shop@sha256:{}", "a".repeat(64));
+    deployment_containers::Entity::update_many()
+        .col_expr(
+            deployment_containers::Column::ImageName,
+            Expr::value(pinned.clone()),
+        )
+        .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+        .exec(db.as_ref())
+        .await
+        .expect("container image");
+
+    let plane = nodeless_plane(&db);
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+    let start = Utc::now();
+    for (minute, resolved, runs) in [
+        (0, None, "registry.example.test/shop:41"),
+        (1, Some(pinned.clone()), pinned.as_str()),
+    ] {
+        deployments::Entity::update_many()
+            .col_expr(deployments::Column::ResolvedImage, Expr::value(resolved))
+            .filter(deployments::Column::Id.eq(deployment_id))
+            .exec(db.as_ref())
+            .await
+            .expect("resolved image");
+        let due = start + chrono::Duration::minutes(minute);
+        service
+            .dispatch_job(&cron, due, due)
+            .await
+            .expect("dispatched");
+        let active = plane.list_active(&owner).await.expect("active");
+        let run = active
+            .iter()
+            .find(|run| run.name == run_name(cron.id, due))
+            .expect("the run");
+        assert_eq!(run.spec.artifact, temps_workload::Artifact::oci(runs));
+    }
+}

@@ -24,6 +24,9 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use temps_deployer::{ContainerDeployer, DeployRequest, ImageBuilder};
+use temps_docker_util::image_reference::{
+    digest_from_pull_status, digest_in_repository, ImageReference,
+};
 use tokio::io::AsyncWriteExt;
 use utoipa::{OpenApi, ToSchema};
 
@@ -415,6 +418,9 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         temps_deployer::DeployerError::ClusterDnsUnavailable { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
         }
+        // Only the control plane's client builds this, from a worker's
+        // refusal; the agent's own refusals come from its host policy gate.
+        temps_deployer::DeployerError::HostPolicyDenied { .. } => StatusCode::FORBIDDEN,
     }
 }
 
@@ -1292,6 +1298,7 @@ enum ContainerExecCaptureError {
         (status = 200, description = "Exec result", body = AgentResponse<AgentExecResponse>),
         (status = 400, description = "Invalid command"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "This worker's host policy denies container_exec; the body carries `host_policy_denied`"),
         (status = 404, description = "Container not found"),
         (status = 409, description = "Container identity changed before exec start"),
         (status = 429, description = "Exec or capture capacity exhausted"),
@@ -1323,7 +1330,11 @@ pub async fn exec_container(
     tag = "Containers", post, path = "/agent/containers/{id}/health-exec",
     params(("id" = String, Path, description = "Candidate container ID")),
     request_body = AgentExecRequest,
-    responses((status = 200, body = AgentResponse<AgentExecResponse>), (status = 504, description = "Probe timed out; candidate stopped")),
+    responses(
+        (status = 200, body = AgentResponse<AgentExecResponse>),
+        (status = 403, description = "This worker's host policy denies container_exec, exec health checks included; the body carries `host_policy_denied`"),
+        (status = 504, description = "Probe timed out; candidate stopped")
+    ),
     security(("bearer_auth" = []))
 )]
 pub async fn exec_health_probe(
@@ -2658,12 +2669,7 @@ pub async fn pull_image(
         match docker.inspect_image(&request.image).await {
             Ok(info) => {
                 let image_id = info.id.unwrap_or_default();
-                let digest = info
-                    .repo_digests
-                    .as_ref()
-                    .and_then(|d| d.first())
-                    .and_then(|s| s.rsplit('@').next())
-                    .map(String::from);
+                let digest = own_digest(&request.image, info.repo_digests.as_deref());
                 tracing::info!(
                     image = %request.image,
                     image_id = %image_id,
@@ -2755,18 +2761,28 @@ pub async fn pull_image(
         );
 
         let mut stream_errors: Vec<String> = Vec::new();
+        let mut digest: Option<String> = None;
         while let Some(item) = stream.next().await {
-            if let Err(e) = item {
+            match item {
+                Ok(progress) => {
+                    if let Some(pulled) =
+                        progress.status.as_deref().and_then(digest_from_pull_status)
+                    {
+                        digest = Some(pulled.to_string());
+                    }
+                }
                 // Collect without logging — error text may echo registry
                 // challenge details but never contains our credentials.
-                stream_errors.push(e.to_string());
+                Err(e) => stream_errors.push(e.to_string()),
             }
         }
-        stream_errors
+        (stream_errors, digest)
     });
 
-    let stream_errors = match tokio::time::timeout_at(deadline, &mut pull_task).await {
-        Ok(Ok(errors)) => errors,
+    let (stream_errors, pulled_digest) = match tokio::time::timeout_at(deadline, &mut pull_task)
+        .await
+    {
+        Ok(Ok(outcome)) => outcome,
         Ok(Err(join_error)) => {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2807,16 +2823,31 @@ pub async fn pull_image(
         return error_response(status, message).into_response();
     }
 
-    // 7. Inspect to confirm the image landed and obtain its ID and digest.
-    match docker.inspect_image(&request.image).await {
-        Ok(info) => {
+    // 7. Inspect to confirm the image landed and obtain its ID and digest. By
+    //    the digest that was pulled, when Docker knows it: another pull can
+    //    have moved the tag since. Otherwise both come from the tag, so they
+    //    always describe one image.
+    let by_digest = match pulled_digest {
+        Some(digest) => match pinned_reference(&request.image, &digest) {
+            Some(reference) => docker
+                .inspect_image(&reference)
+                .await
+                .ok()
+                .map(|info| (info, Some(digest))),
+            None => None,
+        },
+        None => None,
+    };
+    let inspected = match by_digest {
+        Some(found) => Ok(found),
+        None => docker.inspect_image(&request.image).await.map(|info| {
+            let digest = own_digest(&request.image, info.repo_digests.as_deref());
+            (info, digest)
+        }),
+    };
+    match inspected {
+        Ok((info, digest)) => {
             let image_id = info.id.unwrap_or_default();
-            let digest = info
-                .repo_digests
-                .as_ref()
-                .and_then(|d| d.first())
-                .and_then(|s| s.rsplit('@').next())
-                .map(String::from);
             tracing::info!(
                 image = %request.image,
                 image_id = %image_id,
@@ -2834,6 +2865,23 @@ pub async fn pull_image(
             error_response(status, message).into_response()
         }
     }
+}
+
+/// The digest `image`'s own repository serves it under. An image this node
+/// also holds under another repository lists that one's digest too, and it
+/// would name nothing in this one.
+fn own_digest(image: &str, repo_digests: Option<&[String]>) -> Option<String> {
+    let reference = ImageReference::parse(image).ok()?;
+    digest_in_repository(&reference, repo_digests?)
+}
+
+/// `image` at the digest its pull reported.
+fn pinned_reference(image: &str, digest: &str) -> Option<String> {
+    ImageReference::parse(image)
+        .ok()?
+        .at_digest(digest)
+        .ok()?
+        .pinned()
 }
 
 /// Whether a pull asked to replace a cached image failed. Without a pull that
@@ -3247,6 +3295,41 @@ mod pull_image_tests {
         let parsed: PullImageResponse = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.image_id, "sha256:abc123");
         assert_eq!(parsed.digest.as_deref(), Some("sha256:abc123"));
+    }
+
+    /// An image held under two repositories lists both digests: the one
+    /// reported must be the one the asked-for repository serves.
+    #[test]
+    fn the_reported_digest_belongs_to_the_requested_repository() {
+        let (own, other) = ("a".repeat(64), "b".repeat(64));
+        let listed = vec![
+            format!("registry.example.com/other/app@sha256:{other}"),
+            format!("registry.example.com/team/app@sha256:{own}"),
+        ];
+        assert_eq!(
+            own_digest("registry.example.com/team/app:v1", Some(&listed)),
+            Some(format!("sha256:{own}"))
+        );
+        assert_eq!(
+            own_digest("registry.example.com/unlisted:v1", Some(&listed)),
+            None
+        );
+        assert_eq!(own_digest("registry.example.com/team/app:v1", None), None);
+    }
+
+    /// The image ID in the answer is read through this, not through the tag,
+    /// which another pull can have moved.
+    #[test]
+    fn what_was_pulled_is_inspected_by_its_digest() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(
+            pinned_reference("registry.example.com/team/app:v1", &digest),
+            Some(format!("registry.example.com/team/app@{digest}"))
+        );
+        assert_eq!(
+            pinned_reference("registry.example.com/team/app:v1", "sha256:short"),
+            None
+        );
     }
 
     #[test]

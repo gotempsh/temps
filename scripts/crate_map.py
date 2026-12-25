@@ -76,6 +76,7 @@ LAYERS: dict[str, str] = {
     "temps-config-handlers": "foundation",
     "temps-auth": "foundation",
     "temps-authz": "foundation",
+    "temps-host-policy": "foundation",
     "temps-clickhouse": "foundation",
     # library
     "libsqlite3-sys": "library",

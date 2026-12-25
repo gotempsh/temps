@@ -293,4 +293,4 @@ pub(crate) async fn test_service(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

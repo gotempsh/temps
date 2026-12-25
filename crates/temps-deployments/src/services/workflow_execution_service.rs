@@ -532,6 +532,11 @@ pub struct WorkflowExecutionService {
     /// The instance the runner routes also use: a CI build's output is masked
     /// with what this service registers there.
     ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
+    /// What the control plane refuses whatever a project's settings say
+    /// (ADR-135). Compose deployments read their effective security policy
+    /// through it: a stored exception for a check this file pins is not
+    /// applied here and is not sent to a worker.
+    host_policy: temps_host_policy::LocalHostPolicy,
     /// The logins that pull private images, on this host and on workers.
     registry_logins: Arc<dyn RegistryCredentialSource>,
     /// How long one container's stop and removal may take in a teardown. Always
@@ -592,6 +597,7 @@ impl WorkflowExecutionService {
         capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
         docker_handle: Arc<DockerHandle>,
         ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
+        host_policy: temps_host_policy::LocalHostPolicy,
         registry_logins: Arc<dyn RegistryCredentialSource>,
     ) -> Self {
         Self {
@@ -610,6 +616,7 @@ impl WorkflowExecutionService {
             capture_guard,
             docker_handle,
             ci_dispatch,
+            host_policy,
             registry_logins,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
@@ -3567,6 +3574,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
@@ -4383,6 +4391,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -4419,6 +4428,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker_handle,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         ))
     }
@@ -5328,6 +5338,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -5409,6 +5420,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -5491,6 +5503,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
@@ -6119,6 +6132,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -6265,6 +6279,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -6348,6 +6363,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -6472,6 +6488,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -6592,6 +6609,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
@@ -6986,6 +7004,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
             temps_registry_logins::NoRegistryLogins::source(),
         );
 
@@ -7252,6 +7271,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };

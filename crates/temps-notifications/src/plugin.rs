@@ -147,13 +147,16 @@ impl TempsPlugin for NotificationsPlugin {
     fn configure_routes(&self, context: &PluginContext) -> Option<PluginRoutes> {
         // Built here, not while services register: the sensitive-action
         // policy comes from the auth plugin, which registers after this one.
-        let notification_state = Arc::new(NotificationState::new(
+        let notification_state = NotificationState::new(
             context.require_service::<NotificationService>(),
             context.require_service::<NotificationRoutingService>(),
             context.require_service::<NotificationPreferencesService>(),
             context.require_service::<DigestService>(),
             context.require_service::<dyn temps_core::AuditLogger>(),
             context.require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
+        );
+        let notification_state = Arc::new(notification_state.with_project_access_checker(
+            context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         ));
 
         // Build notification routes using the existing configure_routes function

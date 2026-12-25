@@ -341,7 +341,7 @@ fn a_token_bearing_catalog_url_is_rejected_and_never_echoed() {
             "https:/user:secret@catalog.example.com/api.json",
             "https://catalog.example.com/api.json",
         ),
-        // Unparseable input that could hold a credential is withheld.
+        // Unparsable input that could hold a credential is withheld.
         ("not a url user:secret@host", "withheld"),
     ] {
         match validate_source_url(url) {

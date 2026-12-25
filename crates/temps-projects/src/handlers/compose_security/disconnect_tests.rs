@@ -54,7 +54,8 @@ impl temps_core::SensitiveActionAuthorizer for LetsThrough {
     }
 }
 
-fn open_gate() -> temps_auth::ApprovalGate {
+/// A gate that asks nobody, as while approvals are off.
+pub(in crate::handlers) fn open_gate() -> temps_auth::ApprovalGate {
     temps_auth::ApprovalGate::new(
         Arc::new(LetsThrough),
         Arc::new(temps_core::NoChangeApprovals),
@@ -125,9 +126,10 @@ fn saving_db() -> MockDatabase {
 async fn a_changed_policy_is_audited_after_the_console_disconnects() {
     let audit = Arc::new(GatedAudit::default());
     let app = configure_compose_security_routes().with_state(Arc::new(ComposeSecurityAppState {
-        compose_security_service: Arc::new(ComposeSecurityService::new(Arc::new(
-            saving_db().into_connection(),
-        ))),
+        compose_security_service: Arc::new(ComposeSecurityService::new(
+            Arc::new(saving_db().into_connection()),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        )),
         audit_service: audit.clone(),
         approval_gate: open_gate(),
         project_access_checker: None,

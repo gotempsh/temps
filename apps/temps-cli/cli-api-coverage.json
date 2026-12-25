@@ -240,6 +240,13 @@
         "POST /approvals/requests/{id}/approve",
         "POST /approvals/requests/{id}/reject"
       ]
+    },
+    {
+      "reason": "Running a command and opening a terminal in a deployed container. The CLI has no client for either: `temps exec` is a hidden placeholder that says so, and the terminal is an interactive WebSocket of raw PTY frames for a browser terminal. `temps environments container-exec` turns these routes on or off for an environment and reports whether the server's host policy refuses them.",
+      "entries": [
+        "GET /projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",
+        "POST /projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec"
+      ]
     }
   ]
 }

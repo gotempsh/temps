@@ -273,6 +273,12 @@ pub enum BuilderError {
 
 #[derive(Error, Debug)]
 pub enum DeployerError {
+    /// The worker's own host policy file refused the request (ADR-135).
+    #[error("{source}")]
+    HostPolicyDenied {
+        #[source]
+        source: temps_host_policy::HostPolicyDenied,
+    },
     #[error("Exec in container {container_id} failed: {reason}")]
     ExecFailed {
         container_id: String,
@@ -1523,6 +1529,13 @@ pub trait ImageBuilder: Send + Sync {
         drop(archive_file);
 
         self.import_image(archive.path().to_path_buf(), tag).await
+    }
+
+    /// Give the image `source` names here the additional name `tag`.
+    async fn tag_image(&self, source: &str, tag: &str) -> Result<(), BuilderError> {
+        Err(BuilderError::Other(format!(
+            "Cannot tag image '{source}' as '{tag}' on this builder"
+        )))
     }
 
     /// Export (save) an image to a tar archive file.

@@ -132,7 +132,17 @@ impl DeploymentService {
             .allocate_deployment_slug(project_id, &project.slug)
             .await?;
 
+        // The image that was asked for and where it came from, as a rollback
+        // keeps them: it is shown beside the digest, and a later redeploy or
+        // move of the promoted deployment starts from it.
+        let source_image = source.metadata.clone().unwrap_or_default();
         let promote_metadata = DeploymentMetadata {
+            external_image_ref: source_image.external_image_ref,
+            external_image_id: source_image.external_image_id,
+            deployment_source_type: source_image.deployment_source_type,
+            image_uploaded_locally: source_image.image_uploaded_locally,
+            uploaded_image_id: source_image.uploaded_image_id,
+            pulled_image_id: source_image.pulled_image_id,
             runtime_overrides: source
                 .metadata
                 .as_ref()
@@ -204,6 +214,7 @@ impl DeploymentService {
             // Re-checked by this deployment's own deploy job.
             runs_as_root: Set(false),
             image_user: Set(None),
+            resolved_image: Set(source.resolved_image.clone()),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -493,7 +504,12 @@ impl DeploymentService {
                     .map_err(|e| {
                         DeploymentError::Other(format!("Failed to create deploy job: {}", e))
                     })?
-                    .with_external_image_tag(image_name.clone()),
+                    .with_external_image_tag(
+                        source
+                            .resolved_image
+                            .clone()
+                            .unwrap_or_else(|| image_name.clone()),
+                    ),
             );
 
             // Create workflow context for the promoted deployment

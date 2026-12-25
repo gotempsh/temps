@@ -476,6 +476,7 @@ impl DeploymentService {
             // Re-checked by this deployment's own deploy job.
             runs_as_root: Set(false),
             image_user: Set(None),
+            resolved_image: Set(target_deployment.resolved_image.clone()),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -796,7 +797,12 @@ impl DeploymentService {
                     .map_err(|e| {
                         DeploymentError::Other(format!("Failed to create deploy job: {}", e))
                     })?
-                    .with_external_image_tag(image_name.clone()),
+                    .with_external_image_tag(
+                        target_deployment
+                            .resolved_image
+                            .clone()
+                            .unwrap_or_else(|| image_name.clone()),
+                    ),
             );
 
             // Create workflow context for the NEW rollback deployment

@@ -549,12 +549,14 @@ Held and replayed, because each is a small JSON request or has no body:
   requester pins it.
   The approver sees the project's source and build settings.
 - `POST /projects/{id}/environments/{env}/deploy/image` and
-  `.../deploy/static`. The image reference is shown as sent; a mutable tag
-  resolves when the approved request runs.
+  `.../deploy/static`. The image reference is shown as sent. A tag is looked
+  up when the approved deployment starts, and the approver is told so; to
+  approve one exact image, the requester names it by digest.
 - `POST /projects/{id}/deployments/{dep}/promote` into a protected
   environment.
 - `POST /projects/{id}/deployments/{dep}/rollback` where the deployment's
-  environment is protected.
+  environment is protected. Both run the digest recorded on the deployment
+  that is approved, which the approver is shown.
 - Turning `protected` off in `PUT .../environments/{env}/settings`, which
   would otherwise be the way round all of the above. A save that removes the
   protection and changes the branch is one approval under

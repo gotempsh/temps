@@ -55,6 +55,7 @@ async fn an_enrollment_is_recorded_after_the_console_disconnects() {
             db.clone(),
             Arc::new(temps_config::EnrollmentTokenService::new(db)),
             audits.clone(),
+            temps_host_policy::LocalHostPolicy::unrestricted(),
         ),
         pairings: pairings.clone(),
         audit_service: audits.clone(),

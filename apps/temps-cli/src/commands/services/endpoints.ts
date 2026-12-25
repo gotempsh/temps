@@ -52,6 +52,7 @@ import {
   rollbackPgUpgrade,
   startPgUpgrade,
   testWalArchiveTarget,
+  getWalAlarmCoverage,
   triggerServiceHealthCheck,
   updateHealthcheckDefaults,
   updateLinkDatabase,
@@ -348,6 +349,12 @@ export function registerServicesEndpoints(program: Command): void {
   endpoint(group, testWalArchiveTarget, {
     name: "test-wal-archive-target",
     description: "Test wal archive target",
+    path: { id: 'int' },
+  })
+
+  endpoint(group, getWalAlarmCoverage, {
+    name: "wal-alarm-coverage",
+    description: "Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it",
     path: { id: 'int' },
   })
 

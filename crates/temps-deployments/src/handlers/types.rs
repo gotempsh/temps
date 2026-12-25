@@ -315,6 +315,16 @@ pub struct DeploymentResponse {
     /// was not checked.
     #[serde(default)]
     pub image_user: Option<String>,
+    /// The registry image this deployment runs, by digest
+    /// (`registry.example.com/team/app@sha256:…`). A tag it was deployed by
+    /// was looked up once; restarts, replicas, other nodes, rollbacks and
+    /// promotions all use this. `null` for an image built or uploaded here,
+    /// until the image is pulled, and for deployments older than the field.
+    #[serde(default)]
+    pub resolved_image: Option<String>,
+    /// The digest part of `resolved_image` (`sha256:…`).
+    #[serde(default)]
+    pub image_digest: Option<String>,
 }
 
 // Add new struct for environment info in response
@@ -388,6 +398,12 @@ impl DeploymentResponse {
             metadata: deployment.metadata,
             runs_as_root: deployment.runs_as_root,
             image_user: deployment.image_user,
+            image_digest: deployment
+                .resolved_image
+                .as_deref()
+                .and_then(|image| image.rsplit_once('@'))
+                .map(|(_, digest)| digest.to_string()),
+            resolved_image: deployment.resolved_image,
         }
     }
 }
@@ -1270,6 +1286,7 @@ mod deployment_response_tests {
             metadata: None,
             runs_as_root,
             image_user: image_user.map(str::to_string),
+            resolved_image: None,
         }
     }
 
@@ -1285,6 +1302,22 @@ mod deployment_response_tests {
         let json = serde_json::to_value(&non_root).unwrap();
         assert_eq!(json["runs_as_root"], serde_json::json!(false));
         assert_eq!(json["image_user"], serde_json::json!("nodejs"));
+    }
+
+    #[test]
+    fn the_response_names_the_image_and_the_digest_a_deployment_runs() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let pinned = format!("registry.example.com:5000/team/app@{digest}");
+        let mut resolved = deployment(false, None);
+        resolved.resolved_image = Some(pinned.clone());
+        let json =
+            serde_json::to_value(DeploymentResponse::from_service_deployment(resolved)).unwrap();
+        assert_eq!(json["resolved_image"], serde_json::json!(pinned));
+        assert_eq!(json["image_digest"], serde_json::json!(digest));
+
+        let unresolved = DeploymentResponse::from_service_deployment(deployment(false, None));
+        assert_eq!(unresolved.resolved_image, None);
+        assert_eq!(unresolved.image_digest, None);
     }
 
     #[test]

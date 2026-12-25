@@ -1,11 +1,16 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The response a [`DeploymentError`](crate::services::services::DeploymentError)
-//! is answered with.
+//! What each [`DeploymentError`] is over HTTP.
+//!
+//! Every variant is matched by name, so a new one does not compile until it
+//! has a status, a title and a detail here.
+//!
+//! [`DeploymentError`]: crate::services::services::DeploymentError
 
 use axum::http::StatusCode;
-use temps_core::problemdetails::{self, Problem};
+use temps_core::problemdetails;
+use temps_core::problemdetails::Problem;
 
 impl From<crate::services::services::DeploymentError> for Problem {
     fn from(err: crate::services::services::DeploymentError) -> Self {
@@ -131,6 +136,23 @@ impl From<crate::services::services::DeploymentError> for Problem {
             DeploymentError::DeploymentNumberAllocation { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Deployment Number Allocation Failed")
+                    .with_detail(err.to_string())
+            }
+            // ADR-135: the typed 403 naming the capability and the machine.
+            DeploymentError::HostPolicyDenied { source } => source.into(),
+            DeploymentError::WorkerTerminalRefused { .. } => {
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_title("Terminal Refused By Worker")
+                    .with_detail(err.to_string())
+            }
+            DeploymentError::WorkerTerminalUnavailable { .. } => {
+                problemdetails::new(StatusCode::BAD_GATEWAY)
+                    .with_title("Worker Terminal Unavailable")
+                    .with_detail(err.to_string())
+            }
+            DeploymentError::WorkerTerminalTimeout { .. } => {
+                problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
+                    .with_title("Worker Terminal Timeout")
                     .with_detail(err.to_string())
             }
             DeploymentError::DeclaredSecretsUnreadable { .. }

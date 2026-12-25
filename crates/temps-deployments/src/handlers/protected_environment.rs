@@ -24,6 +24,7 @@ use temps_core::problemdetails::{self, Problem};
 use temps_core::{
     ApprovalDetail, ApprovedChange, Clearance, ReplayableRequest, RequestMetadata, SensitiveAction,
 };
+use temps_docker_util::image_reference::ImageReference;
 use temps_entities::preset::ImageRuntimeConfig;
 use temps_entities::{deployments, environments, projects};
 
@@ -474,6 +475,8 @@ fn deployment_details(
         }
     };
     add("Image", deployment.image_name.as_ref());
+    // What runs again is this digest, wherever the tag points by now.
+    add("Image digest", deployment.resolved_image.as_ref());
     add("Branch", deployment.branch_ref.as_ref());
     add("Tag", deployment.tag_ref.as_ref());
     add("Commit", deployment.commit_sha.as_ref());
@@ -511,6 +514,13 @@ fn cloned_repository(project: &projects::Model) -> String {
     }
 }
 
+/// Told to the approver of an image that is not named by digest: the approval
+/// is for a name, and what it stands for is looked up after they decide.
+const MOVABLE_IMAGE_LABEL: &str = "Not named by digest";
+const MOVABLE_IMAGE: &str =
+    "Whoever can push to the registry can change what this names until the deployment looks it \
+     up. To approve one exact image, have it requested as name@sha256:…";
+
 /// What the approver is shown for a deploy from an image: the image and the
 /// command it runs and the health check that decides whether it goes live,
 /// resolved as the deployment resolves them: the request, then the project's
@@ -525,6 +535,16 @@ pub(crate) fn image_details(
         (None, None, Some(saved)) => format!("{} (the project's saved image)", saved.image_ref),
         (None, None, None) => "(none)".to_string(),
     };
+    let named = request
+        .image_ref
+        .as_deref()
+        .or_else(|| match request.external_image_id {
+            Some(_) => None,
+            None => saved.map(|saved| saved.image_ref.as_str()),
+        });
+    let by_digest = named
+        .and_then(|image| ImageReference::parse(image).ok())
+        .is_some_and(|image| image.digest().is_some());
     let saved_command = saved
         .and_then(|saved| saved.command.as_deref())
         .filter(|command| !command.is_empty());
@@ -548,11 +568,15 @@ pub(crate) fn image_details(
         ),
         (named, _) => shown_health_check(named),
     };
-    vec![
+    let mut details = vec![
         ApprovalDetail::new("Image", image),
         command,
         ApprovalDetail::new("Health check", health_check),
-    ]
+    ];
+    if !by_digest {
+        details.push(ApprovalDetail::new(MOVABLE_IMAGE_LABEL, MOVABLE_IMAGE));
+    }
+    details
 }
 
 /// The HTTP check a deployment must pass before it receives traffic, as the
@@ -803,6 +827,7 @@ mod tests {
                     r#"["server","--port","8080"] (the project's saved command)"#
                 ),
                 ("Health check", "/health (the project's saved health check)"),
+                (MOVABLE_IMAGE_LABEL, MOVABLE_IMAGE),
             ]
         );
         // What the request names wins over the saved runtime.
@@ -820,8 +845,44 @@ mod tests {
                 ("Image", "registry.example.test/app:8"),
                 ("Command", "(the image's default command)"),
                 ("Health check", "/ready"),
+                (MOVABLE_IMAGE_LABEL, MOVABLE_IMAGE),
             ]
         );
+    }
+
+    /// A tag can be moved between the decision and the pull; a digest cannot.
+    #[test]
+    fn the_approver_is_told_when_the_image_can_still_change() {
+        let digest = format!("registry.example.test/app@sha256:{}", "a".repeat(64));
+        let by_digest = saved_runtime(&digest, None);
+        let by_tag = saved_runtime("registry.example.test/app:7", None);
+        for (request, saved, told) in [
+            (
+                serde_json::json!({ "image_ref": digest }),
+                Some(&by_tag),
+                false,
+            ),
+            (serde_json::json!({}), Some(&by_digest), false),
+            (serde_json::json!({}), Some(&by_tag), true),
+            (
+                serde_json::json!({ "image_ref": "registry.example.test/app" }),
+                Some(&by_digest),
+                true,
+            ),
+            // Its reference is not read here, so it is not vouched for.
+            (
+                serde_json::json!({ "external_image_id": 3 }),
+                Some(&by_digest),
+                true,
+            ),
+        ] {
+            let details = image_details(&image_request(request.clone()), saved);
+            assert_eq!(
+                shown(&details).contains(&(MOVABLE_IMAGE_LABEL, MOVABLE_IMAGE)),
+                told,
+                "{request}"
+            );
+        }
     }
 
     #[test]
@@ -905,6 +966,25 @@ mod tests {
         assert!(shown
             .iter()
             .any(|(label, _)| *label == "If its image is gone"));
+    }
+
+    /// A promotion or a rollback runs the digest its deployment recorded
+    /// (`promote.rs`, `rollback.rs`), not what the tag names by now.
+    #[test]
+    fn running_an_earlier_registry_image_again_shows_its_digest() {
+        let digest = format!("registry.example.test/app@sha256:{}", "a".repeat(64));
+        let mut deployment = deployment();
+        deployment.image_name = Some("registry.example.test/app:7".to_string());
+        deployment.resolved_image = Some(digest.clone());
+        for operation in [ProtectedOperation::Promote, ProtectedOperation::Rollback] {
+            let details = deployment_details(operation, &deployment, &project());
+            let shown = shown(&details);
+            assert!(shown.contains(&("Image", "registry.example.test/app:7")));
+            assert!(
+                shown.contains(&("Image digest", digest.as_str())),
+                "{shown:?}"
+            );
+        }
     }
 
     #[test]

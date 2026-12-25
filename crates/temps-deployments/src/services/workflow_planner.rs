@@ -2870,6 +2870,13 @@ impl WorkflowPlanner {
             .as_ref()
             .and_then(|m| m.uploaded_image_id.clone());
 
+        // The digest an earlier deployment of the same image resolved, when
+        // this one repeats it on another node.
+        let recorded_image = deployment
+            .resolved_image
+            .as_deref()
+            .filter(|_| !is_uploaded_locally);
+
         info!(
             "📦 Planning Docker image deployment for project {} with image: {} (uploaded_locally: {})",
             project.name, external_image_ref, is_uploaded_locally
@@ -2909,6 +2916,7 @@ impl WorkflowPlanner {
                 dependencies: vec![],
                 job_config: Some(serde_json::json!({
                     "image_ref": external_image_ref,
+                    "recorded_image": recorded_image,
                     "external_image_id": deployment.metadata.as_ref().and_then(|m| m.external_image_id),
                 })),
                 required_for_completion: true,
@@ -4531,6 +4539,76 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// A deployment that repeats an earlier one pulls the digest that one
+    /// recorded; any other pulls what it was asked for.
+    #[tokio::test]
+    async fn the_pull_is_planned_with_the_recorded_digest() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const TAG: &str = "registry.example.com/team/app:main";
+        let pinned = format!("registry.example.com/team/app@sha256:{}", "a".repeat(64));
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping the planned pull test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            create_test_encryption_service(),
+        );
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        for (slug, resolved) in [("new", None), ("moved", Some(pinned))] {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(slug.to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(temps_entities::deployments::DeploymentMetadata {
+                    external_image_ref: Some(TAG.to_string()),
+                    deployment_source_type: Some(
+                        temps_entities::source_type::SourceType::DockerImage,
+                    ),
+                    ..Default::default()
+                })),
+                image_name: Set(Some(TAG.to_string())),
+                resolved_image: Set(resolved.clone()),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            let jobs = planner
+                .create_deployment_jobs(
+                    deployment.id,
+                    temps_core::docker_socket_grant::DeployCaller::Platform,
+                )
+                .await
+                .map_err(|error| format!("{slug}: {error}"))?;
+            let pull = jobs
+                .iter()
+                .find(|job| job.job_id == "pull_external_image")
+                .and_then(|job| job.job_config.as_ref())
+                .ok_or("no pull job")?;
+            assert_eq!(pull["image_ref"], TAG, "{slug}");
+            assert_eq!(
+                pull["recorded_image"].as_str(),
+                resolved.as_deref(),
+                "{slug}"
+            );
+        }
         Ok(())
     }
 

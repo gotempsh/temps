@@ -3473,6 +3473,13 @@ export type AppSettings = {
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
+     * Serve profile (`full` or `control-plane`) the console last started
+     * with. A standalone `temps proxy` reads it before it starts or stops a
+     * local container; `None` (never recorded) restricts nothing.
+     * Self-recorded like `console_version`: never in or through the API.
+     */
+    serve_profile?: string | null;
+    /**
      * How long a console session lasts after sign-in, in hours. Applies to
      * sessions issued after a change; existing sessions keep the expiry
      * they were issued with. Defaults to 168 (7 days). Values outside
@@ -8512,6 +8519,22 @@ export type ComposeSecurityPolicy = {
 export type ComposeSecurityResponse = {
     can_edit: boolean;
     checks: Array<ComposeSecurityCheckDefinition>;
+    /**
+     * Checks this server's host policy file pins. An exception for one of
+     * them cannot be saved, by anyone, through the API. Empty when the
+     * server has no host policy.
+     */
+    host_pinned_checks: Array<ComposeSecurityCheck>;
+    /**
+     * Why checks are pinned and how to change it. Absent when none are.
+     */
+    host_policy_notice?: string | null;
+    /**
+     * Saved exceptions that stopped applying because this server's host
+     * policy now pins their check. They are still stored; the next
+     * deployment that needs one is refused.
+     */
+    inactive_exceptions: Array<ComposeSecurityCheck>;
     legacy_migration_pending: boolean;
     policy: ComposeSecurityPolicy;
 };
@@ -8953,6 +8976,41 @@ export type ContainerDetailResponse = {
 
 export type ContainerEnvironmentVariableValueResponse = {
     value: string;
+};
+
+/**
+ * Whether container exec can work on this server at all, for the people who
+ * see an environment's "Container exec" setting. Only that: which machines
+ * deny what is `GET /host-policy`, for `settings:read`.
+ */
+export type ContainerExecAvailabilityResponse = {
+    /**
+     * `true` when this server's host policy file denies `container_exec`:
+     * every exec and terminal request is refused, whatever the environment's
+     * setting says. The setting is kept and can still be changed.
+     */
+    denied_by_host_policy: boolean;
+    /**
+     * Why, and how an operator changes it. Absent when it is not denied.
+     */
+    reason?: string | null;
+};
+
+export type ContainerExecRequest = {
+    /**
+     * Command to execute (e.g. ["sh", "-c", "ls -la"])
+     */
+    command: Array<string>;
+    /**
+     * Timeout in seconds (default: 30, max: 300)
+     */
+    timeout_seconds?: number | null;
+};
+
+export type ContainerExecResponse = {
+    exit_code?: number | null;
+    stderr: string;
+    stdout: string;
 };
 
 /**
@@ -9529,6 +9587,19 @@ export type ControlApplicationWorkspaceRequest = {
 };
 
 /**
+ * The control plane's machine.
+ */
+export type ControlPlaneMachine = {
+    database_address: DatabaseAddressKind;
+    key_material: KeyMaterialLocation;
+    public_proxy: PublicProxyPlacement;
+    /**
+     * What this machine does.
+     */
+    roles: Array<TopologyRole>;
+};
+
+/**
  * Which of the two checks found containers cannot reach Temps.
  */
 export type ControlPlaneReachCause = 'address' | 'connection';
@@ -9602,6 +9673,14 @@ export type ControlPlaneResourceSettings = {
      */
     system_reserved_memory_mb?: number | null;
 };
+
+/**
+ * Whether applications, builds and managed services are placed on the
+ * machine that holds the installation key and the database credentials.
+ *
+ * This is the placement policy, not a check of what runs there.
+ */
+export type ControlPlaneWorkloads = 'placed_here' | 'not_placed_existing_unchecked';
 
 /**
  * How much of the model's context the chat fills right now: the prompt size
@@ -11232,10 +11311,22 @@ export type CreateNotificationRouteRequest = {
     min_severity: string;
     name: string;
     /**
+     * Forward only these projects, each optionally narrowed to one of its
+     * environments. Empty or absent: every project, and notifications that
+     * belong to no project.
+     */
+    projects?: Array<NotificationRouteProject>;
+    /**
      * Providers that receive the matching notifications; at least one.
      * Duplicates are ignored and the stored list is sorted.
      */
     provider_ids: Array<number>;
+    /**
+     * Forward only these kinds of notification: uptime, http_check,
+     * cron_monitor, error_tracking, metric_alert, deployment or platform.
+     * Empty or absent: every kind.
+     */
+    sources?: Array<string>;
 };
 
 export type CreateOidcProviderRequest = {
@@ -13020,6 +13111,12 @@ export type DataImportSpec = {
     source_url_example: string;
 };
 
+/**
+ * The kind of address the control plane reaches its database at. It does not
+ * say which machine PostgreSQL runs on.
+ */
+export type DatabaseAddressKind = 'local_address' | 'other_address' | 'unknown';
+
 export type DatabaseBackupListResponse = {
     backups: Array<DatabaseBackupResponse>;
     page: number;
@@ -14229,6 +14326,10 @@ export type DeploymentResponse = {
     finished_at?: string | null;
     id: number;
     /**
+     * The digest part of `resolved_image` (`sha256:…`).
+     */
+    image_digest?: string | null;
+    /**
      * The `USER` the image declares, as written (`nodejs`, `10001:10001`).
      * `null` when it declares none (it then runs as root) or the deployment
      * was not checked.
@@ -14238,6 +14339,14 @@ export type DeploymentResponse = {
     metadata?: DeploymentMetadata | null;
     project_id: number;
     reachability_warning?: ReachabilityWarning | null;
+    /**
+     * The registry image this deployment runs, by digest
+     * (`registry.example.com/team/app@sha256:…`). A tag it was deployed by
+     * was looked up once; restarts, replicas, other nodes, rollbacks and
+     * promotions all use this. `null` for an image built or uploaded here,
+     * until the image is pulled, and for deployments older than the field.
+     */
+    resolved_image?: string | null;
     /**
      * Whether this deployment's image runs its process as root (uid 0).
      * Resolved once by the deploy pipeline, before any replica started,
@@ -22676,6 +22785,43 @@ export type HistogramSummary = {
 };
 
 /**
+ * One capability of the catalog across every machine, in the shape of the
+ * other capability endpoints: whether it is denied, why, and where.
+ */
+export type HostCapabilityStatusResponse = {
+    /**
+     * Whether this control plane's own file denies it.
+     */
+    denied: boolean;
+    /**
+     * Whether this version of Temps enforces it. A file that denies a
+     * capability this version does not enforce stops the process from
+     * starting, so only these can be denied.
+     */
+    enforced: boolean;
+    /**
+     * A short label for the console.
+     */
+    label: string;
+    /**
+     * The name used in the policy file, e.g. `container_exec`.
+     */
+    name: string;
+    /**
+     * Every machine that denies it, the control plane first.
+     */
+    nodes: Array<string>;
+    /**
+     * Why it is unavailable or restricted, and how to change it.
+     */
+    reason?: string | null;
+    /**
+     * What a machine that denies it refuses.
+     */
+    refuses: string;
+};
+
+/**
  * The control plane's machine, as the welcome flow's first screen shows it.
  */
 export type HostFacts = {
@@ -22739,6 +22885,55 @@ export type HostImagePreparation = {
      * Why the status could not be read.
      */
     status_error?: string | null;
+};
+
+/**
+ * One machine's host policy.
+ */
+export type HostPolicyMachineResponse = {
+    /**
+     * Capabilities the machine refuses.
+     */
+    denied_capabilities: Array<string>;
+    /**
+     * `control-plane`, or the worker's name.
+     */
+    node: string;
+    /**
+     * The worker's node ID; absent for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * Compose checks no project can disable there, or `["all"]`.
+     */
+    pinned_compose_checks: Array<string>;
+    /**
+     * `false` when the worker's agent advertises no host policy (it is older
+     * than the file): what it refuses is unknown, not "nothing".
+     */
+    reported: boolean;
+};
+
+/**
+ * What each machine refuses whatever the API is asked.
+ */
+export type HostPolicyResponse = {
+    /**
+     * Each catalog capability across all machines.
+     */
+    capabilities: Array<HostCapabilityStatusResponse>;
+    /**
+     * How an operator changes a machine's policy: it cannot be done here.
+     */
+    change_instructions: string;
+    /**
+     * This control plane's policy, from the file it read at startup.
+     */
+    control_plane: HostPolicyMachineResponse;
+    /**
+     * Each worker's policy, as its agent advertises it.
+     */
+    nodes: Array<HostPolicyMachineResponse>;
 };
 
 /**
@@ -25578,6 +25773,11 @@ export type JourneySession = {
  * workspace that already has one.
  */
 export type KeepSandbox = 'workspace' | 'chat';
+
+/**
+ * Where the control plane read the installation key from.
+ */
+export type KeyMaterialLocation = 'data_directory' | 'injected_file' | 'environment' | 'unknown';
 
 /**
  * Request to get keys matching a pattern
@@ -29501,17 +29701,44 @@ export type NotificationProviderResponse = {
     id: number;
     name: string;
     provider_type: string;
+    /**
+     * Set only when creating a provider did not give it a route for every
+     * notification: which projects its route forwards instead, or why it
+     * has no route yet.
+     */
+    route_notice?: string | null;
     updated_at: string;
 };
 
 export type NotificationRoute = {
     created_at: string;
     enabled: boolean;
+    /**
+     * The route also forwards projects the caller cannot access: some left
+     * out of `projects`, or every project (no project filter) while the
+     * caller's access is limited to some. The caller cannot save or delete
+     * the route: only someone who can access every project it forwards can.
+     */
+    has_hidden_projects: boolean;
     id: number;
     max_severity: string;
     min_severity: string;
     name: string;
+    /**
+     * Whether the route forwards only `projects`. Still true when every one
+     * of them was deleted: the route then forwards nothing.
+     */
+    project_filter: boolean;
+    /**
+     * Projects the route forwards. Empty with `project_filter` false: every
+     * project, and notifications that belong to no project.
+     */
+    projects: Array<NotificationRouteProject>;
     provider_ids: Array<number>;
+    /**
+     * Kinds of notification the route forwards; empty means every kind.
+     */
+    sources: Array<NotificationSource>;
     updated_at: string;
 };
 
@@ -29520,6 +29747,17 @@ export type NotificationRoutePage = {
     page: number;
     page_size: number;
     total: number;
+};
+
+/**
+ * A project a route forwards, optionally narrowed to one of its environments.
+ */
+export type NotificationRouteProject = {
+    /**
+     * `None` (or absent) forwards every environment of the project.
+     */
+    environment_id?: number | null;
+    project_id: number;
 };
 
 export type NotificationRouteTestResult = {
@@ -29535,6 +29773,14 @@ export type NotificationRouteTestResult = {
      */
     severity: string;
 };
+
+/**
+ * What raised a notification, for routes that forward only some kinds.
+ *
+ * A closed set: a new sender picks the closest existing kind, or adds one
+ * here and to the `notification_routes.sources` CHECK constraint.
+ */
+export type NotificationSource = 'uptime' | 'http_check' | 'cron_monitor' | 'error_tracking' | 'metric_alert' | 'deployment' | 'platform';
 
 export type NpsSummary = {
     /**
@@ -30430,6 +30676,13 @@ export type OtelMetricAlertRuleResponse = {
      */
     dynamic_alerts: boolean;
     enabled: boolean;
+    /**
+     * The environment the rule watches and its alerts carry, which routes
+     * narrowed to an environment match on. `None` for a rule created through
+     * the API or console: its alerts carry no environment. A rule a
+     * deployment's config declares is scoped to that deployment's environment.
+     */
+    environment_id?: number | null;
     /**
      * Currently-firing series for a dynamic rule, snapshotted from the evaluator's
      * in-memory firing map at read time. Empty for static/aggregate rules or when
@@ -35275,6 +35528,29 @@ export type ProxyLogsPaginatedResponse = {
 };
 
 /**
+ * A separate `temps proxy` process (split topology).
+ */
+export type ProxyMachine = {
+    /**
+     * A separate proxy reads the database and the installation key like the
+     * control plane does, so its machine holds them too.
+     */
+    holds_key_material: boolean;
+    /**
+     * The host name the process reported.
+     */
+    hostname: string;
+    /**
+     * Whether it reported the same host name as the control plane. `None`
+     * when the control plane's own host name is unknown. A host name is not
+     * a machine identity (two machines can share one, and containers on one
+     * machine report different ones), so this is never taken as proof that
+     * the proxy runs on the control plane's machine.
+     */
+    shares_control_plane_host_name?: boolean | null;
+};
+
+/**
  * A sandbox's public-access rules.
  */
 export type PublicAccessResponse = {
@@ -35750,6 +36026,11 @@ export type PublicPresetResponse = {
      */
     presets: Array<PresetInfo>;
 };
+
+/**
+ * Which process takes public traffic on the control plane.
+ */
+export type PublicProxyPlacement = 'in_process' | 'separate_process' | 'not_reporting' | 'unknown';
 
 /**
  * Public repository information
@@ -40741,7 +41022,7 @@ export type SelfUpdateAttempt = {
  * fundamental blocker wins, so the operator fixes the real problem first
  * rather than clearing one only to hit the next.
  */
-export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
+export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_host_policy' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
 
 /**
  * Why an update cannot hand its public listeners to a successor and has to
@@ -46539,6 +46820,42 @@ export type TopModelsQueryParams = {
     user_id?: number | null;
 };
 
+/**
+ * The shape of the installation, by where new workloads are placed.
+ */
+export type TopologyLayout = 'single_host' | 'workers_and_control_plane' | 'workers_only';
+
+/**
+ * Something a machine does.
+ */
+export type TopologyRole = 'console_api' | 'public_ingest' | 'public_proxy' | 'key_material' | 'workloads' | 'builds';
+
+/**
+ * Which roles this installation runs on which machines.
+ */
+export type TopologyStatus = {
+    control_plane: ControlPlaneMachine;
+    control_plane_workloads: ControlPlaneWorkloads;
+    /**
+     * Where the layouts and what each protects are documented.
+     */
+    docs_url: string;
+    layout: TopologyLayout;
+    /**
+     * The serve profile: `full` or `control-plane`.
+     */
+    profile: string;
+    /**
+     * Separate proxy processes that are reporting, at most 20.
+     */
+    proxies: Array<ProxyMachine>;
+    /**
+     * The layout in one or two plain sentences.
+     */
+    summary: string;
+    workers: WorkerRoles;
+};
+
 export type TraceProject = {
     id: number;
     name: string;
@@ -48774,6 +49091,13 @@ export type UpdateNotificationEmailProviderRequest = {
 export type UpdateNotificationRouteRequest = {
     enabled?: boolean | null;
     /**
+     * The route's `updated_at` as you read it. When given, the update is
+     * refused with 409 if the route was saved since, so a list built from an
+     * older read does not put back a project or a notification type someone
+     * else removed meanwhile. Reload the route and apply the change again.
+     */
+    expected_updated_at?: string | null;
+    /**
      * Highest severity the route matches, same values as `min_severity`.
      * Case-insensitive; stored lower-case.
      */
@@ -48785,10 +49109,18 @@ export type UpdateNotificationRouteRequest = {
     min_severity?: string | null;
     name?: string | null;
     /**
+     * Replacement project filter; an empty list forwards every project.
+     */
+    projects?: Array<NotificationRouteProject> | null;
+    /**
      * Replacement provider list; at least one when given. Duplicates are
      * ignored and the stored list is sorted.
      */
     provider_ids?: Array<number> | null;
+    /**
+     * Replacement source filter; an empty list forwards every kind.
+     */
+    sources?: Array<string> | null;
 };
 
 export type UpdateOidcProviderRequest = {
@@ -50932,6 +51264,52 @@ export type VxlanEntry = {
 };
 
 /**
+ * Whether a database's WAL archiving alarms would notify anyone.
+ *
+ * Each enabled "WAL archiving failing" or "WAL backlog" rule of the service
+ * raises a metric alert at the severity that rule stores, for one of the
+ * projects the database is linked to, any of them, with no environment;
+ * linked to none, it carries no project. A route for another severity,
+ * filtered to other projects or to other kinds of notification does not
+ * deliver it, so the answer holds only when every alarm that can be raised
+ * has a destination, for every project it can be raised for.
+ */
+export type WalAlarmCoverageResponse = {
+    /**
+     * Whether the alarms reach a destination whichever rule raises them and
+     * whichever linked project they are raised for.
+     */
+    configured: boolean;
+    /**
+     * Whether the database is linked to a project. Linked to none, its
+     * alarms carry no project, and only a route without a project filter
+     * delivers them.
+     */
+    linked: boolean;
+    /**
+     * Whether a WAL archiving alarm is raised at all: false when neither
+     * alert rule of the service is on. No route delivers an alarm that is
+     * never raised, so `configured` is false too, and `setup_path` leads to
+     * the service's alert rules instead of the notification routes.
+     */
+    raised: boolean;
+    /**
+     * Why the alarms may not be delivered, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * Console path that fixes the gap, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * When `configured` is false: true when the alarms may still reach a
+     * destination (some of them have one, or not every case could be
+     * checked), false when they reach nobody.
+     */
+    uncertain: boolean;
+};
+
+/**
  * One actionable warning surfaced to the UI.
  *
  * Each variant carries the data needed to render a remediation hint without
@@ -51464,6 +51842,52 @@ export type WorkerInstall = {
     kind: 'nightly';
 } | {
     kind: 'latest';
+};
+
+/**
+ * Worker nodes, counted by what they are for and by what they can take now.
+ * The node list names each one.
+ */
+export type WorkerRoles = {
+    /**
+     * Workers any deployment can be placed on now, by the scheduler's rules:
+     * active, a recent heartbeat, not dedicated, and nothing blocking
+     * placement.
+     */
+    accepting_applications: number;
+    /**
+     * Build-only nodes a build can be placed on now, by the same rules.
+     */
+    accepting_builds: number;
+    /**
+     * Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by
+     * the same rules, but only from environments that select them.
+     */
+    accepting_dedicated: number;
+    /**
+     * Workers whose status is `active`.
+     */
+    active: number;
+    /**
+     * Joined workers that are for applications, whatever their state.
+     */
+    applications: number;
+    /**
+     * Joined build-only nodes (`temps.sh/role=builder`), whatever their state.
+     */
+    builders: number;
+    /**
+     * Dedicated edges (`temps.sh/role=edge`): public traffic, no workloads.
+     */
+    edges: number;
+    /**
+     * Workers an administrator turned public ingress on for.
+     */
+    public_ingress: number;
+    /**
+     * Every joined worker, whatever its state.
+     */
+    total: number;
 };
 
 /**
@@ -52565,6 +52989,13 @@ export type AppSettingsWritable = {
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
+    /**
+     * Serve profile (`full` or `control-plane`) the console last started
+     * with. A standalone `temps proxy` reads it before it starts or stops a
+     * local container; `None` (never recorded) restricts nothing.
+     * Self-recorded like `console_version`: never in or through the API.
+     */
+    serve_profile?: string | null;
     /**
      * How long a console session lasts after sign-in, in hours. Applies to
      * sessions issued after a change; existing sessions keep the expiry
@@ -73436,6 +73867,48 @@ export type UpgradeServiceResponses = {
 
 export type UpgradeServiceResponse = UpgradeServiceResponses[keyof UpgradeServiceResponses];
 
+export type GetWalAlarmCoverageData = {
+    body?: never;
+    path: {
+        /**
+         * External service ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/external-services/{id}/wal-archive/alarm-coverage';
+};
+
+export type GetWalAlarmCoverageErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Service not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetWalAlarmCoverageError = GetWalAlarmCoverageErrors[keyof GetWalAlarmCoverageErrors];
+
+export type GetWalAlarmCoverageResponses = {
+    /**
+     * Whether the service's WAL archiving alarms would notify anyone
+     */
+    200: WalAlarmCoverageResponse;
+};
+
+export type GetWalAlarmCoverageResponse = GetWalAlarmCoverageResponses[keyof GetWalAlarmCoverageResponses];
+
 export type TestWalArchiveTargetData = {
     body?: never;
     path: {
@@ -76745,6 +77218,37 @@ export type DetectPublicPresetsResponses = {
 };
 
 export type DetectPublicPresetsResponse = DetectPublicPresetsResponses[keyof DetectPublicPresetsResponses];
+
+export type GetHostPolicyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/host-policy';
+};
+
+export type GetHostPolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The nodes could not be read
+     */
+    500: unknown;
+};
+
+export type GetHostPolicyResponses = {
+    /**
+     * Each machine's host policy and each capability's status
+     */
+    200: HostPolicyResponse;
+};
+
+export type GetHostPolicyResponse = GetHostPolicyResponses[keyof GetHostPolicyResponses];
 
 export type DiscoverWorkloadsData = {
     body: DiscoverRequest;
@@ -82210,7 +82714,7 @@ export type NodeSshEnrollmentCreateErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)
      */
     403: unknown;
     /**
@@ -82293,7 +82797,7 @@ export type NodeSshHostKeyErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)
      */
     403: unknown;
     /**
@@ -83113,7 +83617,7 @@ export type UpdateCloudflareProviderErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
     403: ProblemDetails;
     /**
@@ -83121,7 +83625,7 @@ export type UpdateCloudflareProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -83194,7 +83698,7 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does; or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
      */
     403: ProblemDetails;
     /**
@@ -83202,7 +83706,7 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
      */
     409: unknown;
     /**
@@ -83267,7 +83771,7 @@ export type UpdateSlackProviderErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
     403: ProblemDetails;
     /**
@@ -83275,7 +83779,7 @@ export type UpdateSlackProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -83352,7 +83856,7 @@ export type UpdateTelegramProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
     403: ProblemDetails;
     /**
@@ -83360,7 +83864,7 @@ export type UpdateTelegramProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -83425,7 +83929,7 @@ export type UpdateWebhookProviderErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
     403: ProblemDetails;
     /**
@@ -83433,7 +83937,7 @@ export type UpdateWebhookProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -83467,7 +83971,7 @@ export type DeleteNotificationProviderData = {
 
 export type DeleteNotificationProviderErrors = {
     /**
-     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
     403: ProblemDetails;
     /**
@@ -83475,7 +83979,7 @@ export type DeleteNotificationProviderErrors = {
      */
     404: unknown;
     /**
-     * A route lists only this provider; deleting it would leave the route with none
+     * A route lists only this provider and deleting it would leave the route with none, or the provider's routes forward other projects than when the request was authorized
      */
     409: unknown;
     /**
@@ -83545,7 +84049,7 @@ export type UpdateNotificationProviderErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or the provider receives security notifications and the caller may not decide who does, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does; or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person
      */
     403: ProblemDetails;
     /**
@@ -83553,7 +84057,7 @@ export type UpdateNotificationProviderErrors = {
      */
     404: unknown;
     /**
-     * Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
+     * The provider's routes forward other projects than when the request was authorized, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed
      */
     409: unknown;
     /**
@@ -83696,6 +84200,10 @@ export type CreateNotificationRouteErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route name already exists
      */
     409: unknown;
@@ -83723,6 +84231,30 @@ export type GetNotificationDeliveryCoverageData = {
          * critical or emergency.
          */
         severity: string;
+        /**
+         * Project the notification would be about. Absent: the notification
+         * carries no project (an alarm of a database linked to none), so routes
+         * filtered by project do not cover it.
+         */
+        project_id?: number | null;
+        /**
+         * Environment of `project_id` the notification would be about. Absent:
+         * routes narrowed to an environment count as covering it, unless
+         * `without_environment` is set.
+         */
+        environment_id?: number | null;
+        /**
+         * The notification is known to carry no environment (a metric rule
+         * saved without one, a platform alarm), so routes narrowed to an
+         * environment do not cover it. Cannot be combined with `environment_id`.
+         */
+        without_environment?: boolean;
+        /**
+         * Kind of notification: uptime, http_check, cron_monitor,
+         * error_tracking, metric_alert, deployment or platform. Absent: routes
+         * filtered by source count as covering it.
+         */
+        source?: string | null;
     };
     url: '/notification-routes/coverage';
 };
@@ -83771,9 +84303,17 @@ export type DeleteNotificationRouteData = {
 
 export type DeleteNotificationRouteErrors = {
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route not found
      */
     404: unknown;
+    /**
+     * The route forwards other projects than when the request was authorized
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -83839,11 +84379,15 @@ export type UpdateNotificationRouteErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route not found
      */
     404: unknown;
     /**
-     * Route name already exists
+     * Route name already exists, the route was saved after `expected_updated_at`, or it forwards other projects than when the request was authorized
      */
     409: unknown;
     /**
@@ -83886,6 +84430,10 @@ export type TestNotificationRouteErrors = {
      * Route not found
      */
     404: ProblemDetails;
+    /**
+     * The route forwards other projects than when the request was authorized; nothing was sent
+     */
+    409: ProblemDetails;
     /**
      * Internal server error
      */
@@ -87394,6 +87942,39 @@ export type GetPublicIpResponses = {
 
 export type GetPublicIpResponse = GetPublicIpResponses[keyof GetPublicIpResponses];
 
+export type GetTopologyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/topology';
+};
+
+export type GetTopologyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The nodes could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetTopologyError = GetTopologyErrors[keyof GetTopologyErrors];
+
+export type GetTopologyResponses = {
+    /**
+     * The roles each machine runs
+     */
+    200: TopologyStatus;
+};
+
+export type GetTopologyResponse = GetTopologyResponses[keyof GetTopologyResponses];
+
 export type GetPlatformVersionData = {
     body?: never;
     path?: never;
@@ -88940,7 +89521,7 @@ export type UpdateComposeSecurityData = {
 
 export type UpdateComposeSecurityErrors = {
     /**
-     * Invalid settings or missing acknowledgement
+     * Invalid settings, missing acknowledgement, or a new exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)
      */
     400: unknown;
     /**
@@ -99724,6 +100305,50 @@ export type MoveComposeStackResponses = {
 
 export type MoveComposeStackResponse = MoveComposeStackResponses[keyof MoveComposeStackResponses];
 
+export type GetContainerExecAvailabilityData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/container-exec';
+};
+
+export type GetContainerExecAvailabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * The environment could not be read
+     */
+    500: unknown;
+};
+
+export type GetContainerExecAvailabilityResponses = {
+    /**
+     * Whether this server's host policy refuses container exec
+     */
+    200: ContainerExecAvailabilityResponse;
+};
+
+export type GetContainerExecAvailabilityResponse = GetContainerExecAvailabilityResponses[keyof GetContainerExecAvailabilityResponses];
+
 export type ListContainerHistoryData = {
     body?: never;
     path: {
@@ -99971,6 +100596,58 @@ export type GetContainerEnvironmentVariableResponses = {
 };
 
 export type GetContainerEnvironmentVariableResponse = GetContainerEnvironmentVariableResponses[keyof GetContainerEnvironmentVariableResponses];
+
+export type ExecCommandData = {
+    body: ContainerExecRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec';
+};
+
+export type ExecCommandErrors = {
+    /**
+     * Exec not enabled for this project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * Exec failed
+     */
+    500: unknown;
+};
+
+export type ExecCommandResponses = {
+    /**
+     * Command executed
+     */
+    200: ContainerExecResponse;
+};
+
+export type ExecCommandResponse = ExecCommandResponses[keyof ExecCommandResponses];
 
 export type GetContainerLogsByIdData = {
     body?: never;
@@ -100316,6 +100993,57 @@ export type StopContainerResponses = {
 };
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
+
+export type ContainerTerminalData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal';
+};
+
+export type ContainerTerminalErrors = {
+    /**
+     * Exec not enabled
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * The terminal could not be opened
+     */
+    500: unknown;
+    /**
+     * The container's node did not open the terminal
+     */
+    502: unknown;
+    /**
+     * The container's node did not answer in time
+     */
+    504: unknown;
+};
 
 export type GetEnvironmentCredentialDeliveryData = {
     body?: never;
@@ -120590,9 +121318,9 @@ export type StartUpdateErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `self_update` (`code`: `host_policy_denied`)
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Update unavailable or already running
      */

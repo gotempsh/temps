@@ -15451,7 +15451,7 @@ async fn second_person_approvals_migration_tracks_mfa_enrollment_and_round_trips
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261225_000004_second_person_approvals";
+    let target = "m20261225_000007_second_person_approvals";
     let migrations = Migrator::migrations();
     let migration = migrations.iter().find(|m| m.name() == target).unwrap();
     let manager = SchemaManager::new(&db);
@@ -16125,6 +16125,100 @@ async fn connection_scope(db: &DatabaseConnection, id: i32) -> anyhow::Result<St
         .await?
         .expect("the connection exists")
         .try_get::<String>("", "scope")?)
+}
+
+/// An upgrade leaves deployments as they were; the migration can run again
+/// over its own result, and reverses.
+#[tokio::test]
+async fn test_resolved_image_is_added_and_reversed() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261225_000005_deployment_resolved_image";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping resolved image migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let before = Migrator::migrations().len() as u32 - steps_back_to(MIGRATION);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, preset, \
+         created_at, updated_at, slug) \
+         VALUES (1, 'shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop'); \
+         INSERT INTO environments (id, project_id, name, slug, host, upstreams, subdomain, \
+         created_at, updated_at) \
+         VALUES (1, 1, 'Production', 'production', 'shop', '[]', 'shop', now(), now()); \
+         INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+         image_name, created_at, updated_at) \
+         VALUES (1, 1, 1, 'shop-1', 'deployed', '{}', 'nginx:1', now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql.to_string(),
+            ))
+            .await?
+            .expect("a count")
+            .try_get::<i64>("", "n")
+        }
+    };
+    assert_eq!(
+        count(
+            "SELECT count(*) AS n FROM deployments \
+             WHERE image_name = 'nginx:1' AND resolved_image IS NULL"
+        )
+        .await?,
+        1,
+        "an earlier deployment is unchanged"
+    );
+
+    let pinned = "SELECT count(*) AS n FROM deployments WHERE resolved_image = 'nginx@sha256:1'";
+    db.execute_unprepared("UPDATE deployments SET resolved_image = 'nginx@sha256:1'")
+        .await?;
+    db.execute_unprepared(&format!(
+        "DELETE FROM seaql_migrations WHERE version = '{MIGRATION}'"
+    ))
+    .await?;
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(count(pinned).await?, 1, "running again keeps the digests");
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(count(pinned).await.is_err(), "the column is gone");
+    Migrator::up(&db, None).await?;
+    assert_eq!(count(pinned).await?, 0);
+    Ok(())
 }
 
 /// `environment_image_sources` is a new table (ADR-140): an environment can

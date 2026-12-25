@@ -7311,6 +7311,14 @@
               }
             ]
           },
+          "serve_profile": {
+            "default": null,
+            "description": "Serve profile (`full` or `control-plane`) the console last started\nwith. A standalone `temps proxy` reads it before it starts or stops a\nlocal container; `None` (never recorded) restricts nothing.\nSelf-recorded like `console_version`: never in or through the API.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session_lifetime_hours": {
             "default": 168,
             "description": "How long a console session lasts after sign-in, in hours. Applies to\nsessions issued after a change; existing sessions keep the expiry\nthey were issued with. Defaults to 168 (7 days). Values outside\n[`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are\nrefused by the settings API and clamped on read\n([`AppSettings::effective_session_lifetime_hours`]).",
@@ -17506,6 +17514,27 @@
             },
             "type": "array"
           },
+          "host_pinned_checks": {
+            "description": "Checks this server's host policy file pins. An exception for one of\nthem cannot be saved, by anyone, through the API. Empty when the\nserver has no host policy.",
+            "items": {
+              "$ref": "#/components/schemas/ComposeSecurityCheck"
+            },
+            "type": "array"
+          },
+          "host_policy_notice": {
+            "description": "Why checks are pinned and how to change it. Absent when none are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inactive_exceptions": {
+            "description": "Saved exceptions that stopped applying because this server's host\npolicy now pins their check. They are still stored; the next\ndeployment that needs one is refused.",
+            "items": {
+              "$ref": "#/components/schemas/ComposeSecurityCheck"
+            },
+            "type": "array"
+          },
           "legacy_migration_pending": {
             "type": "boolean"
           },
@@ -17517,7 +17546,9 @@
           "policy",
           "checks",
           "can_edit",
-          "legacy_migration_pending"
+          "legacy_migration_pending",
+          "host_pinned_checks",
+          "inactive_exceptions"
         ],
         "type": "object"
       },
@@ -18470,6 +18501,73 @@
         },
         "required": [
           "value"
+        ],
+        "type": "object"
+      },
+      "ContainerExecAvailabilityResponse": {
+        "description": "Whether container exec can work on this server at all, for the people who\nsee an environment's \"Container exec\" setting. Only that: which machines\ndeny what is `GET /host-policy`, for `settings:read`.",
+        "properties": {
+          "denied_by_host_policy": {
+            "description": "`true` when this server's host policy file denies `container_exec`:\nevery exec and terminal request is refused, whatever the environment's\nsetting says. The setting is kept and can still be changed.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why, and how an operator changes it. Absent when it is not denied.",
+            "example": "Host policy on control-plane denies `container_exec` (opening an exec session or terminal in a workload).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "denied_by_host_policy"
+        ],
+        "type": "object"
+      },
+      "ContainerExecRequest": {
+        "properties": {
+          "command": {
+            "description": "Command to execute (e.g. [\"sh\", \"-c\", \"ls -la\"])",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_seconds": {
+            "description": "Timeout in seconds (default: 30, max: 300)",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "ContainerExecResponse": {
+        "properties": {
+          "exit_code": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stdout",
+          "stderr"
         ],
         "type": "object"
       },
@@ -19479,6 +19577,34 @@
         ],
         "type": "object"
       },
+      "ControlPlaneMachine": {
+        "description": "The control plane's machine.",
+        "properties": {
+          "database_address": {
+            "$ref": "#/components/schemas/DatabaseAddressKind"
+          },
+          "key_material": {
+            "$ref": "#/components/schemas/KeyMaterialLocation"
+          },
+          "public_proxy": {
+            "$ref": "#/components/schemas/PublicProxyPlacement"
+          },
+          "roles": {
+            "description": "What this machine does.",
+            "items": {
+              "$ref": "#/components/schemas/TopologyRole"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roles",
+          "key_material",
+          "database_address",
+          "public_proxy"
+        ],
+        "type": "object"
+      },
       "ControlPlaneReachCause": {
         "description": "Which of the two checks found containers cannot reach Temps.",
         "enum": [
@@ -19600,6 +19726,14 @@
           }
         },
         "type": "object"
+      },
+      "ControlPlaneWorkloads": {
+        "description": "Whether applications, builds and managed services are placed on the\nmachine that holds the installation key and the database credentials.\n\nThis is the placement policy, not a check of what runs there.",
+        "enum": [
+          "placed_here",
+          "not_placed_existing_unchecked"
+        ],
+        "type": "string"
       },
       "ConversationContext": {
         "description": "How much of the model's context the chat fills right now: the prompt size\nof its latest request, which is the whole conversation, the system framing\nand the tool definitions as the model last saw them.",
@@ -22872,11 +23006,28 @@
           "name": {
             "type": "string"
           },
+          "projects": {
+            "description": "Forward only these projects, each optionally narrowed to one of its\nenvironments. Empty or absent: every project, and notifications that\nbelong to no project.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationRouteProject"
+            },
+            "type": "array"
+          },
           "provider_ids": {
             "description": "Providers that receive the matching notifications; at least one.\nDuplicates are ignored and the stored list is sorted.",
             "items": {
               "format": "int32",
               "type": "integer"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "description": "Forward only these kinds of notification: uptime, http_check,\ncron_monitor, error_tracking, metric_alert, deployment or platform.\nEmpty or absent: every kind.",
+            "example": [
+              "uptime"
+            ],
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
@@ -26391,6 +26542,15 @@
         ],
         "type": "object"
       },
+      "DatabaseAddressKind": {
+        "description": "The kind of address the control plane reaches its database at. It does not\nsay which machine PostgreSQL runs on.",
+        "enum": [
+          "local_address",
+          "other_address",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "DatabaseBackupListResponse": {
         "properties": {
           "backups": {
@@ -28902,6 +29062,13 @@
             "format": "int32",
             "type": "integer"
           },
+          "image_digest": {
+            "description": "The digest part of `resolved_image` (`sha256:…`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "image_user": {
             "description": "The `USER` the image declares, as written (`nodejs`, `10001:10001`).\n`null` when it declares none (it then runs as root) or the deployment\nwas not checked.",
             "type": [
@@ -28936,6 +29103,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "resolved_image": {
+            "description": "The registry image this deployment runs, by digest\n(`registry.example.com/team/app@sha256:…`). A tag it was deployed by\nwas looked up once; restarts, replicas, other nodes, rollbacks and\npromotions all use this. `null` for an image built or uploaded here,\nuntil the image is pulled, and for deployments older than the field.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "runs_as_root": {
@@ -47579,6 +47753,54 @@
         ],
         "type": "object"
       },
+      "HostCapabilityStatusResponse": {
+        "description": "One capability of the catalog across every machine, in the shape of the\nother capability endpoints: whether it is denied, why, and where.",
+        "properties": {
+          "denied": {
+            "description": "Whether this control plane's own file denies it.",
+            "type": "boolean"
+          },
+          "enforced": {
+            "description": "Whether this version of Temps enforces it. A file that denies a\ncapability this version does not enforce stops the process from\nstarting, so only these can be denied.",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "A short label for the console.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name used in the policy file, e.g. `container_exec`.",
+            "type": "string"
+          },
+          "nodes": {
+            "description": "Every machine that denies it, the control plane first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why it is unavailable or restricted, and how to change it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refuses": {
+            "description": "What a machine that denies it refuses.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label",
+          "refuses",
+          "enforced",
+          "denied",
+          "nodes"
+        ],
+        "type": "object"
+      },
       "HostFacts": {
         "description": "The control plane's machine, as the welcome flow's first screen shows it.",
         "properties": {
@@ -47735,6 +47957,89 @@
           "eligible",
           "keep_prepared",
           "stale_images"
+        ],
+        "type": "object"
+      },
+      "HostPolicyMachineResponse": {
+        "description": "One machine's host policy.",
+        "properties": {
+          "denied_capabilities": {
+            "description": "Capabilities the machine refuses.",
+            "example": [
+              "container_exec"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "node": {
+            "description": "`control-plane`, or the worker's name.",
+            "type": "string"
+          },
+          "node_id": {
+            "description": "The worker's node ID; absent for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pinned_compose_checks": {
+            "description": "Compose checks no project can disable there, or `[\"all\"]`.",
+            "example": [
+              "privileged",
+              "docker_socket"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reported": {
+            "description": "`false` when the worker's agent advertises no host policy (it is older\nthan the file): what it refuses is unknown, not \"nothing\".",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "node",
+          "reported",
+          "denied_capabilities",
+          "pinned_compose_checks"
+        ],
+        "type": "object"
+      },
+      "HostPolicyResponse": {
+        "description": "What each machine refuses whatever the API is asked.",
+        "properties": {
+          "capabilities": {
+            "description": "Each catalog capability across all machines.",
+            "items": {
+              "$ref": "#/components/schemas/HostCapabilityStatusResponse"
+            },
+            "type": "array"
+          },
+          "change_instructions": {
+            "description": "How an operator changes a machine's policy: it cannot be done here.",
+            "type": "string"
+          },
+          "control_plane": {
+            "$ref": "#/components/schemas/HostPolicyMachineResponse",
+            "description": "This control plane's policy, from the file it read at startup."
+          },
+          "nodes": {
+            "description": "Each worker's policy, as its agent advertises it.",
+            "items": {
+              "$ref": "#/components/schemas/HostPolicyMachineResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "control_plane",
+          "nodes",
+          "capabilities",
+          "change_instructions"
         ],
         "type": "object"
       },
@@ -54146,6 +54451,16 @@
         "enum": [
           "workspace",
           "chat"
+        ],
+        "type": "string"
+      },
+      "KeyMaterialLocation": {
+        "description": "Where the control plane read the installation key from.",
+        "enum": [
+          "data_directory",
+          "injected_file",
+          "environment",
+          "unknown"
         ],
         "type": "string"
       },
@@ -62502,6 +62817,13 @@
           "provider_type": {
             "type": "string"
           },
+          "route_notice": {
+            "description": "Set only when creating a provider did not give it a route for every\nnotification: which projects its route forwards instead, or why it\nhas no route yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -62527,6 +62849,10 @@
           "enabled": {
             "type": "boolean"
           },
+          "has_hidden_projects": {
+            "description": "The route also forwards projects the caller cannot access: some left\nout of `projects`, or every project (no project filter) while the\ncaller's access is limited to some. The caller cannot save or delete\nthe route: only someone who can access every project it forwards can.",
+            "type": "boolean"
+          },
           "id": {
             "format": "int32",
             "type": "integer"
@@ -62540,10 +62866,28 @@
           "name": {
             "type": "string"
           },
+          "project_filter": {
+            "description": "Whether the route forwards only `projects`. Still true when every one\nof them was deleted: the route then forwards nothing.",
+            "type": "boolean"
+          },
+          "projects": {
+            "description": "Projects the route forwards. Empty with `project_filter` false: every\nproject, and notifications that belong to no project.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationRouteProject"
+            },
+            "type": "array"
+          },
           "provider_ids": {
             "items": {
               "format": "int32",
               "type": "integer"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "description": "Kinds of notification the route forwards; empty means every kind.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationSource"
             },
             "type": "array"
           },
@@ -62559,6 +62903,10 @@
           "min_severity",
           "max_severity",
           "provider_ids",
+          "projects",
+          "project_filter",
+          "sources",
+          "has_hidden_projects",
           "created_at",
           "updated_at"
         ],
@@ -62596,6 +62944,27 @@
         ],
         "type": "object"
       },
+      "NotificationRouteProject": {
+        "description": "A project a route forwards, optionally narrowed to one of its environments.",
+        "properties": {
+          "environment_id": {
+            "description": "`None` (or absent) forwards every environment of the project.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
       "NotificationRouteTestResult": {
         "properties": {
           "deliveries": {
@@ -62628,6 +62997,19 @@
           "deliveries"
         ],
         "type": "object"
+      },
+      "NotificationSource": {
+        "description": "What raised a notification, for routes that forward only some kinds.\n\nA closed set: a new sender picks the closest existing kind, or adds one\nhere and to the `notification_routes.sources` CHECK constraint.",
+        "enum": [
+          "uptime",
+          "http_check",
+          "cron_monitor",
+          "error_tracking",
+          "metric_alert",
+          "deployment",
+          "platform"
+        ],
+        "type": "string"
       },
       "NpsSummary": {
         "properties": {
@@ -64392,6 +64774,14 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "environment_id": {
+            "description": "The environment the rule watches and its alerts carry, which routes\nnarrowed to an environment match on. `None` for a rule created through\nthe API or console: its alerts carry no environment. A rule a\ndeployment's config declares is scoped to that deployment's environment.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "firing_series": {
             "description": "Currently-firing series for a dynamic rule, snapshotted from the evaluator's\nin-memory firing map at read time. Empty for static/aggregate rules or when\nnothing is firing.",
@@ -74407,6 +74797,31 @@
         ],
         "type": "object"
       },
+      "ProxyMachine": {
+        "description": "A separate `temps proxy` process (split topology).",
+        "properties": {
+          "holds_key_material": {
+            "description": "A separate proxy reads the database and the installation key like the\ncontrol plane does, so its machine holds them too.",
+            "type": "boolean"
+          },
+          "hostname": {
+            "description": "The host name the process reported.",
+            "type": "string"
+          },
+          "shares_control_plane_host_name": {
+            "description": "Whether it reported the same host name as the control plane. `None`\nwhen the control plane's own host name is unknown. A host name is not\na machine identity (two machines can share one, and containers on one\nmachine report different ones), so this is never taken as proof that\nthe proxy runs on the control plane's machine.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hostname",
+          "holds_key_material"
+        ],
+        "type": "object"
+      },
       "PublicAccessResponse": {
         "description": "A sandbox's public-access rules.",
         "properties": {
@@ -75336,6 +75751,16 @@
           "presets"
         ],
         "type": "object"
+      },
+      "PublicProxyPlacement": {
+        "description": "Which process takes public traffic on the control plane.",
+        "enum": [
+          "in_process",
+          "separate_process",
+          "not_reporting",
+          "unknown"
+        ],
+        "type": "string"
       },
       "PublicRepositoryInfo": {
         "description": "Public repository information",
@@ -85935,6 +86360,7 @@
         "description": "Why a one-click update is unavailable. Exactly one is reported — the most\nfundamental blocker wins, so the operator fixes the real problem first\nrather than clearing one only to hit the next.",
         "enum": [
           "disabled_by_flag",
+          "disabled_by_host_policy",
           "disabled_by_setting",
           "not_supported",
           "binary_not_writable",
@@ -98239,6 +98665,77 @@
         },
         "type": "object"
       },
+      "TopologyLayout": {
+        "description": "The shape of the installation, by where new workloads are placed.",
+        "enum": [
+          "single_host",
+          "workers_and_control_plane",
+          "workers_only"
+        ],
+        "type": "string"
+      },
+      "TopologyRole": {
+        "description": "Something a machine does.",
+        "enum": [
+          "console_api",
+          "public_ingest",
+          "public_proxy",
+          "key_material",
+          "workloads",
+          "builds"
+        ],
+        "type": "string"
+      },
+      "TopologyStatus": {
+        "description": "Which roles this installation runs on which machines.",
+        "properties": {
+          "control_plane": {
+            "$ref": "#/components/schemas/ControlPlaneMachine"
+          },
+          "control_plane_workloads": {
+            "$ref": "#/components/schemas/ControlPlaneWorkloads"
+          },
+          "docs_url": {
+            "description": "Where the layouts and what each protects are documented.",
+            "example": "https://temps.sh/docs/multi-node#trust-boundaries",
+            "type": "string"
+          },
+          "layout": {
+            "$ref": "#/components/schemas/TopologyLayout"
+          },
+          "profile": {
+            "description": "The serve profile: `full` or `control-plane`.",
+            "example": "full",
+            "type": "string"
+          },
+          "proxies": {
+            "description": "Separate proxy processes that are reporting, at most 20.",
+            "items": {
+              "$ref": "#/components/schemas/ProxyMachine"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "description": "The layout in one or two plain sentences.",
+            "example": "Applications and builds are placed on the same machine as the console, the database credentials and the installation key.",
+            "type": "string"
+          },
+          "workers": {
+            "$ref": "#/components/schemas/WorkerRoles"
+          }
+        },
+        "required": [
+          "layout",
+          "summary",
+          "control_plane_workloads",
+          "profile",
+          "control_plane",
+          "proxies",
+          "workers",
+          "docs_url"
+        ],
+        "type": "object"
+      },
       "TraceProject": {
         "properties": {
           "id": {
@@ -102889,6 +103386,14 @@
               "null"
             ]
           },
+          "expected_updated_at": {
+            "description": "The route's `updated_at` as you read it. When given, the update is\nrefused with 409 if the route was saved since, so a list built from an\nolder read does not put back a project or a notification type someone\nelse removed meanwhile. Reload the route and apply the change again.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "max_severity": {
             "description": "Highest severity the route matches, same values as `min_severity`.\nCase-insensitive; stored lower-case.",
             "type": [
@@ -102909,11 +103414,31 @@
               "null"
             ]
           },
+          "projects": {
+            "description": "Replacement project filter; an empty list forwards every project.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationRouteProject"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "provider_ids": {
             "description": "Replacement provider list; at least one when given. Duplicates are\nignored and the stored list is sorted.",
             "items": {
               "format": "int32",
               "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "sources": {
+            "description": "Replacement source filter; an empty list forwards every kind.",
+            "items": {
+              "type": "string"
             },
             "type": [
               "array",
@@ -107994,6 +108519,48 @@
         ],
         "type": "object"
       },
+      "WalAlarmCoverageResponse": {
+        "description": "Whether a database's WAL archiving alarms would notify anyone.\n\nEach enabled \"WAL archiving failing\" or \"WAL backlog\" rule of the service\nraises a metric alert at the severity that rule stores, for one of the\nprojects the database is linked to, any of them, with no environment;\nlinked to none, it carries no project. A route for another severity,\nfiltered to other projects or to other kinds of notification does not\ndeliver it, so the answer holds only when every alarm that can be raised\nhas a destination, for every project it can be raised for.",
+        "properties": {
+          "configured": {
+            "description": "Whether the alarms reach a destination whichever rule raises them and\nwhichever linked project they are raised for.",
+            "type": "boolean"
+          },
+          "linked": {
+            "description": "Whether the database is linked to a project. Linked to none, its\nalarms carry no project, and only a route without a project filter\ndelivers them.",
+            "type": "boolean"
+          },
+          "raised": {
+            "description": "Whether a WAL archiving alarm is raised at all: false when neither\nalert rule of the service is on. No route delivers an alarm that is\nnever raised, so `configured` is false too, and `setup_path` leads to\nthe service's alert rules instead of the notification routes.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why the alarms may not be delivered, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Console path that fixes the gap, when `configured` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uncertain": {
+            "description": "When `configured` is false: true when the alarms may still reach a\ndestination (some of them have one, or not every case could be\nchecked), false when they reach nobody.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "configured",
+          "uncertain",
+          "linked",
+          "raised"
+        ],
+        "type": "object"
+      },
       "WalWarning": {
         "description": "One actionable warning surfaced to the UI.\n\nEach variant carries the data needed to render a remediation hint without\nthe frontend re-querying anything.",
         "oneOf": [
@@ -109314,6 +109881,77 @@
             "type": "object"
           }
         ]
+      },
+      "WorkerRoles": {
+        "description": "Worker nodes, counted by what they are for and by what they can take now.\nThe node list names each one.",
+        "properties": {
+          "accepting_applications": {
+            "description": "Workers any deployment can be placed on now, by the scheduler's rules:\nactive, a recent heartbeat, not dedicated, and nothing blocking\nplacement.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "accepting_builds": {
+            "description": "Build-only nodes a build can be placed on now, by the same rules.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "accepting_dedicated": {
+            "description": "Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by\nthe same rules, but only from environments that select them.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "active": {
+            "description": "Workers whose status is `active`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "applications": {
+            "description": "Joined workers that are for applications, whatever their state.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "builders": {
+            "description": "Joined build-only nodes (`temps.sh/role=builder`), whatever their state.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "edges": {
+            "description": "Dedicated edges (`temps.sh/role=edge`): public traffic, no workloads.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "public_ingress": {
+            "description": "Workers an administrator turned public ingress on for.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Every joined worker, whatever its state.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "active",
+          "applications",
+          "builders",
+          "accepting_applications",
+          "accepting_dedicated",
+          "accepting_builds",
+          "edges",
+          "public_ingress"
+        ],
+        "type": "object"
       },
       "WorkflowAwaitedEventResponse": {
         "description": "The event a waiting run is suspended on.",
@@ -146218,6 +146856,83 @@
         ]
       }
     },
+    "/external-services/{id}/wal-archive/alarm-coverage": {
+      "get": {
+        "operationId": "getWalAlarmCoverage",
+        "parameters": [
+          {
+            "description": "External service ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WalAlarmCoverageResponse"
+                }
+              }
+            },
+            "description": "Whether the service's WAL archiving alarms would notify anyone"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
     "/external-services/{id}/wal-archive/test": {
       "post": {
         "operationId": "test_wal_archive_target",
@@ -151116,6 +151831,41 @@
         "summary": "Detect presets for a public repository (supports GitHub and GitLab)",
         "tags": [
           "Public Repositories"
+        ]
+      }
+    },
+    "/host-policy": {
+      "get": {
+        "operationId": "get_host_policy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostPolicyResponse"
+                }
+              }
+            },
+            "description": "Each machine's host policy and each capability's status"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The nodes could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What each machine's host policy file refuses. Read-only: the file is\nedited on the machine and takes effect when Temps restarts there.",
+        "tags": [
+          "Nodes"
         ]
       }
     },
@@ -160230,7 +160980,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)"
           },
           "409": {
             "description": "The mesh is off or not ready, or too many enrollments are running"
@@ -160336,7 +161086,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)"
           },
           "428": {
             "description": "Re-authentication required"
@@ -161465,13 +162215,13 @@
                 }
               }
             },
-            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -161585,13 +162335,13 @@
                 }
               }
             },
-            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does; or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
           },
           "404": {
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -161699,13 +162449,13 @@
                 }
               }
             },
-            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -161822,13 +162572,13 @@
                 }
               }
             },
-            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -161937,13 +162687,13 @@
                 }
               }
             },
-            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -161988,13 +162738,13 @@
                 }
               }
             },
-            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does"
           },
           "404": {
             "description": "Provider not found"
           },
           "409": {
-            "description": "A route lists only this provider; deleting it would leave the route with none"
+            "description": "A route lists only this provider and deleting it would leave the route with none, or the provider's routes forward other projects than when the request was authorized"
           },
           "500": {
             "description": "Internal server error"
@@ -162100,13 +162850,13 @@
                 }
               }
             },
-            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does, or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
+            "description": "Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does; or `APPROVAL_NOT_AVAILABLE`: approvals are on, and a mail server that password reset links are sent through needs a second person"
           },
           "404": {
             "description": "Provider not found"
           },
           "409": {
-            "description": "Approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"
+            "description": "The provider's routes forward other projects than when the request was authorized, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`), and this mail server needs a second person; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -162324,6 +163074,9 @@
           "400": {
             "description": "Invalid route"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"
+          },
           "409": {
             "description": "Route name already exists"
           },
@@ -162353,6 +163106,53 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Project the notification would be about. Absent: the notification\ncarries no project (an alarm of a database linked to none), so routes\nfiltered by project do not cover it.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Environment of `project_id` the notification would be about. Absent:\nroutes narrowed to an environment count as covering it, unless\n`without_environment` is set.",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The notification is known to carry no environment (a metric rule\nsaved without one, a platform alarm), so routes narrowed to an\nenvironment do not cover it. Cannot be combined with `environment_id`.",
+            "in": "query",
+            "name": "without_environment",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Kind of notification: uptime, http_check, cron_monitor,\nerror_tracking, metric_alert, deployment or platform. Absent: routes\nfiltered by source count as covering it.",
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         ],
@@ -162439,8 +163239,14 @@
           "204": {
             "description": "Route deleted"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"
+          },
           "404": {
             "description": "Route not found"
+          },
+          "409": {
+            "description": "The route forwards other projects than when the request was authorized"
           },
           "500": {
             "description": "Internal server error"
@@ -162536,11 +163342,14 @@
           "400": {
             "description": "Invalid route"
           },
+          "403": {
+            "description": "Your access is limited to some projects, and the route forwards a project you cannot access, or every project"
+          },
           "404": {
             "description": "Route not found"
           },
           "409": {
-            "description": "Route name already exists"
+            "description": "Route name already exists, the route was saved after `expected_updated_at`, or it forwards other projects than when the request was authorized"
           },
           "500": {
             "description": "Internal server error"
@@ -162612,6 +163421,16 @@
               }
             },
             "description": "Route not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The route forwards other projects than when the request was authorized; nothing was sent"
           },
           "500": {
             "content": {
@@ -169613,6 +170432,63 @@
         ]
       }
     },
+    "/platform/topology": {
+      "get": {
+        "description": "States where the console, the public proxy, the installation key and the\ndatabase credentials are, and whether applications and builds are placed on\nthat same machine. It reports the placement policy; it does not check what\nalready runs there. Always present, in every profile and with no worker\njoined: a single machine is a layout too.",
+        "operationId": "get_topology",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyStatus"
+                }
+              }
+            },
+            "description": "The roles each machine runs"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The nodes could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Which roles this installation runs on which machines.",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
     "/platform/version": {
       "get": {
         "description": "Readable by any authenticated caller, whatever its role or permissions, for\nthe same reason as `/.well-known/temps.json`: a tool checking \"is this\nserver new enough\" must not need a permission that reads instance\nsettings, and a key scoped to one project or environment may read it too.\nUnlike that endpoint it never needs a Docker daemon, so it answers in\nevery profile, and it reports the release tag the update check compares.\nA host that registered no build reports the crate version instead, as\n`v<crate version>`. Always present, whether or not a newer release exists\n(that is `GET /settings/update-status`).",
@@ -171823,7 +172699,7 @@
             }
           },
           "400": {
-            "description": "Invalid settings or missing acknowledgement"
+            "description": "Invalid settings, missing acknowledgement, or a new exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)"
           },
           "403": {
             "description": "Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)"
@@ -189252,6 +190128,67 @@
         ]
       }
     },
+    "/projects/{project_id}/environments/{environment_id}/container-exec": {
+      "get": {
+        "description": "An environment keeps its \"Container exec\" setting when the host policy\nfile of this server denies `container_exec` (ADR-135), but the setting\nthen has no effect. This says so, to anyone who can read the environment.",
+        "operationId": "get_container_exec_availability",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerExecAvailabilityResponse"
+                }
+              }
+            },
+            "description": "Whether this server's host policy refuses container exec"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "500": {
+            "description": "The environment could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether this server refuses container exec whatever an environment's\nsetting says",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
     "/projects/{project_id}/environments/{environment_id}/container-history": {
       "get": {
         "operationId": "list_container_history",
@@ -189651,6 +190588,88 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec": {
+      "post": {
+        "operationId": "exec_command",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Container ID",
+            "in": "path",
+            "name": "container_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContainerExecRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerExecResponse"
+                }
+              }
+            },
+            "description": "Command executed"
+          },
+          "400": {
+            "description": "Exec not enabled for this project"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"
+          },
+          "404": {
+            "description": "Container not found"
+          },
+          "500": {
+            "description": "Exec failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One-shot command execution in a container",
         "tags": [
           "Containers"
         ]
@@ -190163,6 +191182,78 @@
           }
         },
         "summary": "Stop a specific container",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal": {
+      "get": {
+        "description": "Protocol:\n- Client sends binary frames -> written to container stdin (PTY)\n- Server sends binary frames -> raw PTY output for xterm.js\n- Client sends text `{\"type\":\"resize\",\"cols\":N,\"rows\":N}` -> resize PTY\n- Server sends text `{\"type\":\"exit\",\"code\":N}` when exec ends",
+        "operationId": "container_terminal",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Container ID",
+            "in": "path",
+            "name": "container_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket connection established for terminal"
+          },
+          "400": {
+            "description": "Exec not enabled"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"
+          },
+          "404": {
+            "description": "Container not found"
+          },
+          "500": {
+            "description": "The terminal could not be opened"
+          },
+          "502": {
+            "description": "The container's node did not open the terminal"
+          },
+          "504": {
+            "description": "The container's node did not answer in time"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Persistent terminal session via WebSocket (xterm.js compatible)",
         "tags": [
           "Containers"
         ]
@@ -222644,7 +223735,14 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or this server's host policy denies `self_update` (`code`: `host_policy_denied`)"
           },
           "409": {
             "content": {

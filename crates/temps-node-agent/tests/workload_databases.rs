@@ -678,6 +678,7 @@ fn worker_params(engine: DatabaseEngine, name: &str) -> RemoteServiceCreateParam
                 ("POSTGRES_PASSWORD", "seeded-all-pg-wk"),
                 ("POSTGRES_DB", "postgres"),
                 ("POSTGRES_HOST_AUTH_METHOD", "md5"),
+                ("PGDATA", "/var/lib/postgresql/18/docker"),
             ]),
             "/var/lib/postgresql",
             Some(

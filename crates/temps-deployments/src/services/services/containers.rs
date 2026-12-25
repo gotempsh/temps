@@ -254,6 +254,28 @@ impl DeploymentService {
 
     /// Resolve every operation for a container runtime once, based on the
     /// persisted node placement. Callers do not need local/remote branches.
+    /// The operations that open an exec session or terminal in a container
+    /// on `node_id`, after this control plane's host policy (ADR-135).
+    ///
+    /// The one way exec and terminal reach a container: the control plane
+    /// relays every session, to its own Docker or to a worker, so a host
+    /// policy here that denies `container_exec` refuses them all. A worker
+    /// whose own file denies it refuses as well, at its exec endpoint.
+    pub async fn container_exec_operations(
+        &self,
+        node_id: Option<i32>,
+    ) -> Result<Arc<dyn ContainerOperations>, DeploymentError> {
+        self.ensure_container_exec_allowed()?;
+        self.container_operations_for_node(node_id).await
+    }
+
+    /// Refuse when this control plane's host policy denies `container_exec`.
+    pub fn ensure_container_exec_allowed(&self) -> Result<(), DeploymentError> {
+        self.host_policy
+            .ensure_allowed(temps_host_policy::HostCapability::ContainerExec)
+            .map_err(|source| DeploymentError::HostPolicyDenied { source })
+    }
+
     pub async fn container_operations_for_node(
         &self,
         node_id: Option<i32>,
@@ -657,6 +679,27 @@ impl DeploymentService {
     /// Check whether container exec/terminal access is enabled for an
     /// environment after applying project-level defaults and environment-level
     /// overrides.
+    /// Fail unless `environment_id` is an environment of `project_id`.
+    pub async fn ensure_environment_in_project(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), DeploymentError> {
+        environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .select_only()
+            .column(environments::Column::Id)
+            .into_tuple::<i32>()
+            .one(self.db.as_ref())
+            .await?
+            .map(|_| ())
+            .ok_or_else(|| {
+                DeploymentError::NotFound(format!(
+                    "Environment {environment_id} was not found in project {project_id}"
+                ))
+            })
+    }
+
     pub async fn is_container_exec_enabled(
         &self,
         project_id: i32,

@@ -20,8 +20,8 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use temps_core::jobs::{AlarmFiredJob, AlarmResolvedJob};
 use temps_core::notifications::{
-    NotificationData, NotificationPriority, NotificationService, NotificationType,
-    CRON_MONITOR_ID_KEY,
+    NotificationData, NotificationPriority, NotificationService, NotificationSource,
+    NotificationType, CRON_MONITOR_ID_KEY,
 };
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{Job, JobQueue};
@@ -192,6 +192,51 @@ impl AlarmType {
         }
     }
 
+    /// The kind of notification this alarm sends, for routes that forward
+    /// only some kinds. Exhaustive on purpose: a new alarm type must pick one.
+    pub fn notification_source(&self) -> NotificationSource {
+        match self {
+            Self::Outage | Self::HighResponseTime | Self::AddressUnreachable => {
+                NotificationSource::Uptime
+            }
+            Self::CronJobFailed => NotificationSource::CronMonitor,
+            Self::ErrorTrackingThreshold => NotificationSource::ErrorTracking,
+            Self::HighCpu
+            | Self::HighMemory
+            | Self::DatabaseMetricThreshold
+            | Self::ContainerMetricThreshold
+            | Self::DeploymentMetricThreshold
+            | Self::NodeMetricThreshold => NotificationSource::MetricAlert,
+            Self::ContainerRestart
+            | Self::ContainerOomKilled
+            | Self::ContainerCrash
+            | Self::DeploymentFailed
+            | Self::HealthCheckFailed
+            | Self::RuntimeProbeFailed
+            | Self::RuntimeMonitoringLost
+            | Self::VulnerabilityFound => NotificationSource::Deployment,
+            Self::OtelRateLimited
+            | Self::ExternalServiceDown
+            | Self::BackupFailed
+            | Self::TlsRenewalFailed
+            | Self::TlsCertExpiring
+            | Self::GitProviderConnectionDown
+            | Self::DiskSpaceLow
+            | Self::NodeOffline
+            | Self::NodeFailover
+            | Self::NodeResourcePressure
+            | Self::TraefikContainerDrift
+            | Self::DnsResolverDown
+            | Self::DnsSyncStale
+            | Self::DnsQueryFailures
+            | Self::DnsInternalProxyDown
+            | Self::ControlPlaneUnreachable
+            | Self::ServiceAddressDrift
+            | Self::VaultAccessDenied
+            | Self::VaultCredentialRejected => NotificationSource::Platform,
+        }
+    }
+
     /// Alarms about one node, identified by `metadata.node_id`: each node
     /// gets its own cooldown bucket.
     pub fn is_node_scoped(&self) -> bool {
@@ -266,6 +311,19 @@ impl AlarmSeverity {
             Self::Info => "info",
             Self::Warning => "warning",
             Self::Critical => "critical",
+        }
+    }
+
+    /// The severity of an alarm an alert rule raises, from the severity the
+    /// rule stores: read without regard to case, and anything that is not
+    /// `critical` or `info` is a warning, so an unexpected value still
+    /// raises an alarm. Kept in one place so that whoever predicts where the
+    /// alarm goes (alarm coverage) reads it as the evaluator raising it does.
+    pub fn of_rule(stored: &str) -> Self {
+        match stored.to_lowercase().as_str() {
+            "critical" => Self::Critical,
+            "info" => Self::Info,
+            _ => Self::Warning,
         }
     }
 
@@ -2396,6 +2454,10 @@ impl AlarmService {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: request.severity == AlarmSeverity::Critical,
+            project_id: request.project_id,
+            environment_id: request.environment_id,
+            source: Some(request.alarm_type.notification_source()),
+            extra_sources: Vec::new(),
         };
 
         if let Err(e) = self.send_to(notification, excluded_provider_kinds).await {
@@ -2433,9 +2495,11 @@ impl AlarmService {
     /// no service/environment scope) and merges caller-supplied `metadata` on top,
     /// applies the same `Critical`-bypasses-throttling rule, and best-effort sends:
     /// a failure is logged, never propagated, so it cannot fail the caller.
+    /// Its only sender is the metric alert evaluator, so it is a metric alert.
     pub async fn send_digest_notification(
         &self,
         project_id: i32,
+        environment_id: Option<i32>,
         severity: AlarmSeverity,
         title: String,
         message: String,
@@ -2466,6 +2530,10 @@ impl AlarmService {
             timestamp: Utc::now(),
             metadata: notification_metadata,
             bypass_throttling: severity == AlarmSeverity::Critical,
+            project_id: Some(project_id),
+            environment_id,
+            source: Some(NotificationSource::MetricAlert),
+            extra_sources: Vec::new(),
         };
 
         if let Err(e) = self
@@ -2598,6 +2666,11 @@ impl AlarmService {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            project_id: alarm.project_id,
+            environment_id: alarm.environment_id,
+            source: AlarmType::parse_alarm_type(&alarm.alarm_type)
+                .map(|alarm_type| alarm_type.notification_source()),
+            extra_sources: Vec::new(),
         };
 
         if let Err(e) = self.send_to(notification, excluded_provider_kinds).await {
@@ -2826,6 +2899,13 @@ mod tests {
 
         fn send_count(&self) -> u32 {
             self.send_count.load(Ordering::SeqCst)
+        }
+
+        fn last_notification(&self) -> Option<NotificationData> {
+            self.last_notification
+                .lock()
+                .expect("notification mutex poisoned")
+                .clone()
         }
 
         fn last_metadata(&self) -> HashMap<String, String> {
@@ -3133,6 +3213,49 @@ mod tests {
         // Notification and job should be sent
         assert_eq!(notification_service.send_count(), 1);
         assert_eq!(job_queue.send_count(), 1);
+        let notification = notification_service
+            .last_notification()
+            .expect("a notification should be recorded");
+        assert_eq!(notification.project_id, Some(1));
+        assert_eq!(notification.environment_id, Some(1));
+        assert_eq!(notification.source, Some(NotificationSource::Deployment));
+    }
+
+    #[test]
+    fn alarm_types_map_to_the_notification_source_routes_filter_on() {
+        for (alarm_type, source) in [
+            (AlarmType::Outage, NotificationSource::Uptime),
+            (AlarmType::CronJobFailed, NotificationSource::CronMonitor),
+            (
+                AlarmType::ErrorTrackingThreshold,
+                NotificationSource::ErrorTracking,
+            ),
+            (
+                AlarmType::DeploymentMetricThreshold,
+                NotificationSource::MetricAlert,
+            ),
+            (AlarmType::ContainerCrash, NotificationSource::Deployment),
+            (AlarmType::DeploymentFailed, NotificationSource::Deployment),
+            (AlarmType::TlsCertExpiring, NotificationSource::Platform),
+            (AlarmType::BackupFailed, NotificationSource::Platform),
+            (AlarmType::DiskSpaceLow, NotificationSource::Platform),
+            (AlarmType::NodeOffline, NotificationSource::Platform),
+            // The credential proxy's alarms are about the vault, not one
+            // project's deployment.
+            (AlarmType::VaultAccessDenied, NotificationSource::Platform),
+            (
+                AlarmType::VaultCredentialRejected,
+                NotificationSource::Platform,
+            ),
+        ] {
+            assert_eq!(
+                alarm_type.notification_source(),
+                source,
+                "{} must be routed as {}",
+                alarm_type.as_str(),
+                source
+            );
+        }
     }
 
     /// The cooldown of an unreachable address is the environment's, whichever
@@ -3387,6 +3510,7 @@ mod tests {
         service
             .send_digest_notification(
                 4,
+                Some(40),
                 AlarmSeverity::Warning,
                 "12 series of http.latency breached".to_string(),
                 "endpoint=/checkout (500)\nand 2 more".to_string(),
@@ -3408,6 +3532,16 @@ mod tests {
             "digest metadata must be merged into the notification: {metadata:?}"
         );
         assert_eq!(metadata.get("rule_id").map(String::as_str), Some("9"));
+        let notification = notification_service
+            .last_notification()
+            .expect("a notification should be recorded");
+        assert_eq!(notification.project_id, Some(4));
+        assert_eq!(
+            notification.environment_id,
+            Some(40),
+            "a digest for an environment-scoped rule reaches that environment's routes"
+        );
+        assert_eq!(notification.source, Some(NotificationSource::MetricAlert));
     }
 
     /// A bulk action selects its alarms without a lock, so the write
@@ -3553,6 +3687,12 @@ mod tests {
         // Should send resolved notification + AlarmResolved job
         assert_eq!(notification_service.send_count(), 1);
         assert_eq!(job_queue.send_count(), 1);
+        let notification = notification_service
+            .last_notification()
+            .expect("a resolved notification should be recorded");
+        assert_eq!(notification.project_id, Some(1));
+        assert_eq!(notification.environment_id, Some(1));
+        assert_eq!(notification.source, Some(NotificationSource::Uptime));
     }
 
     /// An alarm stored without telling anybody resolves as quietly when an

@@ -88,6 +88,21 @@ impl temps_deployer::ImageBuilder for NoopImageBuilder {
         })
     }
 
+    /// Docker lists the registry digest an image was asked for by.
+    async fn image_identity(
+        &self,
+        image_name: &str,
+    ) -> Result<temps_deployer::LocalImageIdentity, temps_deployer::BuilderError> {
+        Ok(temps_deployer::LocalImageIdentity {
+            id: "sha256:test".to_string(),
+            repo_digests: image_name
+                .contains('@')
+                .then(|| image_name.to_string())
+                .into_iter()
+                .collect(),
+        })
+    }
+
     fn get_native_platform(&self) -> String {
         "linux/amd64".to_string()
     }
@@ -187,7 +202,7 @@ fn create_test_encryption_service() -> Arc<EncryptionService> {
     )
 }
 
-pub(super) async fn setup_test_data(
+pub(crate) async fn setup_test_data(
     db: &Arc<temps_database::DbConnection>,
 ) -> Result<(projects::Model, environments::Model, deployments::Model), Box<dyn std::error::Error>>
 {
@@ -917,6 +932,7 @@ pub(super) fn create_deployment_service_for_test_with(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
@@ -931,7 +947,7 @@ pub(super) fn create_deployment_service_for_test_with(
     }
 }
 
-async fn configure_test_service_for_http_readiness(
+pub(super) async fn configure_test_service_for_http_readiness(
     service: &DeploymentService,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = service.config_service.get_settings().await?;
@@ -1009,6 +1025,7 @@ pub(crate) fn create_cleanup_service_for_test(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
@@ -4887,6 +4904,22 @@ async fn test_reuse_image_provenance_classifies_from_origin_deployment(
         ))
     );
 
+    // The tag moved between the registration and the deployment: what the
+    // deployment resolved and ran is what its rollback or promotion starts.
+    let mut resolved_row = rollback_row.clone();
+    resolved_row.resolved_image = Some("ghcr.io/example-org/app@sha256:3a4b5c".to_string());
+    let expected = service
+        .reuse_image_provenance(&project, &resolved_row, origin.id, registry_image)
+        .await?
+        .expected_identity
+        .ok_or("no expected identity")?;
+    let held = |digest: &str| temps_deployer::LocalImageIdentity {
+        id: "sha256:local".to_string(),
+        repo_digests: vec![format!("ghcr.io/example-org/app@{digest}")],
+    };
+    assert!(expected.matches(&held("sha256:3a4b5c")), "{expected}");
+    assert!(!expected.matches(&held("sha256:0d1e2f")), "{expected}");
+
     // Uploaded image at the origin → control-plane-local, even though the
     // upload handler also records it as a docker_image deployment with an
     // external_image_ref.
@@ -5153,6 +5186,7 @@ fn create_deployment_service_for_rebuild(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
         registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
@@ -7606,7 +7640,7 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
         project_id: Set(project.id),
         name: Set("injected".to_string()),
         token_hash: Set("withheld-token-hash".to_string()),
-        token_prefix: Set("dt_withh".to_string()),
+        token_prefix: Set("dt_with".to_string()),
         is_active: Set(false),
         auto_injected: Set(true),
         ..Default::default()
@@ -8549,6 +8583,8 @@ async fn redeploy_environment_uses_affected_deployment_and_target_environment(
     assert_eq!(job.target_environment_id, Some(environment.id));
     assert_eq!(job.image_ref, "registry.example/app:known-good");
     assert_eq!(job.recovery_of_deployment_id, None);
+    // The queued job finds the digest this workload was running through this id.
+    assert_eq!(job.continues_deployment_id, Some(affected.id));
     Ok(())
 }
 
@@ -8627,6 +8663,8 @@ async fn test_redeploy_environment_for_failover_marks_image_job_as_recovery(
     assert_eq!(job.target_environment_id, Some(environment.id));
     assert_eq!(job.image_ref, "registry.example/app:known-good");
     assert_eq!(job.recovery_of_deployment_id, Some(deployment.id));
+    // The queued job finds the digest this workload was running through this id.
+    assert_eq!(job.continues_deployment_id, Some(deployment.id));
     Ok(())
 }
 
@@ -9532,6 +9570,48 @@ async fn teardown_records_each_replica_as_soon_as_it_stops(
         .ok_or("deployment row")?;
     assert_eq!(deployment.state, "stopped");
     Ok(())
+}
+
+/// ADR-135: the service is the execution site for `container_exec`. While
+/// this server's host policy denies it, the exec operations are never handed
+/// out, for the local Docker or for any worker; without the policy the same
+/// call gets past it (and fails, or not, for its own reasons).
+#[tokio::test]
+async fn the_exec_operations_are_refused_by_the_service_while_the_host_policy_denies_them() {
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let mut service = create_deployment_service_for_test(db);
+    service.host_policy = temps_host_policy::LocalHostPolicy::control_plane(Arc::new(
+        temps_host_policy::HostPolicy::from_denials(
+            [temps_host_policy::HostCapability::ContainerExec],
+            temps_host_policy::ComposePins::default(),
+        ),
+    ));
+    for node in [None, Some(4)] {
+        let refusal = match service.container_exec_operations(node).await {
+            Err(error) => error,
+            Ok(_) => panic!("exec operations handed out on node {node:?}"),
+        };
+        assert!(
+            matches!(
+                &refusal,
+                DeploymentError::HostPolicyDenied { source }
+                    if source.capability == temps_host_policy::HostCapability::ContainerExec
+                        && source.node == "control-plane"
+            ),
+            "{refusal}"
+        );
+    }
+
+    service.host_policy = temps_host_policy::LocalHostPolicy::unrestricted();
+    for node in [None, Some(4)] {
+        if let Err(error) = service.container_exec_operations(node).await {
+            assert!(
+                !matches!(error, DeploymentError::HostPolicyDenied { .. }),
+                "refused on node {node:?} without a host policy: {error}"
+            );
+        }
+    }
 }
 
 mod reuse_failure_fallback;

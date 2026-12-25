@@ -1143,7 +1143,7 @@ impl PostgresService {
 
     /// Determine the PGDATA directory based on the docker image
     /// All PostgreSQL versions use: /var/lib/postgresql/{version}/docker
-    pub(super) fn get_pgdata_path(docker_image: &str) -> Result<String> {
+    pub fn get_pgdata_path(docker_image: &str) -> Result<String> {
         let version = Self::extract_postgres_version(docker_image)?;
         Ok(format!("/var/lib/postgresql/{}/docker", version))
     }

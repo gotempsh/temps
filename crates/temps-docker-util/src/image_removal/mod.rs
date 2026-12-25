@@ -275,6 +275,8 @@ pub fn decide_on_host(
         .filter(|tag| tag.as_str() != "<none>:<none>")
         .map(|tag| normalize_tag(tag))
         .filter(|tag| *tag != requested)
+        // The name Temps itself gives an image it knows by this digest.
+        .filter(|tag| !crate::image_reference::is_named_after(tag, &request.reference))
         .collect();
     if !other_tags.is_empty() {
         return RemovalDecision::Keep(ImageRemovalStatus::OtherTags {
