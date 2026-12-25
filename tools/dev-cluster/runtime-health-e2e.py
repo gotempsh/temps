@@ -152,6 +152,17 @@ def main():
         def execute(service, *command, **options):
             return compose("exec", "-T", service, *command, **options)
 
+        def preload_workers(image, dockerfile):
+            """Give both workers the same image, as a registry would.
+
+            A deployment runs one digest on every node. Building on each worker
+            would give the same tag two digests, and the second worker would
+            not have the one the first settled on.
+            """
+            execute("worker-1", "docker", "build", "-t", image, "-", data=dockerfile, timeout=180)
+            archive = execute("worker-1", "bash", "-o", "pipefail", "-c", 'docker save "$1" | base64', "save", image, timeout=180)
+            execute("worker-2", "bash", "-o", "pipefail", "-c", "base64 -d | docker load", data=archive, timeout=180)
+
         jar = http.cookiejar.CookieJar(policy=LoopbackSecureCookiePolicy())
         client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
         base = None
@@ -220,10 +231,10 @@ def main():
             nodes = wait("two distinct mTLS worker nodes enroll", lambda: [row for row in api("/internal/nodes")["nodes"] if row["id"] > 0],
                          lambda rows: len(rows) == 2 and all(row["status"] == "active" and row["address"].startswith("https://") and row.get("architecture") for row in rows))
             ids = [row["id"] for row in nodes]
+            preload_workers("localhost:5000/runtime-worker:test",
+                            'FROM busybox:1.37.0\nUSER 65534:65534\nCMD ["sleep", "86400"]\n')
             for number in (1, 2):
                 worker = f"worker-{number}"
-                execute(worker, "docker", "build", "-t", "localhost:5000/runtime-worker:test", "-", data=
-                        'FROM busybox:1.37.0\nUSER 65534:65534\nCMD ["sleep", "86400"]\n', timeout=180)
                 # Bare HTTP and missing node credentials cannot reach the
                 # runtime protocol. This never submits a probe command.
                 execute(worker, "bash", "-c",
@@ -253,12 +264,11 @@ def main():
                 # The health endpoint answers 503 while /www/health is missing.
                 # A 4xx would count as healthy, so removing a static file could
                 # not fail the probe.
-                for number in (1, 2):
-                    execute(f"worker-{number}", "docker", "build", "-t", "localhost:5000/runtime-http:test", "-", data=
-                            'FROM busybox:1.37.0\nRUN mkdir -p /www/cgi-bin && chmod 777 /www && echo healthy > /www/health\n'
-                            "RUN printf '%s\\n' '#!/bin/sh' '[ -e /www/health ] || echo \"Status: 503 Service Unavailable\"' "
-                            "'echo \"Content-Type: text/plain\"' 'echo' > /www/cgi-bin/health && chmod 755 /www/cgi-bin/health\n"
-                            'USER 65534:65534\nEXPOSE 8080\nCMD ["httpd", "-f", "-p", "8080", "-h", "/www"]\n', timeout=180)
+                preload_workers("localhost:5000/runtime-http:test",
+                                'FROM busybox:1.37.0\nRUN mkdir -p /www/cgi-bin && chmod 777 /www && echo healthy > /www/health\n'
+                                "RUN printf '%s\\n' '#!/bin/sh' '[ -e /www/health ] || echo \"Status: 503 Service Unavailable\"' "
+                                "'echo \"Content-Type: text/plain\"' 'echo' > /www/cgi-bin/health && chmod 755 /www/cgi-bin/health\n"
+                                'USER 65534:65534\nEXPOSE 8080\nCMD ["httpd", "-f", "-p", "8080", "-h", "/www"]\n')
                 api(path + "/settings", {"exposed_port": 8080, "health": {
                     "type": "http", "path": "/cgi-bin/health", "interval": 2, "timeout": 2, "retries": 2}}, "PUT")
                 web = api(path + "/deploy/image", {"image_ref": "localhost:5000/runtime-http:test"})
