@@ -12,8 +12,12 @@ use std::sync::Mutex;
 
 // ── A store that misbehaves on request ──────────────────────────────────
 
+/// How much of an object the store sends at a time.
+const STORE_CHUNK: usize = 64 * 1024;
+
 struct Store {
     object: Bytes,
+    /// Left out when empty.
     etag: String,
     /// The ETag from the second request on.
     replaced_by: Option<String>,
@@ -63,7 +67,7 @@ async fn serve_object(State(store): State<SharedStore>, headers: HeaderMap) -> R
     let broken = store.breaks.pop_front();
     let sent = rest.slice(..broken.unwrap_or(length).min(length));
     let chunks: Vec<std::io::Result<Bytes>> = sent
-        .chunks(64 * 1024)
+        .chunks(STORE_CHUNK)
         .map(|chunk| Ok(sent.slice_ref(chunk)))
         .collect();
     let end = futures::stream::once(async move {
@@ -78,7 +82,7 @@ async fn serve_object(State(store): State<SharedStore>, headers: HeaderMap) -> R
     if range.is_some() || !store.terse {
         response = response.header("content-length", length);
     }
-    if range.is_none() || !store.terse {
+    if !etag.is_empty() && (range.is_none() || !store.terse) {
         response = response.header("etag", etag);
     }
     if range.is_some() {
@@ -218,7 +222,8 @@ async fn a_backup_replaced_while_it_is_read_is_not_continued() {
         })
         .await;
 
-        let error = read_all(&client).await.expect_err("another object");
+        let read = read_all(&client).await.map(|read| read.len());
+        let error = read.expect_err("another object");
 
         assert!(
             matches!(error, DumpReadError::Changed { offset, .. } if offset > 0),
@@ -249,8 +254,43 @@ async fn a_backup_is_read_whole_from_a_store_that_leaves_headers_out() {
     assert!(read == object);
     assert_eq!(requests(&store).len(), 2);
 
-    let error = open_dump(&client, "backups", "db.sql.gz", None).await;
-    assert!(matches!(error, Err(DumpReadError::UnknownSize { .. })));
+    // Nobody knows its size: it ends where the response does.
+    assert!(read_all(&client).await.expect("read") == object);
+}
+
+/// Without an ETag nothing tells whether the rest is of the same backup.
+#[tokio::test]
+async fn a_download_without_an_etag_is_read_but_not_continued() {
+    let object = large_gzip();
+    let (client, store) = store_with(&object, |store| store.etag.clear()).await;
+    assert!(read_all(&client).await.expect("read") == object);
+
+    store.lock().expect("store").breaks = VecDeque::from([5_000_000]);
+    let read = read_all(&client).await.map(|read| read.len());
+    let error = read.expect_err("no identity");
+    assert!(error.to_string().contains("no ETag"), "{error}");
+    assert_eq!(requests(&store).len(), 2, "it was continued");
+}
+
+#[tokio::test]
+async fn more_bytes_than_were_recorded_are_not_ignored() {
+    // The rest comes in a chunk of its own, after all that was recorded.
+    let object = large_gzip();
+    let recorded = object.len() / STORE_CHUNK * STORE_CHUNK;
+    let recorded = i64::try_from(recorded).ok();
+    let (client, _store) = store_with(&object, |store| store.terse = true).await;
+
+    let (mut backup, _head) = open_dump(&client, "backups", "db.sql.gz", recorded)
+        .await
+        .expect("open");
+    let error = loop {
+        match backup.next().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the rest was ignored"),
+            Err(error) => break error,
+        }
+    };
+    assert!(error.to_string().contains("more than"), "{error}");
 }
 
 #[test]
@@ -450,7 +490,7 @@ async fn the_start_of_a_dump_tells_its_kind_and_its_project_logins() {
     let (object, head) = open_dump(&client, "backups", "db.sql.gz", None)
         .await
         .expect("a dump");
-    assert!(object.read < object.size);
+    assert!(object.size.is_some_and(|size| object.read < size));
     assert!(head.cluster && head.project_logins);
 }
 

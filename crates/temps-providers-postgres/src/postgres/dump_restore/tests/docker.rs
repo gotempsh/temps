@@ -314,29 +314,33 @@ async fn a_cut_or_cancelled_restore_ends_on_alpine() {
         .to_string();
     assert!(error.contains("only partly restored"), "{error}");
 
-    let gate = Arc::new(Gate::default());
-    let cancel = gate.clone();
-    tokio::spawn(async move {
-        while cancel.entered.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        cancel.cancelled.store(true, Ordering::SeqCst);
-    });
-    // The store sends no more, and the download is retried for minutes.
-    let unreachable = |store: &mut Store| {
-        store.breaks = VecDeque::from([5_000_000, 0, 0, 0, 0, 0, 0, 0, 0]);
-    };
-    let restore =
-        database.restore_gated(&database.docker, "db.sql.gz", &backup, unreachable, &gate);
-    let (result, _) = tokio::time::timeout(Duration::from_secs(20), restore)
-        .await
-        .expect("a cancelled restore ends");
-    let error = result.expect_err("cancelled");
-    assert!(matches!(error, EngineError::RestoreCancelled(_)), "{error}");
-
     database.restore("db.sql.gz", &backup).await.expect("again");
     assert_eq!(database.orders().await, orders);
+
+    // While the store sends no more and the download is retried for long,
+    // and while the tool is busy with a dump that arrived whole.
+    let busy = gzip(b"SELECT pg_sleep(600);\n");
+    for (object, breaks) in [
+        (&backup, vec![5_000_000, 0, 0, 0, 0, 0, 0, 0]),
+        (&busy, vec![]),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let cancel = gate.clone();
+        tokio::spawn(async move {
+            while cancel.entered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancel.cancelled.store(true, Ordering::SeqCst);
+        });
+        let setup = |store: &mut Store| store.breaks = breaks.into();
+        let restore = database.restore_gated(&database.docker, "db.sql.gz", object, setup, &gate);
+        let (result, _) = tokio::time::timeout(Duration::from_secs(20), restore)
+            .await
+            .expect("a cancelled restore ends");
+        let error = result.expect_err("cancelled");
+        assert!(matches!(error, EngineError::RestoreCancelled(_)), "{error}");
+    }
 }
 
 /// Before PostgreSQL 16 the logins' restrictions cannot be enforced, so the

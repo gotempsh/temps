@@ -55,12 +55,11 @@ enum DumpReadError {
         reason: String,
         retryable: bool,
     },
-    #[error("reading s3://{bucket}/{key} failed after {read} of {size} bytes: {reason}")]
+    #[error("reading s3://{bucket}/{key} failed after {read} bytes: {reason}")]
     Read {
         bucket: String,
         key: String,
         read: u64,
-        size: u64,
         reason: String,
     },
     #[error("s3://{bucket}/{key} could not be continued from byte {offset}: {reason}")]
@@ -70,8 +69,6 @@ enum DumpReadError {
         offset: u64,
         reason: String,
     },
-    #[error("the store did not report the size of s3://{bucket}/{key}")]
-    UnknownSize { bucket: String, key: String },
     #[error(
         "s3://{bucket}/{key} has {actual} bytes, but the backup was recorded with {recorded}: \
          the stored file is incomplete or was replaced"
@@ -95,10 +92,7 @@ impl DumpReadError {
         match self {
             Self::Request { retryable, .. } => *retryable,
             Self::Read { .. } => true,
-            Self::Changed { .. }
-            | Self::UnknownSize { .. }
-            | Self::SizeMismatch { .. }
-            | Self::Damaged { .. } => false,
+            Self::Changed { .. } | Self::SizeMismatch { .. } | Self::Damaged { .. } => false,
         }
     }
 }
@@ -111,7 +105,9 @@ struct DumpObject {
     bucket: String,
     key: String,
     etag: Option<String>,
-    size: u64,
+    /// `None` when neither the store nor Temps knows it: the response's own
+    /// end is then the backup's, and gzip finds one that was cut.
+    size: Option<u64>,
     read: u64,
     body: ByteStream,
 }
@@ -128,11 +124,7 @@ impl DumpObject {
         let size = response
             .content_length()
             .or(recorded_size)
-            .and_then(|size| u64::try_from(size).ok())
-            .ok_or_else(|| DumpReadError::UnknownSize {
-                bucket: bucket.to_string(),
-                key: key.to_string(),
-            })?;
+            .and_then(|size| u64::try_from(size).ok());
         Ok(Self {
             client: client.clone(),
             bucket: bucket.to_string(),
@@ -144,16 +136,17 @@ impl DumpObject {
         })
     }
 
-    /// The next bytes, or `None` once all [`Self::size`] bytes were returned.
+    /// The next bytes, or `None` once the whole object was returned.
     async fn next(&mut self) -> Result<Option<Bytes>, DumpReadError> {
-        if self.read == self.size {
-            return Ok(None);
-        }
+        let whole = self.size == Some(self.read);
         let chunk = match read_chunk(&mut self.body).await {
-            Ok(chunk) => chunk,
-            Err(reason) => {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) if whole || self.size.is_none() => return Ok(None),
+            Err(_) if whole => return Ok(None),
+            interrupted => {
+                let reason = interrupted.err().unwrap_or_else(ended_early);
                 warn!(
-                    bucket = %self.bucket, key = %self.key, read = self.read, size = self.size,
+                    bucket = %self.bucket, key = %self.key, read = self.read, size = ?self.size,
                     %reason, "the backup's download was interrupted; continuing it"
                 );
                 let (body, chunk) = resume_retries()
@@ -164,7 +157,7 @@ impl DumpObject {
             }
         };
         let read = self.read + chunk.len() as u64;
-        if read > self.size {
+        if self.size.is_some_and(|size| read > size) {
             return Err(self.changed("the store sent more than the object's size".to_string()));
         }
         self.read = read;
@@ -175,6 +168,12 @@ impl DumpObject {
     /// delivers nothing counts as a failed attempt.
     async fn resume(&self) -> Result<(ByteStream, Bytes), DumpReadError> {
         let etag = self.etag.as_deref();
+        if self.read > 0 && etag.is_none() {
+            return Err(self.changed(
+                "the store sent no ETag, so it could not be told from a replaced object"
+                    .to_string(),
+            ));
+        }
         let response = get_from(&self.client, &self.bucket, &self.key, self.read, etag).await?;
         // Not every store repeats the ETag here; `If-Match` was sent anyway.
         if matches!((response.e_tag(), etag), (Some(now), Some(before)) if now != before) {
@@ -187,11 +186,11 @@ impl DumpObject {
         let mut body = response.body;
         let chunk = read_chunk(&mut body)
             .await
+            .and_then(|chunk| chunk.ok_or_else(ended_early))
             .map_err(|reason| DumpReadError::Read {
                 bucket: self.bucket.clone(),
                 key: self.key.clone(),
                 read: self.read,
-                size: self.size,
                 reason,
             })?;
         Ok((body, chunk))
@@ -254,10 +253,13 @@ async fn get_from(
     }
 }
 
-async fn read_chunk(body: &mut ByteStream) -> Result<Bytes, String> {
+fn ended_early() -> String {
+    "the connection ended early".to_string()
+}
+
+async fn read_chunk(body: &mut ByteStream) -> Result<Option<Bytes>, String> {
     match tokio::time::timeout(S3_READ_TIMEOUT, body.try_next()).await {
-        Ok(Ok(Some(chunk))) => Ok(chunk),
-        Ok(Ok(None)) => Err("the connection ended early".to_string()),
+        Ok(Ok(chunk)) => Ok(chunk),
         Ok(Err(error)) => Err(DisplayErrorContext(&error).to_string()),
         Err(_) => Err(format!("no data for {}s", S3_READ_TIMEOUT.as_secs())),
     }
@@ -285,12 +287,12 @@ async fn open_dump(
     // Some backups are recorded with 0 for an unknown size.
     let recorded_size = recorded_size.filter(|size| *size > 0);
     let mut object = DumpObject::open(client, bucket, key, recorded_size).await?;
-    if let Some(recorded) = recorded_size {
-        if !is_recorded_size(object.size, recorded) {
+    if let (Some(recorded), Some(actual)) = (recorded_size, object.size) {
+        if !is_recorded_size(actual, recorded) {
             return Err(DumpReadError::SizeMismatch {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
-                actual: object.size,
+                actual,
                 recorded,
             });
         }
@@ -623,37 +625,33 @@ impl PostgresService {
         };
 
         let mut sent = 0_u64;
+        let mut complete = false;
         let mut stderr_tail = String::new();
         let mut read_error = None;
-        let mut was_cancelled = false;
-        {
+        let work = async {
             let feed = async {
-                let send = async {
-                    let mut held = head.chunks.into_iter();
-                    loop {
-                        let chunk = match held.next() {
-                            Some(chunk) => chunk,
-                            None => match object.next().await {
-                                Ok(Some(chunk)) => chunk,
-                                Ok(None) => break,
-                                Err(error) => {
-                                    read_error = Some(error);
-                                    break;
-                                }
-                            },
-                        };
-                        if let Err(error) = input.write_all(&chunk).await {
-                            // The tool stopped, or Docker did: the exit says which.
-                            debug!(%container, %error, "the restore stopped reading the dump");
-                            break;
-                        }
-                        sent += chunk.len() as u64;
+                let mut held = head.chunks.into_iter();
+                loop {
+                    let chunk = match held.next() {
+                        Some(chunk) => chunk,
+                        None => match object.next().await {
+                            Ok(Some(chunk)) => chunk,
+                            Ok(None) => {
+                                complete = true;
+                                break;
+                            }
+                            Err(error) => {
+                                read_error = Some(error);
+                                break;
+                            }
+                        },
+                    };
+                    if let Err(error) = input.write_all(&chunk).await {
+                        // The tool stopped, or Docker did: the exit says which.
+                        debug!(%container, %error, "the restore stopped reading the dump");
+                        break;
                     }
-                };
-                tokio::select! {
-                    biased;
-                    () = send => {}
-                    () = cancelled(gate) => was_cancelled = true,
+                    sent += chunk.len() as u64;
                 }
                 // Also after a failure: the tool only stops at the end of its
                 // input, and gzip then finds the dump incomplete.
@@ -683,15 +681,17 @@ impl PostgresService {
                 () = &mut feed => drain.await,
                 () = &mut drain => {}
             }
-        }
-
-        let exit_code = self.replay_exit_code(&exec.id).await;
-        if was_cancelled {
-            return Err(RestoreCancelled {
-                target: self.name.clone(),
+            self.replay_exit_code(&exec.id).await
+        };
+        let exit_code = tokio::select! {
+            biased;
+            exit_code = work => exit_code,
+            // Not waiting for the tool, which may be busy for long: removing
+            // the new service's container ends it.
+            () = cancelled(gate) => {
+                return Err(RestoreCancelled { target: self.name.clone() }.into());
             }
-            .into());
-        }
+        };
         let replay = match (read_error, exit_code) {
             (Some(error), _) => Err(EngineError::failed(
                 &self.name,
@@ -716,15 +716,14 @@ impl PostgresService {
                 &stderr_tail,
             )
             .and_then(|()| {
-                if sent == object.size {
+                if complete {
                     return Ok(());
                 }
                 Err(EngineError::failed(
                     &self.name,
                     format!(
-                        "Only {sent} of the backup's {} bytes were sent to container '{container}'; the \
-                         backup was not fully restored",
-                        object.size
+                        "Only the first {sent} bytes of the backup were sent to container \
+                         '{container}'; the backup was not fully restored"
                     ),
                 ))
             }),
