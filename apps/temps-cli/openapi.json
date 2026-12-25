@@ -6452,6 +6452,10 @@
           "name": {
             "type": "string"
           },
+          "outside_limits": {
+            "description": "It never expires although new keys have to, or has longer to live than\none made now could. It keeps working. Set in the list of keys only.",
+            "type": "boolean"
+          },
           "permissions": {
             "items": {
               "type": "string"
@@ -6474,6 +6478,10 @@
           },
           "status": {
             "$ref": "#/components/schemas/ApiKeyStatus"
+          },
+          "unused": {
+            "description": "Active and not used for the `unused_warning_days` of\n`GET /api-keys/limits`. Set in the list of keys only.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -24801,6 +24809,39 @@
         ],
         "type": "object"
       },
+      "CredentialLimits": {
+        "description": "The limits in force for API keys and project tokens somebody made.",
+        "properties": {
+          "max_lifetime_days": {
+            "description": "The most days a credential may live, counted from its creation.\n`null` for no limit. Implies `require_expiry`.",
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "require_expiry": {
+            "description": "A credential that would never expire is refused.",
+            "type": "boolean"
+          },
+          "unused_warning_days": {
+            "description": "Credentials not used for this many days are pointed out. `null` to\nnot point any out. It stops nothing.",
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "require_expiry"
+        ],
+        "type": "object"
+      },
       "CronExecutionInfo": {
         "properties": {
           "attempt": {
@@ -28921,6 +28962,10 @@
           },
           "token_prefix": {
             "type": "string"
+          },
+          "unused": {
+            "description": "Somebody made this token, it works, and it was not used for the\n`unused_warning_days` of `GET /api-keys/limits`. One never used\ncounts from when its secret was made: its last rotation, else its\ncreation. Set in the list of tokens only.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -128984,6 +129029,42 @@
           }
         ],
         "summary": "Whether the caller's external AI harness has connected.",
+        "tags": [
+          "API Keys"
+        ]
+      }
+    },
+    "/api-keys/limits": {
+      "get": {
+        "description": "The create forms read it to offer only lifetimes the server accepts.\nThis server sets no limit of its own, so without a plugin that supplies\nlimits the answer is always the same: no longest lifetime, no required\nexpiry, and a warning after 90 unused days.",
+        "operationId": "get_credential_limits",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialLimits"
+                }
+              }
+            },
+            "description": "The limits in force"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The limits could not be read; no credential is issued until they can"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The limits a new API key or project token has to meet, and after how\nlong without use one is pointed out.",
         "tags": [
           "API Keys"
         ]

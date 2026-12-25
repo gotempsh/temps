@@ -268,6 +268,7 @@ mod tests {
             permissions: None,
             is_active: true,
             expires_at: None,
+            rotated_at: None,
             last_used_at: None,
             created_at,
             updated_at: created_at,

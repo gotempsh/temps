@@ -72,8 +72,6 @@ const MIN_POLL_SPACING_MS: i64 = 750;
 /// several machines behind one NAT) before `/auth/cli/device/poll` answers
 /// `slow_down` without looking the session up.
 const POLL_SESSIONS_PER_IP: u32 = 4;
-/// Lifetime for the API key minted by an approved device-code session.
-const CLI_KEY_TTL_DAYS: i64 = 90;
 /// Audit `login_method` value for device-code approvals. Security
 /// notifications know it, so as not to take an approval for a sign-in.
 const CLI_DEVICE_LOGIN_METHOD: &str = temps_core::security_events::DEVICE_APPROVAL_METHOD;
@@ -549,8 +547,6 @@ pub async fn cli_device_approve(
         device_label,
         now.timestamp()
     );
-    let expires_at = Some(now + Duration::days(CLI_KEY_TTL_DAYS));
-
     let created = state
         .api_key_service
         .create_api_key(
@@ -562,7 +558,10 @@ pub async fn cli_device_approve(
                 name: key_name,
                 role_type: role_name.clone(),
                 permissions: None,
-                expires_at,
+                // Temps picks this lifetime, not the person signing in: the
+                // default one, which a lower server-wide maximum shortens
+                // instead of refusing the sign-in.
+                expires_at: None,
             },
         )
         .await

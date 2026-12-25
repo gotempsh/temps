@@ -7678,6 +7678,7 @@ Manage API keys for programmatic access
 - `deactivate` - Deactivate an API key
 - `networks` - Narrow the source networks an API key is accepted from (widen or clear them in the console)
 - `permissions` - List available API key permissions
+- `limits` - Show how long a new API key or project token may live on this server
 - `get-ai-harness-status` - Whether the caller's external AI harness has connected
 - `update-api-key` - Update api key
 - `rotate-api-key` - Rotate api key
@@ -7770,6 +7771,16 @@ Narrow the source networks an API key is accepted from (widen or clear them in t
 ### `apikeys permissions`
 
 List available API key permissions
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `apikeys limits`
+
+Show how long a new API key or project token may live on this server
 
 **Options:**
 

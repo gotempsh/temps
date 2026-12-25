@@ -240,6 +240,7 @@ async fn approved_credential_is_claimed_under_an_exclusive_row_lock() {
         is_active: true,
         expires_at: Some(now + Duration::days(90)),
         last_used_at: None,
+        rotated_at: None,
         created_at: now,
         updated_at: now,
         service_id: None,

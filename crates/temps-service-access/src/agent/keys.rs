@@ -81,6 +81,17 @@ impl AgentAccessService {
         caller_key_id: Option<i32>,
     ) -> Result<(AgentKeyResponse, SecretString), AgentAccessError> {
         let db = |operation| move |e| AgentAccessError::database(operation, vault_id, e);
+        // Asked before the transaction opens, so no lock is held while a
+        // provider reads its store.
+        let limits =
+            self.credential_limits
+                .limits()
+                .await
+                .map_err(|error| AgentAccessError::IssueKey {
+                    name: request.name.clone(),
+                    bundle_id: request.bundle_id.clone(),
+                    source: error.into(),
+                })?;
         let tx = self.db.begin().await.map_err(db("begin agent key issue"))?;
         // Serializes with vault retirement and bundle edits.
         vaults::Entity::find_by_id(vault_id)
@@ -105,6 +116,7 @@ impl AgentAccessService {
             })?;
         let (key, secret) = temps_auth::ApiKeyService::insert_agent_key(
             &tx,
+            &limits,
             issuer_user_id,
             &request.name,
             &bundle.id,

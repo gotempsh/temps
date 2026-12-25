@@ -42,6 +42,10 @@ pub struct Model {
     pub is_active: bool,
     pub expires_at: Option<DBDateTime>,
     pub last_used_at: Option<DBDateTime>,
+    /// When the secret was last rotated. `NULL` for a token never rotated:
+    /// its secret is as old as the token. Rotation clears `last_used_at`, so
+    /// this is what a token not used since counts from.
+    pub rotated_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
     /// User who created this token
