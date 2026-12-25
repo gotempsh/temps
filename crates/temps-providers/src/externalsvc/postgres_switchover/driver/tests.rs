@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use super::super::command::OperationRefusal;
 use super::*;
 
 /// A command that never reached the monitor or the member.
@@ -889,6 +890,51 @@ async fn a_target_whose_earlier_fence_cannot_be_lifted_is_refused_before_the_pri
             "{answer:?}: {error}"
         );
         assert_eq!(host.calls(), ["monitor", "lift-standby:pg-2"], "{answer:?}");
+    }
+}
+
+/// A member's node that does not run a step (its host policy, an older agent)
+/// is a refusal that says so, on the target and on the primary: nothing was
+/// changed, and it is not a fence that could not be lifted.
+#[tokio::test]
+async fn a_node_that_turns_a_step_down_refuses_the_switchover_with_its_reason() {
+    let refusal = OperationRefusal::AgentOutdated {
+        node: "worker-1".to_string(),
+        operation: "fence_primary",
+    };
+    let turned_down = || {
+        Err(CommandError::TurnedDown {
+            command: "the call".to_string(),
+            refusal: refusal.clone(),
+        })
+    };
+    for (on_target, member, calls) in [
+        (true, "pg-2", vec!["monitor", "lift-standby:pg-2"]),
+        (
+            false,
+            "pg-1",
+            vec!["monitor", "lift-standby:pg-2", "fence:pg-1"],
+        ),
+    ] {
+        let host = Scripted::new(vec![protected()]);
+        let queue = if on_target {
+            &host.standby_lift
+        } else {
+            &host.fence
+        };
+        *queue.lock().unwrap() = [turned_down()].into();
+        let error = start(&host).await.expect_err("refused");
+        assert!(
+            matches!(
+                &error,
+                SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                    member: refused,
+                    refusal: kept,
+                }) if refused == member && *kept == refusal
+            ),
+            "{error}"
+        );
+        assert_eq!(host.calls(), calls);
     }
 }
 

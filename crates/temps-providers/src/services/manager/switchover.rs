@@ -28,7 +28,7 @@ use super::cluster_members::{monitor_names, retry_node_busy, MEMBER_EXEC_BUSY_BA
 use super::unwritable_primary::UnwritablePrimaryFailoverError;
 use crate::externalsvc::postgres_role_reconciler::{query_monitor, MonitorNode, SwitchoverEpoch};
 use crate::externalsvc::postgres_switchover::command::{
-    CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES,
+    CommandError, MemberScriptError, OperationRefusal, PROMOTION_OUTCOME_SETTLES,
 };
 use crate::externalsvc::postgres_switchover::driver::{
     lift_fence_once_standby, start_switchover, supervise_promotion, OldPrimaryFence,
@@ -40,6 +40,7 @@ use crate::externalsvc::postgres_switchover::fence::{
 };
 use crate::externalsvc::postgres_switchover::{
     format_lsn, perform_promotion_on_monitor, primary_may_resume_writes, stuck_demotions,
+    SwitchoverRefusal,
 };
 use crate::services::*;
 
@@ -686,6 +687,33 @@ fn failure_status(error: &SwitchoverError, target: &str) -> (SwitchoverPhase, St
     }
 }
 
+/// The error a promotion that did not start answers with. A member's node that
+/// does not run a step keeps its own answer, the one every endpoint gives.
+fn start_failure(service_id: i32, member: String, error: SwitchoverError) -> ExternalServiceError {
+    match error {
+        SwitchoverError::Refused(SwitchoverRefusal::OperationRefused { refusal, .. }) => {
+            refusal.into()
+        }
+        SwitchoverError::Refused(refusal) => ExternalServiceError::SwitchoverRefused {
+            service_id,
+            member,
+            reason: refusal.to_string(),
+        },
+        SwitchoverError::Failed {
+            stage,
+            primary,
+            reason,
+            primary_after,
+        } => ExternalServiceError::SwitchoverFailed {
+            service_id,
+            member,
+            stage: stage.as_str(),
+            reason,
+            outcome: primary_after.describe(&primary),
+        },
+    }
+}
+
 /// Why Temps cannot reach a cluster's monitor or one of its members for a
 /// switchover or the write guard.
 #[derive(Debug, thiserror::Error)]
@@ -789,12 +817,21 @@ fn script_output(
 /// the command started.
 fn member_command_error(error: ExternalServiceError) -> CommandError {
     match error {
+        // The node never runs it: its host policy denies it, or its agent is
+        // too old to have it.
+        ExternalServiceError::HostPolicyDenied { source } => CommandError::TurnedDown {
+            command: "the member command".to_string(),
+            refusal: source.into(),
+        },
+        ExternalServiceError::ServiceOperationUnsupported { node, operation } => {
+            CommandError::TurnedDown {
+                command: "the member command".to_string(),
+                refusal: OperationRefusal::AgentOutdated { node, operation },
+            }
+        }
         // Turned away before it ran: another operation holds the container,
-        // the worker's host policy refused it, its agent lacks it, or a
-        // parameter was refused.
+        // or a parameter was refused.
         ExternalServiceError::NodeBusy { .. }
-        | ExternalServiceError::HostPolicyDenied { .. }
-        | ExternalServiceError::ServiceOperationUnsupported { .. }
         | ExternalServiceError::InvalidServiceOperation { .. } => CommandError::NotStarted {
             command: "the member command".to_string(),
             reason: error.to_string(),
@@ -1225,30 +1262,7 @@ impl ExternalServiceManager {
                     service_id, switchover, &target, started_at, &error,
                 );
                 warn!(service_id, member_id, target = %target, %detail, "Switchover did not start");
-                return reply(
-                    answer,
-                    Err(match error {
-                        SwitchoverError::Refused(refusal) => {
-                            ExternalServiceError::SwitchoverRefused {
-                                service_id,
-                                member: target,
-                                reason: refusal.to_string(),
-                            }
-                        }
-                        SwitchoverError::Failed {
-                            stage,
-                            primary,
-                            reason,
-                            primary_after,
-                        } => ExternalServiceError::SwitchoverFailed {
-                            service_id,
-                            member: target,
-                            stage: stage.as_str(),
-                            reason,
-                            outcome: primary_after.describe(&primary),
-                        },
-                    }),
-                );
+                return reply(answer, Err(start_failure(service_id, target, error)));
             }
         };
 
@@ -2393,24 +2407,35 @@ mod tests {
     /// The driver undoes a step it may have run and moves on from one it did
     /// not: a refusal is the second, any other failure may be the first.
     #[test]
-    fn a_refused_member_operation_counts_as_not_started() {
-        for refused in [
-            ExternalServiceError::HostPolicyDenied {
-                source: temps_host_policy::HostPolicyDenied {
-                    capability: temps_host_policy::HostCapability::ContainerExec,
-                    node: "worker-1".into(),
-                },
-            },
-            ExternalServiceError::ServiceOperationUnsupported {
+    fn a_refused_member_operation_ran_nothing_and_keeps_its_answer() {
+        let denied = ExternalServiceError::HostPolicyDenied {
+            source: temps_host_policy::HostPolicyDenied {
+                capability: temps_host_policy::HostCapability::ContainerExec,
                 node: "worker-1".into(),
-                operation: "fence_primary",
             },
-        ] {
+        };
+        let outdated = ExternalServiceError::ServiceOperationUnsupported {
+            node: "worker-1".into(),
+            operation: "fence_primary",
+        };
+        for (refused, status) in [(denied, 403), (outdated, 409)] {
             let error = member_command_error(refused);
-            assert!(
-                matches!(&error, CommandError::NotStarted { reason, .. } if reason.contains("worker-1")),
-                "{error:?}"
-            );
+            assert!(error.changed_nothing(), "{error:?}");
+            let CommandError::TurnedDown { refusal, .. } = error else {
+                panic!("{error:?}");
+            };
+            let stopped = SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                member: "pg-1".into(),
+                refusal,
+            });
+            let (phase, detail) = failure_status(&stopped, "pg-2");
+            assert_eq!(phase, SwitchoverPhase::Refused);
+            assert!(detail.contains("worker-1"), "{detail}");
+            // What the promote endpoint answers.
+            let answer = start_failure(7, "pg-2".into(), stopped);
+            let problem = temps_providers_core::service_errors::service_operation_refused(&answer)
+                .expect("a typed refusal");
+            assert_eq!(problem.status_code.as_u16(), status);
         }
         assert!(matches!(
             member_command_error(ExternalServiceError::InternalError {

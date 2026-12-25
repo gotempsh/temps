@@ -104,6 +104,12 @@ pub enum SwitchoverRefusal {
     )]
     TargetStillFenced { target: String, reason: String },
 
+    #[error("the node of '{member}' does not run a step the switchover needs: {refusal}")]
+    OperationRefused {
+        member: String,
+        refusal: command::OperationRefusal,
+    },
+
     #[error("'{target}' is '{state}', not a streaming secondary")]
     TargetNotSecondary { target: String, state: String },
 

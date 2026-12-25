@@ -468,6 +468,13 @@ pub async fn start_switchover(
             .into());
         }
         Err(error) => {
+            if let Some(refusal) = error.refusal().cloned() {
+                return Err(SwitchoverRefusal::OperationRefused {
+                    member: target,
+                    refusal,
+                }
+                .into());
+            }
             return Err(SwitchoverRefusal::TargetStillFenced {
                 target,
                 reason: error.to_string(),
@@ -510,6 +517,13 @@ pub async fn start_switchover(
             ));
         }
         Err(error) if error.changed_nothing() => {
+            if let Some(refusal) = error.refusal().cloned() {
+                return Err(SwitchoverRefusal::OperationRefused {
+                    member: primary.clone(),
+                    refusal,
+                }
+                .into());
+            }
             return Err(failed(
                 SwitchoverStage::Fence,
                 error.to_string(),

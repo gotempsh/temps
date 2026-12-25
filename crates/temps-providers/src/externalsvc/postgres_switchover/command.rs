@@ -9,6 +9,8 @@
 
 use std::time::Duration;
 
+use temps_providers_core::service_errors::ExternalServiceError;
+
 /// How long the failover monitor may run one `perform_promotion` statement
 /// (its `statement_timeout`, set on every promotion call). Once this has
 /// passed since a promotion call was abandoned, the statement has ended, so
@@ -22,6 +24,32 @@ pub const MONITOR_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROMOTION_OUTCOME_SETTLES: Duration =
     Duration::from_secs(MONITOR_STATEMENT_TIMEOUT.as_secs() + 5);
 
+/// Why a member's node does not run an operation at all: another attempt gets
+/// the same answer, so its type is kept for the API's.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OperationRefusal {
+    #[error(transparent)]
+    HostPolicy(#[from] temps_host_policy::HostPolicyDenied),
+    #[error(
+        "the agent on node '{node}' is older than this control plane and has no '{operation}'"
+    )]
+    AgentOutdated {
+        node: String,
+        operation: &'static str,
+    },
+}
+
+impl From<OperationRefusal> for ExternalServiceError {
+    fn from(refusal: OperationRefusal) -> Self {
+        match refusal {
+            OperationRefusal::HostPolicy(source) => Self::HostPolicyDenied { source },
+            OperationRefusal::AgentOutdated { node, operation } => {
+                Self::ServiceOperationUnsupported { node, operation }
+            }
+        }
+    }
+}
+
 /// A command to a member (a script) or the monitor that did not answer with
 /// a result, by what it may have done.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -30,6 +58,12 @@ pub enum CommandError {
     /// a node agent busy with other work): nothing changed.
     #[error("{command} never ran: {reason}")]
     NotStarted { command: String, reason: String },
+    /// The member's node does not run it: nothing changed.
+    #[error("{command} never ran: {refusal}")]
+    TurnedDown {
+        command: String,
+        refusal: OperationRefusal,
+    },
     /// The monitor ran it and answered with an error, rolling it back:
     /// nothing changed.
     #[error("{command} was refused: {reason}")]
@@ -43,7 +77,10 @@ pub enum CommandError {
 impl CommandError {
     /// Whether the command certainly changed nothing.
     pub fn changed_nothing(&self) -> bool {
-        matches!(self, Self::NotStarted { .. } | Self::Refused { .. })
+        matches!(
+            self,
+            Self::NotStarted { .. } | Self::TurnedDown { .. } | Self::Refused { .. }
+        )
     }
 }
 
@@ -81,6 +118,17 @@ impl MemberScriptError {
         matches!(self, Self::Command { source, .. } if source.changed_nothing())
     }
 
+    /// Why the member's node does not run the script, when it said so.
+    pub fn refusal(&self) -> Option<&OperationRefusal> {
+        match self {
+            Self::Command {
+                source: CommandError::TurnedDown { refusal, .. },
+                ..
+            } => Some(refusal),
+            _ => None,
+        }
+    }
+
     /// Whether the script may still be running or its effect unknown: its
     /// answer was lost or late.
     pub fn outcome_unknown(&self) -> bool {
@@ -110,6 +158,15 @@ mod tests {
             reason: "node busy".to_string(),
         });
         assert!(not_started.changed_nothing() && !not_started.outcome_unknown());
+        let turned_down = error(CommandError::TurnedDown {
+            command: "exec".to_string(),
+            refusal: OperationRefusal::AgentOutdated {
+                node: "worker-1".to_string(),
+                operation: "fence_primary",
+            },
+        });
+        assert!(turned_down.changed_nothing() && !turned_down.outcome_unknown());
+        assert!(turned_down.refusal().is_some() && not_started.refusal().is_none());
         let lost = error(CommandError::OutcomeUnknown {
             command: "exec".to_string(),
             reason: "no answer within 15s".to_string(),
