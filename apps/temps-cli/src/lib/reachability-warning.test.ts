@@ -82,7 +82,7 @@ describe('how far an address reaches', () => {
     const local = { primary_extent: 'this_computer' as const }
     expect(primaryExtentNote(local, 'http://localhost:3000')).toBe('Reachable on this computer only')
     expect(primaryExtentNote(local, 'http://192.168.1.20:3000')).toBe(
-      'Reachable on the server only, not from this computer',
+      'Reachable on the server only',
     )
     for (const url of ['http://127.0.0.1:3000', 'http://[::1]:3000', 'http://temps.localho.st'])
       expect(isOnServerComputer(url)).toBe(true)
