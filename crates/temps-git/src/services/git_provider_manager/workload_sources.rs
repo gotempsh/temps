@@ -187,4 +187,28 @@ mod tests {
             .await
             .expect("it is on already");
     }
+
+    /// At startup the credentials found on this machine are left where they
+    /// are. The database of this test answers nothing, so looking for whom to
+    /// import them would fail.
+    #[tokio::test]
+    async fn no_credentials_of_the_host_are_imported_while_git_is_refused() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+        let manager = GitProviderManager::new(
+            db.clone(),
+            encryption.clone(),
+            Arc::new(MockJobQueue),
+            create_test_config_service(db.clone()),
+            Arc::new(temps_core::NoopAuditLogger),
+        )
+        .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+            |_: WorkloadSourceScope, _: &[WorkloadSource]| GateDecision::Block {
+                reason: "Git is off".to_string(),
+            },
+        )));
+        crate::services::host_import::import_host_credentials(db, encryption, Arc::new(manager))
+            .await
+            .expect("skipped before anything is read");
+    }
 }

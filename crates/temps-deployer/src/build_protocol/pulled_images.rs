@@ -202,21 +202,30 @@ fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledIm
     Ok(pulled)
 }
 
+/// Why [`PulledImages::all`] cannot name every image of a Dockerfile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PulledImagesError {
+    #[error("the Dockerfile's ARG values expand to more than is followed")]
+    OverLimit,
+    #[error(
+        "an image name in the Dockerfile depends on a value that is known only while it is \
+         built, or cannot be read"
+    )]
+    NotKnownBeforeBuild,
+}
+
 impl PulledImages {
     /// Every image the build pulls, for a caller that has to know all of them
-    /// exactly. An error says what could not be told.
-    pub fn all(self) -> Result<BTreeSet<String>, &'static str> {
+    /// exactly.
+    pub fn all(self) -> Result<BTreeSet<String>, PulledImagesError> {
         if self.over_limit {
-            return Err("its ARG values expand to more than is followed");
+            return Err(PulledImagesError::OverLimit);
         }
         if self.uncertain
             || self.unresolved > 0
             || self.images.iter().any(|image| image.contains(UNKNOWN))
         {
-            return Err(
-                "an image name in it depends on a value that is known only while it is built, or \
-                 cannot be read",
-            );
+            return Err(PulledImagesError::NotKnownBeforeBuild);
         }
         Ok(self.images)
     }

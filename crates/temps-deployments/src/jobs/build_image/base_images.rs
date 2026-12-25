@@ -37,6 +37,7 @@ impl BuildImageJob {
         dockerfile_path: &Path,
         build_args: &HashMap<String, String>,
         buildkit_args: &HashMap<String, String>,
+        secrets: &temps_deployer::build_log_redaction::BuildLogRedactor,
     ) -> Result<(), WorkflowError> {
         let (gate, scope) = &self.base_image_gate;
         if !gate.has_gate() {
@@ -54,7 +55,8 @@ impl BuildImageJob {
         let Err(refusal) = gate.check(*scope, &sources).await else {
             return Ok(());
         };
-        let refusal = refusal.to_string();
+        // An image name can hold a build argument, and that can be a secret.
+        let refusal = secrets.redact(&refusal.to_string()).into_owned();
         self.log_with_level(context, LogLevel::Error, refusal.clone())
             .await?;
         Err(WorkflowError::JobExecutionFailed(refusal))

@@ -11252,6 +11252,7 @@ async fn a_pipeline_of_a_refused_source_queues_nothing() {
     use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
 
     if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
         return;
     }
     let test_db = TestDatabase::with_migrations().await.unwrap();
