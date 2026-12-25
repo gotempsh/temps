@@ -14,6 +14,7 @@ use temps_config::key_provider_file::{ChosenKeyProvider, KeyProviderFileError};
 use temps_config::key_provider_wait::{
     KeyProviderAway, KeyProviderWait, WaitError, KEY_PROVIDER_STARTUP_WAIT,
 };
+use temps_config::vault_key_provider::VaultKeyProviderFactory;
 use temps_core::key_provider::{
     KeyProvider, KeyProviderFactory, KeyProviderRegistrationError, KeyProviderRegistry,
 };
@@ -24,7 +25,14 @@ use tracing::error;
 /// Every other failed start ends with 1.
 pub(crate) const KEY_PROVIDER_AWAY_EXIT_CODE: i32 = 69;
 
-static REGISTRY: LazyLock<Mutex<KeyProviderRegistry>> = LazyLock::new(Mutex::default);
+static REGISTRY: LazyLock<Mutex<KeyProviderRegistry>> = LazyLock::new(|| {
+    let mut registry = KeyProviderRegistry::default();
+    // Cannot fail: it is the first, under a valid name (tested).
+    if let Err(error) = registry.register(Arc::new(VaultKeyProviderFactory)) {
+        error!(%error, "The Vault key provider is not available");
+    }
+    Mutex::new(registry)
+});
 
 pub(crate) fn register(
     factory: Arc<dyn KeyProviderFactory>,
