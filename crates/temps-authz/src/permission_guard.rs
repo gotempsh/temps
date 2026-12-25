@@ -1384,6 +1384,10 @@ mod tests {
             "temps-projects",
             "temps-providers",
             "temps-proxy",
+            // A sandbox's runtime environment carries the credentials of its
+            // project's services: owning the sandbox takes only reading the
+            // project, so issuing them is narrowed to a role that works in it.
+            "temps-sandbox",
             // Service policies and sandbox grant requests narrow project and
             // sandbox permissions to the project whose resources they access.
             "temps-service-access",

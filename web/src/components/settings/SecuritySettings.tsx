@@ -124,6 +124,9 @@ export interface SecuritySettingsFormData {
   /** Edited by SecondFactorSettings. */
   require_mfa_for_all_users: boolean
   require_mfa_for_admins: boolean
+  require_mfa_for_sensitive_actions: boolean
+  /** Edited by SecurityPage itself; empty for no limit. */
+  session_idle_minutes_text: string
 }
 
 interface SecuritySettingsProps {

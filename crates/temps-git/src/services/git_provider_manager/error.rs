@@ -16,6 +16,10 @@ pub enum GitProviderManagerError {
         actual: String,
     },
 
+    /// A plugin refuses source code from git, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
+
     #[error("Database error: {0}")]
     DatabaseError(#[from] sea_orm::DbErr),
 

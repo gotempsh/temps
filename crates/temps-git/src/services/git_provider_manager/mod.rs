@@ -13,13 +13,13 @@ use super::git_provider::{
 use reqwest::Url;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
 };
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_config::ConfigService;
-use temps_core::{AuditLogger, JobQueue, UtcDateTime};
+use temps_core::{AuditLogger, JobQueue, UtcDateTime, WorkloadSources};
 use temps_entities::{git_provider_connections, git_providers, projects, repositories};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -50,6 +50,7 @@ mod token_refresh;
 mod tokens;
 mod types;
 mod validation;
+mod workload_sources;
 
 pub use tokens::TokenReplacement;
 
@@ -65,12 +66,14 @@ pub use error::GitProviderManagerError;
 pub(crate) use git_push::CommitCancellation;
 pub use push_events::RepositoryPush;
 pub use types::{
-    ComposeServicePreviewDomain, EnvExampleVariableDomain, ProjectPresetDomain, ProjectUsageInfo,
-    ProviderDeletionCheck, RepositoryComposePreviewDomain, RepositoryComposeServicesDomain,
-    RepositoryComposeSourceDomain, RepositoryEnvExampleDomain, RepositoryPresetDomain,
+    CheckedReplacementToken, ComposeServicePreviewDomain, DeletedGitProvider,
+    EnvExampleVariableDomain, ProjectPresetDomain, ProjectUsageInfo, ProviderDeletionCheck,
+    RepositoryComposePreviewDomain, RepositoryComposeServicesDomain, RepositoryComposeSourceDomain,
+    RepositoryEnvExampleDomain, RepositoryPresetDomain,
 };
 pub(crate) use validation::{is_safe_name_segment, MAX_REPOSITORY_NAME_LEN};
 pub use validation::{MAX_COMMIT_BYTES, MAX_COMMIT_FILES};
+pub use workload_sources::{sources_of_git, sources_of_git_deployment};
 
 use error::foreign_or_missing_connection;
 use git_push::GitPushRequest;
@@ -88,6 +91,7 @@ pub struct GitProviderManager {
     queue_service: Arc<dyn JobQueue>,
     config_service: Arc<ConfigService>,
     audit_logger: Arc<dyn AuditLogger>,
+    workload_sources: WorkloadSources,
 }
 
 impl GitProviderManager {
@@ -105,7 +109,15 @@ impl GitProviderManager {
             queue_service,
             config_service,
             audit_logger,
+            workload_sources: WorkloadSources::default(),
         }
+    }
+
+    /// Ask the plugin behind `sources`, if there is one, before a git provider
+    /// or connection is added.
+    pub fn with_workload_sources(mut self, sources: WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
     }
 
     /// Expose the underlying database connection for crate-internal use.

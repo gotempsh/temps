@@ -1057,15 +1057,17 @@ pub async fn login(
                     .await
                     .map_err(|error| {
                         // An admin reset replaced the password this request
-                        // verified: the credential it presented is no longer
-                        // valid, so answer exactly as for a wrong password.
+                        // verified, or the account was deleted: the credential
+                        // it presented is no longer valid, so answer exactly
+                        // as for a wrong password.
                         if matches!(
                             error,
                             crate::auth_service::UserAuthError::CredentialsChanged { .. }
+                                | crate::auth_service::UserAuthError::UserNotFound
                         ) {
                             warn!(
                                 user_id = user.id,
-                                "Password changed after verification; refusing password-change session"
+                                "Password changed or account deleted after verification; refusing password-change session"
                             );
                             return problem_new(StatusCode::UNAUTHORIZED)
                                 .with_title("Invalid Credentials")
@@ -2121,6 +2123,7 @@ async fn assign_role(
         (status = 400, description = "Invalid input"),
         (status = 403, description = "users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`); with a `password` it cannot wait and is refused (`APPROVAL_NOT_AVAILABLE`)"),
         (status = 409, description = "An account already uses that email address, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 428, description = "This installation asks for the second factor before creating a user"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2466,6 +2469,7 @@ async fn update_self(
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Invalid input, including an email that is not a valid address"),
         (status = 409, description = "Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 428, description = "This installation asks for the second factor before changing somebody's email address (`STEP_UP_REQUIRED`)"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2590,6 +2594,7 @@ async fn update_user(
         (status = 404, description = "User not found"),
         (status = 400, description = "User is not deleted"),
         (status = 409, description = "The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 428, description = "This installation asks for the second factor before restoring a user (`STEP_UP_REQUIRED`)"),
         (status = 403, description = "Forbidden - Non-admin attempt, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Internal server error")
@@ -2811,7 +2816,7 @@ async fn reset_user_password(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa), or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User not found"),
-        (status = 409, description = "User is deleted, has no MFA enrolled, or is the only administrator who can sign in, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
+        (status = 409, description = "User is deleted, has no MFA enrolled, or is the only administrator who has MFA while require_mfa_for_all_users and require_mfa_for_admins are on, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -3376,15 +3381,17 @@ mod tests {
             .into_connection();
         let db = Arc::new(db);
 
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "handler-regression-test",
+        ));
         Arc::new(AuthState::new(
-            db,
+            db.clone(),
             Arc::new(NoopAuditLogger),
-            Arc::new(temps_core::EncryptionService::new_from_password(
-                "handler-regression-test",
-            )),
+            encryption.clone(),
             Arc::new(temps_core::CookieCrypto::from_bytes(&[7; 32])),
             Arc::new(NoopNotificationService),
             Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            crate::http_test_support::oidc_service(db, encryption),
         ))
     }
 
@@ -3392,15 +3399,18 @@ mod tests {
         db: DatabaseConnection,
         audit: Arc<dyn AuditLogger>,
     ) -> Arc<AuthState> {
+        let db = Arc::new(db);
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "handler-regression-test",
+        ));
         Arc::new(AuthState::new(
-            Arc::new(db),
+            db.clone(),
             audit,
-            Arc::new(temps_core::EncryptionService::new_from_password(
-                "handler-regression-test",
-            )),
+            encryption.clone(),
             Arc::new(temps_core::CookieCrypto::from_bytes(&[7; 32])),
             Arc::new(NoopNotificationService),
             Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            crate::http_test_support::oidc_service(db, encryption),
         ))
     }
 
@@ -3610,6 +3620,55 @@ mod tests {
             PendingLoginStep::PasswordChange,
         )
         .await;
+    }
+
+    /// The account goes away between the check of its temporary password and
+    /// the start of the password change. The answer is the one a wrong password
+    /// gets, not a server error, and nothing to change it with is handed out.
+    #[tokio::test]
+    async fn a_login_whose_account_is_deleted_meanwhile_is_refused_like_a_wrong_password() {
+        use argon2::PasswordHasher;
+        let mut user = test_user(41);
+        user.must_change_password = true;
+        user.password_hash = Some(
+            argon2::Argon2::default()
+                .hash_password(b"temporary-password")
+                .expect("password must hash")
+                .to_string(),
+        );
+        let email = user.email.clone();
+        let done = || sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![user]])
+            // The attempt is admitted, and cleared once the password is right.
+            .append_query_results([vec![temps_entities::user_login_guards::Model {
+                user_id: 41,
+                failed_attempts: 1,
+                locked_until: None,
+                updated_at: Utc::now(),
+            }]])
+            .append_exec_results([done(), done()])
+            // Deleted by the time its row is locked to start the change.
+            .append_query_results([Vec::<users::Model>::new()])
+            .into_connection();
+
+        let result = login(
+            State(auth_state_with_audit(db, Arc::new(NoopAuditLogger))),
+            Extension(request_metadata()),
+            Json(LoginRequest {
+                email,
+                password: "temporary-password".to_string(),
+            }),
+        )
+        .await;
+
+        let problem = expect_problem(result, "a deleted account must be refused");
+        assert_eq!(problem.body["title"], "Invalid Credentials");
+        assert_eq!(problem.body["detail"], "Invalid email or password.");
+        assert_problem_status(problem, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -4045,6 +4104,71 @@ mod tests {
                 Err(problem) => assert_problem_status(problem, StatusCode::FORBIDDEN),
             }
         }
+    }
+
+    /// Where the second factor is asked for before a user is created, none is
+    /// until it is given.
+    #[tokio::test]
+    async fn creating_a_user_waits_for_the_second_factor() {
+        struct AskFirst;
+
+        #[async_trait]
+        impl temps_core::SensitiveActionAuthorizer for AskFirst {
+            async fn authorize(
+                &self,
+                action: &temps_core::SensitiveAction,
+                _principal: &temps_core::SensitiveActionPrincipal,
+            ) -> Result<
+                temps_core::SensitiveActionDecision,
+                temps_core::SensitiveActionAuthorizationError,
+            > {
+                assert_eq!(*action, temps_core::SensitiveAction::CreateUser);
+                Ok(temps_core::SensitiveActionDecision::RequireVerification {
+                    mfa_setup_required: false,
+                })
+            }
+        }
+
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "handler-regression-test",
+        ));
+        let state = AuthState::new(
+            db.clone(),
+            Arc::new(NoopAuditLogger),
+            encryption.clone(),
+            Arc::new(temps_core::CookieCrypto::from_bytes(&[7; 32])),
+            Arc::new(NoopNotificationService),
+            Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            crate::http_test_support::oidc_service(db.clone(), encryption),
+        )
+        .with_sensitive_action_authorizer(Arc::new(AskFirst));
+        let result = create_user(
+            State(Arc::new(state)),
+            RequireAuth(AuthContext::new_persisted_session(
+                test_user(1),
+                Role::Admin,
+                11,
+            )),
+            Extension(request_metadata()),
+            None,
+            held_json(CreateUserRequest {
+                username: "provisioned-user".to_string(),
+                email: Some("provisioned@example.com".to_string()),
+                password: Some("a-valid-passphrase".to_string()),
+                roles: vec!["user".to_string()],
+                must_change_password: true,
+            }),
+        )
+        .await;
+        match result {
+            Ok(_) => panic!("a user was created without the second factor"),
+            Err(problem) => assert_problem_status(problem, StatusCode::PRECONDITION_REQUIRED),
+        }
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the state was dropped"))
+            .into_transaction_log();
+        assert!(log.is_empty(), "the database was reached: {log:?}");
     }
 
     #[tokio::test]

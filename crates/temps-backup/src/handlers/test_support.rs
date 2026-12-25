@@ -113,6 +113,13 @@ pub(crate) struct StubLifecycle;
 
 #[async_trait]
 impl PostgresContainerLifecycle for StubLifecycle {
+    async fn check_target_image(
+        &self,
+        _image: &str,
+    ) -> Result<(), temps_core::WorkloadSourceError> {
+        Ok(())
+    }
+
     async fn container_name(&self, service_id: i32) -> Result<String, String> {
         Ok(format!("postgres-{service_id}"))
     }

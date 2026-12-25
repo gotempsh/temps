@@ -59,6 +59,7 @@ mod create;
 mod data_network;
 mod destroy;
 mod egress;
+mod image_source;
 mod lifecycle;
 mod links;
 mod node_placement;
@@ -84,7 +85,7 @@ use create::{backend_unavailable_message, API_SANDBOX_SOURCE};
 pub use destroy::node_cleanup_command;
 use destroy::{container_label_for, ContainerOutcome, DestroyMode, EvictionGate};
 pub use egress::EGRESS_POLICY_REAPPLY_FAILED;
-pub use links::{LinkedService, ScopedRuntime};
+pub use links::{IssuedRuntimeEnvironment, LinkedService, ScopedRuntime};
 pub(crate) use node_placement::bounded_reason;
 pub use node_placement::{
     NodeEviction, NodeSandbox, NodeSandboxes, NODE_SANDBOXES_DEFAULT_PAGE_SIZE,
@@ -493,6 +494,8 @@ pub struct SandboxResourceHints {
 #[derive(Clone)]
 pub struct SandboxService {
     db: Arc<DatabaseConnection>,
+    /// Asked before a sandbox runs an image somebody chose.
+    workload_sources: temps_core::WorkloadSources,
     registry: Arc<StandaloneSandboxRegistry>,
     jobs: Arc<JobTracker>,
     platform_config: Arc<ConfigService>,
@@ -673,6 +676,7 @@ impl SandboxService {
         node_probe: Arc<dyn placement::NodeProbe>,
     ) -> Self {
         Self {
+            workload_sources: temps_core::WorkloadSources::default(),
             db,
             registry,
             jobs,
@@ -696,6 +700,13 @@ impl SandboxService {
             shared_change_audits: Arc::default(),
             telemetry: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Ask the plugin behind `sources`, if there is one, about the images
+    /// chosen for new sandboxes.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
     }
 
     /// Wires what a recorded sandbox's policy change refreshes. Set once.

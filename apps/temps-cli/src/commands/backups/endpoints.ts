@@ -103,6 +103,10 @@ export function registerBackupsEndpoints(program: Command): void {
     name: "list-schedule-run-jobs",
     description: "List the individual backup jobs for a single scheduler run",
     path: { id: 'int' },
+    query: {
+      page: { kind: 'int', help: "Page number (default: 1)" },
+      page_size: { kind: 'int', help: "Jobs per page (default: 50, at most 200)" },
+    },
   })
 
   endpoint(group, updateBackupSchedule, {

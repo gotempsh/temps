@@ -367,6 +367,19 @@ impl DeploymentService {
         ))
     }
 
+    /// Which row a caller confined to `project_id`, and to `environment_id`
+    /// when it is set, may find under `deployment_id`.
+    fn visible_deployment(
+        project_id: i32,
+        deployment_id: i32,
+        environment_id: Option<i32>,
+    ) -> Condition {
+        Condition::all()
+            .add(deployments::Column::ProjectId.eq(project_id))
+            .add(deployments::Column::Id.eq(deployment_id))
+            .add_option(environment_id.map(|id| deployments::Column::EnvironmentId.eq(id)))
+    }
+
     /// Deployment `deployment_id` of project `project_id`; one of another
     /// project is not found.
     pub async fn deployment_of_project(
@@ -405,15 +418,26 @@ impl DeploymentService {
             })
     }
 
+    /// One deployment of the project.
+    ///
+    /// `environment_id` is the environment the caller is confined to
+    /// (`AuthContext::api_key_environment`), or `None` for a caller that may
+    /// read all of the project's environments. A deployment of another
+    /// environment gives the same error, after the same query, as one that
+    /// does not exist.
     pub async fn get_deployment(
         &self,
         project_id: i32,
         deployment_id: i32,
+        environment_id: Option<i32>,
     ) -> Result<Deployment, DeploymentError> {
         // Get the deployment with its pipeline
         let deployment_with_pipeline = deployments::Entity::find()
-            .filter(deployments::Column::ProjectId.eq(project_id))
-            .filter(deployments::Column::Id.eq(deployment_id))
+            .filter(Self::visible_deployment(
+                project_id,
+                deployment_id,
+                environment_id,
+            ))
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| {
@@ -425,10 +449,15 @@ impl DeploymentService {
 
         let deployment = deployment_with_pipeline;
 
-        // Check if this deployment is current for any environment
+        // Check if this deployment is current for any environment the caller
+        // may see
         let is_current = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id))
             .filter(environments::Column::CurrentDeploymentId.eq(deployment_id))
+            .filter(
+                Condition::all()
+                    .add_option(environment_id.map(|id| environments::Column::Id.eq(id))),
+            )
             .one(self.db.as_ref())
             .await?
             .is_some();
@@ -597,16 +626,22 @@ impl DeploymentService {
     ///
     /// The project constraint is part of this service method rather than only
     /// an HTTP guard because deployment IDs are globally enumerable and this
-    /// result includes sensitive workflow metadata.
+    /// result includes sensitive workflow metadata. `environment_id` confines
+    /// the lookup as in [`Self::get_deployment`].
     pub async fn get_deployment_jobs(
         &self,
         project_id: i32,
         deployment_id: i32,
+        environment_id: Option<i32>,
     ) -> Result<Vec<temps_entities::deployment_jobs::Model>, DeploymentError> {
         use temps_entities::deployment_jobs;
 
-        let deployment_exists = deployments::Entity::find_by_id(deployment_id)
-            .filter(deployments::Column::ProjectId.eq(project_id))
+        let deployment_exists = deployments::Entity::find()
+            .filter(Self::visible_deployment(
+                project_id,
+                deployment_id,
+                environment_id,
+            ))
             .one(self.db.as_ref())
             .await
             .map_err(|e| DeploymentError::DatabaseError {
@@ -1052,5 +1087,78 @@ mod source_upload_request_tests {
             matches!(&error, DeploymentError::NotFound(message) if message.contains(&deployment.id.to_string())),
             "{error:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::create_deployment_service_for_test;
+    use super::*;
+    use sea_orm::MockDatabase;
+
+    /// The error and the statements of a lookup that finds nothing. In a
+    /// runtime of its own: ending it ends the fixture's background tasks,
+    /// which hold the database too.
+    fn missed(jobs: bool, environment_id: Option<i32>) -> (String, Vec<String>) {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<deployments::Model>::new()])
+                .into_connection(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a runtime");
+        let error = runtime.block_on(async {
+            let service = create_deployment_service_for_test(db.clone());
+            if jobs {
+                service
+                    .get_deployment_jobs(7, 42, environment_id)
+                    .await
+                    .map(|_| ())
+            } else {
+                service
+                    .get_deployment(7, 42, environment_id)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        drop(runtime);
+        let Err(DeploymentError::NotFound(message)) = error else {
+            panic!("expected NotFound, got {error:?}");
+        };
+        let statements = Arc::try_unwrap(db)
+            .expect("nothing else holds the connection")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .collect();
+        (message, statements)
+    }
+
+    /// The environment is part of the one query that finds the deployment, so
+    /// one of another environment is missed the way a missing one is.
+    #[test]
+    fn a_confined_lookup_filters_by_environment_in_the_query() {
+        for jobs in [false, true] {
+            let (confined_error, confined) = missed(jobs, Some(9));
+            let (error, unconfined) = missed(jobs, None);
+            assert_eq!(confined_error, "deployment 42 for project 7 not found");
+            assert_eq!(confined_error, error);
+
+            assert_eq!(confined.len(), 1, "{confined:?}");
+            assert_eq!(unconfined.len(), 1, "{unconfined:?}");
+            let filter = r#""deployments"."environment_id" = 9"#;
+            assert!(confined[0].contains(filter), "{}", confined[0]);
+            assert!(!unconfined[0].contains(filter), "{}", unconfined[0]);
+            for statement in [&confined[0], &unconfined[0]] {
+                assert!(
+                    statement.contains(r#""deployments"."project_id" = 7"#)
+                        && statement.contains(r#""deployments"."id" = 42"#),
+                    "{statement}"
+                );
+            }
+        }
     }
 }

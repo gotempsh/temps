@@ -261,12 +261,27 @@ impl DockerSandboxConfig {
     /// For presets, returns `temps-sandbox-{runtime}:{SANDBOX_IMAGE_VERSION}`.
     /// For custom, returns the user-provided image.
     pub fn resolved_image(&self) -> String {
-        if self.runtime == "custom" && !self.custom_image.is_empty() {
-            self.custom_image.clone()
-        } else {
-            image_name_for_runtime(&self.runtime)
-        }
+        default_image_for(&self.runtime, &self.custom_image).reference
     }
+}
+
+/// The image the sandbox settings `runtime` and `custom_image` stand for.
+pub(crate) fn default_image_for(runtime: &str, custom_image: &str) -> crate::DefaultImage {
+    if runtime == "custom" && !custom_image.is_empty() {
+        crate::DefaultImage {
+            reference: custom_image.to_string(),
+            chosen_by_operator: true,
+        }
+    } else {
+        crate::DefaultImage::of_release(image_name_for_runtime(runtime))
+    }
+}
+
+/// Whether `image` is the one this release uses for one of its runtimes.
+pub fn is_release_image(image: &str) -> bool {
+    ["node", "bun", "python", "rust", "go", "full"]
+        .into_iter()
+        .any(|runtime| image_name_for_runtime(runtime) == image)
 }
 
 /// Docker-based sandbox provider. Each agent run gets its own container with

@@ -24,7 +24,17 @@ fn harness(
     registry: Arc<ScriptedRegistry>,
     queue: Arc<RecordingQueue>,
 ) -> Harness {
-    let sources = Arc::new(ImageSourceService::new(db.clone()));
+    harness_gated_by(db, registry, queue, temps_core::WorkloadSources::default())
+}
+
+fn harness_gated_by(
+    db: Arc<DatabaseConnection>,
+    registry: Arc<ScriptedRegistry>,
+    queue: Arc<RecordingQueue>,
+    workload_sources: temps_core::WorkloadSources,
+) -> Harness {
+    let sources =
+        Arc::new(ImageSourceService::new(db.clone()).with_workload_sources(workload_sources));
     let audit = RecordingAudit::new();
     let reconciler = Arc::new(ImageReconciler::new(
         sources.clone(),
@@ -1156,6 +1166,61 @@ async fn a_scan_does_not_deploy_to_a_protected_environment_while_approvals_are_o
     h.db.execute_unprepared("UPDATE approval_settings SET enabled = false")
         .await
         .unwrap();
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    assert_eq!(h.queue.image_jobs().len(), 1);
+}
+
+/// A scan asks whether the image it found may run in its environment, as a
+/// person who deploys it is asked: nothing is queued, the source says why, and
+/// the image is deployed once it is allowed.
+#[tokio::test]
+async fn a_scan_does_not_deploy_an_image_that_may_not_run_there() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(test) = database().await else { return };
+    let refuses = Arc::new(AtomicBool::new(true));
+    let gate = {
+        let refuses = refuses.clone();
+        move |scope: temps_core::WorkloadSourceScope, asked: &[temps_core::WorkloadSource]| {
+            assert_eq!(scope.project_id, Some(PROJECT));
+            assert_eq!(scope.environment_id, Some(ENVIRONMENT));
+            let [temps_core::WorkloadSource::Image { reference, .. }] = asked else {
+                panic!("one image is asked about, not {asked:?}");
+            };
+            assert!(reference.ends_with(&digest('a')), "{reference}");
+            if refuses.load(Ordering::SeqCst) {
+                temps_core::GateDecision::Block {
+                    reason: "Images from this registry are not accepted".to_string(),
+                }
+            } else {
+                temps_core::GateDecision::Allow
+            }
+        }
+    };
+    let h = harness_gated_by(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+        temps_core::WorkloadSources::gated_by(Arc::new(gate)),
+    );
+    let source = saved_source(&h.sources).await;
+
+    let outcome = h.reconciler.scan(&source).await;
+    assert!(
+        matches!(&outcome, ScanOutcome::Failed { message } if message.contains("not accepted")),
+        "{outcome:?}"
+    );
+    assert!(h.queue.image_jobs().is_empty());
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.last_attempted_digest, None);
+    assert!(stored
+        .last_scan_error
+        .is_some_and(|error| error.contains("not accepted")));
+
+    refuses.store(false, Ordering::SeqCst);
     let claimed = claim(&h.sources, &h.db, source.id).await;
     assert!(matches!(
         h.reconciler.scan(&claimed).await,

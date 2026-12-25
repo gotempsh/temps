@@ -35,6 +35,9 @@ pub struct Model {
     /// When the session was issued. `None` for sessions issued before the
     /// column existed.
     pub created_at: Option<DBDateTime>,
+    /// When somebody last used the session, to the minute. Requests a page
+    /// makes on its own do not count. The database sets it at sign-in.
+    pub last_seen_at: DBDateTime,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

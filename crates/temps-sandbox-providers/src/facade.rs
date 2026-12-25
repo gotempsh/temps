@@ -321,6 +321,17 @@ impl SandboxProvider for DriverSandboxProvider {
         self.product.default_resource_limits(backend)
     }
 
+    /// Of the backend `create` would place the sandbox on, like
+    /// [`Self::temps_api_url`].
+    async fn default_image(
+        &self,
+        config: &SandboxCreateConfig,
+    ) -> Result<Option<crate::DefaultImage>, AgentError> {
+        let mut placed = config.clone();
+        placed.backend = Some(self.plan_create(config)?.backend);
+        self.product.default_image(&placed).await
+    }
+
     /// Asks the backend `create` would place the sandbox on, not the one
     /// requested: a restricted egress policy with no backend named can land
     /// on a driver other than the host default. `None` when no driver would
@@ -954,6 +965,15 @@ pub(crate) mod tests {
             (config.backend == Some(self.backend)).then(|| fake_temps_api_url(self.backend))
         }
 
+        async fn default_image(
+            &self,
+            config: &SandboxCreateConfig,
+        ) -> Result<Option<crate::DefaultImage>, AgentError> {
+            Ok(config
+                .backend
+                .map(|backend| crate::DefaultImage::of_release(format!("{backend}-default"))))
+        }
+
         async fn host_capacity(
             &self,
             _: Option<i32>,
@@ -1270,8 +1290,9 @@ pub(crate) mod tests {
     /// The Temps API route is the one of the backend `create` would place the
     /// sandbox on: a restricted policy with no backend named lands on Docker
     /// even where Firecracker is the default, and gets Docker's route.
-    #[test]
-    fn the_temps_api_url_is_the_placed_backends() {
+    /// So is the image it starts when none is named.
+    #[tokio::test]
+    async fn the_temps_api_url_and_the_default_image_are_the_placed_backends() {
         let (provider, ..) = facade(SandboxBackend::Firecracker);
         let mut cfg = config("abc");
         cfg.egress_policy = restricted_policy();
@@ -1284,12 +1305,30 @@ pub(crate) mod tests {
         // route of its own: the caller gives it the workload API address.
         let open = config("abc");
         assert_eq!(provider.temps_api_url(&open), None);
+        let image = |cfg| {
+            let provider = &provider;
+            async move {
+                provider
+                    .default_image(cfg)
+                    .await
+                    .map(|image| image.map(|i| i.reference))
+            }
+        };
+        assert_eq!(
+            image(&cfg).await.unwrap().as_deref(),
+            Some("docker-default")
+        );
+        assert_eq!(
+            image(&open).await.unwrap().as_deref(),
+            Some("firecracker-default")
+        );
 
         // A placement `create` would refuse has no route.
         let mut refused = config("abc");
         refused.egress_policy = restricted_policy();
         refused.backend = Some(SandboxBackend::Firecracker);
         assert_eq!(provider.temps_api_url(&refused), None);
+        assert!(image(&refused).await.is_err());
     }
 
     #[tokio::test]

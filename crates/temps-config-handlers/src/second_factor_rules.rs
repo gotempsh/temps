@@ -11,11 +11,12 @@ use temps_core::{
 };
 use tracing::error;
 
-/// Who needs a second factor to sign in.
+/// Who needs a second factor to sign in, and whether it is asked for again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct SecondFactorRules {
     require_mfa_for_all_users: bool,
     require_mfa_for_admins: bool,
+    require_mfa_for_sensitive_actions: bool,
 }
 
 impl From<&AppSettings> for SecondFactorRules {
@@ -23,6 +24,7 @@ impl From<&AppSettings> for SecondFactorRules {
         Self {
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
         }
     }
 }

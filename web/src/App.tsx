@@ -29,7 +29,9 @@ import {
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query'
+import { getCurrentUser } from '@/api/client'
 import { getCurrentUserOptions } from '@/api/client/@tanstack/react-query.gen'
+import { createSessionActivity, watchInput } from '@/lib/session-activity'
 import { lazy, Suspense, useEffect, type ReactNode } from 'react'
 import {
   BrowserRouter,
@@ -1761,6 +1763,11 @@ client.setConfig({ baseUrl: '/api' })
 if (!client.interceptors.error.exists(attachHttpStatus)) {
   client.interceptors.error.use(attachHttpStatus)
 }
+// Lets the server end a session nobody uses although its page stays open.
+const sessionActivity = createSessionActivity({
+  keepAlive: () => void getCurrentUser(),
+})
+client.interceptors.request.use(sessionActivity.mark)
 
 export interface TempsConsoleProps {
   extensions?: ConsoleExtensions
@@ -1772,6 +1779,8 @@ export const TempsConsole = ({
   baseUrl = '/api',
 }: TempsConsoleProps) => {
   client.setConfig({ baseUrl })
+
+  useEffect(() => watchInput(sessionActivity), [])
 
   // Our own HTML shell declares `lang="en"`; an edition that mounts the
   // console in its own shell may not. The console's text is English, so

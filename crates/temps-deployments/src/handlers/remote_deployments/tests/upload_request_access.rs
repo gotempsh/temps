@@ -30,7 +30,7 @@ const UPLOAD_REQUEST_ID: &str = "shared-upload-id";
 /// A project member whose role may create deployments but not read them.
 const CREATE_ONLY_MEMBER: i32 = 41;
 /// A project member who may both create and read deployments.
-const READING_MEMBER: i32 = 42;
+pub(super) const READING_MEMBER: i32 = 42;
 
 /// Project roles by user: [`CREATE_ONLY_MEMBER`] may only create
 /// deployments, [`READING_MEMBER`] may also read them.
@@ -94,16 +94,16 @@ fn create_only_key() -> AuthContext {
     )
 }
 
-fn member(user_id: i32) -> AuthContext {
+pub(super) fn member(user_id: i32) -> AuthContext {
     AuthContext::new_session(user(user_id), Role::User)
 }
 
-struct Api {
+pub(super) struct Api {
     _test_db: TestDatabase,
     temp_dir: std::path::PathBuf,
-    state: Arc<crate::handlers::types::AppState>,
-    project_id: i32,
-    environment_id: i32,
+    pub(super) state: Arc<crate::handlers::types::AppState>,
+    pub(super) project_id: i32,
+    pub(super) environment_id: i32,
     /// The deployment another caller's upload started under
     /// [`UPLOAD_REQUEST_ID`].
     deployment: deployments::Model,
@@ -117,7 +117,7 @@ impl Drop for Api {
 
 impl Api {
     /// `None` (the test skips) only when no container runtime is available.
-    async fn start() -> Option<Self> {
+    pub(super) async fn start() -> Option<Self> {
         Self::start_with(|_| {}).await
     }
 
@@ -234,7 +234,7 @@ impl Api {
             .with_state(self.state.clone())
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         caller: Option<AuthContext>,
         request: Request<Body>,
