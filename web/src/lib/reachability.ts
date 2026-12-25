@@ -142,15 +142,31 @@ export function visitUrl(
     const inside = bestInsideAddress(reachability.addresses)
     if (inside && (insideExtent(inside) === 'network' || onServer))
       return insideUrl(inside)
+    // What opens only on the server is no place to go from here, whoever
+    // configured it: the name would open the reader's own computer.
+    const elsewhere = reachability.addresses.filter(
+      (a) => insideExtent(a) !== 'this_computer'
+    )
     const configured =
-      reachability.addresses.find((a) => a.source === 'custom_domain') ??
-      reachability.addresses.find((a) => a.source === 'environment_domain') ??
-      reachability.addresses.find((a) => a.source === 'tunnel_host')
-    if (configured) return addressUrl(configured.address)
+      elsewhere.find((a) => a.source === 'custom_domain') ??
+      elsewhere.find((a) => a.source === 'environment_domain') ??
+      elsewhere.find((a) => a.source === 'tunnel_host')
+    if (configured) return insideUrl(configured)
     if (reachability.state === 'not_reachable') return undefined
+    const main = reachability.addresses.find((a) => isAt(mainUrl, a.address))
+    if (main && !elsewhere.includes(main) && !onServer) return undefined
   }
   if (!mainUrl || (!onServer && isLocalOnlyUrl(mainUrl))) return undefined
   return mainUrl
+}
+
+/** Whether `url` is at this hostname. */
+function isAt(url: string | null | undefined, host: string): boolean {
+  try {
+    return !!url && new URL(addressUrl(url)).hostname === host.toLowerCase()
+  } catch {
+    return false
+  }
 }
 
 /** Whether a URL opens only on the computer it is typed on. */

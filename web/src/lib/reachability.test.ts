@@ -1156,6 +1156,34 @@ describe('an address that only opens inside', () => {
     expect(visitUrl(local, 'http://app.localho.st:8080', true)).toBe(
       'http://app.internal.example.com:8080/'
     )
+    // A configured domain that points at the server's loopback is not one
+    // either, whatever its name; one that is still to be set up is.
+    const domain = inside('this_computer', { address: 'shop.example.com' })
+    for (const state of ['unknown', 'not_reachable'] as const)
+      expect(
+        visitUrl(
+          environment({ state, addresses: [domain] }),
+          'https://shop.example.com',
+          false
+        )
+      ).toBeUndefined()
+    expect(
+      visitUrl(
+        environment({
+          addresses: [domain, address({ address: 'www.example.com' })],
+        }),
+        null,
+        false
+      )
+    ).toBe('https://www.example.com')
+    // It does not take the environment's own address with it.
+    expect(
+      visitUrl(
+        environment({ state: 'unknown', addresses: [domain] }),
+        'https://app.example.com',
+        false
+      )
+    ).toBe('https://app.example.com')
     // Nor before the check has answered.
     expect(
       visitUrl(undefined, 'http://app.localho.st:8080', false)
