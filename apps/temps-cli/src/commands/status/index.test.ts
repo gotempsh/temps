@@ -90,9 +90,20 @@ describe('environmentAccess', () => {
       label: 'Reachable on your network, not from the internet',
     })
     expect(environmentAccess('http://shop.localho.st:8080', { addresses: [server, web] }, false)).toEqual({
-      url: 'https://shop.example.com',
+      url: 'http://shop.example.com:8080',
       label: 'Reachable',
     })
+  })
+
+  test('another address is at the scheme and port that serve it', () => {
+    const url = (address: AddressReachability, main: string) =>
+      environmentAccess(main, { addresses: [server, address] }, false).url
+    expect(url(web, 'https://shop.apps.example.com')).toBe('https://shop.example.com')
+    // A tunnel serves its hosts itself, whatever the proxy listens on.
+    for (const tunnel of [{ way_in: 'tunnel:office' }, { source: 'tunnel_host' }])
+      expect(url({ ...web, ...tunnel } as AddressReachability, 'http://shop.localho.st:8080')).toBe(
+        'https://shop.example.com'
+      )
   })
 
   test('the stored URL stays while it reaches as far as any, or nothing is known', () => {
@@ -107,7 +118,7 @@ describe('environmentAccess', () => {
         { addresses: [other, web], primary_address: { address: 'shop.example.com' } as never },
         false
       ).url
-    ).toBe('https://shop.example.com')
+    ).toBe('http://shop.example.com:8080')
     const broken = { ...web, state: 'not_reachable', extent: null } as AddressReachability
     expect(environmentAccess('https://shop.example.com', { addresses: [broken] }, false)).toEqual({
       url: 'https://shop.example.com',
