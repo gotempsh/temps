@@ -210,6 +210,7 @@ impl FromJobRecord for DeployComposeJob {
             .ready_timeout_secs(compose_ready_timeout_secs)
             .public_ports(public_ports)
             .image_admission(service.image_admission.get().cloned())
+            .workload_sources(service.workload_sources_for(deployment))
             .download_job_id(download_job_id)
             .environment_vars(env_vars)
             .secrets(secrets)

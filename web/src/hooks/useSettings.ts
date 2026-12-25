@@ -11,6 +11,7 @@ import {
 } from '@/api/platformSettings'
 import { problemDetail } from '@/lib/api-problem'
 import { shouldRetryQuery } from '@/lib/query-retry'
+import { isStepUpRequired } from '@/lib/sensitiveActionProblem'
 import { isStaleRevision, STALE_REVISION_MESSAGE } from '@/lib/stale-revision'
 import { useIsInstanceAdmin } from './useIsInstanceAdmin'
 
@@ -103,6 +104,8 @@ export async function loadLatestSettings(
 export function useUpdateSettings(
   options: {
     baseRevision?: string
+    /** The caller asks for a second factor when the server wants one. */
+    handlesStepUp?: boolean
     onLoadLatestStarted?: () => void
     onLatestLoaded?: (latest: PlatformSettings) => void
   } = {}
@@ -141,6 +144,8 @@ export function useUpdateSettings(
       queryClient.invalidateQueries({ queryKey: ['platform-settings'] })
     },
     onError: (error) => {
+      // The page asks for the second factor and saves again.
+      if (options.handlesStepUp && isStepUpRequired(error)) return
       if (isStaleRevision(error)) {
         // Re-read in place, not a page reload: a form that keeps unsaved
         // edits across refetches keeps them, shows the other save in the

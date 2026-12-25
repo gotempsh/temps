@@ -32,6 +32,10 @@ export function SecondFactorSettings({
 }: SecondFactorSettingsProps) {
   const everybody = useWatch({ control, name: 'require_mfa_for_all_users' })
   const administrators = useWatch({ control, name: 'require_mfa_for_admins' })
+  const sensitiveActions = useWatch({
+    control,
+    name: 'require_mfa_for_sensitive_actions',
+  })
   // Only informs the choice, so a failed read leaves the switches usable.
   const users = useQuery(
     listUsersOptions({ query: { include_deleted: false } })
@@ -116,6 +120,27 @@ export function SecondFactorSettings({
             disabled={saving}
             onCheckedChange={(checked) =>
               setValue('require_mfa_for_admins', checked, {
+                shouldDirty: true,
+              })
+            }
+          />
+        </div>
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0 space-y-0.5">
+            <Label htmlFor="require-mfa-for-sensitive-actions">
+              Again before sensitive actions
+            </Label>
+            <p className="text-sm text-muted-foreground">
+              Creating keys, giving roles, deleting environments and more. API
+              keys can no longer create keys or users.
+            </p>
+          </div>
+          <Switch
+            id="require-mfa-for-sensitive-actions"
+            checked={sensitiveActions}
+            disabled={saving}
+            onCheckedChange={(checked) =>
+              setValue('require_mfa_for_sensitive_actions', checked, {
                 shouldDirty: true,
               })
             }

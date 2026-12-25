@@ -365,6 +365,17 @@ impl AuthContext {
         }
     }
 
+    /// The only environment an API key may see, when it is scoped to one.
+    ///
+    /// `project_scope_guard!` proves the project and nothing narrower. A
+    /// handler listed in `ENVIRONMENT_READ_ROUTES` therefore passes this to
+    /// the query that finds the row, so that a row of another environment is
+    /// not found. `None` is every other caller: no environment confinement
+    /// from the credential.
+    pub fn api_key_environment(&self) -> Option<i32> {
+        self.api_key_scope().and_then(|scope| scope.environment_id)
+    }
+
     /// Create auth context for a deployment token
     /// Deployment tokens are associated with projects, not users
     pub fn new_deployment_token(

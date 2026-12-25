@@ -31,7 +31,7 @@ Backups and restores of the control plane and managed services. Adds to
   live row at boot, so a second process fails the first one's backups
   (`reconcile_orphans_on_startup_fails_every_live_backup`).
 - **`BackupEngine::run` can be dropped at any await**: cancel and timeout drop it,
-  and cancel skips `cleanup`. Cleanup not in a Drop guard (`RetainedContainer`,
+  and cancel skips `cleanup`. Cleanup not in a Drop guard (`ContainerGuard`,
   `AttemptGuard`) leaks the container or job
   (`dropping_an_attempt_after_its_job_started_stops_the_job_then_removes_the_object`).
 - **Retry attempts never overlap**, or two write one object: no shared paths

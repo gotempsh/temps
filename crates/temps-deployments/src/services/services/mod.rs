@@ -117,6 +117,8 @@ struct PipelineTriggerOptions {
     commit: Option<String>,
     rollback_from_deployment_id: Option<i32>,
     recovery_of_deployment_id: Option<i32>,
+    /// The deployment whose running workload is moved to another node.
+    continues_deployment_id: Option<i32>,
     /// What the approval gate answered, for the queue's consumer to confirm.
     clearance: temps_core::QueuedClearance,
 }
@@ -202,9 +204,18 @@ pub struct DeploymentService {
     /// The optional last check on images, shared with the workflow path: a
     /// promotion or rollback starts containers without a workflow.
     image_admission: std::sync::OnceLock<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
+    /// Asked where a workload comes from before it is used.
+    pub(crate) workload_sources: temps_core::WorkloadSources,
 }
 
 impl DeploymentService {
+    /// Ask about where workloads come from through `sources`. Without this
+    /// nothing is asked.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<temps_database::DbConnection>,
@@ -241,6 +252,7 @@ impl DeploymentService {
             workload_plane: std::sync::OnceLock::new(),
             egress_recorder: std::sync::OnceLock::new(),
             image_admission: std::sync::OnceLock::new(),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -354,3 +366,5 @@ impl DeploymentService {
 mod recorded_image_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod workload_source_tests;

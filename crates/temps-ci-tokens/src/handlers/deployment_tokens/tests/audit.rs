@@ -238,8 +238,11 @@ async fn creating_a_token_is_recorded_without_the_token() {
 #[tokio::test]
 async fn updating_a_token_records_only_what_changed() {
     let audit = Arc::new(RecordingAudit::default());
+    // Read twice: the token may do more afterwards, which is noticed under
+    // the first read's lock and approved before the second.
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([
+            vec![row()],
             vec![row()],
             vec![TokenRow {
                 is_active: false,

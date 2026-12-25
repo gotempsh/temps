@@ -15,11 +15,13 @@ import type { EnvironmentResponse, ProjectResponse } from '../../api/types.gen.j
 import { promptSelect, promptText } from '../../ui/prompts.js'
 import { startSpinner, succeedSpinner, failSpinner } from '../../ui/spinner.js'
 import { info, warning, newline, icons, colors, box, failure, cancelled } from '../../ui/output.js'
-import { watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { EXIT_OUTCOME_UNKNOWN, markFailed } from '../../utils/exit-status.js'
+import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { readDeploymentBaseline, waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
 import { deployLocalImage } from './deploy-local-image.js'
 import { deployStatic } from './deploy-static.js'
 import { environmentNotFound } from './environment-not-found.js'
+import { refusal } from './target.js'
 
 // Types for the /repository/{id}/commits endpoint (not yet in generated SDK)
 interface CommitInfo {
@@ -141,10 +143,17 @@ export async function deploy(options: DeployOptions): Promise<void> {
   let environments: EnvironmentResponse[] = []
 
   try {
-    const { data, error } = await getProjectBySlug({
+    const { data, error, response } = await getProjectBySlug({
       client,
       path: { slug: projectName },
     })
+
+    if (response?.status === 403) {
+      failSpinner(`Could not look up project "${projectName}": ${refusal(error)}`)
+      info("Deploying from Git reads the project and its list of deployments, which a key limited to one environment may not. Use a key for the whole project.")
+      info('With such a key, deploy an image or files instead: deploy:image, deploy:static or deploy:local-image with --project <id> --environment-id <id>.')
+      return
+    }
 
     if (error || !data) {
       const rawApiUrl = config.get('apiUrl')
@@ -446,7 +455,8 @@ export async function deploy(options: DeployOptions): Promise<void> {
     }
 
     if (afterId === null) {
-      warning('Could not read the deployment history before triggering. Skipping automatic tracking.')
+      markFailed(EXIT_OUTCOME_UNKNOWN)
+      warning('The deployment was started, but its outcome is unknown: the deployment history could not be read before triggering, so it cannot be tracked.')
       return
     }
 
@@ -454,7 +464,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
     startSpinner('Waiting for deployment to start...')
     const waitResult = await waitForTriggeredDeployment(
       async () => {
-        const { data: deployList, error: deployError } = await getProjectDeployments({
+        const { data: deployList, error: deployError, response } = await getProjectDeployments({
           client,
           path: { id: project.id },
           query: {
@@ -462,13 +472,14 @@ export async function deploy(options: DeployOptions): Promise<void> {
             ...(environmentId ? { environment_id: environmentId } : {}),
           },
         })
-        return { deployments: deployList?.deployments, error: deployError }
+        return { deployments: deployList?.deployments, error: deployError, status: response?.status }
       },
       { afterId, commit },
     )
 
     if (!waitResult.ok && waitResult.error === 'fetch_failed') {
-      failSpinner('Failed to fetch deployment status')
+      markFailed(EXIT_OUTCOME_UNKNOWN)
+      failSpinner('The deployment was started, but its status could not be read')
       info(`Error: ${getErrorMessage(waitResult.cause)}`)
       info(`Dashboard: ${colors.primary(`${webUrl}/projects/${projectName}/deployments`)}`)
       return
@@ -488,9 +499,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
       projectName,
     })
 
-    if (!result.success) {
-      process.exitCode = 1
-    }
+    markDeploymentResult(result)
   } catch (err) {
     failSpinner('Deployment failed')
     throw err

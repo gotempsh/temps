@@ -204,4 +204,22 @@ describe('buildPlatformSettingsUpdateBody', () => {
       ).require_mfa_for_all_users
     ).toBe(true)
   })
+
+  test('sends the idle limit and the rule for sensitive actions only from the save that edits them', () => {
+    const changes: Partial<PlatformSettings> = {
+      require_mfa_for_sensitive_actions: true,
+      session_idle_minutes: null,
+    }
+    const stored = { session_lifetime_hours: 168 } as PlatformSettings
+    expect(
+      buildPlatformSettingsUpdateBody({ ...stored, ...changes }, changes)
+    ).toMatchObject(changes)
+    const unrelated = buildPlatformSettingsUpdateBody(
+      { ...stored, ...changes },
+      {}
+    ) as Record<string, unknown>
+    for (const name of Object.keys(changes)) {
+      expect(unrelated[name]).toBeUndefined()
+    }
+  })
 })

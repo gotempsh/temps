@@ -2636,6 +2636,7 @@ async fn list_schedule_runs(
     tag = "Backups",
     get,
     path = "/backups/schedule-runs/{id}/jobs",
+    params(ListScheduleRunJobsParams),
     responses(
         (status = 200, description = "Jobs for this scheduler run", body = Vec<ScheduleRunJobEntry>),
         (status = 401, description = "Unauthorized", body = ProblemDetails),

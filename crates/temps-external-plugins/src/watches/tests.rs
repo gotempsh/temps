@@ -190,7 +190,21 @@ VALUES(9913,'5127c44a-a841-46bb-b69e-597f3204c7ac','hash','changed','2','{"resou
     assert!(append_watch_notification(&db, notification_id, "reports")
         .await
         .is_err());
-    db.execute_unprepared("UPDATE sessions SET mfa_pending=false WHERE id=9901")
+    // Nor for a session that went idle while the delivery was being checked.
+    db.execute_unprepared(
+        r#"
+UPDATE sessions SET mfa_pending=false,last_seen_at=now()-interval '45 minutes' WHERE id=9901;
+INSERT INTO settings(id,data,created_at,updated_at)
+VALUES (1,'{"session_idle_minutes":30}',now(),now())
+ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data;
+"#,
+    )
+    .await
+    .unwrap();
+    assert!(append_watch_notification(&db, notification_id, "reports")
+        .await
+        .is_err());
+    db.execute_unprepared("UPDATE sessions SET last_seen_at=now() WHERE id=9901")
         .await
         .unwrap();
     append_watch_notification(&db, notification_id, "reports")
@@ -378,4 +392,50 @@ async fn stalled_router_releases_the_wake_slot_at_its_hard_deadline() {
         .await
         .unwrap();
     assert_eq!(next.status(), StatusCode::ACCEPTED);
+}
+
+/// A watch keeps going while its owner uses the console, and stops with the
+/// session once nobody used it for the installation's idle limit.
+#[tokio::test]
+async fn a_watch_stops_when_its_owners_session_goes_idle() {
+    let fixture = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(fixture) => fixture,
+        Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+            println!("Docker not available, skipping test: {e}");
+            return;
+        }
+        Err(e) => panic!("watch session fixture: {e}"),
+    };
+    let db = fixture.connection_arc();
+    db.execute_unprepared(
+        r#"
+INSERT INTO users(id,name,email) VALUES (9921,'Owner','idle-owner@example.test');
+INSERT INTO sessions(id,user_id,session_token,expires_at,mfa_pending,last_seen_at) VALUES
+ (9921,9921,'used-session',now()+interval '1 day',false,now()-interval '10 minutes'),
+ (9922,9921,'idle-session',now()+interval '1 day',false,now()-interval '45 minutes');
+"#,
+    )
+    .await
+    .unwrap();
+    let live = || async {
+        let mut live = Vec::new();
+        for id in [9921, 9922] {
+            let row = owner_session(id, 9921).one(db.as_ref()).await.unwrap();
+            live.extend(row.map(|row| row.id));
+        }
+        live
+    };
+    assert_eq!(live().await, [9921, 9922], "no limit");
+    db.execute_unprepared(
+        r#"
+INSERT INTO settings(id,data,created_at,updated_at)
+VALUES (1,'{"session_idle_minutes":30}',now(),now())
+ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data;
+"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(live().await, [9921]);
+    let row = owner_session(9921, 9920).one(db.as_ref()).await.unwrap();
+    assert!(row.is_none(), "somebody else's session");
 }

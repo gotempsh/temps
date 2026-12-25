@@ -226,6 +226,9 @@ impl SandboxService {
 
         progress.done(CreationStepKind::CheckRequest, None);
 
+        let image_is_settled =
+            managed_application_id.is_some() || self.check_requested_source(&req).await?;
+
         // ADR-048: decide which node hosts the sandbox before anything is
         // created. Explicit requests are validated against the operator
         // allow-list and never fall back to another node.
@@ -243,6 +246,32 @@ impl SandboxService {
             });
         }
         self.check_placement_backend(node_id, backend)?;
+        // Which image a sandbox without a named one runs depends on the node
+        // and the backend.
+        let default_image = if image_is_settled {
+            None
+        } else {
+            let placed = SandboxCreateConfig {
+                node_id,
+                owner_user_id: None,
+                run_id: 0,
+                container_name_override: Some(public_id_value.clone()),
+                host_work_dir: std::path::PathBuf::new(),
+                workspace_volume: None,
+                image: None,
+                cpu_limit: req.cpu_limit,
+                memory_limit_mb: req.memory_limit_mb,
+                pids_limit: req.pids_limit,
+                disk_size_mb: req.disk_size_mb,
+                allow_docker: req.allow_docker,
+                egress_policy: egress_policy.clone(),
+                network_mode: None,
+                env_vars: HashMap::new(),
+                idle_timeout: Duration::from_secs(timeout),
+                backend,
+            };
+            self.check_default_image(req.project_id, &placed).await?
+        };
 
         // Operator limits (HTTP create path only). The settings are read once
         // and fail closed: an unreadable section must not turn into "no
@@ -467,7 +496,7 @@ impl SandboxService {
                 .pull_image_on_worker(
                     node,
                     &node_label,
-                    req.image.as_deref(),
+                    default_image.as_deref().or(req.image.as_deref()),
                     backend,
                     &row,
                     progress,
@@ -489,7 +518,7 @@ impl SandboxService {
             container_name_override: Some(container_label.clone()),
             host_work_dir,
             workspace_volume: None,
-            image: req.image.clone(),
+            image: default_image.or_else(|| req.image.clone()),
             cpu_limit: req.cpu_limit,
             memory_limit_mb: req.memory_limit_mb,
             pids_limit: req.pids_limit,
