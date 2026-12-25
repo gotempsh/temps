@@ -855,6 +855,7 @@ mod tests {
             digest: 1,
         };
         source.mode().await.unwrap();
+        source.snapshot().await.unwrap();
         assert!(!confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
         source.applied(&applied).await;
         assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
@@ -870,6 +871,43 @@ mod tests {
         );
         source.applied(&PassOutcome::Off).await;
         assert!(!confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+
+        // The policy changes and its snapshot cannot be read: the pass goes
+        // on with the one before, and confirms no more than that.
+        source.applied(&applied).await;
+        sql("UPDATE network_policy_profiles SET egress = 'none' WHERE subject_id = 8101").await;
+        sql("ALTER TABLE service_members RENAME TO service_members_away").await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap_err();
+        source.applied(&applied).await;
+        assert!(!confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+        assert!(
+            confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Deployment).await,
+            "what did not change is still in force"
+        );
+        sql("ALTER TABLE service_members_away RENAME TO service_members").await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap();
+        source.applied(&applied).await;
+        assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+
+        // The next change is read but not applied (that pass fails), and the
+        // one after cannot read it: it goes on with the policy in force.
+        sql("UPDATE network_policy_profiles SET egress = 'restricted' WHERE subject_id = 8101")
+            .await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap();
+        sql("ALTER TABLE service_members RENAME TO service_members_away").await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap_err();
+        source.applied(&applied).await;
+        assert!(!confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+        assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Deployment).await);
+        sql("ALTER TABLE service_members_away RENAME TO service_members").await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap();
+        source.applied(&applied).await;
+        assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
     }
 
     #[tokio::test]

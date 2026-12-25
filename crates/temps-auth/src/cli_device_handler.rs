@@ -49,13 +49,15 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails::{new as problem_new, Problem};
+use temps_core::retry::RetryConfig;
 use temps_core::{AuditContext, RequestMetadata};
-use thiserror::Error;
 use tracing::{debug, error, warn};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::apikey_service::{ApiKeyServiceError, CreateApiKeyRequest};
-use crate::audit::{ApiKeyCreatedAudit, LoginAudit};
+use crate::audit::{ApiKeyCreatedAudit, ApiKeyDeletedAudit, CliDeviceLoginDeniedAudit, LoginAudit};
+pub use crate::cli_device_service::CliDeviceFlowError;
+use crate::cli_device_service::{load_by_user_code, status, DeviceApproval};
 use crate::permission_guard;
 use crate::permissions::Role;
 use crate::rate_limit::{AuthRateLimitConfig, AuthRateLimiter};
@@ -75,13 +77,6 @@ const POLL_SESSIONS_PER_IP: u32 = 4;
 /// Audit `login_method` value for device-code approvals. Security
 /// notifications know it, so as not to take an approval for a sign-in.
 const CLI_DEVICE_LOGIN_METHOD: &str = temps_core::security_events::DEVICE_APPROVAL_METHOD;
-
-/// Status strings persisted on the `cli_login_sessions.status` column.
-mod status {
-    pub const PENDING: &str = "pending";
-    pub const APPROVED: &str = "approved";
-    pub const DENIED: &str = "denied";
-}
 
 // ─── Request / response DTOs ────────────────────────────────────────────────
 
@@ -172,34 +167,6 @@ pub struct CliDeviceApproveResponse {
 }
 
 // ─── Errors ─────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Error)]
-pub enum CliDeviceFlowError {
-    #[error("Device session for user_code {user_code} not found")]
-    NotFound { user_code: String },
-    #[error("Device session for device_code prefix {device_code_prefix} not found")]
-    NotFoundByDeviceCode { device_code_prefix: String },
-    #[error("Device session {user_code} has already been resolved ({status}); cannot {action}")]
-    AlreadyResolved {
-        user_code: String,
-        status: String,
-        action: String,
-    },
-    #[error("Device session {user_code} has expired")]
-    Expired { user_code: String },
-    #[error("User {user_id} has no role assigned; cannot mint a CLI API key")]
-    NoRoleAssigned { user_id: i32 },
-    #[error("Failed to mint CLI API key for user {user_id}: {reason}")]
-    ApiKeyMintFailed { user_id: i32, reason: String },
-    #[error("Failed to load user {user_id}: {reason}")]
-    UserLoadFailed { user_id: i32, reason: String },
-    #[error("Failed to encrypt CLI session API key for user {user_id}: {reason}")]
-    EncryptionFailed { user_id: i32, reason: String },
-    #[error("Failed to decrypt CLI session API key for session {session_id}: {reason}")]
-    DecryptionFailed { session_id: i32, reason: String },
-    #[error("Database error: {0}")]
-    Database(#[from] sea_orm::DbErr),
-}
 
 impl From<CliDeviceFlowError> for Problem {
     fn from(err: CliDeviceFlowError) -> Self {
@@ -547,106 +514,155 @@ pub async fn cli_device_approve(
         device_label,
         now.timestamp()
     );
-    let created = state
-        .api_key_service
-        .create_api_key(
-            user.id,
-            CreateApiKeyRequest {
-                allowed_cidrs: None,
-                project_id: None,
-                environment_id: None,
-                name: key_name,
+    let user_id = user.id;
+    // On its own task: dropped between minting the key and resolving the login,
+    // the key would stay active with nobody to use it.
+    let user_code = temps_core::detached_write::run_to_completion(
+        format!("approve device login {}", session.id),
+        async move {
+            let created = state
+                .api_key_service
+                .create_api_key(
+                    user_id,
+                    CreateApiKeyRequest {
+                        allowed_cidrs: None,
+                        project_id: None,
+                        environment_id: None,
+                        name: key_name,
+                        role_type: role_name.clone(),
+                        permissions: None,
+                        // Temps picks this lifetime, not the person signing in: the
+                        // default one, which a lower server-wide maximum shortens
+                        // instead of refusing the sign-in.
+                        expires_at: None,
+                    },
+                )
+                .await
+                .map_err(
+                    |e: ApiKeyServiceError| CliDeviceFlowError::ApiKeyMintFailed {
+                        user_id,
+                        reason: e.to_string(),
+                    },
+                )?;
+
+            let context = AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.to_string()),
+                user_agent: metadata.user_agent.as_str().to_string(),
+            };
+            // The approval minted an API key carrying the approver's role, so it is
+            // recorded as a key creation too: under the login row alone an
+            // administrator key would appear in the trail as a sign-in. It is
+            // recorded as soon as the key exists, before the steps below that can
+            // still fail and leave the key behind.
+            let key_audit = ApiKeyCreatedAudit {
+                context: context.clone(),
+                owner_user_id: user_id,
+                api_key_id: created.id,
+                api_key_name: created.name.clone(),
+                project_id: created.project_id,
+                environment_id: created.environment_id,
                 role_type: role_name.clone(),
                 permissions: None,
-                // Temps picks this lifetime, not the person signing in: the
-                // default one, which a lower server-wide maximum shortens
-                // instead of refusing the sign-in.
-                expires_at: None,
-            },
-        )
-        .await
-        .map_err(
-            |e: ApiKeyServiceError| CliDeviceFlowError::ApiKeyMintFailed {
-                user_id: user.id,
-                reason: e.to_string(),
-            },
-        )?;
+                allowed_cidrs: created.allowed_cidrs.clone(),
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&key_audit).await {
+                error!(
+                    api_key_id = created.id,
+                    "Failed to create CLI device API key audit log: {}", e
+                );
+            }
 
-    // The approval minted an API key carrying the approver's role, so it is
-    // recorded as a key creation too: under the login row alone an
-    // administrator key would appear in the trail as a sign-in. It is
-    // recorded as soon as the key exists, before the steps below that can
-    // still fail and leave the key behind.
-    let key_audit = ApiKeyCreatedAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
+            let approved = async {
+                // Encrypt the minted API key before persisting it. The column name
+                // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
+                // ciphertext via EncryptionService. A DB read alone (leaked backup,
+                // future SQLi, nosy DBA) no longer yields a usable token.
+                let encrypted_api_key = state
+                    .encryption_service
+                    .encrypt_string(&created.api_key)
+                    .map_err(|e| CliDeviceFlowError::EncryptionFailed {
+                    user_id,
+                    reason: e.to_string(),
+                })?;
+
+                // Flip the row to approved and stash the (encrypted) key for the next poll.
+                let approval = DeviceApproval {
+                    user_id,
+                    api_key_id: created.id,
+                    encrypted_api_key,
+                };
+                state.cli_device_service.approve(&session, approval).await?;
+                Ok::<_, Problem>(())
+            }
+            .await;
+            if let Err(problem) = approved {
+                // Not stored, or the login was refused, approved by another
+                // request or expired since it was read: this key is for nobody.
+                withdraw_minted_key(&state, context, created.id, session.id).await;
+                return Err(problem);
+            }
+
+            // Audit the approval as a login event — same shape as cli_login does.
+            let audit = LoginAudit {
+                context,
+                success: true,
+                login_method: CLI_DEVICE_LOGIN_METHOD.to_string(),
+                pending_step: None,
+                administrator: state.is_administrator_for_audit(user_id).await,
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+                error!("Failed to create CLI device approve audit log: {}", e);
+            }
+
+            Ok::<_, Problem>(session.user_code)
         },
-        owner_user_id: user.id,
-        api_key_id: created.id,
-        api_key_name: created.name.clone(),
-        project_id: created.project_id,
-        environment_id: created.environment_id,
-        role_type: role_name.clone(),
-        permissions: None,
-        allowed_cidrs: created.allowed_cidrs.clone(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&key_audit).await {
-        error!(
-            api_key_id = created.id,
-            "Failed to create CLI device API key audit log: {}", e
-        );
-    }
-
-    // Encrypt the minted API key before persisting it. The column name
-    // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
-    // ciphertext via EncryptionService. A DB read alone (leaked backup,
-    // future SQLi, nosy DBA) no longer yields a usable token.
-    let encrypted_api_key = state
-        .encryption_service
-        .encrypt_string(&created.api_key)
-        .map_err(|e| CliDeviceFlowError::EncryptionFailed {
-            user_id: user.id,
-            reason: e.to_string(),
-        })?;
-
-    // Flip the row to approved and stash the (encrypted) key for the next poll.
-    let session_id = session.id;
-    let update = temps_entities::cli_login_sessions::ActiveModel {
-        id: Set(session_id),
-        status: Set(status::APPROVED.to_string()),
-        user_id: Set(Some(user.id)),
-        api_key_id: Set(Some(created.id)),
-        api_key_plaintext: Set(Some(encrypted_api_key)),
-        approved_at: Set(Some(now)),
-        ..Default::default()
-    };
-    update
-        .update(state.db.as_ref())
-        .await
-        .map_err(CliDeviceFlowError::Database)?;
-
-    // Audit the approval as a login event — same shape as cli_login does.
-    let audit = LoginAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-        },
-        success: true,
-        login_method: CLI_DEVICE_LOGIN_METHOD.to_string(),
-        pending_step: None,
-        administrator: state.is_administrator_for_audit(user.id).await,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create CLI device approve audit log: {}", e);
-    }
+    )
+    .await?;
 
     Ok(Json(CliDeviceApproveResponse {
-        user_code: session.user_code,
+        user_code,
         status: status::APPROVED.to_string(),
     }))
+}
+
+/// Delete the key minted for a login that was not approved after all, and
+/// record it: its creation is in the audit trail already. A database error is
+/// tried again, because nothing else removes the key before it expires or its
+/// owner deletes it.
+async fn withdraw_minted_key(
+    state: &AuthState,
+    context: AuditContext,
+    api_key_id: i32,
+    login_session_id: i32,
+) {
+    let deleted = RetryConfig::default()
+        .with_base_delay(std::time::Duration::from_millis(200))
+        .retry_if(
+            || {
+                state
+                    .api_key_service
+                    .delete_api_key(context.user_id, api_key_id)
+            },
+            |error| matches!(error, ApiKeyServiceError::DatabaseError(_)),
+        )
+        .await;
+    let deleted = match deleted {
+        Ok(deleted) => deleted,
+        Err(e) => {
+            error!(api_key_id, login_session_id, error = %e, "Failed to delete the API key of a CLI login that was not approved; its owner can delete it in their API keys");
+            return;
+        }
+    };
+    let audit = ApiKeyDeletedAudit {
+        context,
+        api_key_id: deleted.id,
+        api_key_name: deleted.name,
+        key_prefix: deleted.key_prefix,
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!(api_key_id, login_session_id, error = %e, "Failed to create audit log for a withdrawn CLI login key");
+    }
 }
 
 /// Device-login approval is an interactive consent action. Machine
@@ -693,65 +709,45 @@ async fn require_cli_device_approval(
 pub async fn cli_device_deny(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CliDeviceApproveRequest>,
 ) -> Result<Json<CliDeviceApproveResponse>, Problem> {
-    let _ = auth.require_user().map_err(|msg| {
+    let user = auth.require_user().map_err(|msg| {
         problem_new(StatusCode::FORBIDDEN)
             .with_title("User Required")
             .with_detail(msg)
     })?;
 
-    let session = load_by_user_code(&state.db, &request.user_code).await?;
-    let now = Utc::now();
-
-    if session.expires_at < now {
-        return Err(CliDeviceFlowError::Expired {
-            user_code: session.user_code,
-        }
-        .into());
-    }
-    if session.status != status::PENDING {
-        return Err(CliDeviceFlowError::AlreadyResolved {
-            user_code: session.user_code,
-            status: session.status,
-            action: "deny".to_string(),
-        }
-        .into());
-    }
-
-    let session_id = session.id;
-    let update = temps_entities::cli_login_sessions::ActiveModel {
-        id: Set(session_id),
-        status: Set(status::DENIED.to_string()),
-        denied_at: Set(Some(now)),
-        ..Default::default()
-    };
-    update
-        .update(state.db.as_ref())
-        .await
-        .map_err(CliDeviceFlowError::Database)?;
+    let user_id = user.id;
+    let user_code = temps_core::detached_write::run_to_completion(
+        format!("deny a device login as user {user_id}"),
+        async move {
+            let denied = state.cli_device_service.deny(&request.user_code).await?;
+            let audit = CliDeviceLoginDeniedAudit {
+                context: AuditContext {
+                    user_id,
+                    ip_address: Some(metadata.ip_address.to_string()),
+                    user_agent: metadata.user_agent.as_str().to_string(),
+                },
+                login_session_id: denied.id,
+                client_name: denied.client_name,
+                requested_ip: denied.requested_ip,
+            };
+            if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+                error!(login_session_id = denied.id, error = %e, "Failed to create audit log for a denied device login");
+            }
+            Ok::<_, Problem>(denied.user_code)
+        },
+    )
+    .await?;
 
     Ok(Json(CliDeviceApproveResponse {
-        user_code: session.user_code,
+        user_code,
         status: status::DENIED.to_string(),
     }))
 }
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
-
-/// Load a session by `user_code`. Returns NotFound if missing.
-async fn load_by_user_code(
-    db: &Arc<DatabaseConnection>,
-    user_code: &str,
-) -> Result<temps_entities::cli_login_sessions::Model, CliDeviceFlowError> {
-    temps_entities::cli_login_sessions::Entity::find()
-        .filter(temps_entities::cli_login_sessions::Column::UserCode.eq(user_code))
-        .one(db.as_ref())
-        .await?
-        .ok_or_else(|| CliDeviceFlowError::NotFound {
-            user_code: user_code.to_string(),
-        })
-}
 
 /// Deliver the minted key to the CLI exactly once. Reads the ciphertext from
 /// the session row, clears it, decrypts it via EncryptionService, and returns

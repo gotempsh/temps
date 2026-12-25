@@ -268,7 +268,8 @@ async fn test_update_deployment_token() {
     let updated = service
         .update_token(project.id, created.id, update_request)
         .await
-        .unwrap();
+        .unwrap()
+        .current;
 
     assert_eq!(updated.name, "Updated Name");
     assert!(!updated.is_active);
@@ -1966,7 +1967,8 @@ async fn update_null_expiry_removes_it_and_an_absent_one_keeps_it() {
     let renamed = service
         .update_token(project.id, created.id, request)
         .await
-        .unwrap();
+        .unwrap()
+        .current;
     assert_eq!(renamed.name, "renamed");
     assert_eq!(
         renamed.expires_at.map(|t| t.timestamp()),
@@ -1980,7 +1982,8 @@ async fn update_null_expiry_removes_it_and_an_absent_one_keeps_it() {
     let cleared = service
         .update_token(project.id, created.id, request)
         .await
-        .unwrap();
+        .unwrap()
+        .current;
     assert_eq!(cleared.expires_at, None);
     assert_eq!(cleared.name, "renamed", "other fields are kept");
     let stored = service.get_token(project.id, created.id).await.unwrap();
@@ -2074,7 +2077,8 @@ async fn update_accepts_the_stored_expiry_of_an_expired_token_unchanged() {
     let updated = service
         .update_token(project.id, created.id, request)
         .await
-        .expect("an unchanged expiry is not a new one, even after it has passed");
+        .expect("an unchanged expiry is not a new one, even after it has passed")
+        .current;
     assert_eq!(updated.name, "lapsed-renamed");
     let kept: Option<chrono::DateTime<Utc>> =
         serde_json::from_value(read["expires_at"].clone()).unwrap();
@@ -2561,7 +2565,8 @@ async fn names_with_control_characters_are_refused_but_an_old_one_still_saves() 
             },
         )
         .await
-        .expect("an unchanged old name still saves");
+        .expect("an unchanged old name still saves")
+        .current;
     assert_eq!(updated.name, legacy);
     let renamed = service
         .update_token(
@@ -2573,7 +2578,8 @@ async fn names_with_control_characters_are_refused_but_an_old_one_still_saves() 
             },
         )
         .await
-        .expect("an old name can be renamed to a clean one");
+        .expect("an old name can be renamed to a clean one")
+        .current;
     assert_eq!(renamed.name, "ci");
 }
 
@@ -2831,7 +2837,7 @@ async fn the_limit_leaves_a_sandbox_token_alone() {
             )
             .await
             .unwrap_or_else(|error| panic!("{expires_at:?}: {error}"));
-        assert_eq!(updated.expires_at.is_some(), expires_at.is_some());
+        assert_eq!(updated.current.expires_at.is_some(), expires_at.is_some());
     }
 }
 
@@ -2866,7 +2872,7 @@ async fn an_app_token_can_lose_an_expiry_it_was_given() {
             )
             .await
             .unwrap_or_else(|error| panic!("{expires_at:?}: {error}"));
-        assert_eq!(updated.expires_at.is_some(), expires_at.is_some());
+        assert_eq!(updated.current.expires_at.is_some(), expires_at.is_some());
     }
 }
 

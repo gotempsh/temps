@@ -13,6 +13,7 @@ use super::bind_sources::previous::StackState;
 use super::diagnostics::collect_redactable_values;
 use super::exec::isolated_docker_command;
 use super::resolve::ComposeCheckInput;
+use super::stop_hooks::{on_stop_labels, providers};
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor,
     ComposeServiceResult, PreparedComposeDeploy, COMPOSE_LIFECYCLE_LOCKS, COMPOSE_PROJECT_LABEL,
@@ -20,6 +21,9 @@ use super::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, info, warn};
+
+const DOWN: [&str; 4] = ["down", "--remove-orphans", "--timeout", "30"];
+const STOP_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
 impl ComposeExecutor {
     /// Serialize prepare → teardown → start → compensation for one Compose
@@ -191,7 +195,8 @@ impl ComposeExecutor {
             .unwrap_or_else(|| project_dir.clone());
 
         // 1. Write compose files + env overrides to disk
-        self.write_compose_files(&effective_dir, request, generation)
+        let mut inputs = self
+            .write_compose_files(&effective_dir, request, generation)
             .await?;
 
         let compose_file = request
@@ -225,9 +230,8 @@ impl ComposeExecutor {
         // 2. Build images if compose file has build: directives
         if has_build {
             self.compose_build(
-                &effective_dir,
+                &inputs,
                 &project_name,
-                &compose_file,
                 &redact_values,
                 &request.build_args,
                 request.output_sink.as_ref(),
@@ -244,9 +248,8 @@ impl ComposeExecutor {
         // (those were already handled above by `compose_build`), so this call is
         // safe regardless of whether the project mixes built and pulled services.
         self.compose_pull(
-            &effective_dir,
+            &inputs,
             &project_name,
-            &compose_file,
             &redact_values,
             request.output_sink.as_ref(),
         )
@@ -261,24 +264,22 @@ impl ComposeExecutor {
         // security override. Explicit `init: false` remains supported as a
         // user-controlled fallback when an image hides its init behind a shell
         // entrypoint that metadata cannot identify safely.
+        let resolved_model = Self::resolved_model(&inputs, &project_name, &redact_values).await?;
         let image_owned_init_services = self
-            .detect_image_owned_init_services(
-                &effective_dir,
-                &project_name,
-                &compose_file,
-                &redact_values,
-            )
+            .detect_image_owned_init_services(&resolved_model, &project_name, &redact_values)
             .await?;
-        self.write_security_override(&effective_dir, request, &image_owned_init_services)
+        self.write_security_override(&mut inputs, request, &image_owned_init_services)
             .await?;
+        self.write_labels_override(&mut inputs, request, &on_stop_labels(&resolved_model)?)
+            .await?;
+        inputs.providers = providers(&resolved_model)?;
 
         self.recheck_old_places(&project_name, generation, &StackState::Running)
             .await?;
 
         Ok(PreparedComposeDeploy {
-            effective_dir,
+            inputs,
             project_name,
-            compose_file,
             redact_values,
             secret_generation: generation.to_string(),
             has_materialized_secrets: !request.secrets.is_empty(),
@@ -299,9 +300,8 @@ impl ComposeExecutor {
         request: &ComposeDeployRequest,
     ) -> Result<Vec<ComposeServiceResult>, Box<ComposeDeployFailure>> {
         let PreparedComposeDeploy {
-            effective_dir,
+            mut inputs,
             project_name,
-            compose_file,
             redact_values,
             secret_generation,
             has_materialized_secrets,
@@ -333,8 +333,8 @@ impl ComposeExecutor {
                 .failed_before_starting(&project_name, &secret_generation, error)
                 .await);
         }
-        self.remove_outdated_networks(&effective_dir, &project_name, &compose_file)
-            .await;
+        self.remove_outdated_networks(&project_name).await;
+        let providers = std::mem::take(&mut inputs.providers);
 
         // 4. Run docker compose up. Images are already pulled (step 3) or built
         // (step 2), so `--pull never` would also work, but omitting `--pull`
@@ -345,9 +345,8 @@ impl ComposeExecutor {
         // containers outside this Temps project boundary.
         if let Err(error) = self
             .compose_up(
-                &effective_dir,
+                &inputs,
                 &project_name,
-                &compose_file,
                 &redact_values,
                 request.output_sink.as_ref(),
             )
@@ -358,22 +357,19 @@ impl ComposeExecutor {
                 .give_back(&project_name, &secret_generation, error)
                 .await;
             if previous_stack.kept() {
+                self.stop_added_providers(&project_name, &secret_generation, providers)
+                    .await;
                 return Err(Box::new(ComposeDeployFailure {
                     previous_stack,
                     ..ComposeDeployFailure::without_containers(error)
                 }));
             }
-            return Err(Box::new(
-                self.failure_with_discovered_containers(
-                    &effective_dir,
-                    &project_name,
-                    &compose_file,
-                    request,
-                    error,
-                )
-                .await,
-            ));
+            return Err(self
+                .failed_after_starting(&project_name, request, providers, error)
+                .await);
         }
+        // Nothing loads them again, and they hold the project's variables.
+        drop(inputs);
         self.remove_rest_of_previous_stack(&project_name, &secret_generation)
             .await;
 
@@ -384,25 +380,16 @@ impl ComposeExecutor {
         // deployment instead of a false "success".
         if let Err(error) = self
             .wait_for_services_ready(
-                &effective_dir,
                 &project_name,
-                &compose_file,
                 &redact_values,
                 request.ready_timeout.unwrap_or(COMPOSE_READY_TIMEOUT),
                 &expectations,
             )
             .await
         {
-            return Err(Box::new(
-                self.failure_with_discovered_containers(
-                    &effective_dir,
-                    &project_name,
-                    &compose_file,
-                    request,
-                    error,
-                )
-                .await,
-            ));
+            return Err(self
+                .failed_after_starting(&project_name, request, providers, error)
+                .await);
         }
 
         // 5. Discover running containers. One-shot tasks that completed
@@ -410,7 +397,7 @@ impl ComposeExecutor {
         // would make an exited migration container the stack's "main"
         // container and a target for routing and monitoring.
         let containers = self
-            .discover_containers(&effective_dir, &project_name, &compose_file)
+            .discover_containers(&project_name)
             .await
             .map_err(|error| Box::new(ComposeDeployFailure::without_containers(error)))?;
         let containers: Vec<ComposeServiceResult> = containers
@@ -494,15 +481,27 @@ impl ComposeExecutor {
         })
     }
 
+    /// The containers are left for the caller to keep or remove. Providers are
+    /// stopped here, while nothing else can start in the project: they may have
+    /// started before any container that would say so was created.
+    async fn failed_after_starting(
+        &self,
+        project_name: &str,
+        request: &ComposeDeployRequest,
+        providers: serde_json::Map<String, serde_json::Value>,
+        error: ComposeError,
+    ) -> Box<ComposeDeployFailure> {
+        let failure = self
+            .failure_with_discovered_containers(project_name, request, error)
+            .await;
+        self.stop_providers(project_name, providers).await;
+        Box::new(failure)
+    }
+
     /// Networks only follow the Compose file through `docker compose up` when
     /// Compose recorded their settings. The others, from an older version,
     /// are removed with the stopped containers that use them.
-    async fn remove_outdated_networks(
-        &self,
-        project_dir: &Path,
-        project_name: &str,
-        compose_file: &str,
-    ) {
+    async fn remove_outdated_networks(&self, project_name: &str) {
         match self
             .has_networks_compose_would_not_update(project_name)
             .await
@@ -514,7 +513,7 @@ impl ComposeExecutor {
                 return;
             }
         }
-        if let Err(error) = Self::compose_down(project_dir, project_name, compose_file).await {
+        if let Err(error) = Self::compose_down(project_name).await {
             // `docker compose up` replaces what is left, or says why not.
             warn!(project = %project_name, %error, "Could not remove the networks of the previous Compose stack");
         }
@@ -522,21 +521,12 @@ impl ComposeExecutor {
 
     /// `docker compose down` without `--volumes`: removes containers and
     /// networks, keeps volumes.
-    async fn compose_down(
-        project_dir: &Path,
-        project_name: &str,
-        compose_file: &str,
-    ) -> Result<(), ComposeError> {
-        let mut command = isolated_docker_command();
-        command.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut command, project_dir, compose_file);
-        command
-            .args(["down", "--remove-orphans", "--timeout", "30"])
-            .current_dir(project_dir)
-            .kill_on_drop(true);
+    async fn compose_down(project_name: &str) -> Result<(), ComposeError> {
+        let mut command = Self::compose_project_command(project_name);
+        command.args(DOWN).kill_on_drop(true);
         let output = Self::bounded_command_output(
             command,
-            std::time::Duration::from_secs(35),
+            STOP_COMMAND_TIMEOUT,
             project_name,
             "docker compose down",
         )
@@ -579,13 +569,12 @@ impl ComposeExecutor {
     /// Deleting them here would cause the new containers to start with missing
     /// or empty secret files.
     pub async fn teardown_for_redeploy(&self, project_name: &str) -> Result<(), ComposeError> {
-        self.teardown_at(project_name, None, None, &HashMap::new(), false)
+        self.teardown_at(project_name, None, &HashMap::new(), false)
             .await
     }
 
-    /// Tear down a Compose stack from the exact directory used for `up`.
-    /// Uploaded/Git deployments run Compose inside their checkout rather than
-    /// the data-dir fallback, so compensation must retain that location.
+    /// Tear down a Compose stack, keeping its volumes. `repo_dir` is where a
+    /// deployment from a repository or upload ran; nothing in it is loaded.
     ///
     /// `remove_secrets` controls whether the on-disk directory of materialized
     /// secret files (`data_dir/compose-secrets/<project_name>/`) is deleted.
@@ -605,12 +594,12 @@ impl ComposeExecutor {
         &self,
         project_name: &str,
         repo_dir: Option<&Path>,
-        compose_path: Option<&str>,
         _environment_vars: &HashMap<String, String>,
         remove_secrets: bool,
     ) -> Result<(), ComposeError> {
-        if let Some(compose_path) = compose_path {
-            Self::validate_relative_path(compose_path, "compose_path")?;
+        // First, because a hook can need the secrets its container mounts.
+        if self.docker_available() {
+            self.run_stop_hooks(project_name, &DOWN).await;
         }
         // Only delete the plaintext secret files when this teardown is the last
         // step — i.e. the deploy attempt is over and nothing downstream will
@@ -626,17 +615,24 @@ impl ComposeExecutor {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.project_dir(project_name));
 
-        if !project_dir.exists() {
+        let missing = !project_dir.exists();
+        if missing && !self.docker_available() {
+            debug!(project = %project_name, "Project directory does not exist and no Docker daemon is attached, nothing to tear down");
+            return Ok(());
+        }
+        // Fail before spawning `docker compose` -- a control-plane process
+        // with no daemon would otherwise see a raw CLI failure instead of this
+        // typed, actionable error.
+        self.require_docker()?;
+        if missing || self.require_compose_v2().await.is_err() {
             // Git deployments run Compose from a per-deployment checkout that
             // is gone by the time a later deployment stops the stack (for
             // example when moving it to another node), so a missing directory
             // does not mean nothing is running. Every container Compose
-            // started carries the project label: remove those instead.
-            if !self.docker_available() {
-                debug!(project = %project_name, "Project directory does not exist and no Docker daemon is attached, nothing to tear down");
-                return Ok(());
-            }
-            debug!(project = %project_name, "Project directory does not exist, removing the project's containers by label");
+            // started carries the project label: remove those instead. That
+            // takes only the daemon, so a stack can also leave a host whose
+            // Compose plugin is gone.
+            debug!(project = %project_name, "Removing the project's containers by label");
             self.remove_labeled_containers(project_name).await?;
             if remove_secrets {
                 self.prune_file_generations_or_defer(project_name, None)
@@ -645,28 +641,7 @@ impl ComposeExecutor {
             return Ok(());
         }
 
-        // Fail before spawning `docker compose down` -- a control-plane
-        // process with no daemon would otherwise see a raw CLI failure
-        // instead of this typed, actionable error.
-        self.require_docker()?;
-
-        let compose_file = compose_path
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.find_compose_file(&project_dir));
-
-        if repo_dir.is_none() && !project_dir.join(&compose_file).exists() {
-            // The directory is only there for the stack's volumes: a stack
-            // from a checkout never writes its Compose file to it.
-            debug!(project = %project_name, "The project directory has no Compose file, removing the project's containers by label");
-            self.remove_labeled_containers(project_name).await?;
-            if remove_secrets {
-                self.prune_file_generations_or_defer(project_name, None)
-                    .await;
-            }
-            return Ok(());
-        }
-
-        Self::compose_down(&project_dir, project_name, &compose_file).await?;
+        Self::compose_down(project_name).await?;
 
         if remove_secrets {
             self.prune_file_generations_or_defer(project_name, None)
@@ -687,33 +662,23 @@ impl ComposeExecutor {
 
         let project_dir = self.project_dir(project_name);
 
+        let down = ["down", "--remove-orphans", "--volumes", "--timeout", "30"];
+        // First, because a hook can need the secrets its container mounts.
+        self.run_stop_hooks(project_name, &down).await;
+
         // Secrets live outside `project_dir` (see `secrets_root`), so removing
         // the work directory below does not cover them.
         self.remove_secrets_dir(project_name).await;
 
-        // `docker compose down` only works from the exact directory/file the
-        // stack was `up`'d from. Git-backed deployments run Compose from an
-        // ephemeral checkout under a per-deployment temp dir (cleaned up as
-        // soon as the deploy job finishes) rather than `project_dir`, so this
-        // directory-based teardown is frequently a no-op for them -- it must
-        // never be the only cleanup path. Volumes/networks/containers Compose
-        // creates always carry the `com.docker.compose.project` label
-        // regardless of which directory `up` ran from, so the label-based
-        // sweep below is the one step that's reliable independent of
-        // compose_path/repo_dir.
+        // The label-based sweep below repeats this for networks and volumes,
+        // so a failure here does not leave them behind.
         if project_dir.exists() {
-            let compose_file = self.find_compose_file(&project_dir);
-
             // down WITH --volumes: removes everything including persistent data
-            let mut command = isolated_docker_command();
-            command.args(["compose", "-p", project_name]);
-            Self::append_compose_input_args(&mut command, &project_dir, &compose_file);
-            command
-                .args(["down", "--remove-orphans", "--volumes", "--timeout", "30"])
-                .current_dir(&project_dir);
+            let mut command = Self::compose_project_command(project_name);
+            command.args(down);
             let output = Self::bounded_command_output(
                 command,
-                std::time::Duration::from_secs(35),
+                STOP_COMMAND_TIMEOUT,
                 project_name,
                 "docker compose destroy",
             )
@@ -872,63 +837,49 @@ impl ComposeExecutor {
         }
     }
 
-    /// Stop a compose stack without removing volumes.
-    pub async fn stop(&self, project_name: &str) -> Result<(), ComposeError> {
-        self.stop_at(project_name, None, None).await
-    }
-
     /// Stop a project's containers and keep them stopped: a stopped
     /// `restart: always` container would otherwise come back when the Docker
     /// daemon restarts. The policy is cleared after the stop, so a stop that fails
     /// leaves running containers with their automatic recovery. Starting the stack
     /// again goes through `up --force-recreate`, which applies the Compose file's
     /// policy to new containers.
-    pub async fn stop_at(
-        &self,
-        project_name: &str,
-        repo_dir: Option<&Path>,
-        compose_path: Option<&str>,
-    ) -> Result<(), ComposeError> {
+    pub async fn stop(&self, project_name: &str) -> Result<(), ComposeError> {
         // Fail before spawning `docker compose stop`.
         self.require_docker()?;
 
-        let project_dir = repo_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.project_dir(project_name));
-        let compose_file = compose_path
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.find_compose_file(&project_dir));
-        let mut command = isolated_docker_command();
-        command.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut command, &project_dir, &compose_file);
-        command
-            .args(["stop", "--timeout", "30"])
-            .current_dir(&project_dir);
+        let stop = ["stop", "--timeout", "30"];
+        self.run_stop_hooks(project_name, &stop).await;
+        let mut command = Self::compose_project_command(project_name);
+        command.args(stop);
         let output = Self::bounded_command_output(
             command,
-            std::time::Duration::from_secs(35),
+            STOP_COMMAND_TIMEOUT,
             project_name,
             "docker compose stop",
         )
         .await?;
 
-        if !output.status.success() {
-            return Err(ComposeError::CommandFailed {
-                project: project_name.to_string(),
-                reason: format!("docker compose stop failed with status {}", output.status),
-            });
-        }
-
-        Self::disable_automatic_restart(project_name).await
+        Self::finish_stop(project_name, output.status).await
     }
 
     // --- Internal methods ---
 
+    async fn finish_stop(
+        project_name: &str,
+        status: std::process::ExitStatus,
+    ) -> Result<(), ComposeError> {
+        if !status.success() {
+            return Err(ComposeError::CommandFailed {
+                project: project_name.to_string(),
+                reason: format!("docker compose stop failed with status {status}"),
+            });
+        }
+        Self::disable_automatic_restart(project_name).await
+    }
+
     /// Clear the restart policy of the project's stopped service containers.
-    /// Compose stops only the services in the file it was given, so a container
-    /// from an older deployment that is not in that file keeps running and keeps
-    /// its automatic recovery. One-off `docker compose run` containers are not part
-    /// of the stack and are not stopped with it. A container that never started has
+    /// One-off `docker compose run` containers are not part of the stack and are
+    /// not stopped with it. A container that never started has
     /// no need for this: Docker does not start it when the daemon restarts.
     async fn disable_automatic_restart(project_name: &str) -> Result<(), ComposeError> {
         let mut list = isolated_docker_command();

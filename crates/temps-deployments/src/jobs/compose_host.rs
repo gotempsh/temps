@@ -176,13 +176,7 @@ impl ComposeStackHost {
                 Some(generation) => executor.stop_for_generation(project_name, generation).await,
                 None => {
                     executor
-                        .teardown_at(
-                            project_name,
-                            repo_dir,
-                            compose_path,
-                            environment_vars,
-                            remove_secrets,
-                        )
+                        .teardown_at(project_name, repo_dir, environment_vars, remove_secrets)
                         .await
                 }
             },
@@ -203,12 +197,11 @@ impl ComposeStackHost {
         &self,
         executor: &ComposeExecutor,
         project_name: &str,
-        repo_dir: Option<&Path>,
         compose_path: Option<&str>,
         generation: Option<&str>,
     ) -> Result<(), ComposeError> {
         match self {
-            Self::ControlPlane => executor.stop_at(project_name, repo_dir, compose_path).await,
+            Self::ControlPlane => executor.stop(project_name).await,
             Self::Worker { deployer, .. } => {
                 deployer
                     .compose_stop(&ComposeStackRequest {
