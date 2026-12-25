@@ -5,8 +5,13 @@ import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
-import type { DeploymentResponse, ProjectResponse } from '@/api/client'
+import type {
+  DeploymentJobResponse,
+  DeploymentResponse,
+  ProjectResponse,
+} from '@/api/client'
 import {
+  getDeploymentJobsQueryKey,
   getLastDeploymentQueryKey,
   getProjectBySlugQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -18,6 +23,16 @@ const project = {
   slug: 'hello-temps',
   source_type: 'manual',
 } as unknown as ProjectResponse
+
+const JOBS = [
+  {
+    id: 1,
+    job_id: 'pull',
+    job_type: 'PullExternalImageJob',
+    status: 'success',
+  },
+  { id: 2, job_id: 'run', job_type: 'DeployImageJob', status: 'running' },
+] as unknown as DeploymentJobResponse[]
 
 function deployment(
   overrides: Partial<DeploymentResponse> = {}
@@ -59,6 +74,12 @@ function render(
       { deployment: lastDeployment }
     )
   }
+  client.setQueryData(
+    getDeploymentJobsQueryKey({
+      path: { project_id: project.id, deployment_id: 9 },
+    }),
+    { jobs: JOBS, total: JOBS.length }
+  )
   const markup = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -130,12 +151,15 @@ describe('SampleDeployTracker', () => {
     const markup = render(deployment({ status: 'stopped' }))
     expect(markup).toContain('Stopped')
     expect(markup).toContain('Retry deployment')
-    expect(markup).not.toContain('Pulling nginxinc/nginx-unprivileged:alpine')
+    expect(markup).not.toContain('Loading deployment progress')
   })
   test('shows progress and a link to the logs while deploying', () => {
     const markup = render(deployment({ status: 'running' }))
     expect(markup).toContain('Deploying')
-    expect(markup).toContain('Pulling nginxinc/nginx-unprivileged:alpine')
+    expect(markup).toContain('Download the image<span class="sr-only"> (done)')
+    expect(markup).toContain(
+      'Start your app<span class="sr-only"> (in progress)'
+    )
     expect(markup).toContain('href="/projects/hello-temps/deployments/9"')
     expect(markup).not.toContain('Your first app is live')
   })

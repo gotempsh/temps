@@ -6,6 +6,8 @@ import { Button, Callout } from '@temps-sdk/ds'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Button as LinkButton } from '@/components/ui/button'
 import { useNodeCapability } from '@/hooks/useNodeCapability'
+import { useNetworkAddress } from '@/hooks/useNetworkAddress'
+import { networkScopeNote } from '@/lib/app-network-address'
 import { problemDetail } from '@/lib/api-problem'
 import {
   SAMPLE_APP,
@@ -66,8 +68,17 @@ export function SampleDeployCard({
     }
   }, [])
 
+  // On a fresh instance apps are named for the server's own computer. The
+  // card says where the sample will open, and the same click sees to it. A
+  // refused save is reported and does not hold the sample back: the page
+  // that follows it offers the address again.
+  const network = useNetworkAddress()
+
   const deploy = useMutation({
-    mutationFn: createAndDeploySample,
+    mutationFn: async () => {
+      await network.apply().catch(() => undefined)
+      return createAndDeploySample()
+    },
     meta: { errorTitle: 'Could not create the sample app' },
     onSuccess: async (result) => {
       await queryClient.invalidateQueries({ queryKey: getProjectsQueryKey() })
@@ -119,12 +130,21 @@ export function SampleDeployCard({
               <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">
                 {SAMPLE_APP.image}
               </code>{' '}
-              image in production and gives you its live URL — usually within a
-              minute. Delete it whenever you like.
+              image and gives you a link that opens it, usually within a minute.
+              Delete it whenever you like.
             </p>
+            {network.address && (
+              <p className="mt-1 max-w-2xl text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                Your apps will open under{' '}
+                <span className="font-mono text-foreground">
+                  {network.address.domain}
+                </span>
+                , {networkScopeNote(network.address)}.
+              </p>
+            )}
           </div>
         </div>
-        {capability.isPending ? (
+        {capability.isPending || network.isPending ? (
           <div role="status" aria-label="Checking deployment availability">
             <Skeleton className="h-9 w-40" />
           </div>

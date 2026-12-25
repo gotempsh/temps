@@ -37,6 +37,7 @@ import { PageHeader } from '@/components/layout/PageContainer'
 import { ThresholdLineChart } from '@/components/charts/threshold-line-chart'
 import { VisitorSparkline } from '@/components/dashboard/VisitorSparkline'
 import { LastDeployment } from '@/components/deployments/LastDeployment'
+import { FirstDeployment } from '@/components/first-deploy/FirstDeployment'
 import { RecentDeployments } from '@/components/deployments/RecentDeployments'
 import { ProjectFailureBanner } from '@/components/project/ProjectFailureBanner'
 import { ClusterDnsStaleBanner } from '@/components/settings/ClusterDnsCoverage'
@@ -242,6 +243,7 @@ export function ProjectOverview({
     <>
       <PageHeader
         title="Overview"
+        className="mb-4"
         actions={
           <RefreshButton
             // Every query the cards show; only those on screen refetch.
@@ -265,6 +267,9 @@ export function ProjectOverview({
         }
       />
       <ProjectFailureBanner project={project} lastDeployment={lastDeployment} />
+      {/* Before anything there is to measure: getting the app live. The
+          banner above says what failed. */}
+      <FirstDeployment project={project} showFailure={false} />
       <ClusterDnsStaleBanner projectId={project.id} />
       <div className="@container/overview">
         <div className="grid grid-cols-1 gap-4 @5xl/overview:grid-cols-5">

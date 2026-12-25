@@ -84,7 +84,15 @@ const STEPS: TourStep[] = [
   },
 ]
 
-export function ProjectTour() {
+export function ProjectTour({
+  hold = false,
+}: {
+  /**
+   * Do not start on its own yet: a new project's page is about its first
+   * deployment, which the tour would cover and navigate away from.
+   */
+  hold?: boolean
+}) {
   const navigate = useNavigate()
   const { slug } = useParams<{ slug: string }>()
   const isMobile = useIsMobile()
@@ -125,13 +133,13 @@ export function ProjectTour() {
     // must never be hijacked by the tour's own forced navigation to "project".
     const onHomePage = isProjectTourHomePage(slug, window.location.pathname)
     const timer =
-      seen || !onHomePage ? undefined : window.setTimeout(start, 800)
+      seen || hold || !onHomePage ? undefined : window.setTimeout(start, 800)
 
     return () => {
       window.removeEventListener(PROJECT_TOUR_EVENT, onStart)
       if (timer) window.clearTimeout(timer)
     }
-  }, [slug, start])
+  }, [slug, start, hold])
 
   // Navigate to each step's page as the tour advances, so the user sees it.
   //

@@ -103,7 +103,13 @@ export function LastDeployment({
                 <p className="text-xs text-muted-foreground">
                   {deployment.environment.no_address_reason &&
                     'Nobody can open it yet: '}
-                  {unavailableReason}
+                  {unavailableReason}{' '}
+                  <Link
+                    className="underline underline-offset-4"
+                    to={`/projects/${projectName}/domains`}
+                  >
+                    See addresses
+                  </Link>
                 </p>
               )}
               {serviceUrls.map((route) => (

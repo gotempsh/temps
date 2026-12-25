@@ -11,10 +11,9 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button, Callout, Status } from '@temps-sdk/ds'
 import { Button as LinkButton } from '@/components/ui/button'
-import { CopyButton } from '@/components/ui/copy-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { deploymentFailureSummary } from '@/lib/deployment-failure-summary'
-import { displayUrl, resolvePrimaryUrl } from '@/lib/deployment-url'
+import { opensOnServerOnly } from '@/lib/deployment-url'
 import { selectLastDeployment } from '@/lib/empty-state-selectors'
 import {
   FIRST_DEPLOY_PATH,
@@ -22,22 +21,23 @@ import {
   firstDeployFailureHint,
   firstDeployPhase,
 } from '@/lib/first-deploy'
+import { scrollElementIntoView } from '@/lib/scroll-to-element'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
-  CircleCheck,
   Database,
-  ExternalLink,
   GitBranch,
   Globe,
-  LoaderCircle,
   RotateCcw,
   ScrollText,
   type LucideIcon,
 } from 'lucide-react'
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
+import { DeploymentProgress } from './DeploymentProgress'
+import { NetworkAddressOffer } from './NetworkAddressOffer'
+import { OpenApp } from './OpenApp'
 import { redeployImage } from './sample-deploy-api'
 
 /** Poll while a deployment runs; give a just-started one a few tries to appear. */
@@ -196,7 +196,7 @@ export function SampleDeployTracker({
           ) : (
             <p>
               The project exists but nothing has been deployed to it. Start the
-              sample deployment to get a live URL.
+              sample deployment to see it live.
             </p>
           )}
         </Callout>
@@ -236,15 +236,8 @@ export function SampleDeployTracker({
       project={project}
       status={<Status tone="running" label="Deploying" />}
     >
-      <ol className="space-y-3" aria-label="Deployment progress">
-        <ProgressStep done label="Project created" />
-        <ProgressStep
-          active
-          label={`Pulling ${SAMPLE_APP.image} and starting the container`}
-          detail="A fresh server downloads the image first; this usually takes under a minute."
-        />
-        <ProgressStep label="Live at a public URL" />
-      </ol>
+      <DeploymentProgress deployment={deployment} />
+      {opensOnServerOnly(deployment) && <NetworkAddressOffer />}
       <div className="flex flex-wrap gap-2">
         <LinkButton asChild variant="outline">
           <Link to={`/projects/${project.slug}/deployments/${deployment.id}`}>
@@ -266,8 +259,16 @@ function TrackerSurface({
   status: React.ReactNode
   children: React.ReactNode
 }) {
+  // It takes the place of the button that was clicked, usually near the end
+  // of the view: what happens next would start below it.
+  const surface = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (surface.current)
+      scrollElementIntoView(surface.current, { block: 'nearest' })
+  }, [])
   return (
     <section
+      ref={surface}
       aria-labelledby="first-deploy-project"
       className="space-y-5 rounded-lg border bg-card p-5 text-card-foreground"
     >
@@ -279,56 +280,6 @@ function TrackerSurface({
       </div>
       {children}
     </section>
-  )
-}
-
-function ProgressStep({
-  label,
-  detail,
-  done = false,
-  active = false,
-}: {
-  label: string
-  detail?: string
-  done?: boolean
-  active?: boolean
-}) {
-  const Icon: LucideIcon = done ? CircleCheck : LoaderCircle
-  return (
-    <li className="flex items-start gap-3">
-      {done || active ? (
-        <Icon
-          className={
-            done
-              ? 'mt-0.5 size-4 shrink-0 text-success'
-              : 'mt-0.5 size-4 shrink-0 animate-spin text-primary motion-reduce:animate-none'
-          }
-          aria-hidden
-        />
-      ) : (
-        <span
-          className="mt-1 size-3 shrink-0 rounded-full border-2 border-muted-foreground/40"
-          aria-hidden
-        />
-      )}
-      <div className="min-w-0">
-        <p
-          className={
-            done || active
-              ? 'text-sm font-medium'
-              : 'text-sm text-muted-foreground'
-          }
-        >
-          {label}
-          <span className="sr-only">
-            {done ? ' (done)' : active ? ' (in progress)' : ' (pending)'}
-          </span>
-        </p>
-        {detail && (
-          <p className="mt-0.5 text-sm text-muted-foreground">{detail}</p>
-        )}
-      </div>
-    </li>
   )
 }
 
@@ -421,7 +372,6 @@ function LiveDeployment({
   project: ProjectResponse
   deployment: DeploymentResponse
 }) {
-  const url = resolvePrimaryUrl(deployment)
   return (
     <TrackerSurface
       project={project}
@@ -429,36 +379,7 @@ function LiveDeployment({
     >
       <div className="space-y-2">
         <p className="text-sm font-medium">Your first app is live</p>
-        {url ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <a
-              href={url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-w-0 break-all font-mono text-sm text-primary underline underline-offset-4"
-            >
-              {displayUrl(url)}
-            </a>
-            <CopyButton value={url} minimal label="Copy app URL" />
-            <LinkButton asChild size="sm">
-              <a href={url} target="_blank" rel="noopener noreferrer">
-                Open app
-                <ExternalLink className="size-3.5" aria-hidden />
-              </a>
-            </LinkButton>
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            The deployment finished, but this environment has no public URL yet.{' '}
-            <Link
-              className="underline underline-offset-4"
-              to={`/projects/${project.slug}/domains`}
-            >
-              Add a domain
-            </Link>{' '}
-            to reach it.
-          </p>
-        )}
+        <OpenApp deployment={deployment} projectSlug={project.slug} />
         <p className="text-sm text-muted-foreground">
           “Deploy your first app” is now checked off in{' '}
           <Link className="underline underline-offset-4" to="/setup">
