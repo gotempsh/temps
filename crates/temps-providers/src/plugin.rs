@@ -132,6 +132,12 @@ impl TempsPlugin for ProvidersPlugin {
                 docker_handle.clone(),
                 local_workloads.local_workloads_enabled(),
                 dns_registry,
+            )
+            .with_workload_sources(
+                context
+                    .require_service::<temps_core::WorkloadSources>()
+                    .as_ref()
+                    .clone(),
             );
             // The control plane's cluster resolver slot (ADR-024). Registered
             // by `temps serve`; filled only while cluster DNS is enabled and

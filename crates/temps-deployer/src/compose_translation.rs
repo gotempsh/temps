@@ -3019,14 +3019,13 @@ volumes:
                 routed_services: fixture.routed.clone(),
                 output_sink: None,
             };
-            executor
+            let inputs = executor
                 .write_compose_files(checkout.path(), &request, "gen-1")
                 .await
                 .unwrap();
-            let args = ComposeExecutor::compose_input_args(checkout.path(), fixture.compose_file);
             let output = tokio::process::Command::new("docker")
                 .args(["compose", "-p", PROJECT])
-                .args(&args)
+                .args(inputs.args())
                 .args(["config", "--format", "json"])
                 .current_dir(checkout.path())
                 .output()
@@ -3265,6 +3264,8 @@ volumes:
                     .as_object()
                     .into_iter()
                     .flatten()
+                    // Only `docker compose stop` and `down` need it.
+                    .filter(|(k, _)| *k != crate::compose::ON_STOP_LABEL)
                     .map(|(k, v)| (k.clone(), text(v).unwrap_or_default()))
                     .collect();
                 assert_eq!(legacy_labels, spec.labels, "{at}: labels");

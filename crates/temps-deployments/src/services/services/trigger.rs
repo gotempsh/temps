@@ -48,10 +48,42 @@ impl DeploymentService {
                 commit,
                 rollback_from_deployment_id: None,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 clearance: temps_core::QueuedClearance::NotAsked,
             },
         )
         .await
+    }
+
+    /// May something deployed to `environment_id` come from `sources`? For a
+    /// handler that would otherwise first read a large archive or create the
+    /// deployment.
+    pub async fn check_sources(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        sources: &[temps_core::WorkloadSource],
+    ) -> Result<(), DeploymentError> {
+        let scope = temps_core::WorkloadSourceScope {
+            project_id: Some(project_id),
+            environment_id: Some(environment_id),
+        };
+        Ok(self.workload_sources.check(scope, sources).await?)
+    }
+
+    /// [`Self::check_sources`] for an image a request wants pulled.
+    pub async fn check_requested_image(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        image_ref: &str,
+    ) -> Result<(), DeploymentError> {
+        let image = temps_core::WorkloadSource::Image {
+            reference: image_ref.to_string(),
+            role: temps_core::ImageRole::Application,
+        };
+        self.check_sources(project_id, environment_id, &[image])
+            .await
     }
 
     /// Internal pipeline trigger that also carries an optional rollback marker.
@@ -77,6 +109,15 @@ impl DeploymentService {
             return Err(DeploymentError::InvalidInput(format!(
                 "Project {project_id} is for monitoring only. Configure hosting before deploying."
             )));
+        }
+        // Nobody asks for anything new when Temps moves what already runs.
+        if options.continues_deployment_id.is_none() {
+            self.check_sources(
+                project_id,
+                environment_id,
+                &temps_git::sources_of_git_deployment(&project),
+            )
+            .await?;
         }
         debug!(
             "Project found id={} slug={} preset={}",
@@ -118,6 +159,7 @@ impl DeploymentService {
             // re-inferring the target from the branch.
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: options.recovery_of_deployment_id,
+            continues_deployment_id: options.continues_deployment_id,
             commits: Vec::new(),
             clearance: options.clearance,
         };
@@ -229,6 +271,16 @@ impl DeploymentService {
             return Err(DeploymentError::InvalidInput(
                 "Image reference is missing".to_string(),
             ));
+        }
+
+        // Refused here rather than by a deployment that fails later, while the
+        // caller can still be told. Moving a running workload is not a request
+        // for an image.
+        if let Some(environment_id) =
+            target_environment_id.filter(|_| continues_deployment_id.is_none())
+        {
+            self.check_requested_image(project_id, environment_id, &image_ref)
+                .await?;
         }
 
         info!(

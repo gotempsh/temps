@@ -4115,6 +4115,8 @@ List the individual backup jobs for a single scheduler run
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--page <n>` | Page number (default: 1) | - | No |
+| `--page-size <n>` | Jobs per page (default: 50, at most 200) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `backups update-schedule <id>`

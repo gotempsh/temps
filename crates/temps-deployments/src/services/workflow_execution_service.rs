@@ -513,6 +513,8 @@ fn places_replicas(db_jobs: &[deployment_jobs::Model]) -> bool {
 
 /// Service for executing deployment workflows
 pub struct WorkflowExecutionService {
+    /// Asked where a workload comes from before it is used.
+    pub(crate) workload_sources: temps_core::WorkloadSources,
     db: Arc<DbConnection>,
     queue: Arc<dyn JobQueue>,
     git_provider: Arc<dyn GitProviderManagerTrait>,
@@ -617,6 +619,7 @@ impl WorkflowExecutionService {
             docker_handle,
             ci_dispatch,
             host_policy,
+            workload_sources: temps_core::WorkloadSources::default(),
             registry_logins,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
@@ -634,6 +637,46 @@ impl WorkflowExecutionService {
             workflow_control: OnceCell::new(),
             audit_logger: OnceCell::new(),
         }
+    }
+
+    /// The gate for a job of `deployment`: none when it only moves what runs.
+    pub(crate) fn workload_sources_for(
+        &self,
+        deployment: &deployments::Model,
+    ) -> temps_core::WorkloadSources {
+        if crate::services::deployment_sources::moves_running_workload(deployment) {
+            temps_core::WorkloadSources::default()
+        } else {
+            self.workload_sources.clone()
+        }
+    }
+
+    /// Ask about where workloads come from through `sources`. Without this
+    /// nothing is asked.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
+    }
+
+    /// Asked again when the deployment starts: it can have waited for an
+    /// approval since it was planned.
+    async fn check_sources(
+        &self,
+        deployment: &deployments::Model,
+        db_jobs: &[deployment_jobs::Model],
+    ) -> Result<(), WorkflowExecutionError> {
+        use crate::services::deployment_sources::{check_deployment, sources_of_jobs};
+        let sources = sources_of_jobs(
+            db_jobs
+                .iter()
+                .map(|job| (job.job_type.as_str(), job.job_config.as_ref())),
+        );
+        check_deployment(&self.workload_sources, deployment, &sources)
+            .await
+            .map_err(|source| WorkflowExecutionError::SourceRefused {
+                deployment_id: deployment.id,
+                source,
+            })
     }
 
     /// Set the audit sink used for deploy-path security events (ADR 045).
@@ -821,8 +864,9 @@ impl WorkflowExecutionService {
         ));
 
         // Convert database job records to actual job instances
-        let workflow_builder = match self
-            .add_jobs_to_workflow(
+        let jobs_added = async {
+            self.check_sources(&deployment, &db_jobs).await?;
+            self.add_jobs_to_workflow(
                 workflow_builder,
                 &project,
                 &environment,
@@ -830,7 +874,8 @@ impl WorkflowExecutionService {
                 &db_jobs,
             )
             .await
-        {
+        };
+        let workflow_builder = match jobs_added.await {
             Ok(builder) => builder,
             Err(e) => {
                 self.cancel_pending_jobs_after_setup_failure(&job_tracker, deployment_id, &e)
@@ -2991,6 +3036,14 @@ pub enum WorkflowExecutionError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// The deployment may not come from where it does.
+    #[error("Deployment {deployment_id} was not started: {source}")]
+    SourceRefused {
+        deployment_id: i32,
+        #[source]
+        source: temps_core::WorkloadSourceError,
+    },
+
     #[error("Deployment {deployment_id} has no node to run on: {source}")]
     DedicatedNodesNotPinned {
         deployment_id: i32,
@@ -3084,6 +3137,9 @@ impl WorkflowExecutionError {
                 source,
                 crate::services::compose_placement::ComposePlacementError::Database { .. }
             ),
+            Self::SourceRefused { source, .. } => {
+                matches!(source, temps_core::WorkloadSourceError::Refused { .. })
+            }
             Self::DatabaseError(_)
             | Self::NoJobsFound(_)
             | Self::MissingJobConfig(_)
@@ -5371,6 +5427,61 @@ pub(crate) mod tests {
             _ => panic!("Expected NoJobsFound error"),
         }
 
+        Ok(())
+    }
+
+    /// A deployment can wait for an approval while the rules change: it is
+    /// refused when it starts, and no job is left waiting.
+    #[tokio::test]
+    async fn a_deployment_planned_before_builds_were_turned_off_does_not_start(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (_project, _environment, deployment) = create_test_data(&db).await?;
+        for (order, job_type) in ["DownloadRepoJob", "BuildImageJob"].into_iter().enumerate() {
+            deployment_jobs::ActiveModel {
+                deployment_id: Set(deployment.id),
+                job_id: Set(format!("job-{order}")),
+                job_type: Set(job_type.to_string()),
+                name: Set(job_type.to_string()),
+                status: Set(JobStatus::Pending),
+                log_id: Set(format!("deployment-{}-job-{order}", deployment.id)),
+                job_config: Set(Some(serde_json::json!({}))),
+                execution_order: Set(Some(order as i32)),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+        }
+        let mut service = service_with_docker_handle(db.clone(), disabled_docker_handle()).await?;
+        service.workload_sources = temps_core::WorkloadSources::gated_by(Arc::new(
+            |_: temps_core::WorkloadSourceScope, sources: &[temps_core::WorkloadSource]| {
+                if sources.contains(&temps_core::WorkloadSource::SourceBuild) {
+                    temps_core::GateDecision::Block {
+                        reason: "Nothing is built here".to_string(),
+                    }
+                } else {
+                    temps_core::GateDecision::Allow
+                }
+            },
+        ));
+
+        let error = service
+            .execute_deployment_workflow(deployment.id)
+            .await
+            .expect_err("the deployment must not start");
+
+        assert!(
+            matches!(error, WorkflowExecutionError::SourceRefused { .. }),
+            "{error:?}"
+        );
+        assert!(error.is_workload_outcome());
+        let waiting = deployment_jobs::Entity::find()
+            .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+            .filter(deployment_jobs::Column::Status.eq(JobStatus::Pending))
+            .all(db.as_ref())
+            .await?;
+        assert!(waiting.is_empty(), "{waiting:?}");
         Ok(())
     }
 

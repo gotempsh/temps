@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::services::continued_deployment::continued_image;
+use crate::services::image_trigger_context::{
+    git_deployment_trigger_context, source_bundle_trigger_context,
+};
 use crate::services::workflow_execution_service::WorkflowExecutionService;
 use crate::services::workflow_planner::WorkflowPlanner;
 use sea_orm::{
@@ -1553,19 +1556,8 @@ WHERE d.id = a.deployment_id
         let deployment_config_snapshot = merged_config
             .map(|config| DeploymentConfigSnapshot::from_config(&config, HashMap::new()));
 
-        let trigger = if job.recovery_of_deployment_id.is_some() {
-            "failover_recovery"
-        } else {
-            "node_drain"
-        };
-        let trigger_context = serde_json::json!({
-            "trigger": trigger,
-            "source": "uploaded_source",
-            "redeploy_of_deployment_id": job.source_deployment_id,
-            "recovery_of_deployment_id": job.recovery_of_deployment_id,
-            "bundle_id": metadata.source_bundle_id,
-            "durable_job_id": durable_job_id,
-        });
+        let trigger_context =
+            source_bundle_trigger_context(&job, metadata.source_bundle_id, durable_job_id);
         let new_deployment = deployments::ActiveModel {
             project_id: Set(project.id),
             environment_id: Set(environment.id),
@@ -2443,19 +2435,6 @@ fn git_deployment_duplicate_key(
 /// git-push pipeline, so without it they cannot be told apart afterwards.
 pub(crate) const MANUAL_TRIGGER_CONTEXT_KEY: &str = "manual_trigger";
 
-/// Record in a deployment's trigger context that it was started manually.
-fn mark_manual_trigger(
-    context: &mut serde_json::Map<String, serde_json::Value>,
-    manual_trigger: bool,
-) {
-    if manual_trigger {
-        context.insert(
-            MANUAL_TRIGGER_CONTEXT_KEY.into(),
-            serde_json::Value::Bool(true),
-        );
-    }
-}
-
 fn should_skip_git_push_for_auto_deploy(auto_deploy_enabled: bool, manual_trigger: bool) -> bool {
     !auto_deploy_enabled && !manual_trigger
 }
@@ -2676,30 +2655,7 @@ async fn process_git_push_event(
             rolled_back_from_id: job.rollback_from_deployment_id,
             ..Default::default()
         };
-        let mut trigger_context = if let Some(source_deployment_id) = job.recovery_of_deployment_id
-        {
-            serde_json::json!({
-                "trigger": "failover_recovery",
-                "source": "git",
-                "recovery_of_deployment_id": source_deployment_id,
-            })
-        } else if is_rollback {
-            serde_json::json!({
-                "trigger": "rollback",
-                "source": "rebuild_from_source",
-                "source_deployment_id": job.rollback_from_deployment_id,
-            })
-        } else {
-            serde_json::json!({
-                "trigger": "git_push",
-                "source": "webhook"
-            })
-        };
-
-        if let Some(context) = trigger_context.as_object_mut() {
-            context.insert("durable_job_id".into(), serde_json::json!(durable_job_id));
-            mark_manual_trigger(context, job.manual_trigger);
-        }
+        let trigger_context = git_deployment_trigger_context(&job, durable_job_id);
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,
             project_id: sea_orm::Set(project.id),
@@ -5120,6 +5076,7 @@ mod tests {
             rollback_from_deployment_id: asked_for.as_ref().and_then(|asked| asked.rollback_to),
             target_environment_id: asked_for.as_ref().map(|_| environment.id),
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
             clearance: asked_for
                 .as_ref()
@@ -6112,6 +6069,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -6576,6 +6534,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: target,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -7062,6 +7021,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -7082,17 +7042,6 @@ mod tests {
             git_deployment_duplicate_key(&job, None),
             DeploymentDuplicateKey::Commit(_)
         ));
-    }
-
-    #[test]
-    fn manual_git_deployments_are_marked_in_their_trigger_context() {
-        let mut manual = serde_json::Map::new();
-        mark_manual_trigger(&mut manual, true);
-        assert_eq!(manual[MANUAL_TRIGGER_CONTEXT_KEY], serde_json::json!(true));
-
-        let mut webhook = serde_json::Map::new();
-        mark_manual_trigger(&mut webhook, false);
-        assert!(!webhook.contains_key(MANUAL_TRIGGER_CONTEXT_KEY));
     }
 
     #[test]

@@ -37,6 +37,10 @@ pub enum ExternalServiceError {
         source: Box<EngineError>,
     },
 
+    /// A plugin refuses the image named for a service, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
+
     #[error("Service {id} not found")]
     ServiceNotFound { id: i32 },
 
@@ -737,6 +741,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }

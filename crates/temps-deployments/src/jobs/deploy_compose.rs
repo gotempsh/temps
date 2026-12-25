@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use temps_core::{WorkloadSourceScope, WorkloadSources};
 use temps_database::DbConnection;
 use temps_deployer::compose::{
     ComposeCheckInput, ComposeDeployRequest, ComposeError, ComposeExecutor, ComposeOutputSink,
@@ -257,6 +258,7 @@ pub struct DeployComposeJob {
     retained_failed_stack: AtomicBool,
     /// The optional last check on images, asked before the stack is touched.
     image_admission: Option<Arc<dyn ImageAdmission>>,
+    workload_sources: WorkloadSources,
     /// Unique to this in-memory job construction, including a replay of the
     /// same durable deployment/workflow identifiers.
     secret_generation: String,
@@ -298,6 +300,7 @@ pub struct DeployComposeJobBuilder {
     unsandboxed_services: Vec<String>,
     ready_timeout_secs: Option<u64>,
     image_admission: Option<Arc<dyn ImageAdmission>>,
+    workload_sources: WorkloadSources,
     public_ports: Vec<ComposePublicPort>,
     environment_vars: HashMap<String, String>,
     secrets: HashMap<String, String>,
@@ -339,6 +342,7 @@ impl DeployComposeJobBuilder {
             unsandboxed_services: Vec::new(),
             ready_timeout_secs: None,
             image_admission: None,
+            workload_sources: WorkloadSources::default(),
             public_ports: Vec::new(),
             environment_vars: HashMap::new(),
             secrets: HashMap::new(),
@@ -453,6 +457,12 @@ impl DeployComposeJobBuilder {
         self.unsandboxed_services = services;
         self
     }
+    /// Asked where the images of the stack come from, once they are known.
+    pub fn workload_sources(mut self, sources: WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
+    }
+
     /// Set the plugin asked before the stack starts, when one is registered.
     pub fn image_admission(mut self, admission: Option<Arc<dyn ImageAdmission>>) -> Self {
         self.image_admission = admission;
@@ -524,6 +534,7 @@ impl DeployComposeJobBuilder {
             unsandboxed_services: self.unsandboxed_services,
             ready_timeout_secs: self.ready_timeout_secs,
             image_admission: self.image_admission,
+            workload_sources: self.workload_sources,
             public_ports: self.public_ports,
             environment_vars: self.environment_vars,
             secrets: self.secrets,
@@ -1485,11 +1496,6 @@ impl DeployComposeJob {
         // Nothing exists yet that would need cleaning up, so unlike the later
         // steps this one is dropped when the deployment is cancelled: the
         // environment's next deployment waits for this one's lock.
-        let cancelled = async {
-            while !self.cancellation_requested.load(Ordering::Acquire) {
-                tokio::time::sleep(CANCELLATION_POLL).await;
-            }
-        };
         let explain = self.log_line(
             LogLevel::Info,
             "This Compose stack is being checked before it starts. This can take several minutes.",
@@ -1501,7 +1507,7 @@ impl DeployComposeJob {
         let decision = tokio::select! {
             biased;
             decision = check => decision,
-            () = cancelled => return Err(WorkflowError::WorkflowCancelled),
+            () = self.cancelled() => return Err(WorkflowError::WorkflowCancelled),
         };
         let environment_id = self.environment_id;
         let refusal = match decision {
@@ -1551,6 +1557,53 @@ impl DeployComposeJob {
                     .message()
             )),
         }
+    }
+
+    /// Returns once this deployment is cancelled.
+    async fn cancelled(&self) {
+        while !self.cancellation_requested.load(Ordering::Acquire) {
+            tokio::time::sleep(CANCELLATION_POLL).await;
+        }
+    }
+
+    /// Refuse the stack when one of its images may not be used. Nothing has
+    /// been pulled or stopped yet.
+    async fn check_stack_sources(
+        &self,
+        checked: &temps_deployer::compose::CheckedComposeConfiguration,
+    ) -> Result<(), WorkflowError> {
+        let scope = WorkloadSourceScope {
+            project_id: Some(self.project_id),
+            environment_id: Some(self.environment_id),
+        };
+        // The environment's next deployment waits for this one's lock, so a
+        // cancelled one does not wait for the answer.
+        let answer = tokio::select! {
+            biased;
+            answer = crate::services::deployment_sources::check_stack(
+                &self.workload_sources,
+                scope,
+                checked,
+            ) => answer,
+            () = self.cancelled() => return Err(WorkflowError::WorkflowCancelled),
+        };
+        let Err(refusal) = answer else {
+            return Ok(());
+        };
+        let refusal = refusal.to_string();
+        if let Some(ref log_id) = self.log_id {
+            let _ = self
+                .log_service
+                .log_error(log_id, &format!("ERROR: {refusal}"))
+                .await;
+        }
+        self.record_compose_check(
+            false,
+            Some(temps_presets::compose_check::ComposeCheckErrorClass::PolicyViolation),
+            Some(refusal.clone()),
+        )
+        .await;
+        Err(WorkflowError::JobExecutionFailed(refusal))
     }
 
     async fn execute_locked(
@@ -1784,6 +1837,7 @@ impl DeployComposeJob {
             .await
         {
             Ok(checked) => {
+                self.check_stack_sources(&checked).await?;
                 self.record_compose_check(true, None, None).await;
                 checked
             }
@@ -2349,7 +2403,6 @@ impl DeployComposeJob {
                         .stop(
                             &self.compose_executor,
                             &project_name,
-                            repo_path.as_deref(),
                             Some(compose_file_name),
                             Some(&secret_generation),
                         )

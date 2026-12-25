@@ -98,7 +98,10 @@ pub fn denied_problem(action_name: &str, reason: &str) -> Problem {
     );
     temps_core::error_builder::forbidden()
         .title("Sensitive Action Denied")
-        .detail("This authentication method cannot perform the requested sensitive action")
+        .detail(
+            "This authentication method cannot perform the requested sensitive action. Sign in \
+             to the console and do it there.",
+        )
         .value("error_code", "SENSITIVE_ACTION_DENIED")
         .value("action", action_name)
         .build()

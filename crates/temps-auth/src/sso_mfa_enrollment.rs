@@ -694,16 +694,28 @@ mod tests {
         assert!(fx.reload(admin.id).await.mfa_secret.is_none());
     }
 
-    /// The whole flow: the SSO challenge starts an enrolment, the code from
-    /// it confirms the factor, and only then is a session issued.
     #[tokio::test]
     async fn an_sso_challenge_enrols_and_the_code_completes_the_sign_in() {
+        enrols_from_a_challenge_opened_by(None).await;
+    }
+
+    /// A plugin that signs people in with SAML opens its challenge as `saml`.
+    #[tokio::test]
+    async fn a_saml_challenge_enrols_and_the_code_completes_the_sign_in() {
+        enrols_from_a_challenge_opened_by(Some("saml")).await;
+    }
+
+    /// The whole flow: the challenge starts an enrolment, the code from it
+    /// confirms the factor, and only then is a session issued. `None` is the
+    /// fixture's own provider.
+    async fn enrols_from_a_challenge_opened_by(origin: Option<&str>) {
         let Some(fx) = fixture(true).await else {
             return;
         };
+        let origin = origin.unwrap_or(&fx.sso_origin);
         let admin = fx.admin().await;
         let neighbour = fx.admin().await;
-        let cookie = fx.challenge(admin.id, &fx.sso_origin).await;
+        let cookie = fx.challenge(admin.id, origin).await;
 
         let request = axum::http::Request::builder()
             .method("POST")

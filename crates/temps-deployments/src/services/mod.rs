@@ -10,6 +10,7 @@ pub use temps_nodes::services::compose_placement;
 pub mod container_operations;
 pub mod container_ownership;
 mod continued_deployment;
+pub(crate) mod deployment_sources;
 pub use container_operations::*;
 
 pub mod types;

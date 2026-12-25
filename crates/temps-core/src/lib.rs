@@ -28,6 +28,7 @@ pub mod console_startup;
 pub mod credential_limits;
 pub mod crypto;
 pub mod deployment;
+pub mod detached_write;
 pub mod dns_automation;
 pub mod env_vars_provider;
 pub mod environment_address;
@@ -138,6 +139,7 @@ pub mod worker_shield;
 pub mod worker_sync;
 pub mod workflow_control;
 pub mod workflow_journal;
+pub mod workload_source;
 pub use docker_handle::{
     worker_node_required_problem, DockerHandle, DockerUnavailable, CONTROL_PLANE_DOCKER_REASON,
     WORKER_NODE_REQUIRED_ERROR_CODE, WORKER_NODE_REQUIRED_REMEDY, WORKER_NODE_REQUIRED_TITLE,
@@ -282,6 +284,10 @@ pub use utils::*;
 pub use workflow_control::{
     ActiveWorkflowRuns, StartedWorkflowRun, WorkflowControl, WorkflowControlError, WorkflowDrain,
     WorkflowRunPhase, WorkflowRunState, WorkflowStart,
+};
+pub use workload_source::{
+    ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceGate, WorkloadSourceScope,
+    WorkloadSources,
 };
 
 // Re-export external dependencies

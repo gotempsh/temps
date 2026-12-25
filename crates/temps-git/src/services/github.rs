@@ -88,8 +88,24 @@ pub enum GithubAppServiceError {
     InvalidConfiguration(String),
     #[error("Validation error: {0}")]
     Validation(String),
+    /// A plugin does not accept source code from git, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
     #[error("Other")]
     Other(String),
+}
+
+/// A refusal keeps its own answer; `context` explains anything else.
+pub(crate) fn provider_error(
+    context: &str,
+    error: super::git_provider_manager::GitProviderManagerError,
+) -> GithubAppServiceError {
+    match error {
+        super::git_provider_manager::GitProviderManagerError::SourceRefused(refusal) => {
+            refusal.into()
+        }
+        error => GithubAppServiceError::Other(format!("{context}: {error}")),
+    }
 }
 
 /// Check the JSON GitHub returns when a manifest `code` is converted into a
@@ -1088,9 +1104,7 @@ impl GithubAppService {
                 Some(expires_at),
             )
             .await
-            .map_err(|e| {
-                GithubAppServiceError::Other(format!("Failed to create connection: {}", e))
-            })?;
+            .map_err(|e| provider_error("Failed to create connection", e))?;
 
         // App installations skip the manager's PAT/OAuth token probe. Verify
         // the installation as soon as its connection exists, with a deadline,
@@ -1354,9 +1368,7 @@ impl GithubAppService {
                 false, // not default unless it's the first provider
             )
             .await
-            .map_err(|e| {
-                GithubAppServiceError::Other(format!("Failed to create git provider: {}", e))
-            })?;
+            .map_err(|e| provider_error("Failed to create git provider", e))?;
 
         info!(
             "Created new GitHub App provider: {} for app {}",

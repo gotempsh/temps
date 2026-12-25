@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 
 use crate::private_server::PrivateServerSettings;
 
+mod ai_chat_limits;
 mod env_migration;
 mod error_ingest;
 mod ip_names;
@@ -25,6 +26,7 @@ mod shield;
 mod tests;
 mod unrouted_hosts;
 
+pub use ai_chat_limits::AiChatLimitsSettings;
 pub use env_migration::{
     decide_env_setting_migration, decide_secret_env_migration, record_env_setting_persisted,
     EnvMigrationLedger, EnvSecret, EnvSettingMigratedAudit, EnvSettingMigration,
@@ -42,7 +44,8 @@ pub use otel_backup::{
 pub use security_headers::SecurityHeadersSettings;
 use session_rules::default_session_lifetime_hours;
 pub use session_rules::{
-    DEFAULT_SESSION_LIFETIME_HOURS, SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
+    DEFAULT_SESSION_LIFETIME_HOURS, SESSION_IDLE_MINUTES_MAX, SESSION_IDLE_MINUTES_MIN,
+    SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
 };
 pub use shield::ShieldSettings;
 pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
@@ -390,6 +393,25 @@ pub struct AppSettings {
     /// ([`AppSettings::effective_session_lifetime_hours`]).
     #[serde(default = "default_session_lifetime_hours")]
     pub session_lifetime_hours: u32,
+
+    /// End a console session nobody used for this many minutes. `None` (the
+    /// default) ends sessions only after `session_lifetime_hours`. Applies to
+    /// existing sessions at once. What an open page loads by itself does not
+    /// count as use. A session can end up to two minutes late. Values outside
+    /// [`SESSION_IDLE_MINUTES_MIN`]..=[`SESSION_IDLE_MINUTES_MAX`] are refused
+    /// by the settings API and clamped on read.
+    #[serde(default)]
+    #[schema(minimum = 5, maximum = 10080)]
+    pub session_idle_minutes: Option<u32>,
+
+    /// When `true`, sensitive actions (creating an API key, giving a role,
+    /// deleting an environment, ...) need a second factor from everybody: a
+    /// user without one sets it up first, and an API key or CLI token cannot
+    /// do the ones that hand out access, except that an API key can still
+    /// rotate itself. When `false` (the default), only users who have a second
+    /// factor are asked for it.
+    #[serde(default)]
+    pub require_mfa_for_sensitive_actions: bool,
 
     /// Share verified external-plugin installation counts with the official
     /// registry. Defaults to off; each plugin receives an unlinkable ID.
@@ -820,63 +842,6 @@ impl ClusterDnsSettings {
     /// off and no operator has decided either way.
     pub fn should_enable_for_worker(&self) -> bool {
         !self.enabled && !self.operator_chosen
-    }
-}
-
-/// Bounds on one AI chat turn.
-///
-/// A turn is bounded by TIME rather than by a number of steps. A step count
-/// says nothing about cost or about how long someone has been watching a
-/// spinner, and it cuts short exactly the long, productive turns the chat
-/// exists for. The user can already see each tool call and press Stop; the
-/// deadline is what guarantees an *unattended* turn still ends.
-///
-/// The right value is a property of the model, which is why it is configurable
-/// rather than compiled in: a full alert-suggestion turn takes ~10 minutes
-/// against a slow local model and seconds against a hosted one.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
-pub struct AiChatLimitsSettings {
-    /// How long one turn may run before it is stopped and the partial answer
-    /// returned, in seconds. The user is told the turn was cut short.
-    ///
-    /// Checked between steps, not mid-call: a model round already in flight
-    /// finishes, so a turn can overrun by up to one round. Against a slow
-    /// self-hosted model that is a minute or two. Aborting mid-stream would cut
-    /// the answer off in the middle of a sentence and throw away work already
-    /// paid for, which is worse than a late stop.
-    #[schema(minimum = 30, maximum = 3600, example = 900)]
-    pub turn_timeout_secs: u32,
-}
-
-impl Default for AiChatLimitsSettings {
-    fn default() -> Self {
-        Self {
-            // Generous against a full alert-suggestion turn on a slow local
-            // model (~10 min) while capping what a single message can cost.
-            turn_timeout_secs: 15 * 60,
-        }
-    }
-}
-
-impl AiChatLimitsSettings {
-    /// Lower bound: below this a turn cannot complete even simple tool work,
-    /// so accepting it would just look like the chat is broken.
-    pub const MIN_TURN_TIMEOUT_SECS: u32 = 30;
-    /// Upper bound: an hour of provider calls from one message is already far
-    /// past anything useful, and the value is a cost ceiling.
-    pub const MAX_TURN_TIMEOUT_SECS: u32 = 3600;
-
-    /// The configured timeout, clamped to the supported range.
-    ///
-    /// Clamped rather than trusted: the settings row is JSON that predates this
-    /// field and can be written by any admin, and a zero would otherwise mean
-    /// "every turn times out instantly".
-    pub fn turn_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(
-            self.turn_timeout_secs
-                .clamp(Self::MIN_TURN_TIMEOUT_SECS, Self::MAX_TURN_TIMEOUT_SECS) as u64,
-        )
     }
 }
 
@@ -2758,6 +2723,8 @@ impl Default for AppSettings {
             require_mfa_for_admins: false,
             require_mfa_for_all_users: false,
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
+            session_idle_minutes: None,
+            require_mfa_for_sensitive_actions: false,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
             private_server: PrivateServerSettings::default(),

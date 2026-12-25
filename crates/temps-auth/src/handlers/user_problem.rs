@@ -54,9 +54,12 @@ impl From<UserServiceError> for Problem {
                     .with_title("Database connection error")
                     .with_detail(msg)
             }
-            UserServiceError::Database { reason } => problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database error")
-                .with_detail(reason),
+            UserServiceError::Database { reason } => {
+                error!("Database error: {}", reason);
+                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Database error")
+                    .with_detail(reason)
+            }
             UserServiceError::NotFound(msg) => problem_new(StatusCode::NOT_FOUND)
                 .with_title("User not found")
                 .with_detail(msg),

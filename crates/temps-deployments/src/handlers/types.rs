@@ -732,6 +732,8 @@ pub struct DeploymentJobResponse {
     /// Internal workflow configuration is intentionally redacted. It can
     /// contain legacy plaintext secrets or encrypted secret envelopes.
     pub job_config: Option<serde_json::Value>,
+    // `None` for an API key scoped to one environment, see
+    // `for_one_environment`.
     pub outputs: Option<serde_json::Value>,
     pub dependencies: Option<serde_json::Value>,
     pub execution_order: Option<i32>,
@@ -793,6 +795,22 @@ impl From<temps_entities::deployment_jobs::Model> for DeploymentJobResponse {
             outputs: job.outputs,
             dependencies: job.dependencies,
             execution_order: job.execution_order,
+        }
+    }
+}
+
+impl DeploymentJobResponse {
+    /// The job for a caller confined to one environment. A job's outputs
+    /// describe where the image came from (the deployment that built it, the
+    /// nodes that hold it), which can be another environment's, so they are
+    /// left out as a whole rather than by a list of names that can go stale.
+    /// Its texts can name the image, and with it that deployment.
+    pub(crate) fn for_one_environment(self, others: &crate::jobs::OtherDeployments) -> Self {
+        Self {
+            outputs: None,
+            description: self.description.map(|text| others.unnamed_in(&text)),
+            error_message: self.error_message.map(|text| others.unnamed_in(&text)),
+            ..self
         }
     }
 }

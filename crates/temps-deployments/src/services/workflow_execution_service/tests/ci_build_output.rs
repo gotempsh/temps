@@ -74,6 +74,7 @@ async fn registered_context(
         config.clone(),
     )));
     context.register_service(audit.clone());
+    context.register_service(Arc::new(temps_core::WorkloadSources::default()));
     context.register_service(Arc::new(LogService::new(data_dir.join("logs"))));
     context.register_service(disabled_docker_handle());
     context.register_service(Arc::new(temps_host_policy::HostPolicy::unrestricted()));

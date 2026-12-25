@@ -57,6 +57,17 @@ SELECT sr.id FROM schedule_runs sr
     Ok(existing.map(|row| row.id))
 }
 
+/// What cancelling a backup or a schedule run changed.
+#[derive(Debug)]
+pub struct BackupCancellation {
+    /// Backups that were live and are now failed.
+    pub cancelled: u64,
+    /// Whether this request closed the schedule run.
+    pub run_closed: bool,
+    /// Set when a later step failed: the changes above are kept.
+    pub failure: Option<BackupError>,
+}
+
 impl BackupService {
     /// Paginated run history for a backup schedule (deliverable 1).
     /// List run history for a backup schedule, one row per scheduler tick.
@@ -331,7 +342,7 @@ OFFSET $3
         &self,
         backup_id: i32,
         triggered_by_user_id: Option<i32>,
-    ) -> Result<u64, BackupError> {
+    ) -> Result<BackupCancellation, BackupError> {
         // Verify the backup exists so the caller gets a real 404 (not an
         // "everything looks fine, nothing happened" silent no-op) when the
         // id is wrong. Then delegate to `crate::execution::cancel_backup`
@@ -349,7 +360,7 @@ OFFSET $3
             None => "cancelled".to_string(),
         };
 
-        let rows = crate::execution::cancel_backup(self.db.as_ref(), backup_id, &reason)
+        let cancellation = crate::execution::cancel_backup(self.db.as_ref(), backup_id, &reason)
             .await
             .map_err(|e| BackupError::Internal {
                 message: format!("Failed to cancel backup {}: {}", backup_id, e),
@@ -375,23 +386,31 @@ OFFSET $3
 
         info!(
             backup_id,
-            rows_affected = rows,
+            rows_affected = cancellation.backups.len(),
             triggered_by_user_id = ?triggered_by_user_id,
             "BackupService: cancel_backup completed",
         );
 
-        Ok(rows)
+        Ok(BackupCancellation {
+            cancelled: cancellation.backups.len() as u64,
+            run_closed: cancellation.run_closed,
+            failure: cancellation.failure.map(|e| BackupError::Internal {
+                message: format!(
+                    "Backup {backup_id} was cancelled, but its run was not closed: {e}"
+                ),
+            }),
+        })
     }
 
     /// Cancel every non-terminal child backup belonging to a scheduler run.
-    /// Returns the number of children that were flipped to `failed`. The
+    /// Reports the number of children that were flipped to `failed`. The
     /// parent `schedule_runs.finished_at` is stamped automatically once no
     /// live children remain (which is true after a successful cancel).
     pub async fn cancel_schedule_run(
         &self,
         schedule_run_id: i64,
         triggered_by_user_id: Option<i32>,
-    ) -> Result<u64, BackupError> {
+    ) -> Result<BackupCancellation, BackupError> {
         // Verify the run exists so the caller gets a real 404.
         temps_entities::schedule_runs::Entity::find_by_id(schedule_run_id)
             .one(self.db.as_ref())
@@ -424,7 +443,7 @@ OFFSET $3
         .all(self.db.as_ref())
         .await?;
 
-        let cancelled =
+        let cancellation =
             crate::execution::cancel_schedule_run(self.db.as_ref(), schedule_run_id, &reason)
                 .await
                 .map_err(|e| BackupError::Internal {
@@ -435,6 +454,10 @@ OFFSET $3
         // tasks fire their cancel tokens and exit cleanly.
         let queue = &self.queue;
         for child in live_children {
+            // One that could not be cancelled keeps running.
+            if cancellation.failure.is_some() && !cancellation.backups.contains(&child.id) {
+                continue;
+            }
             if let Err(e) = queue
                 .send(temps_core::Job::BackupCancelRequested(
                     temps_core::BackupCancelRequestedJob {
@@ -454,12 +477,18 @@ OFFSET $3
 
         info!(
             schedule_run_id,
-            cancelled,
+            cancelled = cancellation.backups.len(),
             triggered_by_user_id = ?triggered_by_user_id,
             "BackupService: cancel_schedule_run completed",
         );
 
-        Ok(cancelled)
+        Ok(BackupCancellation {
+            cancelled: cancellation.backups.len() as u64,
+            run_closed: cancellation.run_closed,
+            failure: cancellation.failure.map(|e| BackupError::Internal {
+                message: format!("Schedule run {schedule_run_id} was only partly cancelled: {e}"),
+            }),
+        })
     }
 
     pub async fn run_schedule_now(

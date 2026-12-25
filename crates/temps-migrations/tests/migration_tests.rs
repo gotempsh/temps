@@ -16344,7 +16344,7 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
     // Why it is paused is a later column without a default or a backfill:
     // taking it away and adding it again leaves a paused source paused, for
     // no stated reason, which reads as "a person did".
-    const PAUSE_REASON: &str = "m20261225_000009_image_source_pause_reason";
+    const PAUSE_REASON: &str = "m20261225_000027_image_source_pause_reason";
     db.execute_unprepared(
         "UPDATE environment_image_sources SET paused = true, pause_reason = 'rollback' \
          WHERE environment_id = 9811",

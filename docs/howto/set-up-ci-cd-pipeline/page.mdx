@@ -14,6 +14,7 @@ export const sections = [
   { title: 'Trigger a Git-based deployment', id: 'trigger-a-git-based-deployment' },
   { title: 'GitHub Actions example', id: 'github-actions-example' },
   { title: 'Set up webhooks for notifications', id: 'set-up-webhooks-for-notifications' },
+  { title: 'Scope an API key for deployment', id: 'scope-an-api-key-for-deployment' },
 ]
 
 # Set Up a CI/CD Pipeline
@@ -235,7 +236,7 @@ Webhooks include an HMAC signature for verification. Temps signs the payload wit
 
 On the webhook settings page, click on a webhook to see all delivery attempts. Each entry shows the HTTP status code, response time, and payload. Failed deliveries can be retried manually.
 
-## Scope an API key for deployment
+## Scope an API key for deployment {{ anchor: true, id: 'scope-an-api-key-for-deployment' }}
 
 In **Settings → API Keys → Create API key**, choose a **Deployment scope**
 (project and optionally one environment), **Custom permissions**, and an expiry.
@@ -255,7 +256,7 @@ environment-scoped keys can use explicit endpoints for that environment and the
 pipeline endpoint above. Project-scoped keys can also read (`GET` and `HEAD` only) their
 project's errors, telemetry (logs, traces and metrics), check-in monitors, and
 uptime monitors and incidents; environment-scoped keys cannot. Instance settings,
-credential management, AI/tool APIs, global lists and deployment-by-ID URLs are
+credential management, AI/tool APIs and global lists are
 outside this scope. Permissions still
 limit which operations are allowed. CLI login can read the authenticated owner’s identity at `/user/me`; this does
 not permit account changes. Image, image-upload, source, and static deployments
@@ -264,6 +265,26 @@ through `POST /api/projects/{project_id}/upload/static` for the bound project;
 this does not grant artifact listing or reading, or deployment to another
 environment. Workflow APIs and workflow credential
 issuance remain blocked for both project-scoped and environment-scoped keys.
+
+An environment-scoped key that also has `deployments:read` can follow a
+deployment of its own environment, on exactly these three URLs and only with
+`GET` or `HEAD`:
+
+- `/api/projects/{project_id}/deployments/{deployment_id}`
+- `/api/projects/{project_id}/deployments/{deployment_id}/jobs`
+- `/api/projects/{project_id}/deployments/{deployment_id}/jobs/{job_id}/logs`
+
+A deployment of another environment answers `404`, the same as one that does not
+exist. Job `outputs` are `null` for such a key. When the image was built by another
+deployment (promoted, or reused from an identical build), the answers do not say
+by which. When a container
+of the deployment fails to start, the job log and the failure reason can include
+the last lines it printed.
+
+The project's deployment list, the live log tail, container logs, and
+cancelling, pausing, resuming, promoting, rolling back or tearing down a
+deployment need a project-scoped key.
+
 Scope is immutable; revoke and recreate to
 change it. The API accepts `project_id` and optional `environment_id` at creation.
 Keys expire after 90 days by default, or at the expiry you select.
@@ -278,6 +299,6 @@ The CLI exposes the same boundary:
 
 ```bash
 temps apikeys create --name deploy-preview --role custom \
-  --permissions deployments:create --expires-in 7 \
+  --permissions deployments:create,deployments:read --expires-in 7 \
   --project-id 7 --environment-id 9 --yes
 ```

@@ -8,12 +8,12 @@ use super::token_refresh::BlockedConnection;
 use super::*;
 use sea_orm::sea_query::Expr;
 
-/// What replacing a connection's token did to who may use it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A connection whose token was replaced, and who could use it before.
+#[derive(Clone, Debug)]
 pub struct TokenReplacement {
     pub previous_scope: git_provider_connections::GitConnectionScope,
-    pub scope: git_provider_connections::GitConnectionScope,
-    pub account_name: String,
+    /// The connection as the write left it.
+    pub connection: git_provider_connections::Model,
 }
 
 impl GitProviderManager {
@@ -864,20 +864,26 @@ impl GitProviderManager {
         Ok(data.clone())
     }
 
-    /// Update access token for a connection (for when tokens expire or are rotated)
-    /// Validates the new token before updating the database
+    /// Check a replacement token for a connection (its token expired or was
+    /// rotated) with the provider, and return it ready for
+    /// [`Self::store_replacement_token`].
+    ///
+    /// This waits up to 30 seconds for the provider and writes nothing. Await it
+    /// in the request itself, never on a detached task: a check that outlives
+    /// its request could store its token over one the user entered later.
     ///
     /// An App installation given a token becomes that token's connection:
     /// `replaced_by` owns it, and it is personal until they share it. So does
     /// a connection nobody owns, which is how one is taken over.
-    pub async fn update_connection_token(
+    pub async fn check_replacement_token(
         &self,
         replaced_by: i32,
         connection_id: i32,
         new_access_token: String,
         new_refresh_token: Option<String>,
-    ) -> Result<TokenReplacement, GitProviderManagerError> {
+    ) -> Result<CheckedReplacementToken, GitProviderManagerError> {
         let connection = self.get_connection(connection_id).await?;
+        self.ensure_may_become_active(&connection).await?;
 
         // When updating a connection token, we're providing a PAT, so validate it as a PAT
         // using the /user endpoint, not the /installation/repositories endpoint
@@ -920,17 +926,14 @@ impl GitProviderManager {
                             "New access token validated successfully for connection {}",
                             connection_id
                         );
-                        // Continue to save the token
-                        // Keeps installation_id
-                        return self
-                            .save_updated_connection_token(
-                                new_access_token,
-                                new_refresh_token,
-                                connection_id,
-                                replaced_by,
-                                false,
-                            )
-                            .await;
+                        return Ok(CheckedReplacementToken {
+                            connection_id,
+                            replaced_by,
+                            access_token: new_access_token,
+                            refresh_token: new_refresh_token,
+                            // Only GitHub connections have an installation.
+                            clear_installation_id: false,
+                        });
                     }
                     Ok(false) => {
                         return Err(GitProviderManagerError::InvalidConfiguration(
@@ -1024,26 +1027,28 @@ impl GitProviderManager {
             );
         }
 
-        self.save_updated_connection_token(
-            new_access_token,
-            new_refresh_token,
+        Ok(CheckedReplacementToken {
             connection_id,
             replaced_by,
+            access_token: new_access_token,
+            refresh_token: new_refresh_token,
             clear_installation_id,
-        )
-        .await
+        })
     }
 
-    /// Store a validated token on connection `connection_id`, and say what
-    /// that did to who may use it.
-    async fn save_updated_connection_token(
+    /// Store a checked token, and return the connection as this write left it
+    /// with what that did to who may use it.
+    pub async fn store_replacement_token(
         &self,
-        new_access_token: String,
-        new_refresh_token: Option<String>,
-        connection_id: i32,
-        replaced_by: i32,
-        clear_installation_id: bool,
+        checked: CheckedReplacementToken,
     ) -> Result<TokenReplacement, GitProviderManagerError> {
+        let CheckedReplacementToken {
+            connection_id,
+            replaced_by,
+            access_token: new_access_token,
+            refresh_token: new_refresh_token,
+            clear_installation_id,
+        } = checked;
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
         let encrypted_refresh = if let Some(token) = new_refresh_token {
@@ -1067,17 +1072,29 @@ impl GitProviderManager {
         // The caller's read is older than the validation request. The scope
         // the connection had is read from the row as locked by this write, so
         // a change made meanwhile is not misreported in the audit log.
-        let txn = self.db.begin().await?;
         let not_found = || {
             GitProviderManagerError::ConnectionNotFound(format!(
                 "no git connection with id {connection_id} to store its new token on"
             ))
         };
-        let locked = git_provider_connections::Entity::find_by_id(connection_id)
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .ok_or_else(not_found)?;
+        // This turns the connection on. It may have been turned off since the
+        // token was checked; then whether git is accepted is asked again, with
+        // no transaction open, as the answer can take a while.
+        let mut may_become_active = false;
+        let (txn, locked) = loop {
+            let txn = self.db.begin().await?;
+            let locked = git_provider_connections::Entity::find_by_id(connection_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await?
+                .ok_or_else(not_found)?;
+            if locked.is_active || may_become_active {
+                break (txn, locked);
+            }
+            txn.rollback().await?;
+            self.ensure_may_become_active(&locked).await?;
+            may_become_active = true;
+        };
 
         // Clear installation_id if switching from GitHub App to PAT
         if clear_installation_id {
@@ -1102,18 +1119,16 @@ impl GitProviderManager {
         // caller's read is older than the validation request made since, and a
         // value computed from it could repeat a generation that a refresh has
         // already started from.
-        let result = git_provider_connections::Entity::update_many()
+        let updated = git_provider_connections::Entity::update_many()
             .set(update)
             .col_expr(
                 git_provider_connections::Column::CredentialGeneration,
                 Expr::col(git_provider_connections::Column::CredentialGeneration).add(1),
             )
             .filter(git_provider_connections::Column::Id.eq(connection_id))
-            .exec(&txn)
+            .exec_with_returning(&txn)
             .await?;
-        if result.rows_affected == 0 {
-            return Err(not_found());
-        }
+        let connection = updated.into_iter().next().ok_or_else(not_found)?;
         txn.commit().await?;
 
         tracing::info!(
@@ -1122,12 +1137,7 @@ impl GitProviderManager {
         );
         Ok(TokenReplacement {
             previous_scope: locked.scope,
-            scope: if takes_over {
-                git_provider_connections::GitConnectionScope::Personal
-            } else {
-                locked.scope
-            },
-            account_name: locked.account_name,
+            connection,
         })
     }
 

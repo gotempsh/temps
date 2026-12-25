@@ -13,10 +13,11 @@
 //! mail provider send once per attempt and leave the waiting to the
 //! dispatcher.
 
+use crate::delivery::CLOUD_PROVIDER_TYPE;
 use crate::error::{NotificationError, RequestFailure};
 use crate::security_events::destinations::DeliveryOutcome;
 use crate::services::{CloudNotificationError, EmailDeliveryError, WebhookDeliveryError};
-use crate::telegram::TelegramError;
+use crate::telegram::{TelegramError, TELEGRAM_PROVIDER_TYPE};
 
 const TRY_AGAIN: DeliveryOutcome = DeliveryOutcome::TryAgain { after: None };
 
@@ -66,6 +67,22 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
             | WebhookDeliveryError::NoResolvablePort { .. }
             | WebhookDeliveryError::ClientBuild { .. },
         ) => DeliveryOutcome::GaveUp,
+
+        // Any of them ran out of time. One that may have the message is not sent
+        // it again; one that does not is, unless it makes its own attempts.
+        NotificationError::DeliveryTimeout(timeout)
+        | NotificationError::Webhook(WebhookDeliveryError::TimedOut(timeout))
+        | NotificationError::Telegram(TelegramError::TimedOut(timeout)) => {
+            if timeout.may_have_been_delivered {
+                DeliveryOutcome::TimedOut
+            } else if [TELEGRAM_PROVIDER_TYPE, CLOUD_PROVIDER_TYPE]
+                .contains(&timeout.provider_type.as_str())
+            {
+                DeliveryOutcome::GaveUp
+            } else {
+                TRY_AGAIN
+            }
+        }
 
         // Telegram made its own attempts. A request that may have arrived is
         // the one failure that is not known to be one.

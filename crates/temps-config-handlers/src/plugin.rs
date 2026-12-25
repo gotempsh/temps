@@ -15,6 +15,7 @@ use std::sync::Arc;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
+use temps_core::{WorkloadSourceGate, WorkloadSources};
 use utoipa::{openapi::OpenApi, OpenApi as OpenApiTrait};
 
 use crate::handler::SettingsState;
@@ -91,6 +92,10 @@ impl TempsPlugin for ConfigPlugin {
             ));
             context.register_service(enforced);
 
+            // Held by every service that accepts a workload, and still empty:
+            // a plugin that has something to say registers later.
+            context.register_service(Arc::new(WorkloadSources::default()));
+
             tracing::debug!("Config plugin services registered successfully");
             Ok(())
         })
@@ -133,6 +138,11 @@ impl TempsPlugin for ConfigPlugin {
                         error: format!("failed to initialize cluster CA: {error}"),
                     })?;
                 tracing::info!("Cluster CA is initialized");
+            }
+
+            if let Some(gate) = context.get_service::<dyn WorkloadSourceGate>() {
+                context.require_service::<WorkloadSources>().set_gate(gate);
+                tracing::info!("A plugin decides where workloads may come from");
             }
             Ok(())
         })
@@ -263,6 +273,48 @@ mod tests {
         );
         let config_plugin = ConfigPlugin::new(server_config);
         assert_eq!(config_plugin.name(), "config");
+    }
+
+    /// A plugin registers its gate long after the services that ask it were
+    /// built; without one, those services ask nobody.
+    #[tokio::test]
+    async fn a_gate_another_plugin_registered_reaches_the_services_built_before_it() {
+        use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope};
+
+        let server_config = Arc::new(
+            ServerConfig::new(
+                "127.0.0.1:8000".to_string(),
+                "postgres://localhost/temps".to_string(),
+                None,
+                None,
+            )
+            .expect("valid test server config"),
+        );
+        for with_gate in [false, true] {
+            let registrations = ServiceRegistrationContext::new();
+            let held_by_a_service = WorkloadSources::default();
+            registrations.register_service(Arc::new(held_by_a_service.clone()));
+            if with_gate {
+                let gate: Arc<dyn WorkloadSourceGate> = Arc::new(
+                    |_: WorkloadSourceScope, _: &[WorkloadSource]| GateDecision::Block {
+                        reason: "No".to_string(),
+                    },
+                );
+                registrations.register_service(gate);
+            }
+            ConfigPlugin::new(server_config.clone())
+                .initialize_plugin_services(&registrations.create_plugin_context())
+                .await
+                .expect("initialised");
+            assert_eq!(held_by_a_service.has_gate(), with_gate);
+            assert_eq!(
+                held_by_a_service
+                    .check_for_server(&[WorkloadSource::Git])
+                    .await
+                    .is_err(),
+                with_gate
+            );
+        }
     }
 
     #[test]

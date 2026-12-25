@@ -402,6 +402,7 @@ async fn plan_service_slugs(
         (status = 404, description = "Template or project not found"),
         (status = 409, description = "The idempotency key was used for a different request"),
         (status = 428, description = "A reserved slug requires a recently MFA-verified session"),
+        (status = 422, description = "A plugin does not allow the source of one of the services; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -724,6 +725,7 @@ pub async fn instantiate_template(
     validate_plan_variables(&plan, &secrets)?;
 
     let key = request.idempotency_key.trim();
+    state.engine.check_sources(&plan).await?;
     let (status, response) = store_or_replay(
         &state,
         auth.user_id(),
@@ -758,6 +760,7 @@ pub async fn instantiate_template(
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project group not found"),
         (status = 409, description = "The idempotency key was used for a different request"),
+        (status = 422, description = "A plugin does not allow the source of one of the services; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -859,6 +862,7 @@ pub async fn import_project_services(
     plan.template.name = format!("Import into {}", group.group.name);
 
     let key = request.idempotency_key.trim();
+    state.engine.check_sources(&plan).await?;
     let (status, response) = store_or_replay(
         &state,
         auth.user_id(),

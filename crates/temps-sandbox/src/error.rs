@@ -465,6 +465,12 @@ pub enum SandboxError {
     #[error("Project {project_id} attached to sandbox {sandbox_id} has no active environment")]
     RuntimeEnvironmentNotFound { sandbox_id: String, project_id: i32 },
 
+    /// The sandbox was attached to another project after the caller was
+    /// authorized for the first one. Mapped to HTTP 409. The other project is
+    /// not named: the caller was not checked against it.
+    #[error("Sandbox {sandbox_id} was attached to another project while its runtime variables were being issued; send the request again")]
+    ProjectChanged { sandbox_id: String },
+
     /// Provider credential resolution failed. The reason must never contain
     /// credential values; provider implementations return contextual metadata
     /// only.
@@ -537,6 +543,10 @@ pub enum SandboxError {
         #[source]
         source: temps_config::ConfigServiceError,
     },
+
+    /// A plugin refuses the image of a new sandbox, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
 
     /// The platform settings holding the sandbox limits could not be read, so
     /// a create request cannot be checked against them. Fails closed rather

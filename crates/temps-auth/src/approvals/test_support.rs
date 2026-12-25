@@ -207,15 +207,17 @@ impl GatedRoutes {
         let held = Arc::new(MemoryApprovals::default());
         let authorizer = ScriptedAuthorizer::new(decision);
         let audit = Arc::new(RecordingAudit::default());
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "gated-routes-test",
+        ));
         let state = crate::state::AuthState::new(
             db.clone(),
             audit.clone(),
-            Arc::new(temps_core::EncryptionService::new_from_password(
-                "gated-routes-test",
-            )),
+            encryption.clone(),
             Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])),
             crate::http_test_support::notifications(),
             Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            crate::http_test_support::oidc_service(db.clone(), encryption),
         )
         .with_approval_gate(crate::ApprovalGate::new(
             authorizer.clone(),

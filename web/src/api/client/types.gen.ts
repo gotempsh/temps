@@ -3571,6 +3571,15 @@ export type AppSettings = {
      * up with a password alone.
      */
     require_mfa_for_all_users?: boolean;
+    /**
+     * When `true`, sensitive actions (creating an API key, giving a role,
+     * deleting an environment, ...) need a second factor from everybody: a
+     * user without one sets it up first, and an API key or CLI token cannot
+     * do the ones that hand out access, except that an API key can still
+     * rotate itself. When `false` (the default), only users who have a second
+     * factor are asked for it.
+     */
+    require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
@@ -3581,6 +3590,15 @@ export type AppSettings = {
      * Self-recorded like `console_version`: never in or through the API.
      */
     serve_profile?: string | null;
+    /**
+     * End a console session nobody used for this many minutes. `None` (the
+     * default) ends sessions only after `session_lifetime_hours`. Applies to
+     * existing sessions at once. What an open page loads by itself does not
+     * count as use. A session can end up to two minutes late. Values outside
+     * [`SESSION_IDLE_MINUTES_MIN`]..=[`SESSION_IDLE_MINUTES_MAX`] are refused
+     * by the settings API and clamped on read.
+     */
+    session_idle_minutes?: number | null;
     /**
      * How long a console session lasts after sign-in, in hours. Applies to
      * sessions issued after a change; existing sessions keep the expiry
@@ -3826,11 +3844,19 @@ export type AppSettingsResponse = {
     require_mfa_for_admins: boolean;
     /**
      * When enabled, everybody needs a second factor to sign in. Whoever has
-     * none sets it up while signing in, and sessions that began without one
+     * none sets it up while signing in; with `require_mfa_for_admins` on too,
+     * an administrator can do that only through single sign-on. Sessions that began without one
      * stop working. API keys and existing CLI logins are not affected; a new
      * one approved in the browser needs one too.
      */
     require_mfa_for_all_users: boolean;
+    /**
+     * When enabled, sensitive actions need a second factor from everybody:
+     * a user without one sets it up first, and API keys and CLI tokens
+     * cannot do the ones that hand out access, except that an API key can
+     * still rotate itself.
+     */
+    require_mfa_for_sensitive_actions: boolean;
     /**
      * Revision of these settings. Send it back as `expected_revision` when
      * saving, so a save made by someone else since this read is not
@@ -3846,6 +3872,13 @@ export type AppSettingsResponse = {
      * `GET /settings/update` reports as the authoritative answer.
      */
     self_update: SelfUpdateSettings;
+    /**
+     * Minutes a console session may go unused before it ends (5 to 10080),
+     * or null for no limit. Applies to existing sessions at once. Use is
+     * recorded every 30 seconds, and what a page loads within a minute of
+     * the last input counts, so a session can end up to two minutes late.
+     */
+    session_idle_minutes?: number | null;
     /**
      * How long a console session lasts after sign-in, in hours (1 to 2160,
      * default 168). Applies to sessions issued after a change.
@@ -51347,6 +51380,12 @@ export type UserSessionResponse = {
     expires_at: string;
     id: number;
     /**
+     * When somebody last used the session, to the minute. What an open page
+     * loads by itself does not count. For a session issued before this was
+     * recorded and not used since, the time of the update that added it.
+     */
+    last_seen_at: string;
+    /**
      * The single sign-on provider the session was opened through, if any.
      */
     sso_provider_id?: number | null;
@@ -53881,6 +53920,15 @@ export type AppSettingsWritable = {
      * up with a password alone.
      */
     require_mfa_for_all_users?: boolean;
+    /**
+     * When `true`, sensitive actions (creating an API key, giving a role,
+     * deleting an environment, ...) need a second factor from everybody: a
+     * user without one sets it up first, and an API key or CLI token cannot
+     * do the ones that hand out access, except that an API key can still
+     * rotate itself. When `false` (the default), only users who have a second
+     * factor are asked for it.
+     */
+    require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
@@ -53891,6 +53939,15 @@ export type AppSettingsWritable = {
      * Self-recorded like `console_version`: never in or through the API.
      */
     serve_profile?: string | null;
+    /**
+     * End a console session nobody used for this many minutes. `None` (the
+     * default) ends sessions only after `session_lifetime_hours`. Applies to
+     * existing sessions at once. What an open page loads by itself does not
+     * count as use. A session can end up to two minutes late. Values outside
+     * [`SESSION_IDLE_MINUTES_MIN`]..=[`SESSION_IDLE_MINUTES_MAX`] are refused
+     * by the settings API and clamped on read.
+     */
+    session_idle_minutes?: number | null;
     /**
      * How long a console session lasts after sign-in, in hours. Applies to
      * sessions issued after a change; existing sessions keep the expiry
@@ -55963,6 +56020,10 @@ export type PatchAdminGateErrors = {
      * Env-overridden or would lock out caller
      */
     409: unknown;
+    /**
+     * This installation asks for the second factor before the rules change; nothing was saved
+     */
+    428: unknown;
 };
 
 export type PatchAdminGateResponses = {
@@ -65598,7 +65659,16 @@ export type ListScheduleRunJobsData = {
     path: {
         id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Page number (1-based, defaults to 1).
+         */
+        page?: number;
+        /**
+         * Items per page (defaults to 50, clamped to 200 if > 200).
+         */
+        page_size?: number;
+    };
     url: '/backups/schedule-runs/{id}/jobs';
 };
 
@@ -71910,10 +71980,16 @@ export type CreateServiceErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateServiceError = CreateServiceErrors[keyof CreateServiceErrors];
 
 export type CreateServiceResponses = {
     /**
@@ -72431,10 +72507,16 @@ export type UpdateServiceErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type UpdateServiceError = UpdateServiceErrors[keyof UpdateServiceErrors];
 
 export type UpdateServiceResponses = {
     /**
@@ -74779,10 +74861,16 @@ export type UpgradeServiceErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type UpgradeServiceError = UpgradeServiceErrors[keyof UpgradeServiceErrors];
 
 export type UpgradeServiceResponses = {
     /**
@@ -75743,6 +75831,10 @@ export type StartPgUpgradeErrors = {
      */
     412: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal error
      */
     500: unknown;
@@ -76465,10 +76557,16 @@ export type ActivateConnectionErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type ActivateConnectionError = ActivateConnectionErrors[keyof ActivateConnectionErrors];
 
 export type ActivateConnectionResponses = {
     /**
@@ -76910,6 +77008,10 @@ export type UpdateConnectionTokenErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git, so a connection that is off cannot be turned on
+     */
+    422: ProblemDetails;
+    /**
      * Git provider rate limit exceeded
      */
     429: unknown;
@@ -76918,6 +77020,8 @@ export type UpdateConnectionTokenErrors = {
      */
     500: unknown;
 };
+
+export type UpdateConnectionTokenError = UpdateConnectionTokenErrors[keyof UpdateConnectionTokenErrors];
 
 export type UpdateConnectionTokenResponses = {
     /**
@@ -77016,10 +77120,16 @@ export type CreateGitProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGitProviderError = CreateGitProviderErrors[keyof CreateGitProviderErrors];
 
 export type CreateGitProviderResponses = {
     /**
@@ -77051,10 +77161,16 @@ export type CreateBitbucketProviderErrors = {
      */
     403: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateBitbucketProviderError = CreateBitbucketProviderErrors[keyof CreateBitbucketProviderErrors];
 
 export type CreateBitbucketProviderResponses = {
     /**
@@ -77086,10 +77202,16 @@ export type CreateGenericProviderErrors = {
      */
     403: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGenericProviderError = CreateGenericProviderErrors[keyof CreateGenericProviderErrors];
 
 export type CreateGenericProviderResponses = {
     /**
@@ -77121,10 +77243,16 @@ export type CreateGiteaPatProviderErrors = {
      */
     403: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGiteaPatProviderError = CreateGiteaPatProviderErrors[keyof CreateGiteaPatProviderErrors];
 
 export type CreateGiteaPatProviderResponses = {
     /**
@@ -77183,10 +77311,16 @@ export type CreateGithubPatProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGithubPatProviderError = CreateGithubPatProviderErrors[keyof CreateGithubPatProviderErrors];
 
 export type CreateGithubPatProviderResponses = {
     /**
@@ -77214,10 +77348,16 @@ export type CreateGitlabOauthProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGitlabOauthProviderError = CreateGitlabOauthProviderErrors[keyof CreateGitlabOauthProviderErrors];
 
 export type CreateGitlabOauthProviderResponses = {
     /**
@@ -77245,10 +77385,16 @@ export type CreateGitlabPatProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGitlabPatProviderError = CreateGitlabPatProviderErrors[keyof CreateGitlabPatProviderErrors];
 
 export type CreateGitlabPatProviderResponses = {
     /**
@@ -77357,10 +77503,16 @@ export type ActivateProviderErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type ActivateProviderError = ActivateProviderErrors[keyof ActivateProviderErrors];
 
 export type ActivateProviderResponses = {
     /**
@@ -77569,10 +77721,16 @@ export type StartGitProviderOauthErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type StartGitProviderOauthError = StartGitProviderOauthErrors[keyof StartGitProviderOauthErrors];
 
 export type ListRepositoriesByProviderData = {
     body?: never;
@@ -89636,7 +89794,13 @@ export type ImportProjectServicesErrors = {
      * The idempotency key was used for a different request
      */
     409: unknown;
+    /**
+     * A plugin does not allow the source of one of the services; nothing was created
+     */
+    422: ProblemDetails;
 };
+
+export type ImportProjectServicesError = ImportProjectServicesErrors[keyof ImportProjectServicesErrors];
 
 export type ImportProjectServicesResponses = {
     /**
@@ -90075,6 +90239,10 @@ export type CreateProjectErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created
+     */
+    422: ProblemDetails;
+    /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
@@ -90083,6 +90251,8 @@ export type CreateProjectErrors = {
      */
     500: unknown;
 };
+
+export type CreateProjectError = CreateProjectErrors[keyof CreateProjectErrors];
 
 export type CreateProjectResponses = {
     /**
@@ -90199,6 +90369,10 @@ export type CreateProjectFromTemplateErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created
+     */
+    422: ProblemDetails;
+    /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
@@ -90207,6 +90381,8 @@ export type CreateProjectFromTemplateErrors = {
      */
     500: unknown;
 };
+
+export type CreateProjectFromTemplateError = CreateProjectFromTemplateErrors[keyof CreateProjectFromTemplateErrors];
 
 export type CreateProjectFromTemplateResponses = {
     /**
@@ -90911,10 +91087,16 @@ export type TriggerProjectPipelineErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type TriggerProjectPipelineError = TriggerProjectPipelineErrors[keyof TriggerProjectPipelineErrors];
 
 export type TriggerProjectPipelineResponses = {
     /**
@@ -97913,6 +98095,10 @@ export type CreateDeploymentTokenErrors = {
      */
     409: unknown;
     /**
+     * This installation asks for the second factor before a token is created; nothing was created
+     */
+    428: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -98052,6 +98238,10 @@ export type UpdateDeploymentTokenErrors = {
      * Token with this name already exists
      */
     409: unknown;
+    /**
+     * This installation asks for the second factor before a token can do more or last longer; nothing was changed
+     */
+    428: unknown;
     /**
      * Internal server error
      */
@@ -98733,10 +98923,16 @@ export type PromoteDeploymentErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type PromoteDeploymentError = PromoteDeploymentErrors[keyof PromoteDeploymentErrors];
 
 export type PromoteDeploymentResponses = {
     /**
@@ -98825,10 +99021,16 @@ export type RollbackToDeploymentErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type RollbackToDeploymentError = RollbackToDeploymentErrors[keyof RollbackToDeploymentErrors];
 
 export type RollbackToDeploymentResponses = {
     /**
@@ -102065,10 +102267,16 @@ export type DeployFromImageErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type DeployFromImageError = DeployFromImageErrors[keyof DeployFromImageErrors];
 
 export type DeployFromImageResponses = {
     /**
@@ -102135,10 +102343,16 @@ export type DeployFromImageUploadErrors = {
      */
     413: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type DeployFromImageUploadError = DeployFromImageUploadErrors[keyof DeployFromImageUploadErrors];
 
 export type DeployFromImageUploadResponses = {
     /**
@@ -102234,7 +102448,13 @@ export type DeployFromUploadedSourceErrors = {
      * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
+    /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
 };
+
+export type DeployFromUploadedSourceError = DeployFromUploadedSourceErrors[keyof DeployFromUploadedSourceErrors];
 
 export type DeployFromUploadedSourceResponses = {
     /**
@@ -119604,6 +119824,10 @@ export type UpdateSettingsErrors = {
      */
     409: unknown;
     /**
+     * Loosening a sign-in rule needs the second factor on this installation; nothing was saved
+     */
+    428: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -120526,6 +120750,10 @@ export type MintEnrollmentTokenErrors = {
      */
     403: unknown;
     /**
+     * This installation asks for the second factor before a machine can be let in; nothing was created
+     */
+    428: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -120627,6 +120855,10 @@ export type GenerateJoinTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * This installation asks for the second factor before a machine can be let in; nothing was created
+     */
+    428: unknown;
     /**
      * Internal server error
      */
@@ -124842,10 +125074,16 @@ export type InstantiateTemplateErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow the source of one of the services; nothing was created
+     */
+    422: ProblemDetails;
+    /**
      * A reserved slug requires a recently MFA-verified session
      */
     428: unknown;
 };
+
+export type InstantiateTemplateError = InstantiateTemplateErrors[keyof InstantiateTemplateErrors];
 
 export type InstantiateTemplateResponses = {
     /**
@@ -125195,6 +125433,10 @@ export type CreateUserErrors = {
      * An account already uses that email address, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
+    /**
+     * This installation asks for the second factor before creating a user
+     */
+    428: unknown;
     /**
      * Internal server error
      */
@@ -125744,6 +125986,10 @@ export type UpdateUserErrors = {
      */
     409: unknown;
     /**
+     * This installation asks for the second factor before changing somebody's email address (`STEP_UP_REQUIRED`)
+     */
+    428: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -125784,7 +126030,7 @@ export type ResetUserMfaErrors = {
      */
     404: unknown;
     /**
-     * User is deleted, has no MFA enrolled, or is the only administrator who can sign in, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
+     * User is deleted, has no MFA enrolled, or is the only administrator who has MFA while require_mfa_for_all_users and require_mfa_for_admins are on, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
     /**
@@ -125887,6 +126133,10 @@ export type RestoreUserErrors = {
      * The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again
      */
     409: unknown;
+    /**
+     * This installation asks for the second factor before restoring a user (`STEP_UP_REQUIRED`)
+     */
+    428: unknown;
     /**
      * Internal server error
      */
@@ -126405,9 +126655,9 @@ export type CreateSandboxErrors = {
      */
     401: unknown;
     /**
-     * Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows
+     * Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows; or a plugin does not allow the image or the snapshot
      */
-    422: unknown;
+    422: ProblemDetails;
     /**
      * Internal server error
      */
@@ -128118,7 +128368,7 @@ export type SandboxIssueRuntimeEnvironmentErrors = {
      */
     400: unknown;
     /**
-     * Plaintext secret access is not permitted
+     * Neither sandboxes:runtime_environment nor secrets:read is held, or the caller's role on the project does not include it
      */
     403: unknown;
     /**

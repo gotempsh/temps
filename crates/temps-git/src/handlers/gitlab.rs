@@ -6,16 +6,19 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Redirect,
     routing::post,
-    Router,
+    Extension, Router,
 };
 use bytes::Bytes;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{new as problem_new, Problem};
+use temps_core::RequestMetadata;
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
+use super::connection_audit::{callback_context, record_connection_change, stored_tokens};
 use super::types::GitAppState as AppState;
 
 pub fn configure_routes() -> Router<Arc<AppState>> {
@@ -387,6 +390,7 @@ async fn gitlab_webhook_events(
 /// Handle GitLab OAuth callback
 async fn gitlab_oauth_callback(
     State(state): State<Arc<AppState>>,
+    metadata: Option<Extension<RequestMetadata>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Redirect, Problem> {
     if let Some(url) = state
@@ -424,21 +428,35 @@ async fn gitlab_oauth_callback(
         .await?;
 
     // Handle the OAuth callback
-    let connection = state
-        .git_provider_manager
-        .handle_oauth_callback(
-            provider_id,
-            code,
-            oauth_state,
-            user_id,
-            None, // host_override - not needed as we use external_url from config
+    let context = callback_context(
+        user_id,
+        metadata.as_ref().map(|Extension(metadata)| metadata),
+    );
+    let operation = format!("connect git provider {provider_id}");
+    let task_state = state.clone();
+    let connection = run_to_completion(operation, async move {
+        let connection = task_state
+            .git_provider_manager
+            .handle_oauth_callback(
+                provider_id,
+                code,
+                oauth_state,
+                user_id,
+                None, // host_override - not needed as we use external_url from config
+            )
+            .await
+            .map_err(Problem::from)?;
+        record_connection_change(
+            &task_state,
+            context,
+            "GIT_CONNECTION_CREATED",
+            &connection,
+            stored_tokens(&connection),
         )
-        .await
-        .map_err(|e| {
-            problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("OAuth Callback Failed")
-                .with_detail(format!("Failed to handle GitLab OAuth callback: {}", e))
-        })?;
+        .await;
+        Ok(connection)
+    })
+    .await?;
 
     info!(
         "Successfully created GitLab connection for user {} with account {}",
@@ -770,5 +788,56 @@ mod tests {
         });
         assert_eq!(super::pushed_commit(&annotated), "");
         assert_eq!(super::pushed_commit(&serde_json::json!({})), "");
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+
+    use super::*;
+
+    /// Whoever comes back from GitLab is told that git is off, as before they
+    /// went there, and not that the server failed.
+    #[tokio::test]
+    async fn a_callback_that_a_plugin_refuses_is_a_422_with_its_reason() {
+        let started = temps_entities::oauth_states::Model {
+            id: 1,
+            state: "test-state".to_string(),
+            user_id: 5,
+            provider_id: 7,
+            connection_id: None,
+            callback_base_url: None,
+            created_at: chrono::Utc::now(),
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+        };
+        let database =
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([[started]]);
+        let mut state =
+            Arc::unwrap_or_clone(crate::handlers::public_route_tests::state_over(database));
+        state.git_provider_manager = Arc::new(
+            state
+                .git_provider_manager
+                .as_ref()
+                .clone()
+                .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                    |_: WorkloadSourceScope, _: &[WorkloadSource]| GateDecision::Block {
+                        reason: "Git is off".to_string(),
+                    },
+                ))),
+        );
+        let problem = gitlab_oauth_callback(
+            State(Arc::new(state)),
+            None,
+            Query(HashMap::from([
+                ("code".to_string(), "example-code".to_string()),
+                ("state".to_string(), "test-state".to_string()),
+            ])),
+        )
+        .await
+        .expect_err("must be refused");
+        assert_eq!(problem.status_code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(problem.body["detail"], "Git is off");
     }
 }

@@ -450,3 +450,48 @@ test('an edit typed while "Load latest" is reading stays as the draft', async ()
     api.restore()
   }
 })
+
+test('a failed refresh keeps the last known sandbox status and says so', async () => {
+  let answer = () => jsonResponse({ detail: 'proxy restarting' }, 503)
+  const api = mockApi({
+    'GET /v1/sandboxes/resource-defaults': () =>
+      jsonResponse({
+        host_cpu_cores: 2,
+        host_memory_mb: 2048,
+        agent_cpu: 1,
+        agent_memory_mb: 1024,
+      }),
+    'GET /settings/sandbox-status': () => answer(),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  client.setQueryData(['platform-settings'], {
+    agent_sandbox: { sandbox_backend: 'docker' },
+  })
+  const status = {
+    docker_available: true,
+    image_ready: true,
+    image_name: 'sandbox:latest',
+    firecracker_available: false,
+  }
+  client.setQueryData(['sandbox-status'], status)
+  try {
+    const view = render(settingsTree(client))
+    const refresh = view.getByRole('button', { name: 'Refresh Docker status' })
+    fireEvent.click(refresh)
+    await view.findByText('Docker status unavailable')
+    expect(view.getByText('Docker: connected')).toBeTruthy()
+    expect(client.getQueryData<typeof status>(['sandbox-status'])).toEqual(
+      status
+    )
+
+    answer = () => jsonResponse(status)
+    fireEvent.click(refresh)
+    await waitFor(() =>
+      expect(view.queryByText('Docker status unavailable')).toBeNull()
+    )
+  } finally {
+    api.restore()
+  }
+})

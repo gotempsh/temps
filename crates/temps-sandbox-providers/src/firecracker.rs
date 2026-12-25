@@ -3151,6 +3151,13 @@ impl SandboxProvider for FirecrackerSandboxProvider {
         }
     }
 
+    async fn default_image(
+        &self,
+        _config: &SandboxCreateConfig,
+    ) -> Result<Option<super::DefaultImage>, AgentError> {
+        Ok(Some(super::DefaultImage::of_release(DEFAULT_IMAGE)))
+    }
+
     async fn image_status(&self) -> Result<(bool, String), AgentError> {
         // Rootfs conversion is lazy and per-image; the backend itself being
         // provisioned is the meaningful readiness signal here.
