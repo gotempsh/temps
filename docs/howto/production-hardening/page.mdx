@@ -123,7 +123,7 @@ Temps encrypts stored secrets (environment variables, provider credentials, mana
 `<data_dir>` is `TEMPS_DATA_DIR` (or `--data-dir`), which defaults to `~/.temps` for the user running Temps. Both files are created with mode `0600` on first start.
 
 <Warning>
-If `encryption_key` is missing at startup, Temps generates a **new** key without warning. Everything encrypted with the old key can then no longer be decrypted. Back up both files somewhere other than the server, and restore them before starting Temps on a rebuilt host.
+Without `encryption_key`, nothing encrypted with it can be read. If the file is missing and the database already holds encrypted values, Temps refuses to start instead of creating a new key. Back up both files somewhere other than the server, and restore them before starting Temps on a rebuilt host.
 </Warning>
 
 - Store a copy in your password manager or secrets store. Treat it like a database root password.

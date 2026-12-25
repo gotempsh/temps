@@ -290,6 +290,8 @@ impl ProxyCommand {
             );
         }
 
+        // `ServerConfig::new` creates a missing encryption key.
+        crate::server_secrets::refuse_new_key_blocking(&database_url, std::time::Duration::ZERO)?;
         let serve_config = Arc::new(temps_config::ServerConfig::new(
             self.address.clone(),
             database_url.clone(),

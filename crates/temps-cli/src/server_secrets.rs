@@ -190,6 +190,8 @@ pub(crate) enum ServerSecretsError {
         path: PathBuf,
         environment: String,
     },
+    #[error(transparent)]
+    KeyMissing(#[from] Box<temps_config::MissingKeyError>),
     #[error(
         "Could not read the encryption key for data directory {} ({environment}): {source}",
         data_dir.display()
@@ -322,10 +324,17 @@ impl ServerKey {
 /// this shell sets is used, since which key is right cannot be told.
 /// Otherwise it is resolved as `temps serve` would on this host, creating a
 /// missing one.
-pub(crate) fn encryption_key(
+pub(crate) async fn encryption_key(
     data_dir: &Path,
     database: &ResolvedDatabaseUrl,
 ) -> Result<ServerKey, ServerSecretsError> {
+    // Only here can the command create a key: an installed server's is read,
+    // never created.
+    if matches!(installed_server(database), InstalledServer::Other) {
+        temps_config::refuse_new_key_over_encrypted_values(data_dir, database.url())
+            .await
+            .map_err(Box::new)?;
+    }
     encryption_key_in(data_dir, database, shell_secret_variables())
 }
 
@@ -444,6 +453,33 @@ fn service_encryption_key(
             source: Box::new(source),
         }),
     }
+}
+
+/// Before a server process creates its key: fail when the key is missing and
+/// the database holds values encrypted with it. Waits `database_wait` for the
+/// database, and touches it only when there is no key.
+pub(crate) fn refuse_new_key_blocking(
+    database_url: &str,
+    database_wait: std::time::Duration,
+) -> anyhow::Result<()> {
+    // Without a data directory the server refuses to start by itself.
+    let Some(data_dir) = temps_config::data_dir_from_environment() else {
+        return Ok(());
+    };
+    if !temps_config::would_create_key(&data_dir)? {
+        return Ok(());
+    }
+    // A runtime of its own: the server builds the one it keeps later.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        if !database_wait.is_zero() {
+            temps_database::wait_for_database(database_url, database_wait).await?;
+        }
+        temps_config::refuse_new_key_over_encrypted_values(&data_dir, database_url).await?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]

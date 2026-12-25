@@ -9,6 +9,7 @@ pub mod domain_ownership;
 pub mod enrollment_tokens;
 mod installation_secrets;
 pub mod loopback_reservation;
+mod missing_key;
 pub mod node_client;
 pub mod onboarding;
 pub mod otel_export;
@@ -65,15 +66,16 @@ pub use installation_secrets::{
     InstallationSecretsInspection, SecretSource, AUTH_SECRET_ENV, AUTH_SECRET_FILE_ENV,
     ENCRYPTION_KEY_ENV, ENCRYPTION_KEY_FILE_ENV, STATELESS_ENV,
 };
+pub use missing_key::{refuse_new_key_over_encrypted_values, would_create_key, MissingKeyError};
 pub use retention::{settings_retention_resolver, RETENTION_REFRESH_INTERVAL};
 pub use service::{
-    anonymous_telemetry_preference, installation_mode, stateless_instance_id,
-    stateless_telemetry_anonymous_id, stored_clickhouse_compression, CloudExternalUrl,
-    ClusterCaRotationResult, ClusterNetworkState, ConfigService, ConfigServiceError,
-    EffectiveTelemetryPolicies, InstallationMode, RetentionPolicy, SecuritySettingValues,
-    SecuritySettingsRecorder, ServerConfig, SettingsRevisionCheck, SettingsUpdateResult,
-    TrustedPrivateNetworksIntent, TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE,
-    PIPELINE_LOGS_DIR_NAME,
+    anonymous_telemetry_preference, data_dir_from_environment, installation_mode,
+    stateless_instance_id, stateless_telemetry_anonymous_id, stored_clickhouse_compression,
+    CloudExternalUrl, ClusterCaRotationResult, ClusterNetworkState, ConfigService,
+    ConfigServiceError, EffectiveTelemetryPolicies, InstallationMode, RetentionPolicy,
+    SecuritySettingValues, SecuritySettingsRecorder, ServerConfig, SettingsRevisionCheck,
+    SettingsUpdateResult, TrustedPrivateNetworksIntent, TrustedProxyRangesIntent, AUTH_SECRET_FILE,
+    ENCRYPTION_KEY_FILE, PIPELINE_LOGS_DIR_NAME,
 };
 // Used by the settings handlers in `temps-config-handlers`.
 pub use service::{

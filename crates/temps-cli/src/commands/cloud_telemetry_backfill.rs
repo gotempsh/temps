@@ -200,7 +200,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     // After the mode checks, which only read, so a run they reject creates
     // no secret files; before migrations, so a missing or malformed key
     // fails with nothing changed.
-    let key = crate::server_secrets::encryption_key(&data_dir, &database)?;
+    let key = crate::server_secrets::encryption_key(&data_dir, &database).await?;
     key.announce();
     let encryption = Arc::new(key.into_encryption()?);
     if !stateless {

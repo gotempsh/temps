@@ -765,6 +765,11 @@ impl ServeCommand {
 
         let external_plugin_registry = temps_external_plugins::catalog::RegistryConfig::default();
 
+        // `ServerConfig::new` creates a missing encryption key.
+        crate::server_secrets::refuse_new_key_blocking(
+            &database_url,
+            std::time::Duration::from_secs(self.database_startup_wait),
+        )?;
         let serve_config = temps_config::ServerConfig::new(
             effective_proxy_address,
             database_url.clone(),

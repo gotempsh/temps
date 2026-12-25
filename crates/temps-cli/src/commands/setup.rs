@@ -1732,15 +1732,6 @@ impl SetupCommand {
 
         print_info("Data directory", &data_dir.display().to_string());
 
-        // Setup encryption key
-        let encryption_key = setup_encryption_key(&data_dir)?;
-        let encryption_service = std::sync::Arc::new(
-            EncryptionService::new(&encryption_key)
-                .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
-        );
-
-        print_success("Encryption key configured");
-
         // Check for GeoLite2 database
         let geolite2_exists = check_geolite2_database(&data_dir);
 
@@ -1830,6 +1821,20 @@ impl SetupCommand {
             }
         };
         print_success("Database connected and migrations applied");
+
+        // After connecting: a missing key is not replaced when the database
+        // already holds values encrypted with it.
+        rt.block_on(temps_config::refuse_new_key_over_encrypted_values(
+            &data_dir,
+            &database_url,
+        ))?;
+        let encryption_key = setup_encryption_key(&data_dir)?;
+        let encryption_service = std::sync::Arc::new(
+            EncryptionService::new(&encryption_key)
+                .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
+        );
+
+        print_success("Encryption key configured");
 
         let existing_app_settings = rt.block_on(load_existing_app_settings(db.as_ref()))?;
         self.resolve_acme_contact(
