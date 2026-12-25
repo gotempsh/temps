@@ -556,6 +556,36 @@ fn rows_from_before_the_extent_was_recorded_raise_and_close_nothing() {
     assert!(matches!(after_mark.episode, Episode::Opened { .. }));
 }
 
+/// An address that broke while it was open on a network only lost no
+/// internet: once it opens inside for everyone, its outage is over.
+#[test]
+fn a_break_remembers_who_the_address_was_open_to() {
+    let open_to = |extent| {
+        BTreeMap::from([(
+            "a.example.com".to_string(),
+            Recorded {
+                from: None,
+                reachable: true,
+                extent: Some(extent),
+            },
+        )])
+    };
+    let broken = judged(&[broken("a.example.com")]);
+    let opens_inside = judged(&[inside("a.example.com", true)]);
+
+    let network = plan(&open_to(ReachExtent::Network), &broken, |_| true);
+    assert_eq!(network.changes[0].extent, Some(ReachExtent::Network));
+    let back = plan(&network.after, &opens_inside, |_| true);
+    assert_eq!(back.forget, vec!["a.example.com".to_string()]);
+    assert_eq!(back.episode, Episode::Closed);
+
+    let internet = plan(&open_to(ReachExtent::Internet), &broken, |_| true);
+    assert_eq!(internet.changes[0].extent, Some(ReachExtent::Internet));
+    let still = plan(&internet.after, &opens_inside, |_| true);
+    assert!(still.forget.is_empty());
+    assert_eq!(still.episode, Episode::Unchanged);
+}
+
 /// An address made private on purpose is reachable for its audience, and is
 /// not later mistaken for one that was public.
 #[test]
@@ -2372,6 +2402,22 @@ async fn an_upgrade_raises_no_alarm_for_addresses_that_moved_inside_before_it() 
 
     // What the console reads says so on the address that broke, and not on
     // the one that was only ever inside.
+    // Pointed at the server's own loopback, it has no private network, and
+    // its check failing or not running leaves it nobody who can open it.
+    let mut on_loopback = broken("moved.example.com");
+    for state in [InternalState::NotReachable, InternalState::NotChecked] {
+        on_loopback.internal = Some(InternalReach {
+            state,
+            extent: Some(ReachExtent::ThisComputer),
+            url: None,
+            reason: String::new(),
+            action: None,
+        });
+        let mut judged = [on_loopback.clone()];
+        mark_lost_internet(&db, environment_id, &mut judged).await;
+        assert!(judged[0].lost_internet_at.is_some(), "{state:?}");
+    }
+
     let mut judged = inside_both.clone();
     mark_lost_internet(&db, environment_id, &mut judged).await;
     assert!(judged[0].lost_internet_at.is_some());
@@ -2385,4 +2431,38 @@ async fn an_upgrade_raises_no_alarm_for_addresses_that_moved_inside_before_it() 
     let mut judged = public.clone();
     mark_lost_internet(&db, environment_id, &mut judged).await;
     assert!(judged.iter().all(|a| a.lost_internet_at.is_none()));
+}
+
+/// An address that broke while it was private was never open from the
+/// internet, and is not said to have lost it once it is made public.
+#[tokio::test]
+async fn an_address_open_on_a_network_only_never_lost_the_internet() {
+    let Some(test_db) = real_database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let scope = stored_scope(&db).await;
+    let alarms = Arc::new(StoredAlarms::default());
+    let recorder =
+        ReachabilityTransitions::new(db.clone(), alarms.clone()).with_confirm_after(Duration::ZERO);
+    let judge = |addresses: Vec<AddressReachability>| {
+        let scope = TransitionScope {
+            gathered_at: Instant::now(),
+            ..scope.clone()
+        };
+        let recorder = &recorder;
+        async move { recorder.record(&scope, &addresses).await.expect("judged") }
+    };
+    let mut private = reachable("tools.example.com");
+    private.audience = Audience::Private;
+    let mut down = broken("tools.example.com");
+    down.audience = Audience::Private;
+    judge(vec![private]).await;
+    judge(vec![down.clone()]).await;
+    judge(vec![down]).await;
+    assert_eq!(alarms.raised(), 1);
+
+    let mut public = [inside("tools.example.com", false)];
+    mark_lost_internet(&db, scope.environment_id, &mut public).await;
+    assert_eq!(public[0].lost_internet_at, None);
 }

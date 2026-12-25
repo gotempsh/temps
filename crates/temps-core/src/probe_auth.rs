@@ -11,7 +11,8 @@ pub const HEADER: &str = "x-origin-probe-authorization";
 
 /// Sent with [`HEADER`] by a probe that wants the route a visitor takes: the
 /// proxy then redirects it to HTTPS like anyone else, which it does not do to
-/// a plain signed probe. Read only on a request whose signature holds.
+/// a plain signed probe. It is only a look: it is no activity, and it does not
+/// wake an environment that is asleep. Read only on a request whose signature holds.
 pub const AS_VISITOR_HEADER: &str = "x-origin-probe-as-visitor";
 
 fn mac(key: &str, host: &str, issued: u64) -> Option<Hmac<Sha256>> {
@@ -89,10 +90,13 @@ pub enum ResponseSource {
     /// A sign-in or password page answered in front of an application with no
     /// live backend: whoever gets past it meets a 503.
     NoBackend,
+    /// The environment is asleep. Said only to a probe that asks as a visitor
+    /// ([`AS_VISITOR_HEADER`]), which must not wake what it looks at.
+    Asleep,
 }
 
 impl ResponseSource {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Application,
         Self::NoRoute,
         Self::NoStaticFile,
@@ -104,6 +108,7 @@ impl ResponseSource {
         Self::Shield,
         Self::EdgeRule,
         Self::NoBackend,
+        Self::Asleep,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -119,6 +124,7 @@ impl ResponseSource {
             Self::Shield => "shield",
             Self::EdgeRule => "edge-rule",
             Self::NoBackend => "no-backend",
+            Self::Asleep => "asleep",
         }
     }
 

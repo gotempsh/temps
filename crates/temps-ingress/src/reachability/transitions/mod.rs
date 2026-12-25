@@ -178,7 +178,8 @@ pub fn summarize(addresses: &[AddressReachability]) -> Option<ReachSummary> {
     })
 }
 
-/// Say on each address DNS points inside a network whether, and when, it
+/// Say on each address DNS points inside a network, or at the computer Temps
+/// runs on, whether, and when, it
 /// stopped being open from the internet ([`AddressReachability::lost_internet_at`]).
 /// Most environments have no such address, and are not looked up. A failed
 /// read is logged and leaves it unsaid: the alarm does not depend on it.
@@ -190,7 +191,11 @@ pub(crate) async fn mark_lost_internet(
     let inside = |a: &AddressReachability| {
         !a.audience.is_private()
             && a.state != ReachState::Reachable
-            && (a.private_dns.is_some() || a.reach_extent().is_some())
+            && (a.private_dns.is_some()
+                || a.reach_extent().is_some()
+                // Loopback, whose check failed or did not run: no private
+                // network, and nobody who can open it.
+                || a.internal.is_some())
     };
     if !addresses.iter().any(inside) {
         return;
@@ -211,7 +216,10 @@ pub(crate) async fn mark_lost_internet(
     }
 }
 
-/// The addresses of an environment recorded as broken, and since when.
+/// The addresses of an environment recorded as broken for the internet, and
+/// since when. A break says who the address was open to; one that was open on
+/// a network only lost no internet. A row from before that was recorded is
+/// taken for a public address, as nearly every one was.
 async fn lost_since(
     db: &DatabaseConnection,
     environment_id: i32,
@@ -220,15 +228,16 @@ async fn lost_since(
         .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT address, at FROM ( \
-               SELECT DISTINCT ON (address) address, from_state, state, at \
+               SELECT DISTINCT ON (address) address, from_state, state, extent, at \
                FROM reachability_transitions \
                WHERE environment_id = $1 \
                ORDER BY address, at DESC, id DESC) newest \
-             WHERE state = $2 AND from_state = $3",
+             WHERE state = $2 AND from_state = $3 AND (extent IS NULL OR extent = $4)",
             [
                 environment_id.into(),
                 NOT_REACHABLE.into(),
                 REACHABLE.into(),
+                ReachExtent::Internet.as_str().into(),
             ],
         ))
         .await?;
@@ -309,8 +318,8 @@ pub(crate) struct Recorded {
     /// The state it left; `None` the first time it was judged.
     pub from: Option<bool>,
     pub reachable: bool,
-    /// Who it was open to when it was last judged reachable. `None` for a
-    /// row from before this was recorded.
+    /// Who it is open to, or was when it was last judged reachable. `None`
+    /// for a row from before this was recorded.
     pub extent: Option<ReachExtent>,
 }
 
@@ -318,6 +327,15 @@ impl Recorded {
     /// It was reachable and no longer is: the condition the alarm is about.
     fn broke(self) -> bool {
         self.from == Some(true) && !self.reachable
+    }
+
+    /// It broke, and was not known to be open on a network only.
+    fn broke_for_the_internet(self) -> bool {
+        self.broke()
+            && !matches!(
+                self.extent,
+                Some(ReachExtent::Network | ReachExtent::ThisComputer)
+            )
     }
 }
 
@@ -412,10 +430,11 @@ pub(crate) fn plan_in_order(
                 Some(row) if row.reachable && row.extent == Some(ReachExtent::Internet) => {
                     (false, None, moved_inside(address, reason), None)
                 }
-                // Recorded as not reachable without ever having been: an
-                // earlier version did that for being private. It opens for
-                // the people it is for, so it is no outage.
-                Some(row) if *opens && !row.reachable && !row.broke() => {
+                // Recorded as not reachable without ever having been open
+                // from the internet: an earlier version did that for being
+                // private, or it broke while it was for a network only. It
+                // opens for the people it is for, so it is no outage.
+                Some(row) if *opens && !row.reachable && !row.broke_for_the_internet() => {
                     never_outside.push(address.clone());
                     continue;
                 }
@@ -447,6 +466,8 @@ pub(crate) fn plan_in_order(
             continue;
         }
         let from = before.map(|b| b.reachable);
+        // A break keeps who the address was open to: what it lost.
+        let extent = extent.or_else(|| before.filter(|_| breaks).and_then(|b| b.extent));
         after.insert(
             address.clone(),
             Recorded {

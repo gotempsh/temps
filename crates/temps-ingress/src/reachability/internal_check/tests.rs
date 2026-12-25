@@ -249,6 +249,59 @@ fn localho_st_has_to_resolve_and_localhost_does_not() {
     assert_eq!(asked.extent(), ReachExtent::ThisComputer);
 }
 
+/// A `localhost` name is both loopback addresses: an app that listens on the
+/// IPv6 one only opens at it.
+#[tokio::test]
+async fn a_localhost_name_opens_on_either_loopback_address() {
+    assert_eq!(localhost_resolution(HOST), None);
+    assert_eq!(localhost_resolution("app.localho.st"), None);
+    let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+        eprintln!("skipped: this machine has no IPv6 loopback");
+        return;
+    };
+    let port = listener.local_addr().expect("address").port();
+    serve_on(listener, |_| {
+        reply("200 OK", &format!("{SOURCE}: application\r\n"))
+    });
+    let host = "app.localhost";
+    let resolution = localhost_resolution(host).expect("a localhost name");
+    let mut asked = question(host, Audience::Public, &resolution, &targets())
+        .expect("asked")
+        .expect("dialed");
+    assert_eq!(asked.extent(), ReachExtent::ThisComputer);
+    let url = format!("http://{host}:{port}/");
+    asked.urls = vec![url.clone()];
+    assert_eq!(
+        probe(&asked, KEY, ProbeMode::Cached).await,
+        InternalProbe::Opens { url }
+    );
+}
+
+/// An environment that fell asleep after the check decided to look: the
+/// proxy says so instead of waking it, and nothing is claimed.
+#[tokio::test]
+async fn an_environment_that_fell_asleep_is_not_checked() {
+    let (port, heads) = serve(|_| {
+        reply(
+            "503 Service Unavailable",
+            &format!("{SOURCE}: asleep\r\n{TEMPS_ANSWER_HEADER}: 1\r\n"),
+        )
+    })
+    .await;
+    let urls = vec![
+        format!("http://{HOST}:{port}/"),
+        format!("http://{HOST}:{port}/other"),
+    ];
+    let found = probe(&at(urls), KEY, ProbeMode::Fresh).await;
+    assert_eq!(found, InternalProbe::Asleep);
+    assert_eq!(heads.lock().expect("heads").len(), 1, "asked once");
+
+    let verdict = after(HOST, &[LAN], InternalProbe::Asleep);
+    let internal = verdict.internal.expect("said");
+    assert_eq!(internal.state, InternalState::NotChecked);
+    assert!(internal.reason.contains("asleep"), "{}", internal.reason);
+}
+
 /// The link people click is asked first; the other listeners follow, each
 /// once. With the console on its own port, the external URL's port is not
 /// where apps are served, and the proxy's port is still asked.
@@ -605,6 +658,13 @@ type Heads = Arc<Mutex<Vec<String>>>;
 async fn serve(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> (u16, Heads) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
+    (port, serve_on(listener, answer))
+}
+
+fn serve_on(
+    listener: TcpListener,
+    answer: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> Heads {
     let heads: Heads = Arc::default();
     let seen = Arc::clone(&heads);
     tokio::spawn(async move {
@@ -626,7 +686,7 @@ async fn serve(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> (u16,
             let _ = stream.write_all(reply.as_bytes()).await;
         }
     });
-    (port, heads)
+    heads
 }
 
 fn reply(status: &str, headers: &str) -> String {

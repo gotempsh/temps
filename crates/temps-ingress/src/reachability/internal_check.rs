@@ -34,7 +34,7 @@
 //!   only this instance's proxy can say that the app answered. What another
 //!   server on those ports says is never repeated.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, LOCATION};
@@ -136,6 +136,8 @@ pub enum InternalProbe {
     Opens { url: String },
     /// It did not open, and why, as a sentence without its full stop.
     Fails(Failure),
+    /// The environment is asleep, and the check does not wake it.
+    Asleep,
     /// Temps could not tell; why, as a sentence without its full stop.
     Unchecked(String),
 }
@@ -247,7 +249,7 @@ pub fn applies(verdict: &AddressReachability, deployed: bool) -> bool {
 /// Whether the name itself settles where it points, without a lookup:
 /// `localhost` and the names under it are the computer they are opened on
 /// (RFC 6761). `localho.st` is an ordinary name, and has to be looked up.
-pub fn is_localhost_name(host: &str) -> bool {
+fn is_localhost_name(host: &str) -> bool {
     let host = host.trim_end_matches('.');
     host.eq_ignore_ascii_case("localhost")
         || host
@@ -255,6 +257,13 @@ pub fn is_localhost_name(host: &str) -> bool {
             .checked_sub(".localhost".len())
             .and_then(|at| host.get(at..))
             .is_some_and(|end| end.eq_ignore_ascii_case(".localhost"))
+}
+
+/// What such a name resolves to, `None` for any other. Both loopback
+/// addresses: a browser may use either, and the proxy may listen on one only.
+pub fn localhost_resolution(host: &str) -> Option<Resolution> {
+    is_localhost_name(host)
+        .then(|| Resolution::Ips(vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]))
 }
 
 /// What to ask about `host`, or what is said without asking. `None` when a
@@ -367,6 +376,9 @@ enum Answer {
     /// A redirect to this URL, HTTPS on the same host.
     UseHttps(String),
     Fails(Failure),
+    /// The environment fell asleep since it was last looked at. The proxy
+    /// does not wake it for this check.
+    Asleep,
     /// A rule of this instance refused the check: it says nothing about who
     /// else gets in.
     Refused(String),
@@ -397,6 +409,7 @@ fn classify(
         ) => Answer::Opens,
         Some(ResponseSource::NoRoute) => Answer::Fails(Failure::NoRoute { url: at() }),
         Some(ResponseSource::NoBackend) => Answer::Fails(Failure::NoBackend { url: at() }),
+        Some(ResponseSource::Asleep) => Answer::Asleep,
         Some(ResponseSource::Platform) => Answer::Fails(Failure::Console { url: at() }),
         Some(
             ResponseSource::AccessRules
@@ -490,8 +503,10 @@ async fn ask_all(client: &reqwest::Client, question: &Question, key: &str) -> In
         return InternalProbe::Unchecked("there was no URL to open".to_string());
     };
     let answer = ask(client, question, key, first).await;
-    if matches!(answer, Answer::Opens) {
-        return InternalProbe::Opens { url: first.clone() };
+    match answer {
+        Answer::Opens => return InternalProbe::Opens { url: first.clone() },
+        Answer::Asleep => return InternalProbe::Asleep,
+        Answer::UseHttps(_) | Answer::Fails(_) | Answer::Refused(_) => {}
     }
     let mut answers = vec![answer];
     answers.extend(
@@ -504,9 +519,11 @@ async fn ask_all(client: &reqwest::Client, question: &Question, key: &str) -> In
 fn settle(urls: &[String], answers: Vec<Answer>) -> InternalProbe {
     let mut worst: Option<Failure> = None;
     let mut refused: Option<String> = None;
+    let mut asleep = false;
     for (url, answer) in urls.iter().zip(answers) {
         match answer {
             Answer::Opens => return InternalProbe::Opens { url: url.clone() },
+            Answer::Asleep => asleep = true,
             // It says no more than the URL it leads to, which has an answer
             // of its own here.
             Answer::UseHttps(to) if to != *url && urls.contains(&to) => {}
@@ -527,6 +544,9 @@ fn settle(urls: &[String], answers: Vec<Answer>) -> InternalProbe {
             }
             Answer::Fails(failure) => worst = heavier(worst, failure),
         }
+    }
+    if asleep {
+        return InternalProbe::Asleep;
     }
     if let Some(why) = refused {
         return InternalProbe::Unchecked(why);
@@ -616,6 +636,9 @@ pub fn judged(
                 failure.why()
             ))
         }
+        InternalProbe::Asleep => InternalProbe::Unchecked(
+            "the environment is asleep, and its next visitor wakes it".to_string(),
+        ),
         found => found,
     };
     match (found, extent) {
@@ -681,6 +704,8 @@ pub fn judged(
                 action: failure.action(),
             });
         }
+        // `Asleep` was put into words above.
+        (InternalProbe::Asleep, _) => {}
         (InternalProbe::Unchecked(why), extent) => {
             let reason = format!("Temps could not check {host} from this server: {why}.");
             if verdict.reason != told {
