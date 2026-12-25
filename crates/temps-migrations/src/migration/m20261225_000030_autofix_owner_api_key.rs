@@ -72,7 +72,7 @@ mod tests {
     fn is_registered() {
         assert!(crate::migration::Migrator::migrations()
             .iter()
-            .any(|migration| migration.name() == "m20261225_000010_autofix_owner_api_key"));
+            .any(|migration| migration.name() == "m20261225_000030_autofix_owner_api_key"));
     }
 
     #[tokio::test]
