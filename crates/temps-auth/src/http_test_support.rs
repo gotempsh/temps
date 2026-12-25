@@ -207,6 +207,20 @@ pub(crate) fn oidc_service(
     Arc::new(crate::oidc_service::OidcService::new(db, encryption, users))
 }
 
+/// A key an identity provider signs its tokens with.
+pub(crate) fn rsa_key(kid: &str) -> openidconnect::core::CoreRsaPrivateSigningKey {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("rsa key");
+    let pem = private
+        .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+        .expect("pem");
+    openidconnect::core::CoreRsaPrivateSigningKey::from_pem(
+        &pem,
+        Some(openidconnect::JsonWebKeyId::new(kid.to_string())),
+    )
+    .expect("signing key")
+}
+
 pub(crate) async fn insert_request_metadata(request: Request<Body>, next: Next) -> Response {
     with_metadata(false, request, next).await
 }

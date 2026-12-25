@@ -185,6 +185,42 @@ struct OidcHttpClient {
     inner: Result<reqwest::Client, String>,
 }
 
+/// What a provider answers in a test, instead of a request on the network.
+/// Per thread: a `#[tokio::test]` runs everything it starts on its own.
+#[cfg(test)]
+pub(crate) mod test_provider {
+    use openidconnect::HttpResponse;
+    use std::cell::RefCell;
+    use tokio::task::JoinHandle;
+
+    type Answer = Box<dyn Fn() -> JoinHandle<HttpResponse>>;
+
+    thread_local! {
+        static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) };
+    }
+
+    /// Ends the answering when dropped.
+    pub(crate) struct Answering;
+
+    impl Drop for Answering {
+        fn drop(&mut self) {
+            ANSWER.set(None);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn answer_with(
+        answer: impl Fn() -> JoinHandle<HttpResponse> + 'static,
+    ) -> Answering {
+        ANSWER.set(Some(Box::new(answer)));
+        Answering
+    }
+
+    pub(super) fn answer() -> Option<JoinHandle<HttpResponse>> {
+        ANSWER.with_borrow(|answer| answer.as_ref().map(|answer| answer()))
+    }
+}
+
 impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
     type Error = HttpClientError<reqwest::Error>;
     type Future =
@@ -199,6 +235,10 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
                 "Refusing OIDC request to a blocked address"
             );
             return Box::pin(std::future::ready(Err(HttpClientError::Other(reason))));
+        }
+        #[cfg(test)]
+        if let Some(answered) = test_provider::answer() {
+            return Box::pin(async move { Ok(answered.await.expect("the test's answer")) });
         }
         match &self.inner {
             Ok(client) => client.call(request),

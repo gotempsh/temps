@@ -2041,6 +2041,21 @@ mod login_binding_http_tests {
             .with_state(state.clone())
     }
 
+    async fn pending_login(db: &TestDatabase, state: &str, provider_id: i32) {
+        oidc_login_states::ActiveModel {
+            state: Set(state.to_string()),
+            nonce: Set("nonce".to_string()),
+            pkce_verifier: Set("verifier".to_string()),
+            provider_id: Set(provider_id),
+            return_to: Set(None),
+            expires_at: Set(Utc::now() + chrono::Duration::minutes(10)),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .expect("insert login state");
+    }
+
     async fn fixture(pending_states: &[&str]) -> Option<Fixture> {
         let db = test_db().await?;
         let state = auth_state(db.db.clone());
@@ -2056,18 +2071,7 @@ mod login_binding_http_tests {
             .await
             .expect("create provider");
         for pending in pending_states {
-            oidc_login_states::ActiveModel {
-                state: Set(pending.to_string()),
-                nonce: Set("nonce".to_string()),
-                pkce_verifier: Set("verifier".to_string()),
-                provider_id: Set(provider.id),
-                return_to: Set(None),
-                expires_at: Set(Utc::now() + chrono::Duration::minutes(10)),
-                ..Default::default()
-            }
-            .insert(db.db.as_ref())
-            .await
-            .expect("insert login state");
+            pending_login(&db, pending, provider.id).await;
         }
         let app = router(&state);
         Some(Fixture {
@@ -2267,6 +2271,120 @@ mod login_binding_http_tests {
         let (_, location, _) =
             callback(&fixture.app, "code=abc&state=state-one", Some(&cookie)).await;
         assert!(location.contains("reason=state_invalid"), "{location}");
+    }
+
+    /// Temps Cloud ends the person's access while the provider is still
+    /// answering their sign-in, before there is a password change to clear.
+    /// The one this sign-in then issues must not reach the browser.
+    #[tokio::test]
+    async fn a_password_change_is_not_handed_out_when_cloud_ends_access_during_the_sign_in() {
+        use openidconnect::core::{CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet};
+        use openidconnect::{PrivateSigningKey, TokenUrl};
+        use temps_entities::users;
+
+        let Some(db) = test_db().await else {
+            return;
+        };
+        let state = auth_state(db.db.clone());
+        state.user_service.initialize_roles().await.unwrap();
+        let issuer = "https://issuer.example.com";
+        let service = state.oidc_service.clone();
+        let provider = service
+            .create_provider(provider_request("Overlap", issuer, true))
+            .await
+            .unwrap();
+        let key = crate::http_test_support::rsa_key("key-1");
+        let discovered = discovery_metadata(issuer)
+            .set_token_endpoint(Some(TokenUrl::new(format!("{issuer}/token")).unwrap()))
+            .set_jwks(CoreJsonWebKeySet::new(vec![key.as_verification_key()]));
+        service
+            .seed_discovery_for_test(&provider, discovered, "secret")
+            .await;
+
+        for access_ends in [false, true] {
+            let subject = format!("person-{access_ends}");
+            let user = users::ActiveModel {
+                name: Set(subject.clone()),
+                email: Set(format!("{subject}@example.com")),
+                email_verified: Set(true),
+                must_change_password: Set(true),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .unwrap();
+            let claims: CoreIdTokenClaims = serde_json::from_value(serde_json::json!({
+                "iss": issuer,
+                "aud": "client",
+                "sub": subject,
+                "nonce": "nonce",
+                "iat": Utc::now().timestamp(),
+                "exp": Utc::now().timestamp() + 300,
+                "email": user.email,
+                "email_verified": true,
+            }))
+            .unwrap();
+            let id_token = CoreIdToken::new(
+                claims,
+                &key,
+                CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+                None,
+                None,
+            )
+            .unwrap()
+            .to_string();
+
+            let token_response = serde_json::to_vec(&serde_json::json!({
+                "access_token": "access",
+                "token_type": "bearer",
+                "id_token": id_token,
+            }))
+            .unwrap();
+            let (cloud, provider_id) = (service.clone(), provider.id);
+            let _answering = crate::oidc_service::test_provider::answer_with(move || {
+                let (cloud, subject) = (cloud.clone(), subject.clone());
+                let body = token_response.clone();
+                tokio::spawn(async move {
+                    if access_ends {
+                        cloud
+                            .end_cloud_sessions(provider_id, Some(&[subject]))
+                            .await
+                            .unwrap();
+                    }
+                    axum::http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap()
+                })
+            });
+
+            let login = format!("login-{access_ends}");
+            pending_login(&db, &login, provider.id).await;
+            let binding = login_binding_cookie(&state.cookie_crypto, &login, false).unwrap();
+            let binding = binding.to_str().unwrap().split(';').next().unwrap();
+            let (_, location, set_cookies) = callback(
+                &router(&state),
+                &format!("code=abc&state={login}"),
+                Some(binding),
+            )
+            .await;
+
+            let handed_out = set_cookies.iter().any(|cookie| {
+                cookie.starts_with(crate::auth_cookies::PASSWORD_CHANGE_SESSION)
+                    && !cookie.contains("Max-Age=0")
+            });
+            assert_eq!(handed_out, !access_ends, "{location} {set_cookies:?}");
+            let stored = users::Entity::find_by_id(user.id)
+                .one(db.db.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.password_reset_token.is_some(),
+                !access_ends,
+                "{location}"
+            );
+        }
     }
 
     fn query_param(url: &str, key: &str) -> String {

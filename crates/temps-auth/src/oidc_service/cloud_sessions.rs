@@ -693,28 +693,19 @@ mod tests {
         CoreSubjectIdentifierType,
     };
     use openidconnect::{
-        AuthUrl, EmptyAdditionalProviderMetadata, IssuerUrl, JsonWebKeyId, JsonWebKeySetUrl,
-        PrivateSigningKey, ResponseTypes,
+        AuthUrl, EmptyAdditionalProviderMetadata, IssuerUrl, JsonWebKeySetUrl, PrivateSigningKey,
+        ResponseTypes,
     };
-    use rsa::pkcs1::EncodeRsaPrivateKey;
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
     use temps_entities::{sessions, users};
 
+    use crate::http_test_support::rsa_key;
     use crate::oidc_service::ManagedCloudOidcConfig;
     use crate::user_service::UserService;
 
     const CLOUD_ISSUER: &str = "https://cloud.example.com";
     const CLOUD_CLIENT: &str = "cloud-client-id";
     const KID: &str = "cloud-key-1";
-
-    fn rsa_key(kid: &str) -> CoreRsaPrivateSigningKey {
-        let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("rsa key");
-        let pem = private
-            .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
-            .expect("pem");
-        CoreRsaPrivateSigningKey::from_pem(&pem, Some(JsonWebKeyId::new(kid.to_string())))
-            .expect("signing key")
-    }
 
     fn jwt(
         key: &CoreRsaPrivateSigningKey,
