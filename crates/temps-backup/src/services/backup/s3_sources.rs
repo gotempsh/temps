@@ -392,22 +392,31 @@ impl BackupService {
     }
 
     /// Atomically make the given source the default. All other sources will be set to
-    /// is_default=false in the same transaction.
+    /// is_default=false in the same transaction. Also returns the source this
+    /// one replaced, read under the same lock.
     pub async fn set_default_s3_source(
         &self,
         id: i32,
-    ) -> Result<temps_entities::s3_sources::Model, BackupError> {
+    ) -> Result<DefaultS3SourceChange, BackupError> {
         let txn = self.db.begin().await?;
         lock_default_source_assignment(&txn).await?;
         // Checked under the lock: a source deleted in the meantime must not
         // leave the install with the old default cleared and no new one.
-        if temps_entities::s3_sources::Entity::find_by_id(id)
+        let source = temps_entities::s3_sources::Entity::find_by_id(id)
             .one(&txn)
             .await?
-            .is_none()
-        {
-            return Err(s3_source_not_found(id));
+            .ok_or_else(|| s3_source_not_found(id))?;
+        // Already the default: nothing is written, not even `updated_at`.
+        if source.is_default {
+            return Ok(DefaultS3SourceChange {
+                previous: Some(source.clone()),
+                source,
+            });
         }
+        let previous = temps_entities::s3_sources::Entity::find()
+            .filter(temps_entities::s3_sources::Column::IsDefault.eq(true))
+            .one(&txn)
+            .await?;
 
         temps_entities::s3_sources::Entity::update_many()
             .col_expr(
@@ -441,7 +450,10 @@ impl BackupService {
         txn.commit().await?;
 
         info!("S3 source {} is now the default", updated.name);
-        Ok(updated)
+        Ok(DefaultS3SourceChange {
+            source: updated,
+            previous,
+        })
     }
 
     /// Return the currently-default S3 source, if any.
@@ -985,6 +997,16 @@ async fn refuse_moving_database_backups<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+/// What making an S3 source the default did.
+#[derive(Debug, Clone)]
+pub struct DefaultS3SourceChange {
+    /// The source that is the default now.
+    pub source: temps_entities::s3_sources::Model,
+    /// The source that was the default before: the same one when nothing
+    /// changed, `None` when there was no default.
+    pub previous: Option<temps_entities::s3_sources::Model>,
+}
+
 /// What deleting an S3 source did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3SourceDeletion {
@@ -1317,4 +1339,4 @@ pub(crate) fn explain_internal_endpoint(endpoint: Option<&str>, cause: String) -
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

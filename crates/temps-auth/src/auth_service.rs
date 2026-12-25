@@ -624,7 +624,7 @@ impl AuthService {
     ///
     /// Same filters as `verify_mfa_challenge` (token, not expired,
     /// `mfa_pending`), plus where the challenge came from: single sign-on
-    /// (an `oidc:` origin), or a password while
+    /// (see [`opened_by_sso`]), or a password while
     /// [`AppSettings::enrols_mfa_with_password`](temps_config::AppSettings::enrols_mfa_with_password)
     /// allows that.
     pub(crate) async fn sso_enrolment_challenge_user(
@@ -2029,12 +2029,15 @@ async fn mfa_required_for_everybody_on<C: sea_orm::ConnectionTrait>(
     .is_some_and(|rule| rule.required))
 }
 
-/// Whether a pending challenge was opened by single sign-on, not a password.
+/// Whether a pending challenge was opened by single sign-on, not a password:
+/// by one of the providers here (`oidc:<provider>`), or by a plugin that signs
+/// people in with SAML (`saml`). A list of what counts, so that an origin
+/// nobody thought of is treated like a password.
 pub(crate) fn opened_by_sso(challenge: &temps_entities::sessions::Model) -> bool {
     challenge
         .mfa_pending_origin
         .as_deref()
-        .is_some_and(|origin| origin.starts_with("oidc:"))
+        .is_some_and(|origin| origin == "saml" || origin.starts_with("oidc:"))
 }
 
 /// Whether the rule for administrators keeps the user from setting up a
