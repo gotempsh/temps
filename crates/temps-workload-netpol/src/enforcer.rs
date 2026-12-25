@@ -1302,7 +1302,7 @@ impl NodeEnforcer {
             if matches!(self.installed, Installed::Enforced(_)) {
                 self.installed = Installed::Unknown;
                 // Whatever was opened meanwhile was never judged.
-                self.enforced.forget_holders();
+                self.enforced.rules_lost();
             }
             self.host_ports = None;
         }

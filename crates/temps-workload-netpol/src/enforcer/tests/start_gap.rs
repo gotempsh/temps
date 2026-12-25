@@ -275,7 +275,12 @@ async fn a_failed_repair_is_retried_while_the_policy_cannot_be_read() {
             away: away.clone(),
             snapshot_only,
         });
+        // Nothing but having been let through speaks for this one.
+        start(&h, container(14, &[], "10.237.1.24"));
         h.enforcer.reconcile().await.unwrap();
+        let before = known(&h).await;
+        assert!(before.contains(&"10.237.1.24".to_string()));
+        let forgotten_before = forgotten(&h).await.len();
         away.store(true, Ordering::Relaxed);
         h.executor.kernel.lock().await.clear();
         h.executor.fail_next.store(true, Ordering::Relaxed);
@@ -287,7 +292,12 @@ async fn a_failed_repair_is_retried_while_the_policy_cannot_be_read() {
             h.enforcer.reconcile().await.unwrap(),
             PassOutcome::Applied(_)
         ));
-        assert_eq!(known(&h).await.len(), 3, "everyone it let through before");
+        assert_eq!(known(&h).await, before, "everyone it let through before");
+        assert_eq!(
+            forgotten(&h).await[forgotten_before..],
+            [["10.237.1.2"]],
+            "what was opened without rules is judged again"
+        );
     }
 }
 

@@ -35,6 +35,8 @@ pub(super) struct Enforced {
     /// The workloads running here when that policy was read.
     local: BTreeSet<WorkloadRef>,
     holders: HashMap<IpAddr, Holder>,
+    /// The rules were gone from the kernel since `holders` were let through.
+    rules_lost: bool,
     /// Addresses a previous process had already let through.
     inherited: BTreeSet<IpAddr>,
     /// Newly restricted addresses whose connections are still tracked.
@@ -45,9 +47,10 @@ pub(super) struct Enforced {
 
 impl Enforced {
     /// The rules were gone for a while: every address counts as newly
-    /// restricted again.
-    pub(super) fn forget_holders(&mut self) {
-        self.holders.clear();
+    /// restricted again once they are back. Who was let through is kept: a
+    /// pass without a newer policy lets the same containers through.
+    pub(super) fn rules_lost(&mut self) {
+        self.rules_lost = true;
     }
 
     /// The node was told to stop enforcing: no later pass may go on with the
@@ -177,8 +180,8 @@ impl NodeEnforcer {
         let state = &mut self.enforced;
         for (addr, holder) in &plan.holders {
             let same = |before: &Holder| before.workload == holder.workload;
-            let settled =
-                state.holders.get(addr).is_some_and(same) || state.inherited.contains(addr);
+            let settled = (!state.rules_lost && state.holders.get(addr).is_some_and(same))
+                || state.inherited.contains(addr);
             if !settled && holder.workload.is_some_and(|w| restricted.contains(&w)) {
                 state.to_forget.insert(*addr);
             }
@@ -187,6 +190,7 @@ impl NodeEnforcer {
             .to_forget
             .retain(|addr| plan.holders.contains_key(addr));
         state.inherited.clear();
+        state.rules_lost = false;
         state.holders = plan.holders.clone();
         if current {
             state.snapshot = Some(snapshot.clone());
