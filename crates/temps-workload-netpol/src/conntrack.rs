@@ -273,7 +273,8 @@ mod linux {
 
     /// Longest the kernel may take to answer one read.
     const READ_TIMEOUT: Duration = Duration::from_secs(5);
-    /// Longest one walk of the whole table may take.
+    /// Longest one walk of the whole table may take, deletions included. The
+    /// answer being waited for when it ends may still take [`READ_TIMEOUT`].
     const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
     /// What the kernel fills per read of a dump, at most.
     const READ_BUFFER: usize = 64 * 1024;
@@ -332,6 +333,16 @@ mod linux {
         }
     }
 
+    fn in_time(deadline: Instant) -> Result<()> {
+        if Instant::now() > deadline {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "walking the connection table took too long",
+            ));
+        }
+        Ok(())
+    }
+
     /// Forgets the connections `request` covers in this network namespace.
     /// Returns how many. Blocking: the whole table is walked, in constant
     /// memory.
@@ -349,16 +360,13 @@ mod linux {
             let mut dump = socket()?;
             dump.write_all(&dump_request(family))?;
             'dump: loop {
-                if Instant::now() > deadline {
-                    return Err(Error::new(
-                        ErrorKind::TimedOut,
-                        "reading the connection table took too long",
-                    ));
-                }
+                in_time(deadline)?;
                 let read = dump.read(&mut buffer)?;
                 for message in messages(&buffer[..read]) {
                     match message {
                         Message::Flow(flow) if request.covers(&flow, &rules) => {
+                            // One read can hold hundreds of them.
+                            in_time(deadline)?;
                             forgotten += usize::from(delete(&mut deletions, &flow)?);
                         }
                         Message::Done | Message::Error(0) => break 'dump,

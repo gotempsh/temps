@@ -12,6 +12,7 @@ fn workload_network() -> ObservedNetwork {
         name: "temps".into(),
         subnets: vec![SUBNET.parse().unwrap()],
         reserved: Vec::new(),
+        bridge: Some("br-work".into()),
         temps_owned: false,
     }
 }
@@ -166,6 +167,79 @@ async fn connections_older_than_the_rules_are_forgotten_once() {
     start(&h, sandbox_container(5, "1", "10.237.1.4"));
     h.enforcer.reconcile().await.unwrap();
     assert_eq!(forgotten(&h).await[1..], [["10.237.1.4"]]);
+}
+
+/// A workload that runs without rules may have opened anything. Its first
+/// ones judge that, though its address is an old acquaintance.
+#[tokio::test]
+async fn the_first_rules_of_a_running_workload_judge_its_connections() {
+    let mut h = enforcing();
+    let restricted = harness_snapshot();
+    h.policies.set_snapshot(PolicySnapshot {
+        policies: Vec::new(),
+        ..harness_snapshot()
+    });
+    h.enforcer.reconcile().await.unwrap();
+    assert!(forgotten(&h).await.is_empty(), "nothing is restricted");
+    h.policies.set_snapshot(restricted);
+    h.enforcer.reconcile().await.unwrap();
+    h.enforcer.reconcile().await.unwrap();
+    assert_eq!(forgotten(&h).await, [["10.237.1.2"]], "once");
+}
+
+/// Only the host-port table is removed by something else. The policy's own
+/// table still lists every address, which says nothing about what they
+/// opened through the host meanwhile.
+#[tokio::test]
+async fn a_partly_removed_ruleset_judges_connections_again() {
+    let mut h = enforcing();
+    h.enforcer.reconcile().await.unwrap();
+    let policy = h.executor.applied.lock().await.last().unwrap().clone();
+    *h.executor.listing.lock().await = Some(policy);
+    let removed = {
+        let mut kernel = h.executor.kernel.lock().await;
+        let before = kernel.len();
+        kernel.retain(|table| !table.contains("temps_netpol_t_hp"));
+        before - kernel.len()
+    };
+    assert_eq!(removed, 1);
+    h.enforcer.reconcile().await.unwrap();
+    assert_eq!(forgotten(&h).await, [["10.237.1.2"], ["10.237.1.2"]]);
+}
+
+/// Temps's own proxy for restricted workloads is replaced while the policy
+/// cannot be read: the policy in force names it, so it is let through.
+#[tokio::test]
+async fn a_replaced_system_container_is_not_held_by_an_outage() {
+    let mut h = enforcing();
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    h.enforcer.policies = Arc::new(Unreachable {
+        inner: h.policies.clone(),
+        away: away.clone(),
+        snapshot_only: false,
+    });
+    h.policies.set_snapshot(PolicySnapshot {
+        system_containers: vec![SystemContainer {
+            name_prefix: "temps-proxy-".into(),
+            ports: None,
+            protocol: L4Protocol::Tcp,
+        }],
+        ..harness_snapshot()
+    });
+    h.enforcer.reconcile().await.unwrap();
+    away.store(true, Ordering::Relaxed);
+    start(
+        &h,
+        ObservedContainer {
+            name: "temps-proxy-2".into(),
+            ..container(15, &[], "10.237.1.25")
+        },
+    );
+    start(&h, container(16, &[], "10.237.1.26"));
+    h.enforcer.reconcile().await.unwrap();
+    let known = known(&h).await;
+    assert!(known.contains(&"10.237.1.25".to_string()), "{known:?}");
+    assert!(!known.contains(&"10.237.1.26".to_string()), "{known:?}");
 }
 
 #[tokio::test]

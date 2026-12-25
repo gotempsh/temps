@@ -51,12 +51,16 @@ const HOST_SERVICE: u16 = 9000;
 const PUBLISHED: u16 = 15432;
 const ALLOWED: u16 = 7000;
 const REFUSED: u16 = 7001;
+/// Link-local addresses of the host and the database on the bridge.
+const HOST_LINK_LOCAL: &str = "fe80::e7:1";
+const DATABASE_LINK_LOCAL: &str = "fe80::e7:4";
+const NEIGHBOUR_LINK_LOCAL: &str = "fe80::e7:3";
 /// Where the host publishes the sandbox's `ALLOWED` port with DNAT.
 const TRANSLATED: u16 = 18080;
 const LAN: &str = "10.232.0.2";
 
 const ECHO_SERVER: &str = r#"
-import socketserver, sys, threading, time
+import socket, socketserver, sys, threading, time
 class Echo(socketserver.StreamRequestHandler):
     def handle(self):
         for line in self.rfile:
@@ -64,9 +68,11 @@ class Echo(socketserver.StreamRequestHandler):
                 time.sleep(3)
             self.wfile.write(line)
 class Server(socketserver.ThreadingTCPServer):
+    # Dual stack: IPv4 as well.
+    address_family = socket.AF_INET6
     allow_reuse_address = True
     daemon_threads = True
-servers = [Server(("0.0.0.0", int(p)), Echo) for p in sys.argv[1:]]
+servers = [Server(("::", int(p)), Echo) for p in sys.argv[1:]]
 for s in servers:
     threading.Thread(target=s.serve_forever).start()
 print("ready", flush=True)
@@ -204,6 +210,11 @@ fn lay_out_the_host() {
     ip("link set br-work up");
     std::fs::write("/proc/sys/net/bridge/bridge-nf-call-iptables", "1")
         .expect("br_netfilter is loaded");
+    std::fs::write("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "1").unwrap();
+    std::fs::write("/proc/sys/net/ipv6/conf/br-work/disable_ipv6", "0").unwrap();
+    ip(&format!(
+        "-6 addr add {HOST_LINK_LOCAL}/64 dev br-work nodad"
+    ));
     for (name, address) in [
         ("sandbox", SANDBOX),
         ("neighbour", NEIGHBOUR),
@@ -217,6 +228,25 @@ fn lay_out_the_host() {
         ip(&format!("-n {name} addr add {address}/24 dev eth0"));
         ip(&format!("-n {name} link set eth0 up"));
         ip(&format!("-n {name} route add default via {HOST}"));
+    }
+    for (name, address) in [
+        ("neighbour", NEIGHBOUR_LINK_LOCAL),
+        ("database", DATABASE_LINK_LOCAL),
+    ] {
+        run(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                name,
+                "sh",
+                "-c",
+                "echo 0 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6",
+            ],
+        );
+        ip(&format!(
+            "-n {name} -6 addr add {address}/64 dev eth0 nodad"
+        ));
     }
     ip("netns add lan");
     ip("link add v-lan type veth peer name eth0 netns lan");
@@ -259,6 +289,7 @@ impl InstanceSource for Containers {
             name: "work".into(),
             subnets: vec![SUBNET.parse().unwrap()],
             reserved: Vec::new(),
+            bridge: Some("br-work".into()),
             temps_owned: true,
         }])
     }
@@ -363,6 +394,12 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
         serve(Some("lan"), &[ALLOWED, REFUSED]),
     ];
 
+    // How the database and the host address each other without any address
+    // Docker assigned.
+    let host_link_local = format!("{HOST_LINK_LOCAL}%eth0");
+    let neighbour_link_local = format!("{NEIGHBOUR_LINK_LOCAL}%eth0");
+    let database_link_local = format!("{DATABASE_LINK_LOCAL}%br-work");
+
     // Nothing enforced: every path used below works.
     for (from, to, port) in [
         (Some("sandbox"), NEIGHBOUR, REFUSED),
@@ -377,6 +414,9 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
         (Some("sandbox"), LAN, REFUSED),
         (None, DATABASE, ALLOWED),
         (None, HOST, HOST_SERVICE),
+        (Some("database"), &host_link_local, HOST_SERVICE),
+        (Some("database"), &neighbour_link_local, ALLOWED),
+        (None, &database_link_local, ALLOWED),
     ] {
         assert!(reaches(from, to, port), "{from:?} -> {to}:{port} before");
     }
@@ -417,10 +457,18 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
     assert!(!reaches(Some("database"), NEIGHBOUR, ALLOWED), "held: out");
     assert!(!reaches(Some("database"), HOST, HOST_SERVICE), "held: host");
     assert!(!reaches(Some("neighbour"), DATABASE, ALLOWED), "held: in");
-    assert!(
-        reaches(None, DATABASE, ALLOWED),
-        "the host reaches a container that is still held"
-    );
+    for (to, port) in [
+        (&host_link_local, HOST_SERVICE),
+        (&neighbour_link_local, ALLOWED),
+    ] {
+        assert!(!reaches(Some("database"), to, port), "held: {to}");
+    }
+    for to in [DATABASE, &database_link_local] {
+        assert!(
+            reaches(None, to, ALLOWED),
+            "the host reaches a container that is still held at {to}"
+        );
+    }
 
     // The next pass identifies it.
     containers

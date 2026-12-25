@@ -29,6 +29,9 @@
 //! - **Dropped, not rejected.** The wait is the length of one pass after the
 //!   container's start event. A dropped SYN or DNS query is sent again, a
 //!   refused one fails the application.
+//! - **IPv6 link-local cannot be held by address**: no list shows it. On a
+//!   held network it carries neighbour discovery and nothing else, which is
+//!   what an identified workload's port allows too ([`crate::binding`]).
 //! - **Only workload networks** ([`ObservedNetwork::from_docker`]): bridges
 //!   Docker created, that Temps owns or that hold an identified workload.
 //!   Never Docker's default bridge (image builds run containers there that no
@@ -66,7 +69,7 @@ pub const HOST_INPUT_EXEMPTIONS: [&str; 3] = [
     NEIGHBOUR_DISCOVERY,
 ];
 
-const NEIGHBOUR_DISCOVERY: &str = "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } return";
+pub const NEIGHBOUR_DISCOVERY: &str = "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } return";
 
 /// Docker's option naming the bridge of a network.
 const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
@@ -83,6 +86,8 @@ pub struct ObservedNetwork {
     /// Addresses the network's configuration sets aside for something that is
     /// not one of its containers (`--aux-address`). Never held.
     pub reserved: Vec<IpAddr>,
+    /// The bridge's interface on the host.
+    pub bridge: Option<String>,
     /// Carries a Temps label: a sandbox network, the node overlay.
     pub temps_owned: bool,
 }
@@ -122,9 +127,37 @@ impl ObservedNetwork {
             name: network.name?,
             subnets,
             reserved,
+            bridge: bridge_interface(network.id.as_deref(), &options),
             temps_owned,
         })
     }
+}
+
+/// The host interface of a bridge network: the name its options give it, or
+/// the one Docker derives from its id. None for what is no interface name, so
+/// that a rule can quote it.
+pub fn bridge_interface(id: Option<&str>, options: &HashMap<String, String>) -> Option<String> {
+    let name = match options.get(BRIDGE_NAME_OPTION) {
+        Some(name) => name.clone(),
+        None => format!("br-{}", id?.get(..12)?),
+    };
+    let valid = (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    valid.then_some(name)
+}
+
+/// The rule dropping what containers on `bridges` send from an IPv6
+/// link-local address. Neighbour discovery has to be let through before it.
+pub fn link_local_drop<'a>(bridges: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    let bridges: Vec<String> = bridges.into_iter().map(|b| format!("\"{b}\"")).collect();
+    (!bridges.is_empty()).then(|| {
+        format!(
+            "iifname {{ {} }} ip6 saddr fe80::/10 counter drop",
+            bridges.join(", ")
+        )
+    })
 }
 
 /// Whether a network carries a label Temps puts on the ones it creates.
@@ -151,6 +184,8 @@ pub fn is_foreign_bridge(
 pub struct Hold {
     pub subnets: BTreeSet<Cidr>,
     pub known: BTreeSet<IpAddr>,
+    /// The host interfaces of the held networks.
+    pub bridges: BTreeSet<String>,
 }
 
 impl Hold {
@@ -163,7 +198,9 @@ impl Hold {
     ) -> Self {
         let mut subnets = BTreeSet::new();
         let mut reserved = Vec::new();
+        let mut bridges = BTreeSet::new();
         for network in networks {
+            bridges.extend(network.bridge.clone());
             subnets.extend(network.subnets.iter().copied());
             reserved.extend(network.reserved.iter().copied());
         }
@@ -172,7 +209,11 @@ impl Hold {
             .chain(reserved)
             .filter(|addr| subnets.iter().any(|subnet| subnet.contains(*addr)))
             .collect();
-        Self { subnets, known }
+        Self {
+            subnets,
+            known,
+            bridges,
+        }
     }
 }
 
@@ -188,6 +229,10 @@ pub fn hold_ruleset(table: &TableName, hold: &Hold) -> String {
         .iter()
         .map(|rule| format!("\t\t{rule}\n"))
         .collect();
+    if let Some(rule) = link_local_drop(&hold.bridges) {
+        let _ = writeln!(forward, "\t\t{rule}");
+        let _ = writeln!(input, "\t\t{rule}");
+    }
     for (family, suffix, kind, v4) in [
         ("ip", "v4", "ipv4_addr", true),
         ("ip6", "v6", "ipv6_addr", false),
@@ -357,17 +402,24 @@ mod tests {
                 .map(|s| s.parse().unwrap())
                 .collect(),
             known: BTreeSet::new(),
+            bridges: BTreeSet::from(["br-0123456789ab".to_string()]),
         };
         let ruleset = hold_ruleset(&TableName::default_table(), &hold);
         for line in ruleset.lines().filter(|l| l.contains("drop")) {
             assert!(
-                line.contains("saddr @held_subnets_") || line.contains("daddr @held_subnets_"),
+                line.contains("saddr @held_subnets_")
+                    || line.contains("daddr @held_subnets_")
+                    || line.trim()
+                        == "iifname { \"br-0123456789ab\" } ip6 saddr fe80::/10 counter drop",
                 "{line}"
             );
         }
+        assert_eq!(ruleset.matches("fe80::/10").count(), 2, "both chains");
         assert_eq!(ruleset.matches("policy accept;").count(), 2);
         assert!(!ruleset.contains("policy drop"));
         let input = ruleset.split_once("chain hold_input").unwrap().1;
+        let forward = ruleset.split_once("chain hold_input").unwrap().0;
+        assert!(forward.find(NEIGHBOUR_DISCOVERY).unwrap() < forward.find("drop").unwrap());
         let first_drop = input.find("drop").unwrap();
         for exemption in HOST_INPUT_EXEMPTIONS {
             assert!(input.find(exemption).unwrap() < first_drop, "{input}");
@@ -425,6 +477,26 @@ mod tests {
         let overlay = ObservedNetwork::from_docker(overlay).unwrap();
         assert!(overlay.temps_owned);
         assert_eq!(overlay.subnets, ["10.20.3.0/24".parse().unwrap()]);
+        assert_eq!(overlay.bridge.as_deref(), Some("br-temps0"));
+    }
+
+    #[test]
+    fn a_bridge_is_named_after_its_network_unless_an_option_names_it() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        let named = |id, name: Option<&str>| {
+            let options = name
+                .map(|n| (BRIDGE_NAME_OPTION.to_string(), n.to_string()))
+                .into_iter()
+                .collect();
+            bridge_interface(id, &options)
+        };
+        assert_eq!(named(Some(ID), None).as_deref(), Some("br-0123456789ab"));
+        assert_eq!(named(Some(ID), Some("work0")).as_deref(), Some("work0"));
+        for refused in ["", "a\" accept", "br*", "longer-than-15-ch"] {
+            assert_eq!(named(Some(ID), Some(refused)), None, "{refused:?}");
+        }
+        assert_eq!(named(Some("short"), None), None);
+        assert_eq!(named(None, None), None);
     }
 
     #[test]

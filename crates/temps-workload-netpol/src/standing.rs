@@ -19,7 +19,7 @@ use std::net::IpAddr;
 use temps_workload::WorkloadRef;
 
 use crate::identity::IdentityMap;
-use crate::nft::NODE_INGRESS_PORTS;
+use crate::nft::{PublishedPorts, NODE_INGRESS_PORTS};
 use crate::rule::{Action, Cidr, Direction, L4Protocol, Peer, Profile, Rule, WorkloadPolicy};
 
 const TCP: u8 = 6;
@@ -50,6 +50,9 @@ pub struct Standing {
     /// a host address (see [`crate::nft::host_port_ruleset`]).
     local: BTreeSet<IpAddr>,
     node_hosts: Vec<Cidr>,
+    /// Ports closed to workloads on this host's own addresses.
+    published: PublishedPorts,
+    host: BTreeSet<IpAddr>,
 }
 
 impl Standing {
@@ -64,7 +67,20 @@ impl Standing {
             identities: identities.clone(),
             local: local.clone(),
             node_hosts: node_hosts.to_vec(),
+            ..Self::default()
         }
+    }
+
+    /// Also refuses what the `input` chain does: `published`, dialled at one
+    /// of the `host`'s addresses.
+    pub fn with_published_ports(
+        mut self,
+        published: &PublishedPorts,
+        host: BTreeSet<IpAddr>,
+    ) -> Self {
+        self.published = published.clone();
+        self.host = host;
+        self
     }
 
     /// The rules in a form that answers for one address at a time.
@@ -94,7 +110,10 @@ pub(crate) struct StandingIndex<'a> {
 impl StandingIndex<'_> {
     /// Whether every rule in force would let `connection` be opened now.
     pub(crate) fn allows(&self, connection: &Connection) -> bool {
-        if connection.protocol == UNKNOWN_PROTOCOL || self.dials_a_published_port(connection) {
+        if connection.protocol == UNKNOWN_PROTOCOL
+            || self.dials_a_published_port(connection)
+            || self.dials_a_closed_port(connection)
+        {
             return false;
         }
         let policies = |addr| self.by_address.get(&addr).into_iter().flatten();
@@ -107,6 +126,9 @@ impl StandingIndex<'_> {
     /// A workload of this node going through a host address, on any port but
     /// the public ingress's.
     fn dials_a_published_port(&self, connection: &Connection) -> bool {
+        if !matches!(connection.protocol, TCP | UDP) {
+            return false;
+        }
         let public =
             |port: Option<u16>| port.is_some_and(|port| NODE_INGRESS_PORTS.contains(&port));
         let translated = connection.dialled != connection.receiver
@@ -119,6 +141,29 @@ impl StandingIndex<'_> {
         self.rules.local.contains(&connection.source)
             && ((translated && !public(connection.dialled_port))
                 || (to_a_node && !public(connection.receiver_port)))
+    }
+
+    /// A workload talking to the host itself on a port published here by a
+    /// receiver with ingress rules: Docker's userland proxy answers there.
+    fn dials_a_closed_port(&self, connection: &Connection) -> bool {
+        let udp = match connection.protocol {
+            TCP => false,
+            UDP => true,
+            _ => return false,
+        };
+        let published = &self.rules.published;
+        self.rules.host.contains(&connection.receiver)
+            && published
+                .sources
+                .iter()
+                .any(|subnet| subnet.contains(connection.source))
+            && published.ports.iter().any(|port| {
+                port.udp == udp
+                    && Some(port.port) == connection.receiver_port
+                    && (port.address == connection.receiver
+                        || (port.address.is_unspecified()
+                            && port.address.is_ipv4() == connection.receiver.is_ipv4()))
+            })
     }
 
     /// Denies first, then allows, then the profile, like the chain.
@@ -171,6 +216,7 @@ fn matches_l4(rule: &Rule, connection: &Connection) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nft::PublishedPort;
     use crate::rule::{Origin, PortRange};
     use temps_workload::WorkloadKind;
 
@@ -345,6 +391,57 @@ mod tests {
         ));
         assert!(!allowed(&open, direct(SANDBOX, (NODE, 5432))));
         assert!(allowed(&open, direct(SANDBOX, (NODE, 443))), "the ingress");
+        let ping = Connection {
+            dialled_port: None,
+            receiver_port: None,
+            protocol: 1,
+            ..direct(SANDBOX, (NODE, 1))
+        };
+        assert!(allowed(&open, ping), "only TCP and UDP are refused there");
+    }
+
+    /// What the `input` chain cuts: port 80 of the host is the public ingress
+    /// for the `forward` chain, but here a restricted database publishes it.
+    #[test]
+    fn a_closed_port_of_the_host_is_refused_even_when_it_is_an_ingress_port() {
+        const HOST: &str = "172.20.0.1";
+        let open = [policy(
+            sandbox(),
+            Profile::Open,
+            Profile::Restricted,
+            Vec::new(),
+        )];
+        let port = |address: &str, port, udp| PublishedPort {
+            address: address.parse().unwrap(),
+            port,
+            udp,
+        };
+        let rules = standing(&open).with_published_ports(
+            &PublishedPorts {
+                sources: BTreeSet::from(["172.20.0.0/16".parse().unwrap()]),
+                ports: BTreeSet::from([port("0.0.0.0", 80, false), port("192.0.2.9", 81, false)]),
+            },
+            BTreeSet::from([HOST.parse().unwrap()]),
+        );
+        let index = rules.index();
+        assert!(!index.allows(&direct(SANDBOX, (HOST, 80))));
+        assert!(
+            index.allows(&direct(SANDBOX, (HOST, 81))),
+            "bound elsewhere"
+        );
+        assert!(
+            index.allows(&direct(SANDBOX, (HOST, 9000))),
+            "not published"
+        );
+        assert!(
+            index.allows(&direct(SANDBOX, (CLIENT, 80))),
+            "not this host"
+        );
+        let udp = Connection {
+            protocol: UDP,
+            ..direct(SANDBOX, (HOST, 80))
+        };
+        assert!(index.allows(&udp), "published over TCP");
     }
 
     #[test]

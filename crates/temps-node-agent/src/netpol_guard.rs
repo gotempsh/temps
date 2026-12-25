@@ -26,7 +26,10 @@ use std::sync::Mutex;
 
 use bollard::Docker;
 use ipnet::IpNet;
-use temps_workload_netpol::hold::{is_foreign_bridge, is_temps_owned, HOST_INPUT_EXEMPTIONS};
+use temps_workload_netpol::hold::{
+    bridge_interface, is_foreign_bridge, is_temps_owned, link_local_drop, HOST_INPUT_EXEMPTIONS,
+    NEIGHBOUR_DISCOVERY,
+};
 use temps_workload_netpol::{NodeMode, PassOutcome};
 use tracing::{info, warn};
 
@@ -56,6 +59,9 @@ pub struct GuardSubnets {
     /// Also kept from the host itself. Never the subnet of a bridge somebody
     /// else named: that may be the host's LAN, with an operator on it.
     pub to_host: Vec<IpNet>,
+    /// The interfaces of those bridges, closed to what their containers send
+    /// from an IPv6 link-local address, which is in no subnet.
+    pub bridges: Vec<String>,
 }
 
 /// `(family, comma-separated subnets)` for each family `subnets` has.
@@ -84,6 +90,10 @@ pub fn render(subnets: &GuardSubnets) -> String {
     let mut input = String::new();
     for exemption in HOST_INPUT_EXEMPTIONS {
         input.push_str(&format!("\t\t{exemption}\n"));
+    }
+    if let Some(rule) = link_local_drop(&subnets.bridges) {
+        rules.push_str(&format!("\t\t{NEIGHBOUR_DISCOVERY}\n\t\t{rule}\n"));
+        input.push_str(&format!("\t\t{rule}\n"));
     }
     for (family, set) in by_family(&subnets.to_host) {
         input.push_str(&format!("\t\t{family} saddr {{ {set} }} counter drop\n"));
@@ -245,6 +255,12 @@ async fn workload_subnets(docker: &Docker) -> GuardSubnets {
         {
             Ok(network) => {
                 let to_host = guards_host(&network);
+                if to_host {
+                    subnets.bridges.extend(bridge_interface(
+                        network.id.as_deref(),
+                        network.options.as_ref().unwrap_or(&HashMap::new()),
+                    ));
+                }
                 let found: Vec<IpNet> = network
                     .ipam
                     .and_then(|ipam| ipam.config)
@@ -270,6 +286,8 @@ async fn workload_subnets(docker: &Docker) -> GuardSubnets {
         list.sort();
         list.dedup();
     }
+    subnets.bridges.sort();
+    subnets.bridges.dedup();
     subnets
 }
 
@@ -316,6 +334,7 @@ mod tests {
                 "fd00:20::/64".parse().unwrap(),
             ],
             to_host: vec![],
+            bridges: vec![],
         });
         assert!(ruleset.contains("table inet temps_netpol_boot_guard {"));
         assert!(ruleset.contains("delete table inet temps_netpol_boot_guard\n"));
@@ -339,7 +358,11 @@ mod tests {
                 "10.20.30.0/24".parse().unwrap(),
                 "fd00:20::/64".parse().unwrap(),
             ],
+            bridges: vec!["br-temps0".into()],
         });
+        let (forward, _) = ruleset.split_once("chain input {").unwrap();
+        let link_local = "iifname { \"br-temps0\" } ip6 saddr fe80::/10 counter drop";
+        assert!(forward.find(NEIGHBOUR_DISCOVERY).unwrap() < forward.find(link_local).unwrap());
         let input = ruleset.split_once("chain input {").unwrap().1;
         assert!(input.contains("hook input priority -195; policy accept;"));
         assert!(input.contains("ip saddr { 10.20.30.0/24 } counter drop"));
@@ -349,8 +372,12 @@ mod tests {
         for exemption in HOST_INPUT_EXEMPTIONS {
             assert!(input.find(exemption).unwrap() < first_drop, "{input}");
         }
+        assert!(input.contains(link_local));
         for line in input.lines().filter(|l| l.contains("drop")) {
-            assert!(line.contains(" saddr {"), "{line}");
+            assert!(
+                line.contains(" saddr {") || line.trim() == link_local,
+                "{line}"
+            );
         }
     }
 

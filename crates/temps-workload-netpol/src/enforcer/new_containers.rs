@@ -35,8 +35,8 @@ pub(super) struct Enforced {
     /// The workloads running here when that policy was read.
     local: BTreeSet<WorkloadRef>,
     holders: HashMap<IpAddr, Holder>,
-    /// The rules were gone from the kernel since `holders` were let through.
-    rules_lost: bool,
+    /// Those of `holders` the rules restricted.
+    restricted: BTreeSet<IpAddr>,
     /// Addresses a previous process had already let through.
     inherited: BTreeSet<IpAddr>,
     /// Newly restricted addresses whose connections are still tracked.
@@ -50,7 +50,7 @@ impl Enforced {
     /// restricted again once they are back. Who was let through is kept: a
     /// pass without a newer policy lets the same containers through.
     pub(super) fn rules_lost(&mut self) {
-        self.rules_lost = true;
+        self.restricted.clear();
     }
 
     /// The node was told to stop enforcing: no later pass may go on with the
@@ -84,8 +84,8 @@ impl NodeEnforcer {
 
     /// Every address to let through, with its container. All of them under a
     /// `current` policy. Under an older one only what it can judge: workloads
-    /// that ran here when it was read or that it restricts, and containers
-    /// already let through.
+    /// that ran here when it was read or that it restricts, the containers of
+    /// Temps's own it names, and those already let through.
     pub(super) fn holders(
         &self,
         observed: &Observed,
@@ -110,6 +110,7 @@ impl NodeEnforcer {
                     workload,
                 };
                 if current
+                    || snapshot.system_container(container).is_some()
                     || workload.as_ref().is_some_and(judged)
                     || self.enforced.holders.get(&addr) == Some(&holder)
                 {
@@ -149,8 +150,12 @@ impl NodeEnforcer {
     }
 
     /// Reads which addresses the rules a previous process left already let
-    /// through, so a restart of this one cuts no connection of theirs.
+    /// through, so a restart of this one cuts no connection of theirs. Only
+    /// until this process has enforced: rules it lost since judged nothing.
     pub(super) async fn inherit_known(&mut self) {
+        if self.enforced.snapshot.is_some() {
+            return;
+        }
         match self.executor.list(&self.table).await {
             Ok(listing) => {
                 self.enforced.inherited =
@@ -178,19 +183,24 @@ impl NodeEnforcer {
             .map(|p| p.subject)
             .collect();
         let state = &mut self.enforced;
+        let mut now_restricted = BTreeSet::new();
         for (addr, holder) in &plan.holders {
             let same = |before: &Holder| before.workload == holder.workload;
-            let settled = (!state.rules_lost && state.holders.get(addr).is_some_and(same))
+            // Held by the same workload is not enough: a workload may get its
+            // first rules while it runs.
+            let settled = (state.restricted.contains(addr)
+                && state.holders.get(addr).is_some_and(same))
                 || state.inherited.contains(addr);
-            if !settled && holder.workload.is_some_and(|w| restricted.contains(&w)) {
-                state.to_forget.insert(*addr);
+            if holder.workload.is_some_and(|w| restricted.contains(&w)) {
+                now_restricted.insert(*addr);
+                if !settled {
+                    state.to_forget.insert(*addr);
+                }
             }
         }
-        state
-            .to_forget
-            .retain(|addr| plan.holders.contains_key(addr));
+        state.to_forget.retain(|addr| now_restricted.contains(addr));
         state.inherited.clear();
-        state.rules_lost = false;
+        state.restricted = now_restricted;
         state.holders = plan.holders.clone();
         if current {
             state.snapshot = Some(snapshot.clone());
@@ -200,8 +210,10 @@ impl NodeEnforcer {
             return;
         }
         // The host's proxy and health checks are let in whatever the policy.
-        let keep: Vec<Cidr> = crate::ebpf::host_addresses()
-            .into_iter()
+        let host: BTreeSet<IpAddr> = crate::ebpf::host_addresses().into_iter().collect();
+        let keep: Vec<Cidr> = host
+            .iter()
+            .copied()
             .map(Cidr::host)
             .chain(snapshot.system_ingress.iter().copied())
             .collect();
@@ -215,7 +227,8 @@ impl NodeEnforcer {
                     &plan.identities,
                     &plan.local_addresses,
                     &snapshot.node_hosts,
-                ),
+                )
+                .with_published_ports(&plan.published, host),
             })
             .await
         {

@@ -294,6 +294,15 @@ pub struct PolicySnapshot {
     pub node_hosts: Vec<Cidr>,
 }
 
+impl PolicySnapshot {
+    /// Which of Temps's own containers `container` is, if any.
+    fn system_container(&self, container: &ObservedContainer) -> Option<&SystemContainer> {
+        self.system_containers
+            .iter()
+            .find(|system| container.name.starts_with(&system.name_prefix))
+    }
+}
+
 /// The report protocol an agent speaks, sent in
 /// [`NodePolicyReport::protocol`] so the control plane never answers in a
 /// way an older agent cannot handle.
@@ -1407,11 +1416,7 @@ impl NodeEnforcer {
 
         let mut system_peers = snapshot.system_peers.clone();
         for container in &containers {
-            let Some(system) = snapshot
-                .system_containers
-                .iter()
-                .find(|s| container.name.starts_with(&s.name_prefix))
-            else {
+            let Some(system) = snapshot.system_container(container) else {
                 continue;
             };
             for addr in container_addresses(container) {
