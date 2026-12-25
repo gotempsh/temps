@@ -4,6 +4,7 @@
 // What an environment's image source form holds, how it maps to the API, and
 // how the state of the last scan reads.
 import type {
+  ImageSourceDeploymentResponse,
   ImageSourceResponse,
   PolicyKind,
   PutImageSourceRequest,
@@ -218,6 +219,11 @@ export function scanSummary(source: ImageSourceResponse): ScanSummary {
       }
     case 'no_match':
       return { tone: 'warning', text: 'No tag matches the policy' }
+    case 'held':
+      return {
+        tone: 'warning',
+        text: `Found ${source.last_seen_tag ?? 'an image'}, not deployed yet. ${source.last_scan_error ?? 'It is looked at again soon.'}`,
+      }
     case 'failed': {
       const reason = source.last_scan_error ?? 'The scan failed'
       return {
@@ -234,6 +240,44 @@ export function scanSummary(source: ImageSourceResponse): ScanSummary {
         text: source.paused ? 'Not scanned yet' : 'First scan is on its way',
       }
   }
+}
+
+/** Whether Temps paused the source by itself because of a rollback. */
+export function isPausedByRollback(
+  source: ImageSourceResponse | null | undefined
+): boolean {
+  return source?.paused === true && source.pause_reason === 'rollback'
+}
+
+/**
+ * How the deployment of the image that was asked for last went, or `null`
+ * while there is none: it is still queued, or was not needed. The newest
+ * deployment can be of an earlier image, and says nothing about this one.
+ */
+export function requestedOutcome(
+  source: ImageSourceResponse
+): ScanSummary | null {
+  const deployment = source.last_deployment
+  if (!deployment || deployment.digest !== source.last_attempted_digest) {
+    return null
+  }
+  return {
+    tone: deployment.state === 'failed' ? 'error' : 'neutral',
+    text: `#${deployment.deployment_id} ${deployment.state}`,
+  }
+}
+
+/** A deployment of the source in a few words: its number, tag and digest. */
+export function describeDeployment(
+  deployment: ImageSourceDeploymentResponse
+): string {
+  return [
+    `#${deployment.deployment_id}`,
+    deployment.tag,
+    deployment.digest && shortDigest(deployment.digest),
+  ]
+    .filter(Boolean)
+    .join(' ')
 }
 
 // How early a scan counts as due, and the longest the card goes without asking.

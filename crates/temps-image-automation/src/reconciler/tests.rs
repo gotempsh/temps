@@ -6,8 +6,8 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 use super::*;
 use crate::test_support::{
     claim, database, digest, follow_tag, reload, resolved, saved_source, shown_version,
-    AnonymousAccess, RecordingAudit, RecordingQueue, ScriptedRegistry, ENVIRONMENT,
-    OTHER_ENVIRONMENT, PROJECT, USER,
+    AnonymousAccess, RecordingAudit, RecordingNotifications, RecordingQueue, ScriptedRegistry,
+    ENVIRONMENT, OTHER_ENVIRONMENT, PROJECT, USER,
 };
 
 struct Harness {
@@ -16,6 +16,7 @@ struct Harness {
     registry: Arc<ScriptedRegistry>,
     queue: Arc<RecordingQueue>,
     audit: Arc<RecordingAudit>,
+    notifications: Arc<RecordingNotifications>,
     reconciler: Arc<ImageReconciler>,
 }
 
@@ -26,12 +27,14 @@ fn harness(
 ) -> Harness {
     let sources = Arc::new(ImageSourceService::new(db.clone()));
     let audit = RecordingAudit::new();
+    let notifications = Arc::new(RecordingNotifications::default());
     let reconciler = Arc::new(ImageReconciler::new(
         sources.clone(),
         registry.clone(),
         Arc::new(AnonymousAccess),
         queue.clone(),
         audit.clone(),
+        Some(notifications.clone()),
     ));
     Harness {
         db,
@@ -39,6 +42,7 @@ fn harness(
         registry,
         queue,
         audit,
+        notifications,
         reconciler,
     }
 }
@@ -670,9 +674,10 @@ async fn a_tag_that_moved_away_and_back_is_deployed_over_the_rollout_it_left_beh
         h.db.execute_unprepared(&format!(
             "DELETE FROM deployments WHERE id = 7302; \
              INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
-                 image_name, created_at, updated_at) \
+                 context_vars, image_name, created_at, updated_at) \
              VALUES (7302, {PROJECT}, {ENVIRONMENT}, 'shop-7302', '{state}', '{{}}'::jsonb, \
-                 '{}', now(), now())",
+                 '{{\"image_source_id\": {}}}'::jsonb, '{}', now(), now())",
+            source.id,
             image('b')
         ))
         .await
@@ -1177,7 +1182,7 @@ async fn a_paused_source_is_not_scanned() {
         RecordingQueue::new(),
     );
     let mut paused = follow_tag("ghcr.io/org/app", "latest");
-    paused.paused = true;
+    paused.paused = Some(true);
     h.sources
         .put(PROJECT, ENVIRONMENT, paused, None, Some(USER))
         .await
@@ -1263,4 +1268,362 @@ fn backoff_doubles_from_one_interval_up_to_the_ceiling() {
     assert_eq!(backoff(300, -4), Duration::from_secs(300));
     assert_eq!(backoff(0, 0), Duration::from_secs(1));
     assert_eq!(backoff(-10, 2), Duration::from_secs(4));
+}
+
+/// Two scans of one registry are in flight at once. The first is told to
+/// wait fifteen minutes and the other, answered later, one: the longer wait
+/// stands, for this process and for the next claim.
+#[tokio::test]
+async fn a_second_rate_limit_does_not_shorten_a_longer_wait() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([Ok(None)]),
+        RecordingQueue::new(),
+    );
+    let first = saved_source(&h.sources).await;
+    let second = h
+        .sources
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/api", "latest"),
+            None,
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+
+    for (source, seconds) in [(&first, 900), (&second, 60)] {
+        let outcome = h
+            .reconciler
+            .registry_failed(source, &rate_limited(Some(seconds)))
+            .await;
+        assert!(matches!(outcome, ScanOutcome::Failed { .. }), "{outcome:?}");
+    }
+
+    let left = h.reconciler.waiting("ghcr.io").expect("still waiting");
+    assert!(left > Duration::from_secs(880), "{left:?}");
+    for source in [&first, &second] {
+        let stored = reload(&h.db, source.id).await;
+        for at in [
+            stored.registry_wait_until.expect("remembered"),
+            stored.next_scan_at,
+        ] {
+            let left = (at - chrono::Utc::now()).num_seconds();
+            assert!(left > 880, "{} waits {left} seconds", source.repository);
+        }
+    }
+    assert!(h.sources.claim_due(10).await.unwrap().is_empty());
+}
+
+/// The environment is paused, or somebody else's deployment (a rollback, a
+/// failover recovery, a manual one) is on its way: the image is found, shown
+/// as waiting, looked at again soon, and deployed once nothing is in the way.
+#[tokio::test]
+async fn an_image_waits_for_a_paused_environment_and_for_other_work() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('b')),
+        RecordingQueue::new(),
+    );
+    let mut daily = follow_tag("ghcr.io/org/app", "latest");
+    daily.interval_seconds = Some(86_400);
+    let source = h
+        .sources
+        .put(PROJECT, ENVIRONMENT, daily, None, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    environment_runs(&h.db, 9001, "ghcr.io/org/app:manual").await;
+
+    for (what, state, in_the_way) in [
+        (
+            "a paused environment",
+            "UPDATE deployments SET state = 'paused' WHERE id = 9001",
+            "9001",
+        ),
+        (
+            "a recovery",
+            "UPDATE deployments SET state = 'completed' WHERE id = 9001; \
+             INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 context_vars, created_at, updated_at) \
+             SELECT 9002, project_id, environment_id, 'shop-9002', 'running', '{}'::jsonb, \
+                 '{\"trigger\": \"failover_recovery\"}'::jsonb, now(), now() \
+             FROM deployments WHERE id = 9001",
+            "9002",
+        ),
+    ] {
+        h.db.execute_unprepared(state).await.unwrap();
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+
+        let outcome = h.reconciler.scan(&claimed).await;
+
+        let ScanOutcome::Held { reason } = outcome else {
+            panic!("{what}: {outcome:?}");
+        };
+        assert!(reason.contains(in_the_way), "{what}: {reason}");
+        let held = reload(&h.db, source.id).await;
+        assert_eq!(held.last_scan_status.as_deref(), Some("held"));
+        assert_eq!(held.last_scan_error, Some(reason));
+        assert_eq!(held.last_seen_digest, Some(digest('b')));
+        assert_eq!(held.last_attempted_digest, None, "{what}: not attempted");
+        assert_eq!(held.consecutive_failures, 0);
+        let wait = (held.next_scan_at - chrono::Utc::now()).num_seconds();
+        assert!((250..=300).contains(&wait), "{what}: next scan in {wait}");
+    }
+    assert!(h.queue.image_jobs().is_empty());
+
+    h.db.execute_unprepared("UPDATE deployments SET state = 'completed' WHERE id = 9002")
+        .await
+        .unwrap();
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    let deployed = reload(&h.db, source.id).await;
+    assert_eq!(deployed.last_scan_status.as_deref(), Some("ok"));
+    assert_eq!(deployed.last_scan_error, None);
+}
+
+/// A source paused by a rollback deploys nothing. Resuming it does not undo
+/// the rollback: the image that was rolled back is still the one that was
+/// attempted, even when its request had not become a deployment yet. A newer
+/// image is deployed.
+#[tokio::test]
+async fn resuming_after_a_rollback_deploys_the_next_image_and_not_the_old_one() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('b')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    assert_eq!(h.reconciler.tick().await.unwrap(), 1);
+    assert_eq!(h.queue.image_jobs().len(), 1);
+    let before = shown_version(&h.sources).await;
+
+    h.db.execute_unprepared("UPDATE environments SET protected = true")
+        .await
+        .unwrap();
+    let paused = sources::stop_for_rollback(h.db.as_ref(), PROJECT, ENVIRONMENT)
+        .await
+        .unwrap();
+    assert_eq!(paused, Some(source.id));
+    let stored = reload(&h.db, source.id).await;
+    assert!(stored.paused);
+    assert_eq!(
+        stored.pause_reason.as_deref(),
+        Some(sources::PAUSED_AFTER_ROLLBACK)
+    );
+    interval_passes(&h.db).await;
+    assert_eq!(h.reconciler.tick().await.unwrap(), 0);
+
+    // A form that was open before the rollback cannot resume it by accident,
+    // and neither can an edit that does not say so.
+    let refused = h
+        .sources
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/app", "latest"),
+            Some(&before),
+            Some(USER),
+        )
+        .await
+        .expect_err("an outdated form");
+    assert!(
+        matches!(refused, ImageAutomationError::SourceChanged { .. }),
+        "{refused}"
+    );
+    let mut edit = follow_tag("ghcr.io/org/app", "latest");
+    edit.paused = None;
+    edit.interval_seconds = Some(60);
+    let edited = h
+        .sources
+        .put(PROJECT, ENVIRONMENT, edit, None, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    assert!(edited.paused);
+    assert_eq!(
+        edited.pause_reason.as_deref(),
+        Some(sources::PAUSED_AFTER_ROLLBACK)
+    );
+
+    let resumed = h
+        .sources
+        .put(
+            PROJECT,
+            ENVIRONMENT,
+            follow_tag("ghcr.io/org/app", "latest"),
+            None,
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+    assert!(!resumed.paused);
+    assert_eq!(resumed.pause_reason, None);
+    // Long after a request counts as lost: it is not sent again either.
+    h.db.execute_unprepared(
+        "UPDATE environment_image_sources SET last_attempted_at = now() - interval '1 hour'",
+    )
+    .await
+    .unwrap();
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert_eq!(h.reconciler.scan(&claimed).await, ScanOutcome::Unchanged);
+    assert_eq!(h.queue.image_jobs().len(), 1);
+
+    h.registry.serve(Ok(Some(resolved("latest", &digest('c')))));
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+}
+
+/// Neither registry's sources can take every slot: two scans of a registry
+/// run at once, and another registry is scanned beside them.
+#[tokio::test]
+async fn at_most_two_scans_of_a_registry_run_at_once() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let sources = Arc::new(ImageSourceService::new(db.clone()));
+    db.execute_unprepared(&format!(
+        "INSERT INTO environments(id, name, slug, subdomain, host, upstreams, project_id, \
+             created_at, updated_at) \
+         SELECT 7000 + n, 'env' || n, 'env' || n, 'env-' || n, '', '[]', {PROJECT}, now(), now() \
+         FROM generate_series(1, 6) n; \
+         INSERT INTO environment_image_sources(project_id, environment_id, registry_host, \
+             repository, policy, tag, next_scan_at) \
+         SELECT {PROJECT}, 7000 + n, CASE WHEN n = 6 THEN 'quay.io' ELSE 'ghcr.io' END, \
+             'org/app' || n, 'tag', 'latest', now() - n * interval '1 second' \
+         FROM generate_series(1, 6) n"
+    ))
+    .await
+    .unwrap();
+    let registry = Arc::new(BusyRegistry::default());
+    let reconciler = ImageReconciler::new(
+        sources,
+        registry.clone(),
+        Arc::new(AnonymousAccess),
+        RecordingQueue::new(),
+        RecordingAudit::new(),
+        None,
+    );
+
+    assert_eq!(reconciler.tick().await.unwrap(), 6);
+
+    let most = registry.most.lock().unwrap().clone();
+    assert_eq!(most.get("ghcr.io"), Some(&2));
+    assert_eq!(most.get("quay.io"), Some(&1));
+    assert_eq!(
+        registry.order.lock().unwrap().last().map(String::as_str),
+        Some("ghcr.io"),
+        "the other registry did not wait for all of them"
+    );
+}
+
+/// Takes a while to answer and counts the scans of each host meanwhile.
+#[derive(Default)]
+struct BusyRegistry {
+    running: Mutex<HashMap<String, usize>>,
+    most: Mutex<HashMap<String, usize>>,
+    order: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl ImageRegistry for BusyRegistry {
+    async fn resolve(
+        &self,
+        repository: &ImageRepository,
+        _access: &crate::registry::RegistryAccess,
+        _policy: &Policy,
+    ) -> Result<Option<ResolvedImage>, RegistryError> {
+        let host = repository.registry_host.clone();
+        {
+            let mut running = self.running.lock().unwrap();
+            let now = running.entry(host.clone()).or_default();
+            *now += 1;
+            let mut most = self.most.lock().unwrap();
+            let most = most.entry(host.clone()).or_default();
+            *most = (*most).max(*now);
+            self.order.lock().unwrap().push(host.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(now) = self.running.lock().unwrap().get_mut(&host) {
+            *now -= 1;
+        }
+        Ok(None)
+    }
+}
+
+/// People are told after five failures in a row and then ever less often,
+/// about the project and environment it happens in. A notification that
+/// cannot be sent changes nothing about the scan.
+#[tokio::test]
+async fn repeated_failures_are_told_and_not_every_time() {
+    let Some(test) = database().await else { return };
+    let mut h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([Err(RegistryError::NotFound {
+            host: "ghcr.io".to_string(),
+            repository: "org/app".to_string(),
+            reference: "latest".to_string(),
+        })]),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    for failures in 1..=11 {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        h.reconciler.scan(&claimed).await;
+        let told = match failures {
+            ..=4 => 0,
+            5..=9 => 1,
+            _ => 2,
+        };
+        assert_eq!(h.notifications.sent().len(), told, "after {failures}");
+    }
+    let first = &h.notifications.sent()[0];
+    assert_eq!(first.project_id, Some(PROJECT));
+    assert_eq!(first.environment_id, Some(ENVIRONMENT));
+    assert_eq!(first.source, Some(NotificationSource::Deployment));
+    assert!(first.message.contains("ghcr.io/org/app"), "{first:?}");
+    assert!(first.message.contains("last 5 scans"), "{first:?}");
+
+    // A success starts the count again.
+    h.registry.serve(Ok(None));
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    h.reconciler.scan(&claimed).await;
+    assert_eq!(reload(&h.db, source.id).await.consecutive_failures, 0);
+
+    let refusing = Arc::new(RecordingNotifications::failing());
+    h.reconciler = Arc::new(ImageReconciler::new(
+        h.sources.clone(),
+        ScriptedRegistry::new([Err(rate_limited(None))]),
+        Arc::new(AnonymousAccess),
+        h.queue.clone(),
+        h.audit.clone(),
+        Some(refusing.clone()),
+    ));
+    h.db.execute_unprepared("UPDATE environment_image_sources SET consecutive_failures = 4")
+        .await
+        .unwrap();
+    let source = reload(&h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&source).await,
+        ScanOutcome::Failed { .. }
+    ));
+    assert_eq!(refusing.sent().len(), 1);
+    assert_eq!(reload(&h.db, source.id).await.consecutive_failures, 5);
+}
+
+#[test]
+fn people_are_told_ever_less_often() {
+    let told: Vec<i32> = (-1..=170).filter(|count| tells_people(*count)).collect();
+    assert_eq!(told, vec![5, 10, 20, 40, 80, 160]);
 }

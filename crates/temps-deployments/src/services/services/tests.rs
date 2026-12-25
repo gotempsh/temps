@@ -4603,6 +4603,125 @@ async fn test_rollback_rebuilds_pruned_local_git_image_from_recorded_source(
     Ok(())
 }
 
+/// ADR-140 D13. Both ways to roll back, starting the target's image again and
+/// building its commit again, pause the image source of the environment when
+/// it is a protected one, say so in the audit log once, and retire what the
+/// source had asked for. The neighbour keeps following.
+#[tokio::test]
+async fn a_rollback_pauses_the_environments_image_source() -> Result<(), Box<dyn std::error::Error>>
+{
+    use temps_entities::environment_image_sources as sources;
+
+    #[derive(Default)]
+    struct Operations(std::sync::Mutex<Vec<(String, Option<i32>, String)>>);
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for Operations {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.0.lock().unwrap().push((
+                operation.operation_type(),
+                operation.user_id(),
+                operation.serialize()?,
+            ));
+            Ok(())
+        }
+    }
+
+    for rebuild in [false, true] {
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (project, environment, target) = setup_test_data(&db).await?;
+        let mut protected: environments::ActiveModel = environment.clone().into();
+        protected.name = Set("staging".to_string());
+        protected.slug = Set("staging".to_string());
+        protected.protected = Set(true);
+        protected.update(db.as_ref()).await?;
+        let neighbour = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("Neighbour".to_string()),
+            slug: Set("neighbour".to_string()),
+            host: Set("neighbour.example.com".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            subdomain: Set("neighbour.example.com".to_string()),
+            protected: Set(true),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        let mut followed = Vec::new();
+        for environment_id in [environment.id, neighbour.id] {
+            followed.push(
+                sources::ActiveModel {
+                    project_id: Set(project.id),
+                    environment_id: Set(environment_id),
+                    registry_host: Set("ghcr.io".to_string()),
+                    repository: Set("org/app".to_string()),
+                    policy: Set("tag".to_string()),
+                    tag: Set(Some("latest".to_string())),
+                    last_attempt_seq: Set(Some(4)),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await?,
+            );
+        }
+        let service = if rebuild {
+            let mut built: deployments::ActiveModel = target.clone().into();
+            built.commit_sha = Set(Some("abc1234deadbeef".to_string()));
+            built.branch_ref = Set(Some("main".to_string()));
+            built.image_name = Set(Some(format!("temps-test-project:{}", target.id)));
+            built.update(db.as_ref()).await?;
+            create_deployment_service_for_rebuild(db.clone())
+        } else {
+            let service = create_deployment_service_for_test(db.clone());
+            configure_test_service_for_http_readiness(&service).await?;
+            service
+        };
+        let audit = Arc::new(Operations::default());
+        service.set_audit_logger(audit.clone());
+
+        service
+            .rollback_to_deployment(project.id, target.id)
+            .await?;
+
+        let paused = sources::Entity::find_by_id(followed[0].id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("image source")?;
+        assert!(paused.paused, "rebuild {rebuild}");
+        assert_eq!(
+            paused.pause_reason.as_deref(),
+            Some(sources::PAUSED_AFTER_ROLLBACK)
+        );
+        assert_eq!(paused.last_attempt_seq, None);
+        let untouched = sources::Entity::find_by_id(followed[1].id)
+            .one(db.as_ref())
+            .await?;
+        assert_eq!(untouched.as_ref(), Some(&followed[1]));
+        let entries: Vec<_> = audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(operation, ..)| operation == "IMAGE_SOURCE_PAUSED_FOR_ROLLBACK")
+            .cloned()
+            .collect();
+        assert_eq!(entries.len(), 1, "rebuild {rebuild}: {entries:?}");
+        assert_eq!(entries[0].1, None, "nobody asked for the pause");
+        assert!(
+            entries[0]
+                .2
+                .contains(&format!(r#""target_deployment_id":{}"#, target.id)),
+            "{entries:?}"
+        );
+    }
+    Ok(())
+}
+
 /// When the target deployment carries a git commit on a git-sourced project
 /// AND the stored image reference remains available, rollback should REUSE
 /// that image rather

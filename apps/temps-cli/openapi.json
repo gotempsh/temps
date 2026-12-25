@@ -48878,6 +48878,36 @@
         ],
         "type": "object"
       },
+      "ImageSourceDeploymentResponse": {
+        "description": "A deployment an image source asked for.",
+        "properties": {
+          "deployment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "The deployment's state now (`pending`, `running`, `completed`,\n`failed`, ...).",
+            "type": "string"
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "deployment_id",
+          "state"
+        ],
+        "type": "object"
+      },
       "ImageSourceResponse": {
         "description": "An environment's image source and the state of its last scan.",
         "properties": {
@@ -48934,6 +48964,39 @@
               "null"
             ]
           },
+          "last_deployed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImageSourceDeploymentResponse",
+                "description": "The newest deployment of this source that went live."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_deployment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImageSourceDeploymentResponse",
+                "description": "The newest deployment this source asked for. It can be of an earlier\nimage than `last_attempted_digest` while that one is still queued."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_failed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImageSourceDeploymentResponse",
+                "description": "The newest deployment of this source that failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last_scan_at": {
             "format": "date-time",
             "type": [
@@ -48942,14 +49005,14 @@
             ]
           },
           "last_scan_error": {
-            "description": "Why the last scan failed.",
+            "description": "Why the last scan failed, or what the image waits for.",
             "type": [
               "string",
               "null"
             ]
           },
           "last_scan_status": {
-            "description": "`ok`, `no_match` (the registry was read and no tag qualifies) or\n`failed`. Absent before the first scan.",
+            "description": "`ok`, `no_match` (the registry was read and no tag qualifies), `held`\n(there is an image to deploy and it waits) or `failed`. Absent before\nthe first scan.",
             "type": [
               "string",
               "null"
@@ -48971,6 +49034,13 @@
           "next_scan_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "pause_reason": {
+            "description": "`rollback` when Temps paused the source because its protected or\nproduction environment was rolled back. Absent when a person paused\nit, and while it is not paused.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "paused": {
             "type": "boolean"
@@ -75934,8 +76004,11 @@
             ]
           },
           "paused": {
-            "description": "Keep the configuration but stop scanning.",
-            "type": "boolean"
+            "description": "Keep the configuration but stop scanning. When left out, a source\nstays paused or running as it is and a new one starts running, so\nediting a source that was paused after a rollback does not resume it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "policy": {
             "$ref": "#/components/schemas/PolicyKind"
@@ -191545,7 +191618,7 @@
         ]
       },
       "put": {
-        "description": "Changing the repository or the policy forgets the scan state: the next\nscan deploys what it resolves. Changing only the interval or `paused`\nkeeps it.\n\nSend the `version` of the source the change was made from to have it\nrefused with `409`, and nothing written, when somebody else changed the\nsource meanwhile.",
+        "description": "Changing the repository or the policy forgets the scan state: the next\nscan deploys what it resolves. Changing only the interval or `paused`\nkeeps it, so resuming a source that was paused after a rollback does not\nundo the rollback.\n\nSend the `version` of the source the change was made from to have it\nrefused with `409`, and nothing written, when somebody else changed the\nsource meanwhile.",
         "operationId": "put_image_source",
         "parameters": [
           {

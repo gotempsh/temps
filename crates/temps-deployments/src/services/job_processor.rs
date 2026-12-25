@@ -295,18 +295,22 @@ impl JobProcessorService {
         };
 
         // A recovery replaces the deployment it recovers: it must not start
-        // over one a pause stopped after the recovery was queued. Pause and
+        // over one a pause stopped after the recovery was queued, and nor
+        // must an image that a scan found by itself. Pause and
         // resume hold the environment's lifecycle lock while they change the
         // deployment's state, so the source's state read below under it is
         // still true when the new generation is created. Taken before the
         // transaction, so nothing waits for it while holding a row lock.
-        let _recovery_lifecycle = match recovery_of_deployment_id {
-            Some(_) => Some(
+        let waits_for_a_pause = recovery_of_deployment_id.is_some()
+            || matches!(&duplicate_key, DeploymentDuplicateKey::ImageAttempt(_));
+        let _lifecycle = if waits_for_a_pause {
+            Some(
                 crate::jobs::mark_deployment_complete::environment_lifecycle_lock(environment_id)
                     .lock_owned()
                     .await,
-            ),
-            None => None,
+            )
+        } else {
+            None
         };
 
         let transaction = db
@@ -345,13 +349,17 @@ impl JobProcessorService {
             }
         }
 
-        super::image_attempt::refuse_superseded(
-            &transaction,
-            project_id,
-            environment_id,
-            &duplicate_key,
-        )
-        .await?;
+        if let Some(refusal) =
+            super::image_attempt::refusal(&transaction, project_id, environment_id, &duplicate_key)
+                .await?
+        {
+            // Keeps what the refusal recorded on the image source.
+            transaction
+                .commit()
+                .await
+                .map_err(|error| creation_error("finish refusing", error))?;
+            return Err(refusal);
+        }
 
         let should_check_duplicate = recovery_of_deployment_id.is_some()
             || matches!(

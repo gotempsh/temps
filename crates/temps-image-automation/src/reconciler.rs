@@ -17,8 +17,13 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use temps_core::jobs::JobQueue;
+use temps_core::notifications::{
+    NotificationData, NotificationPriority, NotificationService, NotificationSource,
+    NotificationType,
+};
 use temps_core::{AuditLogger, DeployImageRequestedJob, ImageAutomationTrigger, Job};
 use temps_entities::environment_image_sources as sources;
+use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use crate::access::RegistryAccessSource;
@@ -39,6 +44,9 @@ const CLAIM_BATCH: u32 = 8;
 const MAX_BATCHES_PER_TICK: usize = 8;
 /// Scans in flight at once.
 const SCAN_CONCURRENCY: usize = 4;
+/// Scans of one registry host in flight at once: below [`SCAN_CONCURRENCY`],
+/// so a slow registry leaves room for the others.
+const SCANS_PER_HOST: usize = 2;
 /// Ceiling on one scan, token exchange and every tag page included.
 const SCAN_DEADLINE: Duration = Duration::from_secs(60);
 /// Longest wait between scans of a failing source.
@@ -51,6 +59,11 @@ const DEFAULT_REGISTRY_DEFERRAL: Duration = Duration::from_secs(5 * 60);
 /// sent a second time. Longer than a queued request normally waits, so the
 /// second send is for a request that was lost, not one that is late.
 const RESEND_AFTER: Duration = Duration::from_secs(10 * 60);
+/// Failed scans in a row before people are told; see [`tells_people`].
+const NOTIFY_AFTER_FAILURES: i32 = 5;
+/// Ceiling on handing over a notification, so an unreachable provider does
+/// not occupy a scan's slot.
+const NOTIFY_DEADLINE: Duration = Duration::from_secs(20);
 
 /// What one scan did, for logs and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +78,9 @@ pub enum ScanOutcome {
     Resent { image_ref: String },
     /// A deployment of this pinned reference was queued.
     Deployed { image_ref: String },
+    /// There is an image to deploy and it waits for something in the
+    /// environment; the reason is stored on the source.
+    Held { reason: String },
     /// The registry was read and no tag qualifies under the policy.
     NoMatchingTag,
     /// Another scan, or a configuration change, got there first.
@@ -82,6 +98,7 @@ pub struct ImageReconciler {
     access: Arc<dyn RegistryAccessSource>,
     queue: Arc<dyn JobQueue>,
     audit: Arc<dyn AuditLogger>,
+    notifications: Option<Arc<dyn NotificationService>>,
     /// Registry hosts that asked this process to wait, and until when. The
     /// database keeps the wait for every later claim; this is for the sources
     /// that were already claimed when the registry said so. Holds one entry
@@ -96,6 +113,7 @@ impl ImageReconciler {
         access: Arc<dyn RegistryAccessSource>,
         queue: Arc<dyn JobQueue>,
         audit: Arc<dyn AuditLogger>,
+        notifications: Option<Arc<dyn NotificationService>>,
     ) -> Self {
         Self {
             sources,
@@ -103,6 +121,7 @@ impl ImageReconciler {
             access,
             queue,
             audit,
+            notifications,
             waiting_hosts: Mutex::new(HashMap::new()),
         }
     }
@@ -149,8 +168,24 @@ impl ImageReconciler {
             if batch == 0 {
                 break;
             }
+            // A scan waits for its turn at the registry before it takes one
+            // of the shared slots, so sources waiting for a slow registry
+            // hold back no other. `scan` looks at the registry's own wait
+            // only then: the scan before it may be the one that was told.
+            let slots = Semaphore::new(SCAN_CONCURRENCY);
+            let hosts: HashMap<String, Semaphore> = claimed
+                .iter()
+                .map(|source| (source.registry_host.clone(), Semaphore::new(SCANS_PER_HOST)))
+                .collect();
+            let (slots, hosts) = (&slots, &hosts);
             futures::stream::iter(claimed)
-                .for_each_concurrent(SCAN_CONCURRENCY, |source| async move {
+                .for_each_concurrent(None, |source| async move {
+                    // Neither semaphore is ever closed.
+                    let _turn = match hosts.get(&source.registry_host) {
+                        Some(host) => host.acquire().await.ok(),
+                        None => None,
+                    };
+                    let _slot = slots.acquire().await.ok();
                     let outcome = self.scan(&source).await;
                     debug!(
                         source_id = source.id,
@@ -329,6 +364,26 @@ impl ImageReconciler {
             return Ok(ScanOutcome::AlreadyRunning);
         }
 
+        // Nothing new is started over a paused environment or over somebody
+        // else's deployment. The consumer looks again under the environment's
+        // lock; asking here first keeps a request that has to wait out of the
+        // queue, and the image is found again by the next scan.
+        let hold = match self.sources.deployment_hold(source).await {
+            Ok(hold) => hold,
+            Err(error) => {
+                undo("the environment's deployments could not be read").await;
+                return Err(error);
+            }
+        };
+        if let Some(reason) = hold {
+            undo("the image is held back").await;
+            return Ok(if self.sources.record_held(source, &reason).await? {
+                ScanOutcome::Held { reason }
+            } else {
+                ScanOutcome::Superseded
+            });
+        }
+
         let job = Job::DeployImageRequested(DeployImageRequestedJob {
             project_id: source.project_id,
             target_environment_id: Some(source.environment_id),
@@ -465,9 +520,14 @@ impl ImageReconciler {
             .record_failure(source, &message, retry_in)
             .await
         {
-            Ok(true) => ScanOutcome::Failed { message },
+            Ok(Some(failures)) => {
+                if tells_people(failures) {
+                    self.notify_failing(source, failures, &message).await;
+                }
+                ScanOutcome::Failed { message }
+            }
             // A newer scan holds the source: what it finds is what counts.
-            Ok(false) => ScanOutcome::Superseded,
+            Ok(None) => ScanOutcome::Superseded,
             Err(error) => {
                 error!(
                     source_id = source.id,
@@ -478,6 +538,73 @@ impl ImageReconciler {
             }
         }
     }
+
+    /// Tell people that a source keeps failing, through whatever they
+    /// configured for this project's deployments. Not being able to is logged
+    /// and no more: the state is on the source.
+    async fn notify_failing(&self, source: &sources::Model, failures: i32, message: &str) {
+        let Some(notifications) = &self.notifications else {
+            return;
+        };
+        let (project, environment) = match self.sources.names(source).await {
+            Ok(names) => names,
+            Err(error) => {
+                warn!(source_id = source.id, %error, "Could not name a failing image source");
+                return;
+            }
+        };
+        let image = format!("{}/{}", source.registry_host, source.repository);
+        let notification = NotificationData {
+            id: format!("image-source-failing-{}-{failures}", source.id),
+            title: format!("Image updates of {project} ({environment}) are failing"),
+            message: format!(
+                "The last {failures} scans of {image} failed, so new images are not deployed to \
+                 the {environment} environment of {project}. Last error: {message}"
+            ),
+            notification_type: NotificationType::Warning,
+            priority: NotificationPriority::Normal,
+            severity: Some("warning".to_string()),
+            timestamp: chrono::Utc::now(),
+            metadata: HashMap::from([
+                ("project_id".to_string(), source.project_id.to_string()),
+                (
+                    "environment_id".to_string(),
+                    source.environment_id.to_string(),
+                ),
+                ("image".to_string(), image),
+            ]),
+            bypass_throttling: false,
+            project_id: Some(source.project_id),
+            environment_id: Some(source.environment_id),
+            source: Some(NotificationSource::Deployment),
+            extra_sources: Vec::new(),
+        };
+        match tokio::time::timeout(
+            NOTIFY_DEADLINE,
+            notifications.send_notification(notification),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                warn!(source_id = source.id, %error, "Could not notify about a failing image source");
+            }
+            Err(_) => warn!(
+                source_id = source.id,
+                "Notifying about a failing image source timed out"
+            ),
+        }
+    }
+}
+
+/// Whether the `failures`-th failed scan in a row is one people are told
+/// about: the 5th, then the 10th, the 20th, the 40th and so on. The count is
+/// increased by one statement on the row, so each is reached once however
+/// many processes scan, and a source left broken is mentioned ever less.
+fn tells_people(failures: i32) -> bool {
+    failures > 0
+        && failures % NOTIFY_AFTER_FAILURES == 0
+        && u32::try_from(failures / NOTIFY_AFTER_FAILURES).is_ok_and(u32::is_power_of_two)
 }
 
 enum ScanError {
