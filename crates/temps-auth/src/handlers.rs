@@ -4978,7 +4978,7 @@ mod tests {
             use sea_orm::TransactionTrait;
             let Some(test) = test_db().await else { return };
             let db = test.connection_arc();
-            let audit = Arc::new(crate::http_test_support::RecordingAudit::default());
+            let audit = std::sync::Arc::new(crate::http_test_support::RecordingAudit::default());
             let state = crate::http_test_support::recording_auth_state(db.clone(), audit.clone());
             let app = router(state.clone(), db.clone());
             let (admin, admin_secret) = mfa_user(&db, false, &[]).await;
@@ -4998,7 +4998,7 @@ mod tests {
                     &app,
                     "POST",
                     "/users/me/mfa/verify",
-                    Some(&cookie),
+                    Some(("cookie", &cookie)),
                     Some(serde_json::json!({ "code": code_at(&secret, Utc::now()) })),
                 )
                 .await;
