@@ -76,7 +76,7 @@ async fn deployment(
         environment_id: Set(environment),
         slug: Set(format!("deployment-{}", uuid::Uuid::new_v4())),
         state: Set("failed".to_string()),
-        cancelled_reason: Set(Some(format!("cannot run temps-shop:{built_by}"))),
+        cancelled_reason: Set(Some(format!("cannot run shop-{built_by}:latest"))),
         metadata: Set(Some(Default::default())),
         ..Default::default()
     }
@@ -90,12 +90,15 @@ async fn deployment(
         job_type: Set("BuildImageJob".to_string()),
         name: Set("Build Image".to_string()),
         log_id: Set(format!("log-{id}")),
-        description: Set(Some(format!("Promote: deploy image temps-shop:{built_by}"))),
-        error_message: Set(Some(format!("cannot run temps-shop:{built_by}"))),
+        description: Set(Some(format!(
+            "Promote: deploy image shop-{built_by}:latest"
+        ))),
+        error_message: Set(Some(format!("cannot run shop-{built_by}:latest"))),
         status: Set(JobStatus::Failure),
-        outputs: Set(Some(
-            serde_json::json!({ "reused_image_from_deployment_id": built_by }),
-        )),
+        outputs: Set(Some(serde_json::json!({
+            "reused_image_from_deployment_id": built_by,
+            "image_tag": format!("shop-{built_by}:latest"),
+        }))),
         ..Default::default()
     }
     .insert(db)
@@ -105,7 +108,7 @@ async fn deployment(
         logs.join(format!("log-{id}.log")),
         format!(
             "log of {id}\nReused image from deployment #{built_by} of this project\n\
-             Starting temps-shop:{built_by}\n"
+             Starting shop-{built_by}:latest\n"
         ),
     )
     .expect("write log");
@@ -395,7 +398,7 @@ async fn project_keys_and_sessions_read_every_environment_as_before() {
             assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
             assert_eq!(answer.json()["environment_id"], environment);
             let reason = answer.json()["cancelled_reason"].to_string();
-            assert!(reason.contains("temps-shop:"), "{reason}");
+            assert!(reason.contains("shop-"), "{reason}");
             let answer = fixture.send(&auth, Method::GET, &jobs).await;
             assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
             assert!(

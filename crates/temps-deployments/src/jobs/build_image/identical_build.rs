@@ -11,6 +11,7 @@
 //! is written to the build log in words the reader can act on, and a build
 //! in another access boundary is never named.
 
+use super::other_deployments::describe_refused_image;
 use super::*;
 use crate::services::identical_builds::{
     identify, Admission, AdmissionEvent, AdmissionObserver, BuildInputs, BuildTicket, BuilderKind,
@@ -109,10 +110,7 @@ pub(crate) fn describe_event(event: &AdmissionEvent) -> String {
         AdmissionEvent::ReuseUnavailable {
             deployment_id,
             reason,
-        } => format!(
-            "The image of an identical build (deployment #{deployment_id}) cannot be reused: \
-             {reason}. This deployment does not depend on it"
-        ),
+        } => describe_refused_image(*deployment_id, reason),
     }
 }
 
