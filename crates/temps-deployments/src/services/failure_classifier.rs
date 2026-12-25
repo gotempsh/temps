@@ -73,7 +73,11 @@ use utoipa::ToSchema;
 ///
 /// v10: a Compose deployment refused because the running stack stores files in
 /// the checkout of an earlier deployment is `compose_volumes_in_checkout`.
-pub const FAILURE_CLASSIFIER_VERSION: u8 = 10;
+///
+/// v11: a container that was refused changing file ownership or switching user
+/// while starting is `image_needs_root`, read from the deploy job's own
+/// annotation.
+pub const FAILURE_CLASSIFIER_VERSION: u8 = 11;
 
 /// Marker Compose deployments put before embedded container log tails.
 const CONTAINER_LOGS_MARKER: &str = "container logs for unhealthy/stopped services:";
@@ -291,6 +295,10 @@ pub enum DeploymentFailureCode {
     /// The running Compose stack stores files in the checkout of an earlier
     /// deployment, which the operator has to copy first.
     ComposeVolumesInCheckout,
+    // ── v11 ─────────────────────────────────────────────────────────────
+    /// The image starts as root to change file ownership or switch user,
+    /// which project containers may not do.
+    ImageNeedsRoot,
     Unknown,
 }
 
@@ -349,6 +357,7 @@ impl DeploymentFailureCode {
             Self::StaticDeployFailed => "static_deploy_failed",
             Self::EntrypointNeedsCapability => "entrypoint_needs_capability",
             Self::ComposeVolumesInCheckout => "compose_volumes_in_checkout",
+            Self::ImageNeedsRoot => "image_needs_root",
             Self::Unknown => "unknown",
         }
     }
@@ -407,6 +416,7 @@ impl DeploymentFailureCode {
         Self::StaticDeployFailed,
         Self::EntrypointNeedsCapability,
         Self::ComposeVolumesInCheckout,
+        Self::ImageNeedsRoot,
         Self::Unknown,
     ];
 }
@@ -814,6 +824,11 @@ pub const fn guidance_for(code: DeploymentFailureCode) -> FailureGuidance {
             "The image's entrypoint binary was marked with setcap, and Temps removes every Linux capability from project containers by default, so the kernel refused to start it. If it needs NET_BIND_SERVICE (listening on a port below 1024), allow it for this project in Container security and redeploy. Or keep full hardening: remove the file capabilities from the image (`setcap -r <binary>`) and listen on a port above 1024.",
             Some(S::ContainerSecurity),
         ),
+        C::ImageNeedsRoot => (
+            "Image needs to start as root",
+            "The image starts as root to change who owns its files or to switch to another user, and project containers may not do either. Deploy a variant that runs without root, for example nginxinc/nginx-unprivileged instead of nginx. In your own Dockerfile, set the ownership while building (COPY --chown) and add a USER line. For PostgreSQL, Redis and other databases, add a managed service instead.",
+            None,
+        ),
         C::ComposeVolumesInCheckout => (
             "Volume data must be copied first",
             "The running stack was started by an earlier version of Temps and stores files in its deployment checkout. The new stack would start without them, so Temps refused the deployment and does not copy or delete them for you. Run the commands in the error below on the machine that runs the stack, then deploy again. Stop the containers first, as the commands do: a copy of files that are being written, above all of a database, can be unusable.",
@@ -1166,6 +1181,11 @@ fn classify_lowercase(raw: &str) -> DeploymentFailureClassification {
     // The deploy job's own annotation, never the container output.
     if entrypoint_capability_annotation(raw).is_some() {
         return make(S::Runtime, C::EntrypointNeedsCapability);
+    }
+    if failed_job_id(raw) == Some("deploy_container")
+        && super::root_only_image::is_annotated(executor_error)
+    {
+        return make(S::Runtime, C::ImageNeedsRoot);
     }
 
     // The Compose job's own refusal, before any path in it is taken for a
@@ -3349,6 +3369,29 @@ mod tests {
         let info = describe_failure(Some(&exited), None).unwrap();
         assert_eq!(info.code, C::EntrypointNeedsCapability);
         assert!(!info.suggested_fix.unwrap().verified);
+    }
+
+    #[test]
+    fn an_image_that_has_to_start_as_root_is_named_by_the_deploy_job_only() {
+        let inner = "Container keeps restarting during startup [image_needs_root] (restarted 6 times; last exit: exit code 1)";
+        let reason = wrapped("deploy_container", inner);
+        assert_class(&reason, S::Runtime, C::ImageNeedsRoot);
+        let info = describe_failure(Some(&reason), Some(7)).unwrap();
+        assert_eq!(info.title, "Image needs to start as root");
+        assert!(info.remediation.contains("nginxinc/nginx-unprivileged"));
+        assert!(info.suggested_fix.is_none());
+
+        // Printed by the image, or by another job, it changes nothing.
+        let printed = wrapped(
+            "deploy_container",
+            "Container exited during startup (exit code 1: [image_needs_root]) after 2s",
+        );
+        assert_class(&printed, S::Runtime, C::ContainerExited);
+        let other = wrapped("deploy_compose", inner);
+        assert_ne!(
+            classify_failure_reason(Some(&other)).code,
+            C::ImageNeedsRoot
+        );
     }
 
     #[test]

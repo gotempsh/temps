@@ -28396,6 +28396,7 @@
           "static_deploy_failed",
           "entrypoint_needs_capability",
           "compose_volumes_in_checkout",
+          "image_needs_root",
           "unknown"
         ],
         "type": "string"

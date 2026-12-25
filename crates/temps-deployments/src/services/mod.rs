@@ -117,6 +117,7 @@ pub use log_redaction::*;
 
 pub mod entrypoint_capability;
 pub mod failure_classifier;
+pub(crate) mod root_only_image;
 pub use failure_classifier::{
     describe_failure, DeploymentFailureCode, DeploymentFailureInfo, DeploymentFailureStage,
     FailureSettingsSection,
