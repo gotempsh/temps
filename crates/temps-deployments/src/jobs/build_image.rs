@@ -26,6 +26,7 @@ use tokio::time::{sleep, Duration};
 
 mod identical_build;
 mod registry_credentials;
+pub(crate) use identical_build::without_other_deployments;
 pub use identical_build::{IdenticalBuildSettings, REUSED_IMAGE_FROM_DEPLOYMENT_OUTPUT};
 
 // Generated JavaScript workspace builds need root lockfiles and sibling packages.

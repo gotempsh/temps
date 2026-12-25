@@ -132,6 +132,35 @@ pub(crate) fn describe_reuse(reused: &ReusedBuild) -> String {
     )
 }
 
+/// How the lines above name a deployment, before its ID.
+const NAMED_DEPLOYMENT: &str = "deployment #";
+
+/// `log` for a reader confined to the environment of `deployment_id`.
+///
+/// The lines above name the deployment that built the same thing. It can be
+/// of another environment, and the line does not say of which, so such a
+/// reader is only told that it was another deployment.
+pub(crate) fn without_other_deployments(log: &str, deployment_id: i32) -> String {
+    let own = deployment_id.to_string();
+    let mut text = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(start) = rest.find(NAMED_DEPLOYMENT) {
+        let (before, named) = rest.split_at(start);
+        let id = &named[NAMED_DEPLOYMENT.len()..];
+        let id = &id[..id.find(|c: char| !c.is_ascii_digit()).unwrap_or(id.len())];
+        let (named, after) = named.split_at(NAMED_DEPLOYMENT.len() + id.len());
+        text.push_str(before);
+        text.push_str(if id.is_empty() || id == own {
+            named
+        } else {
+            "another deployment"
+        });
+        rest = after;
+    }
+    text.push_str(rest);
+    text
+}
+
 /// Logs admission events to the build log.
 struct BuildLogObserver<'a> {
     job: &'a BuildImageJob,
@@ -581,6 +610,73 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("reuse its image"), "{line}");
+    }
+
+    /// Every line that can name a deployment, so that a reworded line which
+    /// the redaction no longer matches fails here.
+    #[test]
+    fn a_reader_confined_to_one_environment_sees_no_other_deployment() {
+        let view = |same_project| leader(Some(41), same_project, true);
+        let reused = |same_project| ReusedBuild {
+            build_id: 1,
+            deployment_id: 41,
+            same_project,
+            image: SharedImage {
+                image_tag: "app:latest".to_string(),
+                image_id: "sha256:0".to_string(),
+                size_bytes: 1,
+                builder_node_id: None,
+                image_tags_by_platform: Default::default(),
+                builder_node_ids_by_platform: Default::default(),
+                image_ids_by_platform: Default::default(),
+                image_config: None,
+                dockerfile_preset: None,
+                build_root: None,
+                dockerfile_path: None,
+            },
+            repository: "acme/shop".to_string(),
+            commit_sha: "abcdef0".to_string(),
+        };
+        let mut lines = vec![describe_event(&AdmissionEvent::ReuseUnavailable {
+            deployment_id: 41,
+            reason: "it is gone".to_string(),
+        })];
+        for same_project in [true, false] {
+            lines.push(describe_event(&AdmissionEvent::Waiting {
+                leader: Some(view(same_project)),
+                ahead: 0,
+            }));
+            lines.push(describe_event(&AdmissionEvent::Waiting {
+                leader: Some(leader(Some(41), same_project, false)),
+                ahead: 0,
+            }));
+            lines.push(describe_event(&AdmissionEvent::LeaderEnded {
+                leader: view(same_project),
+                state: IdenticalBuildState::Failed,
+            }));
+            lines.push(describe_reuse(&reused(same_project)));
+        }
+        for line in &lines {
+            assert!(line.contains("41"), "names the other deployment: {line}");
+            let shown = without_other_deployments(line, 42);
+            assert!(!shown.contains("41"), "{shown}");
+            assert!(shown.contains("another deployment"), "{shown}");
+        }
+        // The whole log, line by line, with nothing else touched.
+        let log = format!(
+            "Step 1 of 41\nópera deployment #42 deployment #\n{}\nTearing down deployment 40\n",
+            lines.join("\n")
+        );
+        let shown = without_other_deployments(&log, 42);
+        assert!(shown.starts_with("Step 1 of 41\nópera deployment #42 deployment #\n"));
+        assert!(shown.ends_with("\nTearing down deployment 40\n"));
+        assert_eq!(shown.lines().count(), log.lines().count());
+        assert!(!shown.contains("#41"));
+        // The end of the log can cut an ID off.
+        assert_eq!(
+            without_other_deployments("see deployment #41", 4),
+            "see another deployment"
+        );
     }
 
     #[test]
