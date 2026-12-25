@@ -113,6 +113,48 @@ export function primaryExtentNote(
   return extentLabel(environment.primary_extent, isOnServerComputer(apiUrl))
 }
 
+const EXTENTS = ['internet', 'network', 'this_computer'] as const
+
+/** The widest reach any of the addresses has, as far as the server checked. */
+function widestExtent(addresses: { extent?: ReachExtent | null }[]): ReachExtent | undefined {
+  return EXTENTS.find((extent) => addresses.some((address) => address.extent === extent))
+}
+
+/**
+ * The URL to show beside `environmentReachLabel`, so the two never speak of
+ * different addresses: the environment's own link while it is one of those
+ * that reach that far, else the one that does, at the URL that opened.
+ */
+export function environmentReachUrl(
+  reach: {
+    addresses: {
+      address: string
+      extent?: ReachExtent | null
+      internal?: { url?: string | null } | null
+    }[]
+    primary_address?: { address: string } | null
+  },
+  mainUrl: string,
+): string {
+  const extent = widestExtent(reach.addresses)
+  const candidates = reach.addresses.filter((address) => extent && address.extent === extent)
+  const named = (host: string | undefined) =>
+    candidates.find((address) => address.address.toLowerCase() === host?.toLowerCase())
+  const own = named(hostOf(mainUrl))
+  const best = own ?? named(reach.primary_address?.address) ?? candidates[0]
+  if (!best) return mainUrl
+  if (best.internal?.url) return best.internal.url
+  return best === own ? mainUrl : `https://${best.address}`
+}
+
+function hostOf(url: string): string | undefined {
+  try {
+    return new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname
+  } catch {
+    return undefined
+  }
+}
+
 /** The reach of an environment over all its addresses, in one line. */
 export function environmentReachLabel(
   addresses: {
@@ -122,9 +164,7 @@ export function environmentReachLabel(
   }[],
   onServer: boolean,
 ): string | null {
-  const best = (['internet', 'network', 'this_computer'] as const).find((extent) =>
-    addresses.some((address) => address.extent === extent),
-  )
+  const best = widestExtent(addresses)
   const label = extentLabel(best, onServer)
   if (best !== 'internet' && addresses.some((address) => address.lost_internet_at))
     return label
