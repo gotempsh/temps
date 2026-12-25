@@ -87,7 +87,7 @@ describe('detectPackageManager', () => {
 
 describe('the first deployment of a project the wizard creates', () => {
   /** Set up a project from a Git checkout; `status` answers for its deployment. */
-  async function setUp(status: MockRoute) {
+  async function setUp(status: MockRoute, extra: Record<string, MockRoute> = {}) {
     const checkout = await mkdtemp(join(tmpdir(), 'temps-wizard-'))
     const before = process.cwd()
     try {
@@ -114,6 +114,7 @@ describe('the first deployment of a project the wizard creates', () => {
           'GET /projects/7/last-deployment': { deployment: { id: 42 } },
           'GET /projects/7/deployments/42': status,
           'GET /projects/7/deployments/42/jobs': { jobs: [] },
+          ...extra,
         }
       )
     } finally {
@@ -122,10 +123,20 @@ describe('the first deployment of a project the wizard creates', () => {
     }
   }
 
+  const forbidden = () =>
+    Response.json({ title: 'Forbidden', detail: 'not allowed' }, { status: 403, headers: { 'content-type': 'application/problem+json' } })
+
+  test('exits 3 when nobody may look the deployment up', async () => {
+    const run = await setUp({ id: 42, status: 'completed' }, { 'GET /projects/7/last-deployment': forbidden })
+    expect(run.requests).toContain('POST /projects/7/trigger-pipeline')
+    expect(run.requests).not.toContain('GET /projects/7/deployments/42')
+    expect(run.stdout + run.stderr).toContain('its status could not be read')
+    expect(run.stdout + run.stderr).toContain('not allowed')
+    expect(run.exitCode).toBe(3)
+  })
+
   test('exits 3 when its outcome is unknown, 1 when it failed and 0 when it completed', async () => {
-    const refused = await setUp(() =>
-      Response.json({ title: 'Forbidden', detail: 'not allowed' }, { status: 403, headers: { 'content-type': 'application/problem+json' } })
-    )
+    const refused = await setUp(forbidden)
     expect(refused.error).toBeUndefined()
     expect(refused.requests).toContain('GET /projects/7/deployments/42')
     expect(refused.exitCode).toBe(3)

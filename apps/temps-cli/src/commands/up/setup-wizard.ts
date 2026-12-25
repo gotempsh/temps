@@ -45,6 +45,8 @@ import {
 import type { RepositoryResponse } from '../../api/types.gen.js'
 import { config } from '../../config/store.js'
 import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
+import { EXIT_OUTCOME_UNKNOWN, markFailed } from '../../utils/exit-status.js'
 import { deployLocalImage } from '../deploy/deploy-local-image.js'
 import { deployStatic } from '../deploy/deploy-static.js'
 import { existsSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -437,34 +439,36 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         info(pipelineData.message ?? 'Pipeline started')
         newline()
 
-        // Wait for deployment to start and get the deployment ID
-        let deploymentId: number | null = null
-        for (let attempt = 0; attempt < 30; attempt++) {
-          const { data: lastDeployment } = await getLastDeployment({
-            client,
-            path: { id: project.id },
-          })
-          const deployment = lastDeployment?.deployment
+        // The project is new, so its first deployment is the one just triggered.
+        const started = await waitForTriggeredDeployment(
+          async () => {
+            const { data: last, error: lastError } = await getLastDeployment({
+              client,
+              path: { id: project.id },
+            })
+            return { deployments: last?.deployment ? [last.deployment] : [], error: lastError }
+          },
+          { afterId: 0, maxAttempts: 30 },
+        )
 
-          if (deployment?.id) {
-            deploymentId = deployment.id
-            break
-          }
-
-          await new Promise((resolve) => setTimeout(resolve, 2000))
-        }
-
-        if (deploymentId) {
+        if (started.ok) {
           // Use the rich deployment watcher TUI
           const result = await watchDeployment({
             projectId: project.id,
-            deploymentId,
+            deploymentId: started.deploymentId,
             timeoutSecs: 600,
             projectName: project.slug,
           })
 
           markDeploymentResult(result)
         } else {
+          if (started.error === 'fetch_failed') {
+            markFailed(EXIT_OUTCOME_UNKNOWN)
+            warning('The deployment was started, but its status could not be read')
+            info(`Error: ${getErrorMessage(started.cause)}`)
+          } else {
+            failure('Could not locate the deployment to track')
+          }
           info(`Watch progress: ${colors.muted(`temps logs -p ${project.slug}`)}`)
           info(`Check status:   ${colors.muted(`temps status`)}`)
         }
