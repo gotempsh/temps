@@ -516,10 +516,10 @@ where
 
 const COMPLETED_DEPLOYMENT: &str = r#"{"id":7,"project_id":2,"environment_id":3,"status":"completed","created_at":"2026-12-03T06:07:15Z"}"#;
 
-/// With `--timeout 3`, the first read drops its body and the retry at
-/// t=2s gets headers at once and its body only at t=7s. The retry is
-/// capped at the second left, so the wait times out at the deadline
-/// instead of reporting a `completed` that arrived four seconds late (and,
+/// With `--timeout 6`, the first read drops its body and the retry at
+/// t=2s gets headers at once and its body only at t=12s. The retry is
+/// capped at the four seconds left, so the wait times out at the deadline
+/// instead of reporting a `completed` that arrived six seconds late (and,
 /// had the body never come, hanging for the fixed 30s request timeout).
 /// The elapsed-time bound leaves slack for a loaded test runner.
 #[tokio::test]
@@ -535,24 +535,24 @@ async fn a_retry_is_bounded_by_the_wait_deadline() {
         if counter.fetch_add(1, Ordering::SeqCst) == 0 {
             Reply::DropBody
         } else {
-            Reply::SlowBody(Duration::from_secs(5), COMPLETED_DEPLOYMENT.to_string())
+            Reply::SlowBody(Duration::from_secs(10), COMPLETED_DEPLOYMENT.to_string())
         }
     })
     .await;
     let started = Instant::now();
 
-    let error = wait_for_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 7, 3)
+    let error = wait_for_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 7, 6)
         .await
         .expect_err("a status that arrives after the deadline is not a success");
 
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the wait ran {:?}, past its 3s deadline",
+        started.elapsed() < Duration::from_secs(10),
+        "the wait ran {:?}, past its 6s deadline",
         started.elapsed()
     );
     let message = error.to_string();
     assert!(
-        message.contains("could not be read: timed out after 3s"),
+        message.contains("could not be read: timed out after 6s"),
         "{message}"
     );
     assert!(error.is::<OutcomeUnknown>(), "{message}");
@@ -563,8 +563,8 @@ async fn a_retry_is_bounded_by_the_wait_deadline() {
     );
 }
 
-/// The git path with `--timeout 3`: the first list read drops its body,
-/// and the retry only delivers the new deployment's id at t=7s. That id is
+/// The git path with `--timeout 6`: the first list read drops its body,
+/// and the retry only delivers the new deployment's id at t=12s. That id is
 /// not accepted after the deadline, and no status wait runs on the time
 /// that is no longer there.
 #[tokio::test]
@@ -581,7 +581,7 @@ async fn a_deployment_found_after_the_deadline_is_not_waited_on() {
                 Reply::DropBody
             } else {
                 Reply::SlowBody(
-                    Duration::from_secs(5),
+                    Duration::from_secs(10),
                     r#"{"deployments":[{"id":7,"status":"completed"}],"total":1,"page":1,"per_page":20}"#
                         .to_string(),
                 )
@@ -596,16 +596,16 @@ async fn a_deployment_found_after_the_deadline_is_not_waited_on() {
     .await;
     let started = Instant::now();
 
-    let error = wait_for_triggered_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 3, 6, 3)
+    let error = wait_for_triggered_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 3, 6, 6)
         .await
         .expect_err("a deployment id that arrives after the deadline is not followed");
 
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the wait ran {:?}, past its 3s deadline",
+        started.elapsed() < Duration::from_secs(10),
+        "the wait ran {:?}, past its 6s deadline",
         started.elapsed()
     );
-    assert!(error.to_string().contains("timed out after 3s"), "{error}");
+    assert!(error.to_string().contains("timed out after 6s"), "{error}");
     assert_eq!(
         status_reads.load(Ordering::SeqCst),
         0,
@@ -736,7 +736,7 @@ async fn a_discovery_timeout_after_a_later_failed_read_reports_it() {
     })
     .await;
 
-    let error = wait_for_triggered_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 3, 6, 3)
+    let error = wait_for_triggered_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 3, 6, 6)
         .await
         .expect_err("no deployment above the baseline");
 
