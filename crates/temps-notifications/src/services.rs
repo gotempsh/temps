@@ -1715,7 +1715,8 @@ impl NotificationProvider for TempsCloudProvider {
     }
 }
 
-/// The users with the administrator role.
+/// The users with the administrator role. A deleted account keeps its role for
+/// when it is restored, and is not one of them until then.
 async fn admin_users(db: &DatabaseConnection) -> Result<Vec<users::Model>> {
     // First get the admin role
     let admin_role = roles::Entity::find()
@@ -1732,6 +1733,7 @@ async fn admin_users(db: &DatabaseConnection) -> Result<Vec<users::Model>> {
     let admin_users = users::Entity::find()
         .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
         .filter(user_roles::Column::RoleId.eq(admin_role.id))
+        .filter(users::Column::DeletedAt.is_null())
         .all(db)
         .await
         .map_err(|e| {
@@ -5131,6 +5133,8 @@ impl NotificationPreferencesService {
     }
 }
 
+#[cfg(test)]
+mod admin_recipients_tests;
 #[cfg(test)]
 mod provider_channel_tests;
 #[cfg(test)]
