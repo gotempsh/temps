@@ -6,7 +6,6 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,9 +20,9 @@ use openidconnect::{
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
     DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    Statement, TransactionTrait,
+    QueryTrait, Statement, TransactionTrait,
 };
 use tokio::sync::Mutex;
 
@@ -276,9 +275,9 @@ pub struct OidcService {
     encryption_service: Arc<EncryptionService>,
     user_service: Arc<UserService>,
     discovery_cache: Mutex<DiscoveryCache>,
-    /// How many times Temps Cloud ended someone's access here. See
+    /// When Temps Cloud ended someone's access here. See
     /// [`Self::assert_no_cloud_logout_since`].
-    cloud_logouts: AtomicU64,
+    cloud_logouts: cloud_sessions::CloudLogouts,
     /// HTTP client used for every outbound call to the IdP
     /// (discovery and token exchange). openidconnect 4.x lets us
     /// own this and thread it through `discover_async` and
@@ -390,7 +389,7 @@ impl OidcService {
             encryption_service,
             user_service,
             discovery_cache: Mutex::new(DiscoveryCache::default()),
-            cloud_logouts: AtomicU64::new(0),
+            cloud_logouts: cloud_sessions::CloudLogouts::default(),
             http_client,
         }
     }
@@ -613,7 +612,8 @@ impl OidcService {
     /// credential instead of a session, and it sets the account's password.
     ///
     /// The stored value does not say which sign-in issued it, so one issued
-    /// after a password sign-in goes too; that user signs in again. An
+    /// after a password sign-in, or by another provider the same account is
+    /// linked to, goes too; that user signs in again. An
     /// email-reset token proves control of the mailbox, not of the provider,
     /// and is kept.
     ///
@@ -624,7 +624,16 @@ impl OidcService {
         provider_id: i32,
         subjects: Option<&[String]>,
     ) -> Result<u64, OidcError> {
-        let mut clear = users::Entity::update_many()
+        let mut last_used = Condition::all().add(users::Column::OidcProviderId.eq(provider_id));
+        let mut linked = user_oidc_identities::Entity::find()
+            .select_only()
+            .column(user_oidc_identities::Column::UserId)
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id));
+        if let Some(subjects) = subjects {
+            last_used = last_used.add(users::Column::OidcSubject.is_in(subjects));
+            linked = linked.filter(user_oidc_identities::Column::Subject.is_in(subjects));
+        }
+        let cleared = users::Entity::update_many()
             .col_expr(
                 users::Column::PasswordResetToken,
                 Expr::value(Option::<String>::None),
@@ -633,15 +642,19 @@ impl OidcService {
                 users::Column::PasswordResetExpires,
                 Expr::value(Option::<chrono::DateTime<Utc>>::None),
             )
-            .filter(users::Column::OidcProviderId.eq(provider_id))
             .filter(
                 users::Column::PasswordResetToken
                     .starts_with(PasswordTokenPurpose::FirstLogin.prefix()),
-            );
-        if let Some(subjects) = subjects {
-            clear = clear.filter(users::Column::OidcSubject.is_in(subjects));
-        }
-        Ok(clear.exec(conn).await?.rows_affected)
+            )
+            // `users` names only the identity of the latest sign-in.
+            .filter(
+                Condition::any()
+                    .add(last_used)
+                    .add(users::Column::Id.in_subquery(linked.into_query())),
+            )
+            .exec(conn)
+            .await?;
+        Ok(cleared.rows_affected)
     }
 
     /// One page of the active users linked to an identity at a provider,
@@ -4376,6 +4389,22 @@ mod tests {
                     .await;
             let email_reset =
                 user_changing_password(conn, &name("reset"), Some(provider.id), EmailReset).await;
+            // Linked here as well, but signed in at the other provider last.
+            let (bound, bound_colleague) = (name("bound"), name("bound-colleague"));
+            let mut linked_twice = Vec::new();
+            for name in [&bound, &bound_colleague] {
+                let user_id = user_changing_password(conn, name, Some(other.id), FirstLogin).await;
+                user_oidc_identities::ActiveModel {
+                    user_id: Set(user_id),
+                    provider_id: Set(provider.id),
+                    subject: Set(name.clone()),
+                    ..Default::default()
+                }
+                .insert(conn)
+                .await
+                .expect("identity must insert");
+                linked_twice.push(user_id);
+            }
 
             match ending {
                 "disable" => {
@@ -4403,7 +4432,7 @@ mod tests {
                 // sign-in to such an account gets.
                 "cloud-logout" => {
                     service
-                        .end_cloud_sessions(provider.id, Some(&[name("first")]))
+                        .end_cloud_sessions(provider.id, Some(&[name("first"), bound]))
                         .await
                         .expect("logout must succeed");
                 }
@@ -4419,7 +4448,13 @@ mod tests {
             assert_eq!(
                 holds_credential(conn, colleague).await,
                 ending == "cloud-logout",
-                "{ending}: a logout names one user"
+                "{ending}: a logout names its users"
+            );
+            assert!(!holds_credential(conn, linked_twice[0]).await, "{ending}");
+            assert_eq!(
+                holds_credential(conn, linked_twice[1]).await,
+                ending == "cloud-logout",
+                "{ending}: a logout names its users"
             );
             assert!(holds_credential(conn, email_reset).await, "{ending}");
             assert!(holds_credential(conn, elsewhere).await, "{ending}");
@@ -4477,6 +4512,24 @@ mod tests {
             .assert_no_cloud_logout_since(service.cloud_logouts(), provider.id, colleague, "x")
             .await
             .expect("a sign-in that starts after the logout is unaffected");
+
+        // One that starts while a logout is still running overlaps it too.
+        let running = service.cloud_logouts.start();
+        let during = service.cloud_logouts();
+        for running in [Some(running), None] {
+            assert!(
+                service
+                    .assert_no_cloud_logout_since(during, provider.id, colleague, "x")
+                    .await
+                    .is_err(),
+                "still running: {}",
+                running.is_some()
+            );
+        }
+        service
+            .assert_no_cloud_logout_since(service.cloud_logouts(), provider.id, colleague, "x")
+            .await
+            .expect("the logout is over");
     }
 
     /// Disabling and ending access are one change: when the second half

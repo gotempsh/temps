@@ -22,7 +22,7 @@
 //! Password sessions, other providers and every workload are unaffected, and
 //! an instance without the managed provider does nothing at all.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -169,6 +169,31 @@ pub(crate) fn validate_logout_claims(
     }
 }
 
+/// How often Temps Cloud ended access here. While a logout is under way more
+/// have started than finished, so no sign-in that overlaps one sees the same
+/// number at its start and at its end.
+#[derive(Default)]
+pub(super) struct CloudLogouts {
+    started: AtomicU64,
+    finished: AtomicU64,
+}
+
+/// A logout under way. Dropping it, on every path, counts it as finished.
+pub(super) struct CloudLogout<'a>(&'a CloudLogouts);
+
+impl CloudLogouts {
+    pub(super) fn start(&self) -> CloudLogout<'_> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        CloudLogout(self)
+    }
+}
+
+impl Drop for CloudLogout<'_> {
+    fn drop(&mut self) {
+        self.0.finished.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 impl OidcService {
     /// Verify a Cloud logout token and end that user's Cloud sessions here.
     pub async fn apply_cloud_logout_token(
@@ -292,9 +317,9 @@ impl OidcService {
         provider_id: i32,
         subjects: Option<&[String]>,
     ) -> Result<u64, OidcError> {
+        // Before anything is cleared, until it is committed or has failed.
+        let _logout = self.cloud_logouts.start();
         let txn = self.db.begin().await?;
-        // Counted before anything is cleared: see `assert_no_cloud_logout_since`.
-        self.cloud_logouts.fetch_add(1, Ordering::SeqCst);
         Self::clear_first_login_credentials(&txn, provider_id, subjects).await?;
         let session_origin = origin(provider_id);
         let users: Vec<i32> = match subjects {
@@ -347,22 +372,22 @@ impl OidcService {
         Ok(deleted)
     }
 
-    /// How many times Cloud ended access so far. A sign-in reads it before it
-    /// asks the provider about the user.
+    /// How many times Cloud has ended access so far, one that is under way not
+    /// included. A sign-in reads it before it asks the provider about the user.
     pub(crate) fn cloud_logouts(&self) -> u64 {
-        self.cloud_logouts.load(Ordering::SeqCst)
+        self.cloud_logouts.finished.load(Ordering::SeqCst)
     }
 
     /// Discard the first-login password change `token` just issued to
-    /// `user_id` if Cloud ended anyone's access since the sign-in read
-    /// `logouts_before`. A logout leaves the provider enabled and the user
+    /// `user_id` if Cloud was ending anyone's access when the sign-in read
+    /// `logouts_before`, or did since. A logout leaves the provider enabled and the user
     /// linked, so nothing else tells that sign-in it is over, and unlike a
     /// session the credential is not covered by the periodic re-check.
     ///
-    /// Called after the credential is committed. A logout counts itself before
-    /// it clears, so it is either counted here or clears what it finds
-    /// committed. The count is not per user: another user's sign-in caught in
-    /// that moment starts again.
+    /// Called after the credential is committed. A logout counts as started
+    /// before it clears, so it is either seen here or clears what it finds
+    /// committed. The count is not per user: another Cloud user's sign-in
+    /// caught in that moment starts again.
     pub(crate) async fn assert_no_cloud_logout_since(
         &self,
         logouts_before: u64,
@@ -370,7 +395,7 @@ impl OidcService {
         user_id: i32,
         token: &str,
     ) -> Result<(), OidcError> {
-        if self.cloud_logouts() == logouts_before {
+        if self.cloud_logouts.started.load(Ordering::SeqCst) == logouts_before {
             return Ok(());
         }
         SignInCredential::RequiredPasswordChange(token)
@@ -689,8 +714,7 @@ mod tests {
 
     use chrono::Duration as ChronoDuration;
     use openidconnect::core::{
-        CoreJsonWebKeySet, CoreProviderMetadata, CoreResponseType, CoreRsaPrivateSigningKey,
-        CoreSubjectIdentifierType,
+        CoreJsonWebKeySet, CoreProviderMetadata, CoreResponseType, CoreSubjectIdentifierType,
     };
     use openidconnect::{
         AuthUrl, EmptyAdditionalProviderMetadata, IssuerUrl, JsonWebKeySetUrl, PrivateSigningKey,
@@ -699,33 +723,13 @@ mod tests {
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
     use temps_entities::{sessions, users};
 
-    use crate::http_test_support::rsa_key;
+    use crate::http_test_support::{jwt, rsa_key};
     use crate::oidc_service::ManagedCloudOidcConfig;
     use crate::user_service::UserService;
 
     const CLOUD_ISSUER: &str = "https://cloud.example.com";
     const CLOUD_CLIENT: &str = "cloud-client-id";
     const KID: &str = "cloud-key-1";
-
-    fn jwt(
-        key: &CoreRsaPrivateSigningKey,
-        header: serde_json::Value,
-        claims: &serde_json::Value,
-    ) -> String {
-        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let input = format!(
-            "{}.{}",
-            engine.encode(serde_json::to_vec(&header).unwrap()),
-            engine.encode(serde_json::to_vec(claims).unwrap())
-        );
-        let signature = key
-            .sign(
-                &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-                input.as_bytes(),
-            )
-            .expect("sign");
-        format!("{input}.{}", engine.encode(signature))
-    }
 
     fn logout_header() -> serde_json::Value {
         serde_json::json!({ "alg": "RS256", "typ": LOGOUT_TOKEN_TYPE, "kid": KID })

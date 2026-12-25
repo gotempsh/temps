@@ -798,10 +798,13 @@ async fn complete_oidc_login(
             SignInCredential::RequiredPasswordChange(&reset_token),
         )
         .await?;
-        state
-            .oidc_service
-            .assert_no_cloud_logout_since(cloud_logouts, provider.id, user.id, &reset_token)
-            .await?;
+        // Cloud ends access only through its own provider.
+        if provider.managed_by_cloud {
+            state
+                .oidc_service
+                .assert_no_cloud_logout_since(cloud_logouts, provider.id, user.id, &reset_token)
+                .await?;
+        }
         let encrypted_token = state.cookie_crypto.encrypt(&reset_token).map_err(|error| {
             OidcError::DiscoveryFailed {
                 issuer: provider.issuer_url.clone(),
@@ -2275,10 +2278,13 @@ mod login_binding_http_tests {
 
     /// Temps Cloud ends the person's access while the provider is still
     /// answering their sign-in, before there is a password change to clear.
-    /// The one this sign-in then issues must not reach the browser.
+    /// The one this sign-in then issues must not reach the browser. A sign-in
+    /// through another provider is not Cloud's to end.
     #[tokio::test]
     async fn a_password_change_is_not_handed_out_when_cloud_ends_access_during_the_sign_in() {
-        use openidconnect::core::{CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet};
+        use crate::http_test_support::{jwt, rsa_key};
+        use crate::oidc_service::{test_provider, ManagedCloudOidcConfig};
+        use openidconnect::core::CoreJsonWebKeySet;
         use openidconnect::{PrivateSigningKey, TokenUrl};
         use temps_entities::users;
 
@@ -2287,25 +2293,42 @@ mod login_binding_http_tests {
         };
         let state = auth_state(db.db.clone());
         state.user_service.initialize_roles().await.unwrap();
-        let issuer = "https://issuer.example.com";
         let service = state.oidc_service.clone();
-        let provider = service
-            .create_provider(provider_request("Overlap", issuer, true))
+        let ordinary = service
+            .create_provider(provider_request(
+                "Corporate",
+                "https://issuer.example.com",
+                true,
+            ))
             .await
             .unwrap();
-        let key = crate::http_test_support::rsa_key("key-1");
-        let discovered = discovery_metadata(issuer)
-            .set_token_endpoint(Some(TokenUrl::new(format!("{issuer}/token")).unwrap()))
-            .set_jwks(CoreJsonWebKeySet::new(vec![key.as_verification_key()]));
-        service
-            .seed_discovery_for_test(&provider, discovered, "secret")
-            .await;
+        let cloud = service
+            .upsert_managed_cloud_provider(ManagedCloudOidcConfig {
+                issuer: "https://cloud.example.com".to_string(),
+                client_id: "cloud-client".to_string(),
+                client_secret: "secret".to_string(),
+            })
+            .await
+            .unwrap();
+        let key = rsa_key("key-1");
+        for provider in [&ordinary, &cloud] {
+            let issuer = &provider.issuer_url;
+            let discovered = discovery_metadata(issuer)
+                .set_token_endpoint(Some(TokenUrl::new(format!("{issuer}/token")).unwrap()))
+                .set_jwks(CoreJsonWebKeySet::new(vec![key.as_verification_key()]));
+            service
+                .seed_discovery_for_test(provider, discovered, "secret")
+                .await;
+        }
 
-        for access_ends in [false, true] {
-            let subject = format!("person-{access_ends}");
+        for (name, provider, access_ends, expected) in [
+            ("quiet", &cloud, false, true),
+            ("ended", &cloud, true, false),
+            ("elsewhere", &ordinary, true, true),
+        ] {
             let user = users::ActiveModel {
-                name: Set(subject.clone()),
-                email: Set(format!("{subject}@example.com")),
+                name: Set(name.to_string()),
+                email: Set(format!("{name}@example.com")),
                 email_verified: Set(true),
                 must_change_password: Set(true),
                 ..Default::default()
@@ -2313,41 +2336,35 @@ mod login_binding_http_tests {
             .insert(db.db.as_ref())
             .await
             .unwrap();
-            let claims: CoreIdTokenClaims = serde_json::from_value(serde_json::json!({
-                "iss": issuer,
-                "aud": "client",
-                "sub": subject,
-                "nonce": "nonce",
-                "iat": Utc::now().timestamp(),
-                "exp": Utc::now().timestamp() + 300,
-                "email": user.email,
-                "email_verified": true,
-            }))
-            .unwrap();
-            let id_token = CoreIdToken::new(
-                claims,
+            let id_token = jwt(
                 &key,
-                CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-                None,
-                None,
-            )
-            .unwrap()
-            .to_string();
-
+                serde_json::json!({ "alg": "RS256", "kid": "key-1" }),
+                &serde_json::json!({
+                    "iss": provider.issuer_url,
+                    "aud": provider.client_id,
+                    "sub": name,
+                    "nonce": "nonce",
+                    "iat": Utc::now().timestamp(),
+                    "exp": Utc::now().timestamp() + 300,
+                    "email": user.email,
+                    "email_verified": true,
+                    "temps_cloud_instance_role": "owner",
+                }),
+            );
             let token_response = serde_json::to_vec(&serde_json::json!({
                 "access_token": "access",
                 "token_type": "bearer",
                 "id_token": id_token,
             }))
             .unwrap();
-            let (cloud, provider_id) = (service.clone(), provider.id);
-            let _answering = crate::oidc_service::test_provider::answer_with(move || {
-                let (cloud, subject) = (cloud.clone(), subject.clone());
+            let (cloud_service, cloud_id) = (service.clone(), cloud.id);
+            let _answering = test_provider::answer_with(move || {
+                let service = cloud_service.clone();
                 let body = token_response.clone();
                 tokio::spawn(async move {
                     if access_ends {
-                        cloud
-                            .end_cloud_sessions(provider_id, Some(&[subject]))
+                        service
+                            .end_cloud_sessions(cloud_id, Some(&[name.to_string()]))
                             .await
                             .unwrap();
                     }
@@ -2358,13 +2375,12 @@ mod login_binding_http_tests {
                 })
             });
 
-            let login = format!("login-{access_ends}");
-            pending_login(&db, &login, provider.id).await;
-            let binding = login_binding_cookie(&state.cookie_crypto, &login, false).unwrap();
+            pending_login(&db, name, provider.id).await;
+            let binding = login_binding_cookie(&state.cookie_crypto, name, false).unwrap();
             let binding = binding.to_str().unwrap().split(';').next().unwrap();
             let (_, location, set_cookies) = callback(
                 &router(&state),
-                &format!("code=abc&state={login}"),
+                &format!("code=abc&state={name}"),
                 Some(binding),
             )
             .await;
@@ -2373,7 +2389,7 @@ mod login_binding_http_tests {
                 cookie.starts_with(crate::auth_cookies::PASSWORD_CHANGE_SESSION)
                     && !cookie.contains("Max-Age=0")
             });
-            assert_eq!(handed_out, !access_ends, "{location} {set_cookies:?}");
+            assert_eq!(handed_out, expected, "{name}: {location} {set_cookies:?}");
             let stored = users::Entity::find_by_id(user.id)
                 .one(db.db.as_ref())
                 .await
@@ -2381,8 +2397,8 @@ mod login_binding_http_tests {
                 .unwrap();
             assert_eq!(
                 stored.password_reset_token.is_some(),
-                !access_ends,
-                "{location}"
+                expected,
+                "{name}: {location}"
             );
         }
     }

@@ -221,6 +221,29 @@ pub(crate) fn rsa_key(kid: &str) -> openidconnect::core::CoreRsaPrivateSigningKe
     .expect("signing key")
 }
 
+/// `claims` as a token signed with `key`.
+pub(crate) fn jwt(
+    key: &openidconnect::core::CoreRsaPrivateSigningKey,
+    header: serde_json::Value,
+    claims: &serde_json::Value,
+) -> String {
+    use base64::Engine;
+    use openidconnect::PrivateSigningKey;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let input = format!(
+        "{}.{}",
+        engine.encode(serde_json::to_vec(&header).unwrap()),
+        engine.encode(serde_json::to_vec(claims).unwrap())
+    );
+    let signature = key
+        .sign(
+            &openidconnect::core::CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            input.as_bytes(),
+        )
+        .expect("sign");
+    format!("{input}.{}", engine.encode(signature))
+}
+
 pub(crate) async fn insert_request_metadata(request: Request<Body>, next: Next) -> Response {
     with_metadata(false, request, next).await
 }
