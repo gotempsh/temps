@@ -909,8 +909,9 @@ mod tests {
     const API: &str = "TEMPS_TEST_DEPLOY_API";
     const RUN: &str = "commands::deploy::tests::deploys_and_waits";
 
-    /// Set to deploy from Git instead of an image.
-    const GIT: &str = "TEMPS_TEST_DEPLOY_GIT";
+    /// What to deploy and where to: the command's arguments, one a line.
+    const ARGS: &str = "TEMPS_TEST_DEPLOY_ARGS";
+    const IMAGE: &[&str] = &["image", "--image", "shop:1", "--environment-id", "9"];
 
     /// Run by the tests below, in a process of its own: the command ends it.
     #[test]
@@ -919,11 +920,9 @@ mod tests {
             return;
         };
         let api = api.to_str().expect("API address");
-        let source = match std::env::var_os(GIT) {
-            Some(_) => ["git", "--branch", "main", "--environment"],
-            None => ["image", "--image", "shop:1", "--environment-id"],
-        };
-        let target = ["9", "--project", "7", "--api-url", api];
+        let source = std::env::var(ARGS).expect("the command's arguments");
+        let source: Vec<&str> = source.lines().collect();
+        let target = ["--project", "7", "--api-url", api];
         let wait = ["--api-token", "tk_test", "--wait", "--timeout", "20"];
         let cli = TestCli::parse_from(["deploy"].iter().chain(&source).chain(&target).chain(&wait));
         if let Err(error) = cli.deploy.execute() {
@@ -936,13 +935,18 @@ mod tests {
     /// The API as a key confined to environment 9 of project 7 sees it, with
     /// `status` as the answer about the deployment it started.
     async fn serve(status: StatusCode, body: serde_json::Value) -> String {
+        let start = || {
+            post(|| async {
+                let started = serde_json::json!({"id": 42, "slug": "d-42", "state": "pending"});
+                (StatusCode::ACCEPTED, axum::Json(started))
+            })
+        };
         let router = axum::Router::new()
+            .route("/api/projects/7/environments/9/deploy/image", start())
+            .route("/api/projects/7/environments/9/deploy/static", start())
             .route(
-                "/api/projects/7/environments/9/deploy/image",
-                post(|| async {
-                    let started = serde_json::json!({"id": 42, "slug": "d-42", "state": "pending"});
-                    (StatusCode::ACCEPTED, axum::Json(started))
-                }),
+                "/api/projects/7/upload/static",
+                post(|| async { axum::Json(serde_json::json!({"id": 5})) }),
             )
             .route(
                 "/api/projects/7/deployments/42",
@@ -971,19 +975,19 @@ mod tests {
 
     /// What the command prints and exits with, against [`serve`].
     async fn run(status: StatusCode, body: serde_json::Value) -> (Option<i32>, String) {
-        run_with(status, body, &[]).await
+        run_with(status, body, IMAGE).await
     }
 
     async fn run_with(
         status: StatusCode,
         body: serde_json::Value,
-        env: &[(&str, &str)],
+        args: &[&str],
     ) -> (Option<i32>, String) {
         let api = serve(status, body).await;
         let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
             .args(["--exact", RUN, "--nocapture", "--test-threads=1"])
             .env(API, api)
-            .envs(env.iter().copied())
+            .env(ARGS, args.join("\n"))
             .output()
             .await
             .expect("run the command");
@@ -1045,13 +1049,34 @@ mod tests {
     /// for is just as unknown.
     #[tokio::test]
     async fn a_triggered_pipeline_that_cannot_be_followed_exits_unknown() {
-        let (code, printed) =
-            run_with(StatusCode::OK, serde_json::Value::Null, &[(GIT, "1")]).await;
-        assert_eq!(code, Some(EXIT_OUTCOME_UNKNOWN), "{printed}");
-        assert!(
-            printed.contains("The pipeline was triggered") && printed.contains(LIST_ADVICE),
-            "{printed}"
-        );
+        for environment in ["--environment", "--environment-id"] {
+            let git = ["git", "--branch", "main", environment, "9"];
+            let (code, printed) = run_with(StatusCode::OK, serde_json::Value::Null, &git).await;
+            assert_eq!(code, Some(EXIT_OUTCOME_UNKNOWN), "{printed}");
+            assert!(
+                printed.contains("The pipeline was triggered") && printed.contains(LIST_ADVICE),
+                "{printed}"
+            );
+        }
+    }
+
+    /// Static files reach the environment given by ID, and their deployment
+    /// is followed like that of an image.
+    #[tokio::test]
+    async fn static_files_are_deployed_to_an_environment_given_by_id() {
+        let site = tempfile::tempdir().expect("create a site");
+        std::fs::write(site.path().join("index.html"), "<h1>hi</h1>").expect("write a page");
+        let path = site.path().to_str().expect("path of the site");
+        let files = ["static", "--path", path, "--environment-id", "9"];
+        for (status, exit) in [("completed", 0), ("failed", 1)] {
+            let deployment = serde_json::json!({"id": 42, "status": status});
+            let (code, printed) = run_with(StatusCode::OK, deployment, &files).await;
+            assert_eq!(code, Some(exit), "{printed}");
+            assert!(
+                printed.contains("Bundle uploaded: id=5") && printed.contains("environment 9"),
+                "{printed}"
+            );
+        }
     }
 
     /// The default of `--environment` does not count as naming one, and an
