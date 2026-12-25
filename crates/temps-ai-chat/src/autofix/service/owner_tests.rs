@@ -818,6 +818,99 @@ async fn a_key_without_repository_write_pushes_nothing() {
     }
 }
 
+/// Every step that takes time or writes asks again: a key that ended after
+/// delivery began pushes nothing, opens nothing and runs no more checks.
+#[tokio::test]
+async fn each_check_and_git_write_reads_the_key_again() {
+    let Some(fixture) = Fixture::new("each_check_and_git_write_reads_the_key_again").await else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    let git = fixture.service.git.as_ref().expect("git");
+    let target = PullRequestTarget {
+        connection_id,
+        repo_owner: "example-owner",
+        repo_name: "example-repository",
+        main_branch: "main",
+        commit_sha: "0123456789abcdef0123456789abcdef01234567",
+    };
+    let push = |incident: autofix_incidents::Model| {
+        let (service, target) = (fixture.service.clone(), &target);
+        async move {
+            let files = vec![("a.js".into(), b"fixed".to_vec())];
+            service
+                .push_fix(git, &incident, target, target.commit_sha, files)
+                .await
+                .map(|answer| answer.map(|_| ()))
+        }
+    };
+    let open = |incident: autofix_incidents::Model| {
+        let (service, target) = (fixture.service.clone(), &target);
+        async move {
+            service
+                .open_fix_pull_request(git, &incident, target, "autofix/1", "Example")
+                .await
+                .map(|answer| answer.map(|_| ()))
+        }
+    };
+    let check = |incident: autofix_incidents::Model| {
+        let service = fixture.service.clone();
+        async move {
+            service
+                .run_check(&incident, "sbx_example", "/workspace", "npm test", "tests")
+                .await
+                .map(|_| ())
+        }
+    };
+
+    let [projects_write, sandboxes_exec] = RUNS_INCIDENTS;
+    let key = fixture
+        .key(&[
+            projects_write,
+            sandboxes_exec,
+            Permission::GitRepositoriesRead,
+            Permission::GitRepositoriesWrite,
+        ])
+        .await;
+    let incident = fixture.incident(key).await;
+    // While the key allows them, each gets as far as this server can: no
+    // provider answers and there is no sandbox.
+    for answer in [push(incident.clone()).await, open(incident.clone()).await] {
+        let error = answer.expect("the key may act").expect_err("no provider");
+        assert!(
+            !matches!(error, GitProviderManagerError::ConnectionAccess(_)),
+            "{error:?}"
+        );
+    }
+    let error = check(incident.clone()).await.expect_err("no sandbox");
+    assert!(
+        !matches!(error, AutofixError::OwnerCannotAct { .. }),
+        "{error:?}"
+    );
+
+    fixture
+        .change_key(&key, |key| {
+            key.permissions = Set(Some(
+                "[\"projects:write\",\"sandboxes:exec\",\"git_repositories:read\"]".into(),
+            ))
+        })
+        .await;
+    for answer in [push(incident.clone()).await, open(incident.clone()).await] {
+        let error = answer.expect("the key may act").expect_err("refused");
+        assert!(
+            matches!(error, GitProviderManagerError::ConnectionAccess(_)),
+            "{error:?}"
+        );
+    }
+
+    fixture
+        .change_key(&key, |key| key.is_active = Set(false))
+        .await;
+    refusal(push(incident.clone()).await);
+    refusal(open(incident.clone()).await);
+    refusal(check(incident).await);
+}
+
 /// Settings saved before the key was recorded say so until they are saved
 /// again, and keep acting as their owner meanwhile.
 #[tokio::test]

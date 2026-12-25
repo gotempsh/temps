@@ -32,6 +32,7 @@ use temps_entities::{
     repositories, source_bundles,
 };
 use temps_error_tracking::services::source_map_service::SourceMapService;
+use temps_git::services::git_provider::PullRequest;
 use temps_git::services::git_provider_manager::GitProviderManagerError;
 use temps_git::GitProviderManager;
 use temps_sandbox::services::{CreateSandboxRequest, ExecOptions, SandboxSource};
@@ -2955,6 +2956,10 @@ impl AutofixService {
         label: &str,
     ) -> Result<CommandOutcome, AutofixError> {
         self.check_stop(incident)?;
+        // A check can take minutes, so each one asks whether the owner may
+        // still act rather than relying on the answer the last one got.
+        self.owner_authorization(incident.project_id, &incident_owner(incident))
+            .await?;
         let outcome = self
             .run_command(
                 &incident.public_id,
@@ -3039,6 +3044,81 @@ impl AutofixService {
         })
     }
 
+    /// The incident's owner as a user of a Git connection, with what they may
+    /// do now: through a connection they connected or one shared with the
+    /// team. Asked again for each write, never kept between two.
+    async fn git_caller(
+        &self,
+        incident: &autofix_incidents::Model,
+    ) -> Result<temps_git::ConnectionCaller, AutofixError> {
+        let auth = self
+            .owner_authorization(incident.project_id, &incident_owner(incident))
+            .await?;
+        Ok(temps_git::ConnectionCaller::from_auth(&auth))
+    }
+
+    /// Commit the fix to the incident's branch and push it. The outer error
+    /// says that the owner may not act any more, the inner one what the Git
+    /// layer answered.
+    async fn push_fix(
+        &self,
+        git: &GitProviderManager,
+        incident: &autofix_incidents::Model,
+        target: &PullRequestTarget<'_>,
+        base_revision: &str,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Result<(String, String), GitProviderManagerError>, AutofixError> {
+        let id = incident.public_id.as_str();
+        let branch = format!("autofix/{}", id.trim_start_matches("afx_"));
+        let message = format!(
+            "fix: {}\n\nAutofix incident {id} for error group #{}.",
+            truncate_chars(&incident.title, 60),
+            incident.error_group_id
+        );
+        let caller = self.git_caller(incident).await?;
+        Ok(git
+            .commit_files_for_user(
+                target.connection_id,
+                &caller,
+                target.repo_owner,
+                target.repo_name,
+                Some(&branch),
+                // A first push starts the branch from the branch the pull
+                // request targets, not the repository's default branch.
+                Some(target.main_branch),
+                Some(base_revision),
+                files,
+                &message,
+            )
+            .await)
+    }
+
+    /// Open the pull request of a pushed fix, with errors as in
+    /// [`Self::push_fix`].
+    async fn open_fix_pull_request(
+        &self,
+        git: &GitProviderManager,
+        incident: &autofix_incidents::Model,
+        target: &PullRequestTarget<'_>,
+        branch: &str,
+        body: &str,
+    ) -> Result<Result<PullRequest, GitProviderManagerError>, AutofixError> {
+        let title = truncate_chars(&format!("Autofix: {}", incident.title), 120);
+        let caller = self.git_caller(incident).await?;
+        Ok(git
+            .open_pull_request_for_user(
+                target.connection_id,
+                &caller,
+                target.repo_owner,
+                target.repo_name,
+                &title,
+                body,
+                branch,
+                Some(target.main_branch),
+            )
+            .await)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn deliver_pull_request(
         &self,
@@ -3061,19 +3141,11 @@ impl AutofixService {
                 )
                 .await;
         };
-        // The push and the pull request act as the owner, with the owner's
-        // current permissions, through a connection they connected or one
-        // shared with the team.
-        let caller = temps_git::ConnectionCaller::from_auth(
-            &self
-                .owner_authorization(incident.project_id, &incident_owner(incident))
-                .await?,
-        );
         // Asked before anything is prepared for the push. The push and the
         // pull request ask again, each when it happens.
         if let Err(error) = git
             .authorize(
-                &caller,
+                &self.git_caller(incident).await?,
                 target.connection_id,
                 temps_git::ConnectionAccess::Write,
             )
@@ -3133,27 +3205,15 @@ impl AutofixService {
                 .await;
         }
 
-        let branch = format!("autofix/{}", id.trim_start_matches("afx_"));
-        let message = format!(
-            "fix: {}\n\nAutofix incident {id} for error group #{}.",
-            truncate_chars(&incident.title, 60),
-            incident.error_group_id
-        );
-        let pushed = git
-            .commit_files_for_user(
-                target.connection_id,
-                &caller,
-                target.repo_owner,
-                target.repo_name,
-                Some(&branch),
-                // A first push starts the branch from the branch the pull
-                // request targets, not the repository's default branch.
-                Some(target.main_branch),
-                Some(&base_revision),
+        let pushed = self
+            .push_fix(
+                git,
+                incident,
+                &target,
+                &base_revision,
                 collected.files.clone(),
-                &message,
             )
-            .await;
+            .await?;
         let (sha, branch) = match pushed {
             Ok(pushed) => pushed,
             Err(error) => match pull_request_refusal(&error, target.main_branch) {
@@ -3177,32 +3237,24 @@ impl AutofixService {
             },
         )
         .await;
-        let title = truncate_chars(&format!("Autofix: {}", incident.title), 120);
+        // The branch is there from now on, so the incident keeps it whatever
+        // becomes of the pull request.
+        let (pushed_branch, pushed_sha) = (branch.clone(), sha.clone());
+        self.update_working(incident, |active| {
+            active.branch = Set(Some(pushed_branch));
+            active.head_revision = Set(Some(pushed_sha));
+        })
+        .await?;
         let body = pull_request_body(incident, collected, assessment, report);
-        let pull_request = git
-            .open_pull_request_for_user(
-                target.connection_id,
-                &caller,
-                target.repo_owner,
-                target.repo_name,
-                &title,
-                &body,
-                &branch,
-                Some(target.main_branch),
-            )
-            .await;
-        let pull_request = match pull_request {
+        let pull_request = match self
+            .open_fix_pull_request(git, incident, &target, &branch, &body)
+            .await?
+        {
             Ok(pull_request) => pull_request,
             // The connection can stop being usable between the push and this
-            // step. The branch is already there, so the incident keeps it.
+            // step.
             Err(error) => match pull_request_refusal(&error, target.main_branch) {
                 Some(reason) => {
-                    let (pushed_branch, pushed_sha) = (branch.clone(), sha.clone());
-                    self.update_working(incident, |active| {
-                        active.branch = Set(Some(pushed_branch));
-                        active.head_revision = Set(Some(pushed_sha));
-                    })
-                    .await?;
                     return self
                         .fall_back_to_patch(incident, &collected.patch, &reason)
                         .await;
@@ -3212,12 +3264,8 @@ impl AutofixService {
         };
         let url = pull_request.url.clone();
         let number = Some(pull_request.number);
-        let branch_stored = branch.clone();
-        let sha_stored = sha.clone();
         let url_stored = url.clone();
         self.update_working(incident, |active| {
-            active.branch = Set(Some(branch_stored));
-            active.head_revision = Set(Some(sha_stored));
             active.pr_url = Set(Some(url_stored));
             active.pr_number = Set(number);
             active.delivery = Set(Some("pull_request".into()));
