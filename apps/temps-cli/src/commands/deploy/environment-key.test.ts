@@ -66,6 +66,7 @@ describe('an environment key naming its target by ID', () => {
     test(`deploy:image --project 7 ${flags.join(' ')} deploys and follows the deployment`, async () => {
       const result = await run([...image, '-p', '7', ...flags])
       expect(result.error).toBeUndefined()
+      expect(result.stdout + result.stderr).toContain("Using project ID 7: this API key may not read the project's details")
       expect(deploys(result)).toEqual(['POST /projects/7/environments/9/deploy/image'])
       expect(result.requests).toContain('GET /projects/7/deployments/42')
       expect(result.exitCode).toBe(0)
@@ -103,7 +104,7 @@ describe('a name an environment key may not look up', () => {
       expect(printed).toContain('Could not look up project "web" by name')
       expect(printed).toContain("the API key's scope does not allow it")
       expect(printed).toContain('confined to project 7 environment 9')
-      expect(printed).toContain('--environment-id')
+      expect(printed).toContain("the project's with --project and the environment's with --environment-id")
       expect(printed).not.toContain('not found')
       expect(deploys(result)).toEqual([])
       expect(result.exitCode).toBe(1)
@@ -126,7 +127,7 @@ describe('a name an environment key may not look up', () => {
     const printed = result.stdout + result.stderr
     expect(printed).toContain("the API key's scope does not allow it")
     expect(printed).toContain('Use a key for the whole project')
-    expect(printed).toContain('deploy:image')
+    expect(printed).toContain('With such a key, deploy an image or files instead: deploy:image')
     expect(printed).not.toContain('not found')
     expect(result.exitCode).toBe(1)
   })
@@ -137,6 +138,36 @@ describe('lookups that are not refused behave as before', () => {
     'GET /projects/7': { id: 7, slug: 'web', name: 'web' },
     'GET /projects/7/environments': [{ id: 9, name: 'staging' }],
   }
+
+  test('a missing project slug is still not found', async () => {
+    const result = await run([...image, '-p', 'web'], { 'GET /projects/by-slug/web': problem(404, 'Project Not Found', 'no web') })
+    expect(result.stdout + result.stderr).toContain('Project "web" not found')
+    expect(result.exitCode).toBe(1)
+  })
+
+  test('only a whole positive number is looked up as an ID', async () => {
+    for (const slug of ['0', '0x7', '7e0']) {
+      expect((await run([...image, '-p', slug])).requests).toEqual([`GET /projects/by-slug/${slug}`])
+    }
+  })
+
+  test('says which project and environment were found, and where the project was named', async () => {
+    const before = process.env.TEMPS_PROJECT
+    process.env.TEMPS_PROJECT = '7'
+    try {
+      for (const project of [visible['GET /projects/7'], { data: visible['GET /projects/7'] }]) {
+        const result = await run([...image, '--environment-id', '9'], confined({ ...visible, 'GET /projects/7': project }))
+        const printed = result.stdout + result.stderr
+        expect(printed).toMatch(/Using project .*7.* \(from env-var\)/)
+        expect(printed).toContain('Found project: web')
+        expect(printed).toContain('staging')
+        expect(deploys(result)).toEqual(['POST /projects/7/environments/9/deploy/image'])
+      }
+    } finally {
+      if (before === undefined) delete process.env.TEMPS_PROJECT
+      else process.env.TEMPS_PROJECT = before
+    }
+  })
 
   test('a missing project ID is still not found', async () => {
     const result = await run([...image, '-p', '7'], { 'GET /projects/7': problem(404, 'Project Not Found', 'no project 7') })
@@ -177,7 +208,7 @@ describe('lookups that are not refused behave as before', () => {
 
   for (const [name, answer, reason] of [
     ['cannot be listed', problem(500, 'Internal Server Error', 'database unavailable'), 'Could not list the environments of project "web": database unavailable'],
-    ['are none', [], 'No environments found for this project'],
+    ['are none', [], 'Create an environment first or specify --environment-id directly'],
   ] satisfies [string, MockRoute, string][]) {
     test(`environments that ${name} start nothing`, async () => {
       const result = await run([...image, '-p', '7'], confined({ ...visible, 'GET /projects/7/environments': answer }))
@@ -201,6 +232,18 @@ describe('lookups that are not refused behave as before', () => {
   })
 })
 
+test('a project a key lacks the permission to look up is not said to be out of its scope', async () => {
+  const refused = problem(403, 'Insufficient Permissions', 'This operation requires projects:read')
+  for (const args of [[...image, '-p', 'web'], ['deploy', '-p', 'web', '--yes']]) {
+    const result = await run(args, confined({ 'GET /projects/by-slug/web': refused }))
+    const printed = result.stdout + result.stderr
+    expect(printed).toContain('the server refused it (This operation requires projects:read)')
+    expect(printed).not.toContain("the API key's scope")
+    expect(deploys(result)).toEqual([])
+    expect(result.exitCode).toBe(1)
+  }
+})
+
 describe('an --environment that is all digits', () => {
   test('is not taken for an ID by a key that only lacks the permission to list', async () => {
     // Its project can have an environment named "9" with another ID.
@@ -208,6 +251,8 @@ describe('an --environment that is all digits', () => {
     const routes = confined({ 'GET /projects/7/environments': refused })
     const named = await run([...image, '-p', '7', '--environment', '9'], routes)
     expect(named.stdout + named.stderr).toContain('--environment-id')
+    expect(named.stdout + named.stderr).toContain('the server refused it (This operation requires environments:read)')
+    expect(named.stdout + named.stderr).not.toContain("the API key's scope")
     expect(deploys(named)).toEqual([])
     expect(named.exitCode).toBe(1)
     const byId = await run([...image, '-p', '7', '--environment-id', '9'], routes)

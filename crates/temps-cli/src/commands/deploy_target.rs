@@ -271,6 +271,39 @@ mod tests {
         .await
     }
 
+    /// The scope is named only when it is what refused the request, and an
+    /// explanation is cut, whether it comes in a Problem or not.
+    #[test]
+    fn a_refusal_gives_the_reason_the_api_gave() {
+        let long = "x".repeat(REASON_CHARS + 1);
+        let cut = "x".repeat(REASON_CHARS);
+        let problem = |title: &str, detail: &str| {
+            serde_json::json!({"title": title, "detail": detail}).to_string()
+        };
+        for (body, reason) in [
+            (
+                problem(SCOPE_DENIED, "confined to project 7"),
+                "the API key's scope does not allow it (confined to project 7)".to_string(),
+            ),
+            (
+                problem("Insufficient Permissions", "requires projects:read"),
+                "requires projects:read".to_string(),
+            ),
+            (problem("Bad Gateway", &long), cut.clone()),
+            (long.clone(), cut.clone()),
+        ] {
+            assert_eq!(refusal_reason(&body), reason);
+        }
+    }
+
+    #[test]
+    fn only_a_positive_whole_number_is_an_id() {
+        assert_eq!(numeric_id("7"), Some(7));
+        for name in ["0", "-7", "7a", "0x7", "web", "99999999999"] {
+            assert_eq!(numeric_id(name), None, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn an_id_is_used_as_given_when_its_lookup_is_refused() {
         let api = confined().await;
@@ -391,6 +424,9 @@ mod tests {
             .expect_err("the ID could be a name")
             .to_string();
         assert!(environment.contains("--environment-id"), "{environment}");
+        for message in [&project, &environment] {
+            assert!(!message.contains("scope does not allow"), "{message}");
+        }
         // Said to be an ID, it is one.
         let environment = find_environment(&client, &api, "tk", 7, "production", Some(9))
             .await
