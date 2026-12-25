@@ -16,6 +16,7 @@ use serde::Deserialize;
 use std::time::{Duration, Instant};
 
 use super::api_url::management_api_url;
+use super::deploy_target::refusal_reason;
 
 /// How often a `--wait` loop asks the API for the deployment again.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -31,6 +32,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// the body only adds detail, so a server that stalls it cannot turn the
 /// refusal into a retry.
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How much of a refused request's body is kept: enough for a whole Problem,
+/// of which only the explanation is shown.
+const ERROR_BODY_CHARS: usize = 4000;
 
 /// The longest wait a deadline is set for when `--timeout` is too large for
 /// the clock to represent (`--timeout 18446744073709551615`): a hundred
@@ -91,6 +96,46 @@ pub(crate) struct DeploymentStatusResponse {
     pub cancelled_reason: Option<String>,
 }
 
+/// The exit status of a deploy that was started and whose outcome is unknown.
+/// Not 0, because the release may not have shipped; not the 1 of a deployment
+/// that failed, because it may have, and a pipeline that deploys again or
+/// rolls back on a failure must be able to tell. Not 2, which is a usage
+/// error. `@temps-sdk/cli` exits with the same number.
+pub(crate) const EXIT_OUTCOME_UNKNOWN: i32 = 3;
+
+/// The deployment was started, and the API would not say how it is going: it
+/// may still succeed or fail. Ends the command with [`EXIT_OUTCOME_UNKNOWN`].
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OutcomeUnknown {
+    /// The deployment is known and its status could not be read.
+    #[error("Deployment {deployment_id} was started, but its status could not be read: {reason}\nIt may still succeed or fail. Check it in project {project_id} before you deploy again.")]
+    Status {
+        project_id: i32,
+        deployment_id: i32,
+        reason: String,
+    },
+    /// The pipeline was triggered and its deployment could not be looked for.
+    #[error("The pipeline was triggered, but the deployments of project {project_id} could not be read: {reason}")]
+    Triggered { project_id: i32, reason: String },
+}
+
+/// What a 403 on one deployment takes.
+const STATUS_ADVICE: &str = "Reading it needs the deployments:read permission. An older Temps server also refuses it to an API key limited to one environment: update the server, use a key for the whole project, or leave out --wait.";
+
+/// What a 403 on the list of deployments takes.
+pub(crate) const LIST_ADVICE: &str = "Listing them needs the deployments:read permission, and an API key limited to one environment may not: use a key for the whole project, or leave out --wait.";
+
+/// A refused read as a reason: what the API answered, and `advice` when it
+/// refused the token itself (403).
+fn refused_read(status: reqwest::StatusCode, body: &str, advice: &str) -> anyhow::Error {
+    let reason = refusal_reason(body);
+    if status == reqwest::StatusCode::FORBIDDEN {
+        anyhow::anyhow!("the API answered {status}: {reason}\n{advice}")
+    } else {
+        anyhow::anyhow!("the API answered {status}: {reason}")
+    }
+}
+
 /// `GET /projects/{id}/deployments` answers `{"deployments": [...], ...}`.
 /// The wait loop that polls the list reads `deployments`; it used to read a
 /// `data` key that no response has, so every poll fell through to "unknown".
@@ -148,7 +193,7 @@ async fn error_body(response: reqwest::Response) -> String {
         .await
         .unwrap_or_default()
         .chars()
-        .take(400)
+        .take(ERROR_BODY_CHARS)
         .collect()
 }
 
@@ -273,9 +318,7 @@ async fn read_deployment(
                 )),
             }
         },
-        |status, body| {
-            anyhow::anyhow!("Reading the deployment failed with status {status}: {body}")
-        },
+        |status, body| refused_read(status, &body, STATUS_ADVICE),
     )
     .await
 }
@@ -355,7 +398,14 @@ async fn wait_for_deployment_until(
                 last_error,
             ));
         }
-        match read_deployment(client, &url, api_token, budget).await? {
+        let read = read_deployment(client, &url, api_token, budget)
+            .await
+            .map_err(|error| OutcomeUnknown::Status {
+                project_id,
+                deployment_id,
+                reason: error.to_string(),
+            })?;
+        match read {
             // Read within the budget, but the deadline passed while it
             // completed: too late to count.
             Poll::Ready(_) if Instant::now() > deadline => {}
@@ -495,9 +545,7 @@ async fn read_deployment_page(
                 )),
             }
         },
-        |status, body| {
-            anyhow::anyhow!("Listing the deployments failed with status {status}: {body}")
-        },
+        |status, body| refused_read(status, &body, LIST_ADVICE),
     )
     .await
 }
@@ -542,8 +590,11 @@ pub(crate) async fn wait_for_triggered_deployment(
                 environment_id,
                 budget,
             )
-            .await?
-            {
+            .await
+            .map_err(|error| OutcomeUnknown::Triggered {
+                project_id,
+                reason: error.to_string(),
+            })? {
                 // Completed after the deadline: too late to count.
                 Poll::Ready(_) if Instant::now() > deadline => {}
                 Poll::Ready(page) => {
@@ -1250,7 +1301,9 @@ mod tests {
 
         let message = error.to_string();
         assert!(
-            message.starts_with("Reading the deployment failed with status 401"),
+            message.starts_with(
+                "Deployment 7 was started, but its status could not be read: the API answered 401"
+            ) && error.is::<OutcomeUnknown>(),
             "{message}"
         );
     }

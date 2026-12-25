@@ -226,6 +226,26 @@ export TEMPS_API_URL=https://temps.example.com
 export TEMPS_API_TOKEN=your-api-token
 ```
 
+An API key limited to one project may not look the project up by name, and one limited to one environment may not look up the environment either. Pass numeric IDs instead. To deploy an image or static files with a key limited to one environment:
+
+```bash
+temps deploy image \
+  --image ghcr.io/your-org/your-app:latest \
+  --project 7 \
+  --environment 9 \
+  --wait
+```
+
+`--wait` also needs the `deployments:read` permission.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | The deployment succeeded, or was started without `--wait` |
+| `1` | It failed or timed out, or it was never started |
+| `3` | It was started, but its status could not be read, so its outcome is unknown. It may still succeed: check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment |
+
 ---
 
 ## Outbound webhooks {{ anchor: true, id: 'outbound-webhooks' }}

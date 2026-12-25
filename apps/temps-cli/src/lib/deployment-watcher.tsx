@@ -6,6 +6,7 @@ import { render, Box, Text, Newline } from 'ink'
 import Spinner from 'ink-spinner'
 import { config, credentials } from '../config/store.js'
 import { normalizeApiUrl, getWebUrl } from './api-client.js'
+import { EXIT_FAILURE, EXIT_OUTCOME_UNKNOWN, markFailed } from '../utils/exit-status.js'
 import {
   primaryEnvironmentUrl,
   reachabilityWarningLines,
@@ -88,6 +89,19 @@ interface WatchDeploymentResult {
   success: boolean
   deployment?: DeploymentResponse
   error?: string
+  /**
+   * The deployment was started and the server refused to say how it is
+   * going: it may still succeed or fail. `error` is the refusal.
+   */
+  statusUnknown?: boolean
+}
+
+/**
+ * Set the exit code a watched deployment ends the command with: a failed one
+ * and one whose outcome is unknown differ, see `utils/exit-status.ts`.
+ */
+export function markDeploymentResult(result: Pick<WatchDeploymentResult, 'success' | 'statusUnknown'>): void {
+  if (!result.success) markFailed(result.statusUnknown ? EXIT_OUTCOME_UNKNOWN : EXIT_FAILURE)
 }
 
 interface JobState {
@@ -104,6 +118,29 @@ const SUCCESS_STATUSES = ['success', 'completed', 'deployed']
 const TERMINAL_STATUSES = [...SUCCESS_STATUSES, ...FAILURE_STATUSES]
 const FAILED_JOB_STATUSES = ['failure', 'cancelled']
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429])
+
+/** The answer's own explanation: a Problem's `detail`, or the start of the body. */
+function apiError(status: number, body: string): string {
+  let reason = body
+  try {
+    const problem = JSON.parse(body) as { detail?: unknown } | null
+    if (typeof problem?.detail === 'string') reason = problem.detail
+  } catch { /* not JSON: the body is the explanation */ }
+  return `API Error ${status}: ${reason.substring(0, 400)}`
+}
+
+/** What to do about a deployment that was started and cannot be followed. */
+function statusUnknownLines(status: number): string[] {
+  const lines = ['It may still succeed or fail. Check it before you deploy again.']
+  if (status === 403) {
+    lines.push(
+      'To follow it from here, the API key needs the deployments:read permission.',
+      'An older Temps server also refuses this to a key limited to one environment:',
+      'update the server, use a key for the whole project, or pass --no-wait.',
+    )
+  }
+  return lines
+}
 
 /**
  * A job timestamp in milliseconds, or `undefined` when it cannot be read.
@@ -290,6 +327,7 @@ export function DeploymentWatcher({
   const [elapsed, setElapsed] = useState('0s')
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<WatchDeploymentResult | null>(null)
+  const [refusedStatus, setRefusedStatus] = useState(0)
   const [controlPlaneReach, setControlPlaneReach] = useState<ControlPlaneReach | null>(null)
 
   // Update elapsed time
@@ -398,11 +436,12 @@ export function DeploymentWatcher({
             setError(null)
           } else {
             const errorText = await deploymentRes.text()
-            const message = `API Error ${deploymentRes.status}: ${errorText.substring(0, 200)}`
+            const message = apiError(deploymentRes.status, errorText)
             setError(message)
             if (deploymentRes.status >= 400 && deploymentRes.status < 500 &&
                 !RETRYABLE_CLIENT_STATUSES.has(deploymentRes.status)) {
-              setResult({ success: false, error: message })
+              setResult({ success: false, statusUnknown: true, error: message })
+              setRefusedStatus(deploymentRes.status)
               return
             }
           }
@@ -481,8 +520,8 @@ export function DeploymentWatcher({
           </>
         ) : (
           <>
-            <Text color="yellow"><Spinner type="dots" /></Text>
-            <Text> Connecting...</Text>
+            {isFinished ? null : <Text color="yellow"><Spinner type="dots" /></Text>}
+            {isFinished ? null : <Text> Connecting...</Text>}
           </>
         )}
       </Box>
@@ -565,6 +604,16 @@ export function DeploymentWatcher({
                   </Text>
                 </Box>
               ))}
+            </Box>
+          ) : result.statusUnknown ? (
+            <Box flexDirection="column">
+              <Box marginLeft={1}>
+                <Text color="yellow" bold>! Deployment #{deploymentId} was started, but its status could not be read</Text>
+              </Box>
+              <Box marginLeft={3} flexDirection="column">
+                <Text color="yellow">{result.error}</Text>
+                {statusUnknownLines(refusedStatus).map((line) => <Text key={line}>{line}</Text>)}
+              </Box>
             </Box>
           ) : (
             <Box flexDirection="column">

@@ -13,8 +13,10 @@ use std::path::PathBuf;
 use tracing::info;
 
 use super::api_url::management_api_url;
+use super::deploy_target::{find_environment, find_project};
 use super::deploy_wait::{
-    latest_deployment_id, wait_for_deployment, wait_for_triggered_deployment,
+    latest_deployment_id, wait_for_deployment, wait_for_triggered_deployment, OutcomeUnknown,
+    EXIT_OUTCOME_UNKNOWN, LIST_ADVICE,
 };
 
 #[derive(Args)]
@@ -43,7 +45,7 @@ struct DeployImageArgs {
     #[arg(short, long)]
     project: String,
 
-    /// Environment name (default: production)
+    /// Environment name or ID (default: production)
     #[arg(short, long, default_value = "production")]
     environment: String,
 
@@ -78,7 +80,7 @@ struct DeployStaticArgs {
     #[arg(short, long)]
     project: String,
 
-    /// Environment name (default: production)
+    /// Environment name or ID (default: production)
     #[arg(short, long, default_value = "production")]
     environment: String,
 
@@ -109,7 +111,7 @@ struct DeployGitArgs {
     #[arg(short, long)]
     project: String,
 
-    /// Environment name (default: production)
+    /// Environment name or ID (default: production)
     #[arg(short, long, default_value = "production")]
     environment: String,
 
@@ -143,18 +145,6 @@ struct DeployGitArgs {
 }
 
 // API Response types
-#[derive(Debug, Deserialize)]
-struct ProjectResponse {
-    id: i32,
-    slug: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct EnvironmentResponse {
-    id: i32,
-    name: String,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 struct DeploymentResponse {
     id: i32,
@@ -190,11 +180,21 @@ struct TriggerPipelineApiResponse {
 
 impl DeployCommand {
     pub fn execute(self) -> anyhow::Result<()> {
-        match self.command {
+        let result = match self.command {
             DeployCommands::Image(args) => Self::execute_image_deploy(args),
             DeployCommands::Static(args) => Self::execute_static_deploy(args),
             DeployCommands::Git(args) => Self::execute_git_deploy(args),
+        };
+        // An error returned from here exits 1, which says the deployment
+        // failed. Nobody knows that when it was started and only its status
+        // could not be read.
+        if let Err(error) = &result {
+            if error.is::<OutcomeUnknown>() {
+                eprintln!("{} {error}", "!".bright_yellow().bold());
+                std::process::exit(EXIT_OUTCOME_UNKNOWN);
+            }
         }
+        result
     }
 
     fn execute_image_deploy(args: DeployImageArgs) -> anyhow::Result<()> {
@@ -234,7 +234,7 @@ impl DeployCommand {
             // Look up project
             println!("{}", "Looking up project...".bright_white());
             let project =
-                Self::get_project(&client, &args.api_url, &args.api_token, &args.project).await?;
+                find_project(&client, &args.api_url, &args.api_token, &args.project).await?;
             println!(
                 "  {} {} (id: {})",
                 "✓".bright_green(),
@@ -244,7 +244,7 @@ impl DeployCommand {
 
             // Look up environment
             println!("{}", "Looking up environment...".bright_white());
-            let environment = Self::get_environment(
+            let environment = find_environment(
                 &client,
                 &args.api_url,
                 &args.api_token,
@@ -412,7 +412,7 @@ impl DeployCommand {
             // Look up project
             println!("{}", "Looking up project...".bright_white());
             let project =
-                Self::get_project(&client, &args.api_url, &args.api_token, &args.project).await?;
+                find_project(&client, &args.api_url, &args.api_token, &args.project).await?;
             println!(
                 "  {} {} (id: {})",
                 "✓".bright_green(),
@@ -422,7 +422,7 @@ impl DeployCommand {
 
             // Look up environment
             println!("{}", "Looking up environment...".bright_white());
-            let environment = Self::get_environment(
+            let environment = find_environment(
                 &client,
                 &args.api_url,
                 &args.api_token,
@@ -648,7 +648,7 @@ impl DeployCommand {
             // Look up project
             println!("{}", "Looking up project...".bright_white());
             let project =
-                Self::get_project(&client, &args.api_url, &args.api_token, &args.project).await?;
+                find_project(&client, &args.api_url, &args.api_token, &args.project).await?;
             println!(
                 "  {} {} (id: {})",
                 "✓".bright_green(),
@@ -658,7 +658,7 @@ impl DeployCommand {
 
             // Look up environment
             println!("{}", "Looking up environment...".bright_white());
-            let environment = Self::get_environment(
+            let environment = find_environment(
                 &client,
                 &args.api_url,
                 &args.api_token,
@@ -757,17 +757,20 @@ impl DeployCommand {
                 );
 
                 let Some(after_id) = baseline_deployment_id else {
-                    return Err(anyhow::anyhow!(
-                        "The pipeline was triggered, but the deployments of project {} could not be read, so --wait cannot tell the new deployment from the previous one. Follow it in the console's Deployments page, or with GET {}",
-                        project.id,
-                        management_api_url(
-                            &args.api_url,
-                            &format!(
-                                "/projects/{}/deployments?environment_id={}",
-                                project.id, environment.id
+                    return Err(OutcomeUnknown::Triggered {
+                        project_id: project.id,
+                        reason: format!(
+                            "--wait cannot tell the new deployment from the previous one. Follow it in the console's Deployments page, or with GET {}. {LIST_ADVICE}",
+                            management_api_url(
+                                &args.api_url,
+                                &format!(
+                                    "/projects/{}/deployments?environment_id={}",
+                                    project.id, environment.id
+                                )
                             )
-                        )
-                    ));
+                        ),
+                    }
+                    .into());
                 };
 
                 wait_for_triggered_deployment(
@@ -801,87 +804,6 @@ impl DeployCommand {
 
             Ok(())
         })
-    }
-
-    async fn get_project(
-        client: &reqwest::Client,
-        api_url: &str,
-        api_token: &str,
-        project_slug: &str,
-    ) -> anyhow::Result<ProjectResponse> {
-        // Try to get project by slug first
-        let url = management_api_url(api_url, &format!("/projects/by-slug/{project_slug}"));
-
-        let response = client
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", api_token))
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch project: {}", e))?;
-
-        if response.status().is_success() {
-            return response
-                .json()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to parse project response: {}", e));
-        }
-
-        // Try as project ID if slug lookup failed
-        if let Ok(project_id) = project_slug.parse::<i32>() {
-            let url = management_api_url(api_url, &format!("/projects/{project_id}"));
-
-            let response = client
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", api_token))
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to fetch project: {}", e))?;
-
-            if response.status().is_success() {
-                return response
-                    .json()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to parse project response: {}", e));
-            }
-        }
-
-        Err(anyhow::anyhow!("Project '{}' not found", project_slug))
-    }
-
-    async fn get_environment(
-        client: &reqwest::Client,
-        api_url: &str,
-        api_token: &str,
-        project_id: i32,
-        environment_name: &str,
-    ) -> anyhow::Result<EnvironmentResponse> {
-        let url = management_api_url(api_url, &format!("/projects/{project_id}/environments"));
-
-        let response = client
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", api_token))
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch environments: {}", e))?;
-
-        if !response.status().is_success() {
-            return Err(anyhow::anyhow!(
-                "Failed to fetch environments for project {}",
-                project_id
-            ));
-        }
-
-        let environments: Vec<EnvironmentResponse> = response
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to parse environments response: {}", e))?;
-
-        environments
-            .into_iter()
-            .find(|e| e.name.eq_ignore_ascii_case(environment_name))
-            .ok_or_else(|| {
-                anyhow::anyhow!("Environment '{}' not found in project", environment_name)
-            })
     }
 
     fn prepare_static_bundle(path: &PathBuf) -> anyhow::Result<(Vec<u8>, String, String)> {
@@ -948,5 +870,159 @@ impl DeployCommand {
                 path.display()
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        deploy: DeployCommand,
+    }
+
+    /// Set, to the API to deploy to, on the copy of this test binary that
+    /// runs the command.
+    const API: &str = "TEMPS_TEST_DEPLOY_API";
+    const RUN: &str = "commands::deploy::tests::deploys_and_waits";
+
+    /// Set to deploy from Git instead of an image.
+    const GIT: &str = "TEMPS_TEST_DEPLOY_GIT";
+
+    /// Run by the tests below, in a process of its own: the command ends it.
+    #[test]
+    fn deploys_and_waits() {
+        let Some(api) = std::env::var_os(API) else {
+            return;
+        };
+        let api = api.to_str().expect("API address");
+        let source = match std::env::var_os(GIT) {
+            Some(_) => ["git", "--branch", "main"],
+            None => ["image", "--image", "shop:1"],
+        };
+        let target = ["--project", "7", "--environment", "9", "--api-url", api];
+        let wait = ["--api-token", "tk_test", "--wait", "--timeout", "20"];
+        let cli = TestCli::parse_from(["deploy"].iter().chain(&source).chain(&target).chain(&wait));
+        if let Err(error) = cli.deploy.execute() {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
+    /// The API as a key confined to environment 9 of project 7 sees it, with
+    /// `status` as the answer about the deployment it started.
+    async fn serve(status: StatusCode, body: serde_json::Value) -> String {
+        let router = axum::Router::new()
+            .route(
+                "/api/projects/7/environments/9/deploy/image",
+                post(|| async {
+                    let started = serde_json::json!({"id": 42, "slug": "d-42", "state": "pending"});
+                    (StatusCode::ACCEPTED, axum::Json(started))
+                }),
+            )
+            .route(
+                "/api/projects/7/deployments/42",
+                get(move || async move { (status, axum::Json(body)) }),
+            )
+            .route(
+                "/api/projects/7/trigger-pipeline",
+                post(|| async { axum::Json(serde_json::json!({"message": "Pipeline triggered"})) }),
+            )
+            .fallback(|| async { StatusCode::FORBIDDEN });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let addr = listener.local_addr().expect("local address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// What the command prints and exits with, against [`serve`].
+    async fn run(status: StatusCode, body: serde_json::Value) -> (Option<i32>, String) {
+        run_with(status, body, &[]).await
+    }
+
+    async fn run_with(
+        status: StatusCode,
+        body: serde_json::Value,
+        env: &[(&str, &str)],
+    ) -> (Option<i32>, String) {
+        let api = serve(status, body).await;
+        let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", RUN, "--nocapture", "--test-threads=1"])
+            .env(API, api)
+            .envs(env.iter().copied())
+            .output()
+            .await
+            .expect("run the command");
+        let printed = [output.stdout, output.stderr].concat();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&printed).into_owned(),
+        )
+    }
+
+    /// An environment key names its project and environment by ID, and the
+    /// exit status tells a deployment that failed from one nobody could read,
+    /// which is what a server without that route for environment keys gives.
+    #[tokio::test]
+    async fn the_exit_status_tells_a_failed_deployment_from_an_unknown_one() {
+        let (code, printed) = run(
+            StatusCode::OK,
+            serde_json::json!({"id": 42, "status": "completed"}),
+        )
+        .await;
+        assert_eq!(code, Some(0), "{printed}");
+
+        let (code, printed) = run(
+            StatusCode::OK,
+            serde_json::json!({"id": 42, "status": "failed", "cancelled_reason": "bad image"}),
+        )
+        .await;
+        assert_eq!(code, Some(1), "{printed}");
+        assert!(
+            printed.contains("Deployment failed: bad image"),
+            "{printed}"
+        );
+
+        let (code, printed) = run(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "title": "API Key Scope Denied",
+                "detail": "This API key is confined to project 7 environment 9",
+            }),
+        )
+        .await;
+        assert_eq!(code, Some(EXIT_OUTCOME_UNKNOWN), "{printed}");
+        assert!(
+            printed.contains("Deployment 42 was started, but its status could not be read")
+                && printed.contains("confined to project 7 environment 9"),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("Deployment failed") && !printed.contains("successfully"),
+            "{printed}"
+        );
+    }
+
+    /// A pipeline that was triggered and whose deployment cannot be looked
+    /// for is just as unknown.
+    #[tokio::test]
+    async fn a_triggered_pipeline_that_cannot_be_followed_exits_unknown() {
+        let (code, printed) =
+            run_with(StatusCode::OK, serde_json::Value::Null, &[(GIT, "1")]).await;
+        assert_eq!(code, Some(EXIT_OUTCOME_UNKNOWN), "{printed}");
+        assert!(
+            printed.contains("The pipeline was triggered") && printed.contains(LIST_ADVICE),
+            "{printed}"
+        );
     }
 }

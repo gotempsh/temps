@@ -19,7 +19,8 @@ import {
   getProjectDeployments,
 } from '../../api/sdk.gen.js'
 import type { ProjectResponse, EnvironmentResponse } from '../../api/types.gen.js'
-import { watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { EXIT_OUTCOME_UNKNOWN, markFailed } from '../../utils/exit-status.js'
+import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { readDeploymentBaseline, waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
 
 export interface EnvironmentSelection {
@@ -318,7 +319,8 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
       }
 
       if (afterId === null) {
-        warning('Could not read the deployment history before triggering. Skipping automatic tracking.')
+        markFailed(EXIT_OUTCOME_UNKNOWN)
+        warning('The deployment was started, but its outcome is unknown: the deployment history could not be read before triggering, so it cannot be tracked.')
         info(`Check status: ${colors.muted('bunx @temps-sdk/cli status')}`)
         return
       }
@@ -341,7 +343,8 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
       )
 
       if (!waitResult.ok && waitResult.error === 'fetch_failed') {
-        failSpinner('Failed to fetch deployment status')
+        markFailed(EXIT_OUTCOME_UNKNOWN)
+        failSpinner('The deployment was started, but its status could not be read')
         info(`Error: ${getErrorMessage(waitResult.cause)}`)
         return
       }
@@ -360,9 +363,7 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
         projectName: resolved.slug,
       })
 
-      if (!result.success) {
-        process.exitCode = 1
-      }
+      markDeploymentResult(result)
     } catch (err) {
       failSpinner('Deployment failed')
       throw err

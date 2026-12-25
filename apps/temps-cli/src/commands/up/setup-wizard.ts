@@ -44,7 +44,7 @@ import {
 } from '../../api/sdk.gen.js'
 import type { RepositoryResponse } from '../../api/types.gen.js'
 import { config } from '../../config/store.js'
-import { watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { deployLocalImage } from '../deploy/deploy-local-image.js'
 import { deployStatic } from '../deploy/deploy-static.js'
 import { existsSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -463,9 +463,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
             projectName: project.slug,
           })
 
-          if (!result.success) {
-            process.exitCode = 1
-          }
+          markDeploymentResult(result)
         } else {
           info(`Watch progress: ${colors.muted(`temps logs -p ${project.slug}`)}`)
           info(`Check status:   ${colors.muted(`temps status`)}`)

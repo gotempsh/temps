@@ -4,16 +4,13 @@
 import { requireAuth, config, credentials } from '../../config/store.js'
 import { setupClient, client, normalizeApiUrl } from '../../lib/api-client.js'
 import { resolveProjectSlug } from '../../config/resolve-project.js'
-import { watchDeployment } from '../../lib/deployment-watcher.jsx'
+import { markDeploymentResult, watchDeployment } from '../../lib/deployment-watcher.jsx'
 import {
   getProjectBySlug,
   getProject,
-  getEnvironments,
   generatePresetDockerfile,
   getDeploymentByUploadRequestId,
 } from '../../api/sdk.gen.js'
-import type { EnvironmentResponse } from '../../api/types.gen.js'
-import { promptSelect } from '../../ui/prompts.js'
 import {
   startSpinner,
   succeedSpinner,
@@ -40,7 +37,7 @@ import { resolve, basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import type { GenerateDockerfileRequest } from '../../api/types.gen.js'
-import { environmentNotFound } from './environment-not-found.js'
+import { resolveDeployTarget } from './target.js'
 
 interface DeployLocalImageOptions {
   image?: string
@@ -515,146 +512,9 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   }
 
   // ─── Step 1: Resolve project and environment ─────────────────────────────
-  const resolved = await resolveProjectSlug(options.project)
-
-  if (!resolved) {
-    failure('No project specified')
-    info('Use: bunx @temps-sdk/cli deploy:local-image --project <slug>')
-    info('Or link this directory: bunx @temps-sdk/cli link <slug>')
-    return
-  }
-
-  const projectName = resolved.slug
-
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(projectName)} (from ${resolved.source})`)
-  }
-
-  startSpinner('Fetching project details...')
-
-  let projectData: { id: number; name: string; slug: string }
-  let environments: EnvironmentResponse[] = []
-
-  try {
-    const isNumericId = /^\d+$/.test(projectName)
-
-    if (isNumericId) {
-      const result = await getProject({
-        client,
-        path: { id: parseInt(projectName, 10) },
-      })
-
-      if (result.error || !result.data) {
-        failSpinner(`Project with ID "${projectName}" not found`)
-        info(`Debug: ${JSON.stringify(result)}`)
-        return
-      }
-
-      const responseData = result.data as Record<string, unknown>
-      if (responseData.id !== undefined) {
-        projectData = result.data as { id: number; name: string; slug: string }
-      } else if (responseData.data && typeof responseData.data === 'object') {
-        projectData = responseData.data as { id: number; name: string; slug: string }
-      } else {
-        failSpinner('Unexpected project response format')
-        info(`Debug: ${JSON.stringify(result.data)}`)
-        return
-      }
-    } else {
-      const { data, error } = await getProjectBySlug({
-        client,
-        path: { slug: projectName },
-      })
-
-      if (error || !data) {
-        failSpinner(`Project "${projectName}" not found`)
-        return
-      }
-
-      projectData = data
-    }
-
-    succeedSpinner(`Found project: ${projectData.name || projectData.slug}`)
-
-    // Fetch environments
-    const { data: envData } = await getEnvironments({
-      client,
-      path: { project_id: projectData.id },
-    })
-
-    if (Array.isArray(envData)) {
-      environments = envData
-    } else if (envData && typeof envData === 'object') {
-      const wrapped = envData as Record<string, unknown>
-      if (Array.isArray(wrapped.data)) {
-        environments = wrapped.data as EnvironmentResponse[]
-      } else if (Array.isArray(wrapped.environments)) {
-        environments = wrapped.environments as EnvironmentResponse[]
-      }
-    }
-  } catch (err) {
-    failSpinner('Failed to fetch project')
-    throw err
-  }
-
-  // ─── Step 2: Select environment ──────────────────────────────────────────
-  let environmentId: number | undefined
-  let environmentName = options.environment || 'production'
-
-  if (options.environmentId) {
-    environmentId = parseInt(options.environmentId, 10)
-    if (environments.length > 0) {
-      const env = environments.find((e) => e.id === environmentId)
-      if (env) {
-        environmentName = env.name
-      }
-    } else {
-      environmentName = `Environment #${environmentId}`
-    }
-  } else if (environments.length > 0) {
-    if (options.environment) {
-      const env = environments.find((e) => e.name === options.environment)
-      if (env) {
-        environmentId = env.id
-        environmentName = env.name
-      }
-    } else if (!options.yes) {
-      const selectedEnv = await promptSelect({
-        message: 'Select environment',
-        choices: environments.map((env) => ({
-          name: env.name,
-          value: String(env.id),
-          description: env.is_preview ? 'Preview environment' : undefined,
-        })),
-        default: String(
-          environments.find((e) => e.name === 'production')?.id ??
-            environments[0]?.id ??
-            ''
-        ),
-      })
-      environmentId = parseInt(selectedEnv, 10)
-      environmentName =
-        environments.find((e) => e.id === environmentId)?.name ?? 'production'
-    } else {
-      const prodEnv = environments.find((e) => e.name === 'production')
-      if (prodEnv) {
-        environmentId = prodEnv.id
-        environmentName = prodEnv.name
-      } else if (environments[0]) {
-        environmentId = environments[0].id
-        environmentName = environments[0].name
-      }
-    }
-  } else if (!options.environmentId) {
-    failure('No environments found for this project')
-    info('Create an environment first or specify --environment-id directly')
-    return
-  }
-
-  if (options.environment && !options.environmentId && environments.length > 0 && environmentId === undefined) {
-    failure(environmentNotFound(options.environment, projectName, environments))
-    return
-  }
+  const target = await resolveDeployTarget(options, 'deploy:local-image')
+  if (!target) return
+  const { projectId, projectName, environmentId, environmentName } = target
 
   info(`Environment: ${colors.bold(environmentName)}`)
 
@@ -778,8 +638,8 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   // ─── Step 5: Export, upload, and deploy ──────────────────────────────────
   const deployment = await uploadLocalImage({
     imageName,
-    projectId: projectData.id,
-    environmentId: environmentId as number,
+    projectId,
+    environmentId,
     tag: options.tag,
     healthCheckPath: options.healthCheckPath,
     timeoutSecs: timeoutSecondsValue,
@@ -791,15 +651,13 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
 
   if (options.wait !== false) {
     const result = await watchDeployment({
-      projectId: projectData.id,
+      projectId,
       deploymentId: deployment.id,
       timeoutSecs: timeoutSecondsValue,
       projectName,
     })
 
-    if (!result.success) {
-      process.exitCode = 1
-    }
+    markDeploymentResult(result)
   } else {
     newline()
     info('Deployment running in background')

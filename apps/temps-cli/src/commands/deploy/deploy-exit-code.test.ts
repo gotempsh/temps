@@ -82,15 +82,28 @@ describe('temps deploy (git) exit status', () => {
     expect(run.exitCode).toBe(1)
   }, 15_000)
 
-  test('a deployment the CLI cannot find after triggering exits 1', async () => {
-    const run = await runWithApi(
+  test('a started deployment whose list cannot be read exits 3: its outcome is unknown', async () => {
+    const unreadable = () => problem(500, 'database unavailable')
+    const before = await runWithApi(
       registerDeployCommands,
       ['deploy', '-p', 'web', '--yes'],
-      // The list never shows a deployment newer than the trigger.
-      gitDeployRoutes('running', { 'GET /projects/7/deployments': problem(500, 'database unavailable') }),
+      gitDeployRoutes('running', { 'GET /projects/7/deployments': unreadable }),
     )
-    expect(run.exitCode).toBe(1)
-  })
+    expect(before.requests).toContain('POST /projects/7/trigger-pipeline')
+    expect(before.stdout + before.stderr).toContain('its outcome is unknown')
+    expect(before.exitCode).toBe(3)
+
+    let listed = 0
+    const after = await runWithApi(
+      registerDeployCommands,
+      ['deploy', '-p', 'web', '--yes'],
+      gitDeployRoutes('running', {
+        'GET /projects/7/deployments': () => (listed++ === 0 ? { deployments: [{ id: 41 }] } : problem(403, 'not allowed')),
+      }),
+    )
+    expect(after.stdout + after.stderr).toContain('its status could not be read')
+    expect(after.exitCode).toBe(3)
+  }, 90_000)
 
   test('an --environment the project does not have exits 1 without deploying anywhere', async () => {
     const run = await runWithApi(
