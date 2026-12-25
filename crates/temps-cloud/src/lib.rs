@@ -18,6 +18,7 @@ mod handler;
 mod lifecycle_notify;
 mod plugin;
 mod scoped_credentials;
+mod security_recipient;
 mod service;
 
 pub use bootstrap_external_url::SuppliedExternalUrl;
@@ -38,8 +39,10 @@ pub use handler::{
 };
 pub use plugin::CloudPlugin;
 pub use scoped_credentials::{CloudScopedCredentialMinter, MAX_SCOPED_CREDENTIAL_LIFETIME};
+pub use security_recipient::CloudSecurityRecipient;
 pub use service::{
-    BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudService,
-    CloudServiceError, CloudStatus, ManagedBackupOutcome, ManagedBackupSetup,
-    ManagedBackupSetupAction, ManagedBackupSetupStatus,
+    BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudDisconnectFailure,
+    CloudDisconnection, CloudFeatureChange, CloudService, CloudServiceError, CloudStatus,
+    LinkedOrganization, ManagedBackupOutcome, ManagedBackupSetup, ManagedBackupSetupAction,
+    ManagedBackupSetupStatus,
 };

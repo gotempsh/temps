@@ -358,6 +358,7 @@ impl DeploymentService {
                     health_check_path,
                     command,
                     recovery_of_deployment_id,
+                    Some(deployment_id),
                     // ADR 045: node drain and failover redeploy the workload
                     // that is already there, from the deployment's own stored
                     // image and command. No caller-chosen input, and refusing
@@ -406,6 +407,8 @@ impl DeploymentService {
                         commit,
                         rollback_from_deployment_id: None,
                         recovery_of_deployment_id,
+                        // Temps moves what already runs there.
+                        clearance: temps_core::QueuedClearance::Settled,
                     },
                 )
                 .await

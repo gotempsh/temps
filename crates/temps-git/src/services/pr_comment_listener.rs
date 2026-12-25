@@ -31,6 +31,32 @@ fn short_sha(commit: Option<&String>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Whether `deployment` runs what another deployment built: a promotion, or
+/// a rollback that restarts a kept image or static bundle. Both copy the
+/// branch and commit of the deployment they reuse, so a failure of theirs
+/// would otherwise be reported on that branch's pull request as a failed
+/// preview build, though nothing was built and the preview still runs.
+///
+/// A rollback rebuilt from source rides the build pipeline and is not reuse.
+/// A redeploy of an image has no branch, so it never reaches a comment.
+fn reuses_built_artifact(deployment: &deployments::Model) -> bool {
+    if deployment.promoted_from_deployment_id.is_some() {
+        return true;
+    }
+    let text = |key: &str| {
+        deployment
+            .context_vars
+            .as_ref()
+            .and_then(|context| context.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    match text("trigger") {
+        Some("promotion") => true,
+        Some("rollback") => text("source") != Some("rebuild_from_source"),
+        _ => false,
+    }
+}
+
 pub struct PrCommentListener {
     commenter: Arc<dyn PrCommenter>,
     db: Arc<DatabaseConnection>,
@@ -185,6 +211,15 @@ impl PrCommentListener {
                     Ok(None) => return Ok(()),
                     Err(_) => return Ok(()),
                 };
+                // The failure still reaches alarms and webhooks; only the
+                // "Preview build failed" comment is not this deployment's.
+                if reuses_built_artifact(&deployment) {
+                    debug!(
+                        deployment_id = e.deployment_id,
+                        "PR comment listener: failed deployment reused a built artifact, skipping"
+                    );
+                    return Ok(());
+                }
                 let branch = match deployment.branch_ref.clone() {
                     Some(b) if !b.is_empty() => b,
                     _ => return Ok(()),
@@ -338,6 +373,7 @@ mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
         }
     }
 
@@ -563,6 +599,93 @@ mod tests {
                 assert!(deployment_url.is_none());
             }
             _ => panic!("expected Failed, got {:?}", calls[0].phase),
+        }
+    }
+
+    /// Runs the listener for a `DeploymentFailed` of `deployment` and returns
+    /// the comments it asked for.
+    async fn comments_for_failure_of(
+        deployment: temps_entities::deployments::Model,
+    ) -> Vec<PreviewCommentContext> {
+        let recorder = RecordingCommenter::new();
+        let commenter: Arc<dyn PrCommenter> = recorder.clone();
+        let job = Job::DeploymentFailed(DeploymentFailedJob {
+            deployment_id: deployment.id,
+            project_id: 42,
+            environment_id: 7,
+            environment_name: "production".into(),
+            error_message: Some("Health check failed".into()),
+        });
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![deployment]])
+                .into_connection(),
+        );
+
+        PrCommentListener::handle_job(&commenter, &db, &job)
+            .await
+            .unwrap();
+
+        recorder.calls()
+    }
+
+    /// A promotion and an artifact rollback copy the branch and commit of
+    /// the deployment they reuse. When one fails, nothing was built and the
+    /// preview it came from still runs: the pull request of that branch
+    /// must not be told its preview build failed.
+    #[tokio::test]
+    async fn a_failed_promotion_or_artifact_rollback_posts_no_preview_comment() {
+        let mut promotion = deployment_with_branch(10, Some("feature/x"), Some("abcdef1234"));
+        promotion.promoted_from_deployment_id = Some(9);
+        promotion.context_vars = Some(serde_json::json!({
+            "trigger": "promotion",
+            "source_deployment_id": 9,
+            "source_deployment_slug": "d-9",
+            "source_environment_id": 3,
+        }));
+        let mut rollback = deployment_with_branch(11, Some("feature/x"), Some("abcdef1234"));
+        rollback.context_vars = Some(serde_json::json!({
+            "trigger": "rollback",
+            "source_deployment_id": 9,
+            "source_deployment_slug": "d-9",
+            "source_environment_id": 7,
+        }));
+
+        for reuse in [promotion, rollback] {
+            let id = reuse.id;
+            let calls = comments_for_failure_of(reuse).await;
+            assert!(calls.is_empty(), "deployment {id}: {calls:?}");
+        }
+    }
+
+    /// A rollback rebuilt from source and an ordinary push are builds of the
+    /// branch: their failure is the preview's.
+    #[tokio::test]
+    async fn a_failed_build_still_posts_the_failed_comment() {
+        let mut rebuilt = deployment_with_branch(12, Some("feature/x"), Some("abcdef1234"));
+        rebuilt.context_vars = Some(serde_json::json!({
+            "trigger": "rollback",
+            "source": "rebuild_from_source",
+            "source_deployment_id": 9,
+        }));
+        let mut pushed = deployment_with_branch(13, Some("feature/x"), Some("abcdef1234"));
+        pushed.context_vars = Some(serde_json::json!({
+            "trigger": "git_push",
+            "source": "webhook",
+        }));
+
+        for build in [rebuilt, pushed] {
+            let id = build.id;
+            let calls = comments_for_failure_of(build).await;
+            let [call] = calls.as_slice() else {
+                panic!("deployment {id}: one comment, got {calls:?}");
+            };
+            assert_eq!(call.branch, "feature/x");
+            assert!(
+                matches!(call.phase, CommentPhase::Failed { .. }),
+                "deployment {id}: {:?}",
+                call.phase
+            );
         }
     }
 

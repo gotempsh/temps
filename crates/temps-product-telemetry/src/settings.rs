@@ -8,10 +8,12 @@
 //! 1. `TEMPS_TELEMETRY` set to an opt-out value in the server environment — a
 //!    host-level kill switch read once at startup. Nothing in the console can
 //!    override it.
-//! 2. The admin preference stored in the settings row
+//! 2. The private server setting, which stops every call Temps makes on its
+//!    own (Settings › Outgoing connections).
+//! 3. The admin preference stored in the settings row
 //!    (`anonymous_telemetry_enabled`), changed from Settings › Telemetry and
 //!    applied at runtime without a restart.
-//! 3. [`DEFAULT_TELEMETRY_ENABLED`].
+//! 4. [`DEFAULT_TELEMETRY_ENABLED`].
 //!
 //! [`TelemetrySettingsService`] reads and writes the preference through a
 //! [`TelemetryPreferenceStore`], keeps the process's reporter in sync with it,
@@ -46,6 +48,9 @@ pub enum TelemetrySettingsError {
         "Failed to save anonymous telemetry preference (enabled={enabled}) to settings row 1: {reason}"
     )]
     PreferenceWrite { enabled: bool, reason: String },
+
+    #[error(transparent)]
+    ChangeRefused(#[from] temps_core::settings_refusal::SettingsWriteRefusal),
 }
 
 /// Durable home of the admin's telemetry preference.
@@ -84,10 +89,20 @@ impl TelemetryPreferenceStore for ConfigTelemetryPreferenceStore {
         self.config_service
             .set_anonymous_telemetry_enabled(enabled)
             .await
-            .map_err(|error| TelemetrySettingsError::PreferenceWrite {
-                enabled,
-                reason: error.to_string(),
-            })
+            .map_err(|error| write_error(enabled, error))
+    }
+}
+
+pub(crate) fn write_error(
+    enabled: bool,
+    error: temps_config::ConfigServiceError,
+) -> TelemetrySettingsError {
+    match error {
+        temps_config::ConfigServiceError::ChangeRefused(refusal) => refusal.into(),
+        error => TelemetrySettingsError::PreferenceWrite {
+            enabled,
+            reason: error.to_string(),
+        },
     }
 }
 
@@ -111,6 +126,8 @@ pub async fn stored_preference(
 pub enum TelemetryStatusSource {
     /// `TEMPS_TELEMETRY` forced it off in the server environment.
     Environment,
+    /// The private server setting stops it (Settings > Outgoing connections).
+    PrivateServer,
     /// An admin turned it on or off in Settings › Telemetry.
     AdminSetting,
     /// Nobody has chosen; the built-in default applies.
@@ -221,7 +238,15 @@ impl TelemetrySettingsService {
 
     fn status_for(&self, preference: Option<bool>) -> TelemetryStatus {
         let (enabled, source) =
-            resolve_status(self.reporter.is_some(), self.env_opted_out, preference);
+            match resolve_status(self.reporter.is_some(), self.env_opted_out, preference) {
+                // Over an "off" too: switching it on would not send anything.
+                (_, TelemetryStatusSource::AdminSetting | TelemetryStatusSource::Default)
+                    if temps_core::outbound::is_private_server() =>
+                {
+                    (false, TelemetryStatusSource::PrivateServer)
+                }
+                resolved => resolved,
+            };
         TelemetryStatus {
             enabled,
             source,
@@ -376,6 +401,52 @@ pub(crate) mod tests {
             resolve_status(false, false, Some(true)),
             (false, TelemetryStatusSource::Unavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn a_private_server_sends_nothing_and_says_why() {
+        let dir = std::env::temp_dir().join(format!("temps-private-{}", uuid::Uuid::new_v4()));
+        let reporter = {
+            // It reads `TEMPS_TELEMETRY`, which another test sets.
+            let _env = crate::service::tests::lock_telemetry_env();
+            TelemetryService::new(&dir, "0.0.0-test").unwrap()
+        };
+        let service = TelemetrySettingsService::new(
+            Some(reporter.clone()),
+            Arc::new(MemoryStore {
+                value: Mutex::new(Some(true)),
+                fail_writes: false,
+            }),
+        );
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            let status = service.status().await.unwrap();
+            assert!(!status.enabled);
+            assert_eq!(status.source, TelemetryStatusSource::PrivateServer);
+            // The administrator's own choice is kept for when it is off again.
+            assert_eq!(status.admin_preference, Some(true));
+            assert!(!reporter.is_enabled());
+        }
+        let status = service.status().await.unwrap();
+        assert_eq!(status.source, TelemetryStatusSource::AdminSetting);
+        assert!(status.enabled && reporter.is_enabled());
+
+        // Also when the preference is off or was never set: the page must not
+        // say that switching it on takes effect.
+        for preference in [Some(false), None] {
+            let service = TelemetrySettingsService::new(
+                Some(reporter.clone()),
+                Arc::new(MemoryStore {
+                    value: Mutex::new(preference),
+                    fail_writes: false,
+                }),
+            );
+            let _private = temps_core::outbound::testing::private_server(true);
+            let status = service.status().await.unwrap();
+            assert_eq!(status.source, TelemetryStatusSource::PrivateServer);
+            assert!(!status.enabled);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

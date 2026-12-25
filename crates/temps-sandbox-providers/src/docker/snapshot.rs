@@ -1279,6 +1279,15 @@ mod tests {
         );
     }
 
+    fn tag_fails(fake: &FakeDocker) {
+        fake.respond(
+            Method::POST,
+            &format!("/images/{IMAGE_ID}/tag"),
+            500,
+            json!({ "message": "cannot tag" }),
+        );
+    }
+
     fn staged(fake: &FakeDocker, snapshots_dir: &Path) -> StagedSnapshot {
         StagedSnapshot {
             docker: Arc::new(fake.docker()),
@@ -1627,6 +1636,7 @@ mod tests {
     async fn a_failed_tag_removes_the_artifacts_this_attempt_published() {
         let (fake, provider) = fake_provider().await;
         export_succeeds(&fake);
+        tag_fails(&fake);
         let snapshots = tempfile::tempdir().expect("snapshots dir");
         let workspace = workspace_with(b"fn main() {}");
         let staged = staged(&fake, snapshots.path());
@@ -1635,7 +1645,7 @@ mod tests {
         let error = provider
             .write_snapshot_artifacts(staged, workspace.path(), snapshots.path(), 1024 * 1024)
             .await
-            .expect_err("the fake has no tag endpoint");
+            .expect_err("the tag call fails");
         let reason = snapshot_failure(error);
         assert!(
             reason.starts_with("snapshot: failed to tag image temps-snapshot/"),
@@ -1669,12 +1679,13 @@ mod tests {
         // attempt's tag failure must not delete what it did not create.
         let (fake, provider) = fake_provider().await;
         export_succeeds(&fake);
+        tag_fails(&fake);
         let staged = staged(&fake, snapshots.path());
         let paths = [staged.tmp_path.clone(), staged.workspace_tmp_path.clone()];
         let error = provider
             .write_snapshot_artifacts(staged, workspace.path(), snapshots.path(), 1024 * 1024)
             .await
-            .expect_err("the fake has no tag endpoint");
+            .expect_err("the tag call fails");
         let reason = snapshot_failure(error);
         assert!(reason.contains(&first.content_digest), "{reason}");
         assert_eq!(published_tars(snapshots.path()), before);

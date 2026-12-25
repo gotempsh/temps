@@ -721,7 +721,11 @@ describe('environments container-exec', () => {
     expect(run.exitCode).toBe(0)
     const sent = run.bodies.find(b => b.request === 'PUT /projects/4/environments/7/settings')
     expect(sent?.body).toEqual({ container_exec_enabled: true })
-    expect(JSON.parse(run.stdout)).toEqual({ environment: 'production', container_exec_enabled: true })
+    // A server that does not answer the host policy read: unknown, not "no".
+    expect(JSON.parse(run.stdout)).toEqual({
+      environment: 'production', container_exec_enabled: true,
+      denied_by_host_policy: null, host_policy_reason: null,
+    })
   })
 
   test('--disable sends container_exec_enabled: false', async () => {
@@ -775,7 +779,10 @@ describe('environments container-exec', () => {
       })
     expect(run.exitCode).toBe(0)
     expect(run.requests.some(r => r.startsWith('PUT '))).toBe(false)
-    expect(JSON.parse(run.stdout)).toEqual({ environment: 'production', container_exec_enabled: false })
+    expect(JSON.parse(run.stdout)).toEqual({
+      environment: 'production', container_exec_enabled: false,
+      denied_by_host_policy: null, host_policy_reason: null,
+    })
   })
 
   test('a refusal from the server fails the command with its reason', async () => {
@@ -798,6 +805,141 @@ describe('environments container-exec', () => {
       {})
     expect(run.requests).toEqual([])
     expect(`${run.stdout}\n${run.stderr}`).toContain('Pass only one of --enable or --disable')
+  })
+
+  // Regression: on a server whose host policy denies `container_exec`, the
+  // command said "Container exec allowed" and that the containers accept
+  // exec, while every session was refused.
+  describe('on a server whose host policy refuses container exec', () => {
+    const AVAILABILITY = 'GET /projects/4/environments/7/container-exec'
+    const reason = 'Host policy on control-plane denies `container_exec` (opening an exec session or terminal in a workload). Edit the host policy file on that machine and restart Temps there.'
+    const refusedHere = { denied_by_host_policy: true, reason }
+    const allowedHere = { denied_by_host_policy: false, reason: null }
+    const output = (run: { stdout: string; stderr: string }) => `${run.stdout}\n${run.stderr}`
+
+    test('the status says the setting has no effect, and why', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(true)],
+          [AVAILABILITY]: refusedHere,
+        })
+      expect(run.exitCode).toBe(0)
+      expect(output(run)).toContain('allowed here, but refused by this server\'s host policy')
+      expect(output(run)).toContain('This server\'s host policy refuses container exec')
+      expect(output(run)).toContain(reason)
+      expect(output(run)).not.toContain('open a shell in the containers')
+    })
+
+    test('--json carries the denial and the reason next to the saved setting', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--json'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(true)],
+          [AVAILABILITY]: refusedHere,
+        })
+      expect(JSON.parse(run.stdout)).toEqual({
+        environment: 'production', container_exec_enabled: true,
+        denied_by_host_policy: true, host_policy_reason: reason,
+      })
+    })
+
+    test('--enable saves the setting and says this server refuses it', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--enable'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(false)],
+          'PUT /projects/4/environments/7/settings': environment(true),
+          [AVAILABILITY]: refusedHere,
+        })
+      expect(run.error).toBeUndefined()
+      expect(run.exitCode).toBe(0)
+      const sent = run.bodies.find(b => b.request === 'PUT /projects/4/environments/7/settings')
+      expect(sent?.body).toEqual({ container_exec_enabled: true })
+      expect(output(run)).toContain('saved as allowed for app/production, but this server refuses it')
+      expect(output(run)).toContain(reason)
+      expect(output(run)).not.toContain('Container exec allowed for')
+      expect(output(run)).not.toContain('This allows')
+    })
+
+    test('--enable --json carries the denial too', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--enable', '--json'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(false)],
+          'PUT /projects/4/environments/7/settings': environment(true),
+          [AVAILABILITY]: refusedHere,
+        })
+      expect(JSON.parse(run.stdout)).toEqual({
+        environment: 'production', container_exec_enabled: true,
+        denied_by_host_policy: true, host_policy_reason: reason,
+      })
+    })
+
+    test('--disable is never blocked, and is sent before the server is asked', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--disable'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(true)],
+          'PUT /projects/4/environments/7/settings': environment(false),
+          [AVAILABILITY]: refusedHere,
+        })
+      expect(run.error).toBeUndefined()
+      expect(run.exitCode).toBe(0)
+      const sent = run.bodies.find(b => b.request === 'PUT /projects/4/environments/7/settings')
+      expect(sent?.body).toEqual({ container_exec_enabled: false })
+      expect(run.requests.indexOf('PUT /projects/4/environments/7/settings'))
+        .toBeLessThan(run.requests.indexOf(AVAILABILITY))
+      expect(output(run)).toContain('Container exec refused for app/production')
+    })
+
+    test('--enable says so when the host policy could not be read', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--enable'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(false)],
+          'PUT /projects/4/environments/7/settings': environment(true),
+          [AVAILABILITY]: new Response('{}', { status: 500 }),
+        })
+      expect(run.error).toBeUndefined()
+      expect(run.exitCode).toBe(0)
+      expect(output(run)).toContain('Container exec allowed for app/production')
+      expect(output(run)).toContain('unless the host policy of the machine a container runs on refuses them')
+      expect(output(run)).toContain('Could not check this server\'s own host policy')
+    })
+
+    test('a server that does not refuse it reports the setting, not that containers accept exec', async () => {
+      const run = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--enable'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(false)],
+          'PUT /projects/4/environments/7/settings': environment(true),
+          [AVAILABILITY]: allowedHere,
+        })
+      expect(output(run)).toContain('Container exec allowed for app/production')
+      expect(output(run)).toContain('unless the host policy of the machine a container runs on refuses them')
+      expect(output(run)).not.toContain('refused by')
+      expect(output(run)).not.toContain('Could not check')
+
+      const status = await runWithApi(registerEnvironmentsCommands,
+        ['environments', 'container-exec', 'production', '-p', 'app', '--json'],
+        {
+          'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+          'GET /projects/4/environments': [environment(true)],
+          [AVAILABILITY]: allowedHere,
+        })
+      expect(JSON.parse(status.stdout)).toEqual({
+        environment: 'production', container_exec_enabled: true,
+        denied_by_host_policy: false, host_policy_reason: null,
+      })
+    })
   })
 })
 

@@ -103,6 +103,26 @@ describe('settings apply helpers', () => {
     expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
   })
 
+  test('a whole setting the server records cannot be set, from a file or by assignment', () => {
+    for (const field of ['serve_profile', 'console_version']) {
+      const refusal = `"${field}" is recorded by Temps itself and cannot be set`
+      // Beside a setting that can be saved, too: nothing in the file is.
+      expect(() => mergeSettings(current, { [field]: 'full', preview_domain: 'x.example.com' }, [])).toThrow(refusal)
+      expect(() => mergeSettings(current, undefined, settingsAssignments([`${field}=full`], undefined))).toThrow(refusal)
+    }
+  })
+
+  test('the private server setting is refused with its own command, not silently kept', () => {
+    for (const field of ['enabled=true', 'public_address=203.0.113.7']) {
+      expect(() => mergeSettings(current, undefined, settingsAssignments([`private_server.${field}`], undefined))).toThrow(
+        /is not changed by a settings save. Use: temps settings outbound/,
+      )
+    }
+    expect(() => mergeSettings(current, { private_server: { enabled: true } }, [])).toThrow(/Use: temps settings outbound --private/)
+    const stored = { ...current, private_server: { enabled: true, public_address: null } }
+    expect(mergeSettings(stored, { private_server: { enabled: true, public_address: null } }, [])).toEqual(stored)
+  })
+
   test('a field with its own command is refused with that command', () => {
     const withGateway = { ...current, preview_gateway: { enabled: true, image: 'gateway:1' } }
     for (const value of ['false', 'true']) {
@@ -315,5 +335,21 @@ describe('temps settings (advanced)', () => {
       expect(run.error).toBeUndefined()
       expect(run.requests).toEqual([request])
     }
+  })
+
+  test('weekly-digest says who received it, and fails when nobody did', async () => {
+    const answer = (success: boolean, message: string) => ({ 'POST /weekly-digest/trigger': { success, message } })
+    const sent = await runWithApi(registerSettingsCommands, ['settings', 'weekly-digest'], answer(true, 'Weekly digest generated and sent to 2 destinations'))
+    expect(sent.error).toBeUndefined()
+    expect(sent.stdout).toContain('sent to 2 destinations')
+
+    const undelivered = answer(false, 'no destination received it')
+    for (const flags of [[], ['--json']]) {
+      const run = await runWithApi(registerSettingsCommands, ['settings', 'weekly-digest', ...flags], undelivered)
+      expect(run.error?.message).toBe('The weekly digest was not sent: no destination received it')
+      expect(run.stdout).not.toContain('Weekly digest triggered')
+    }
+    const asJson = await runWithApi(registerSettingsCommands, ['settings', 'weekly-digest', '--json'], undelivered)
+    expect(asJson.stdout).toContain('"success": false')
   })
 })

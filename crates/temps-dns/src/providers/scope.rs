@@ -33,6 +33,7 @@
 
 use async_trait::async_trait;
 
+use super::addition::RecordAddition;
 use super::traits::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordRequest,
     DnsRecordType, DnsZone,
@@ -387,13 +388,26 @@ impl DnsProvider for ScopedDnsProvider {
         self.inner.delete_exact_record(domain, record).await
     }
 
-    async fn set_record(
+    // Delegated, not inherited: the provider's own way of adding a value next
+    // to others must be used.
+    async fn add_record_keeping_existing(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<RecordAddition, DnsError> {
+        self.check_write("create", domain, &request.name)?;
+        self.inner
+            .add_record_keeping_existing(domain, request)
+            .await
+    }
+
+    async fn replace_owned_record(
         &self,
         domain: &str,
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
         self.check_write("write", domain, &request.name)?;
-        self.inner.set_record(domain, request).await
+        self.inner.replace_owned_record(domain, request).await
     }
 
     async fn remove_record(
@@ -554,7 +568,7 @@ mod tests {
             "Cloudflare (example)".to_string(),
         );
         let refused = provider
-            .set_record(ZONE, request("_acme-challenge.apps.example.com"))
+            .replace_owned_record(ZONE, request("_acme-challenge.apps.example.com"))
             .await
             .expect_err("refused");
         assert!(
@@ -569,7 +583,7 @@ mod tests {
 
         // A relative name inside the scope is still written.
         provider
-            .set_record(ZONE, request("_acme-challenge.myapp.apps"))
+            .replace_owned_record(ZONE, request("_acme-challenge.myapp.apps"))
             .await
             .expect("in scope");
         assert_eq!(zone.writes.lock().unwrap().len(), 1);
@@ -647,6 +661,17 @@ mod tests {
                 .iter()
                 .find(|r| r.fqdn == fqdn)
                 .cloned())
+        }
+        async fn add_record_keeping_existing(
+            &self,
+            domain: &str,
+            request: DnsRecordRequest,
+        ) -> Result<RecordAddition, DnsError> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("add {}", request.name));
+            Ok(RecordAddition::Added(record("new", &request.name, domain)))
         }
         async fn create_record(
             &self,
@@ -791,7 +816,7 @@ mod tests {
         );
         assert_refused(
             provider
-                .set_record(ZONE, request("apps.example.com.attacker.test"))
+                .replace_owned_record(ZONE, request("apps.example.com.attacker.test"))
                 .await
                 .unwrap_err(),
             "apps.example.com.attacker.test.example.com",
@@ -843,6 +868,28 @@ mod tests {
         assert!(zone.writes.lock().unwrap().is_empty());
     }
 
+    /// The provider's own way of adding is used, inside the scope only.
+    #[tokio::test]
+    async fn adding_a_value_is_scoped_and_left_to_the_provider() {
+        let (zone, provider) = scoped();
+        assert_refused(
+            provider
+                .add_record_keeping_existing(ZONE, request("www"))
+                .await
+                .unwrap_err(),
+            "www.example.com",
+            "create",
+        );
+        assert!(zone.writes.lock().unwrap().is_empty());
+
+        let added = provider
+            .add_record_keeping_existing(ZONE, request("myapp.apps"))
+            .await
+            .unwrap();
+        assert!(matches!(added, RecordAddition::Added(_)));
+        assert_eq!(*zone.writes.lock().unwrap(), ["add myapp.apps"]);
+    }
+
     #[tokio::test]
     async fn reads_show_only_the_scope() {
         let (_zone, provider) = scoped();
@@ -887,7 +934,9 @@ mod tests {
 
         let refusals = [
             provider.create_record(ZONE, request("myapp.apps")).await,
-            provider.set_record(ZONE, request("myapp.apps")).await,
+            provider
+                .replace_owned_record(ZONE, request("myapp.apps"))
+                .await,
             provider
                 .update_record(ZONE, "app", request("myapp.apps"))
                 .await,

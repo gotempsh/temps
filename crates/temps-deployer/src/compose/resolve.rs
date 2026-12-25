@@ -142,6 +142,11 @@ pub struct ResolvedComposeConfiguration {
     pub override_content: Option<String>,
     /// Why resolution was needed; empty when the file was used directly.
     pub resolution_reasons: Vec<&'static str>,
+    /// Whether the files say something only a merge shows: `include`,
+    /// `extends`, merge tags, or YAML merge keys that do not expand. A plain
+    /// project override does not count, because both documents are at hand
+    /// and are checked one by one.
+    pub needs_merge_to_read: bool,
     /// The `docker compose config` command that ran, when one did.
     pub command: Option<ComposeCommandDiagnostics>,
     pub unset_variables: BTreeSet<String>,
@@ -166,6 +171,14 @@ pub struct ResolvedComposeConfiguration {
     pub rewrites: Vec<ComposeRewrite>,
     /// Caveats, e.g. resolution skipped because no Compose CLI is present.
     pub notes: Vec<String>,
+}
+
+impl ResolvedComposeConfiguration {
+    /// Whether merging was left to the host that deploys, so this process has
+    /// not seen everything the stack says.
+    pub fn unread_here(&self) -> bool {
+        self.needs_merge_to_read && self.command.is_none()
+    }
 }
 
 /// Output of [`ComposeExecutor::check_configuration`]: everything the deploy
@@ -318,7 +331,9 @@ impl ComposeExecutor {
     ) -> Result<ResolvedComposeConfiguration, ComposeError> {
         let variables = Self::interpolation_variables(input)?;
         let result = self.resolve_configuration_inner(input, &variables).await;
-        result.map_err(|error| Self::redact_variable_values(error, &variables))
+        result.map_err(|error| {
+            self.explain_host_policy(Self::redact_variable_values(error, &variables))
+        })
     }
 
     async fn resolve_configuration_inner(
@@ -360,12 +375,16 @@ impl ComposeExecutor {
             _ => None,
         };
         let resolution_reasons = Self::resolution_reasons(&content, override_content.as_deref());
+        let needs_merge_to_read = std::iter::once(content.as_str())
+            .chain(override_content.as_deref())
+            .any(|document| !Self::resolution_reasons(document, None).is_empty());
         let mut substituted_values = SubstitutedValues::default();
         substituted_values.extend(variables.values());
         let mut resolved = ResolvedComposeConfiguration {
             content,
             override_content,
             resolution_reasons,
+            needs_merge_to_read,
             command: None,
             unset_variables,
             referenced_variables,
@@ -590,7 +609,9 @@ impl ComposeExecutor {
             })
         }
         .await;
-        result.map_err(|error| Self::redact_variable_values(error, &variables))
+        result.map_err(|error| {
+            self.explain_host_policy(Self::redact_variable_values(error, &variables))
+        })
     }
 
     /// [`Self::check_configuration`] on in-memory files, as a typed report.
@@ -639,11 +660,11 @@ impl ComposeExecutor {
             && Path::new(&compose_file).parent().is_none_or(|parent| {
                 std::fs::create_dir_all(workspace.path().join(parent)).is_ok()
             });
-        let executor = ComposeExecutor {
-            policy: request.policy.clone(),
-            policy_authoritative: true,
-            ..self.clone_for_check()
-        };
+        // Through the builder, not a struct literal, so this host's pins are
+        // applied to the requested policy here as for a deployment.
+        let executor = self
+            .clone_for_check()
+            .with_security_policy(request.policy.clone());
         let result = if parent_ok {
             match Self::write_reference_files(workspace.path(), &request.reference_files) {
                 Ok(()) => executor.check_configuration(&input).await,
@@ -666,6 +687,20 @@ impl ComposeExecutor {
                 resolution
                     .notes
                     .extend(checked.rewrites.iter().map(ComposeRewrite::message));
+                // A deployment merges here only with a Docker daemon, which
+                // this check does not need, so ask about that and not about
+                // whether the files were merged for this report.
+                if resolution.needs_merge_to_read && !executor.docker_available() {
+                    let withheld = executor
+                        .host_policy
+                        .exceptions_to_withhold_unread(&executor.requested_policy);
+                    if !withheld.is_empty() {
+                        resolution.notes.push(Self::withheld_exceptions_message(
+                            &withheld,
+                            "a worker node",
+                        ));
+                    }
+                }
                 if !resolution.deferred_required_variables.is_empty() {
                     let names: Vec<&str> = resolution
                         .deferred_required_variables
@@ -750,6 +785,9 @@ impl ComposeExecutor {
             docker: self.docker.clone(),
             data_dir: self.data_dir.clone(),
             policy: self.policy.clone(),
+            requested_policy: self.requested_policy.clone(),
+            host_policy: self.host_policy.clone(),
+            host_name: self.host_name.clone(),
             policy_authoritative: self.policy_authoritative,
             published_host_ip: self.published_host_ip,
             node_hosts: self.node_hosts.clone(),

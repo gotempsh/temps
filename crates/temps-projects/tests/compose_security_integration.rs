@@ -1,16 +1,48 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait};
+use temps_core::Clearance;
 use temps_entities::{
     compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy},
     compose_security_policies, compose_security_policy_changes,
 };
 use temps_migrations::{Migrator, MigratorTrait, SchemaManager};
 use temps_projects::services::compose_security::{
-    legacy_migration_pending, read, update, ComposeSecurityError,
+    self, legacy_migration_pending, read, ComposeSecurityError, PolicyChange,
 };
 use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "names the parts of a change in one call"
+)]
+async fn update(
+    db: &DatabaseConnection,
+    project_id: i32,
+    actor: i32,
+    policy: ComposeSecurityPolicy,
+    acknowledged: bool,
+    expected_policy: ComposeSecurityPolicy,
+    acknowledge_legacy_migration: bool,
+    host_policy: &temps_host_policy::LocalHostPolicy,
+) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+    let change = PolicyChange {
+        policy,
+        acknowledged,
+        expected_policy,
+        acknowledge_legacy_migration,
+    };
+    compose_security::update(
+        db,
+        project_id,
+        actor,
+        change,
+        host_policy,
+        &Clearance::Settled,
+    )
+    .await
+}
 
 #[tokio::test]
 async fn compose_policy_migration_persistence_rollback_and_project_deletion() {
@@ -54,6 +86,7 @@ async fn compose_policy_migration_persistence_rollback_and_project_deletion() {
         true,
         ComposeSecurityPolicy::default(),
         false,
+        &temps_host_policy::LocalHostPolicy::unrestricted(),
     )
     .await
     .unwrap();
@@ -74,9 +107,28 @@ async fn compose_policy_migration_persistence_rollback_and_project_deletion() {
     let includes = ComposeSecurityPolicy {
         disabled_checks: [ComposeSecurityCheck::Include].into(),
     };
+    let unrestricted = temps_host_policy::LocalHostPolicy::unrestricted();
     let (a, b) = tokio::join!(
-        update(db, 7, 12, privileged.clone(), true, policy.clone(), false),
-        update(db, 7, 13, includes.clone(), true, policy.clone(), false),
+        update(
+            db,
+            7,
+            12,
+            privileged.clone(),
+            true,
+            policy.clone(),
+            false,
+            &unrestricted
+        ),
+        update(
+            db,
+            7,
+            13,
+            includes.clone(),
+            true,
+            policy.clone(),
+            false,
+            &unrestricted
+        ),
     );
     assert_ne!(a.is_ok(), b.is_ok());
     assert!(matches!(
@@ -84,9 +136,18 @@ async fn compose_policy_migration_persistence_rollback_and_project_deletion() {
         Some(ComposeSecurityError::Conflict { .. })
     ));
     let current = read(db, 7).await.unwrap();
-    update(db, 7, 12, policy.clone(), true, current, false)
-        .await
-        .unwrap();
+    update(
+        db,
+        7,
+        12,
+        policy.clone(),
+        true,
+        current,
+        false,
+        &temps_host_policy::LocalHostPolicy::unrestricted(),
+    )
+    .await
+    .unwrap();
     assert!(legacy_migration_pending(db, 7).await.unwrap());
 
     db.execute_unprepared("CREATE FUNCTION fail_policy_history() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'history unavailable'; END $$; CREATE TRIGGER fail_history BEFORE INSERT ON compose_security_policy_changes FOR EACH ROW EXECUTE FUNCTION fail_policy_history()").await.unwrap();
@@ -97,7 +158,8 @@ async fn compose_policy_migration_persistence_rollback_and_project_deletion() {
         ComposeSecurityPolicy::default(),
         false,
         policy.clone(),
-        true
+        true,
+        &temps_host_policy::LocalHostPolicy::unrestricted(),
     )
     .await
     .is_err());
@@ -113,9 +175,18 @@ async fn compose_policy_migration_persistence_rollback_and_project_deletion() {
     db.execute_unprepared("DROP TRIGGER fail_history ON compose_security_policy_changes")
         .await
         .unwrap();
-    update(db, 7, 12, policy.clone(), false, policy.clone(), true)
-        .await
-        .unwrap();
+    update(
+        db,
+        7,
+        12,
+        policy.clone(),
+        false,
+        policy.clone(),
+        true,
+        &temps_host_policy::LocalHostPolicy::unrestricted(),
+    )
+    .await
+    .unwrap();
     assert!(!legacy_migration_pending(db, 7).await.unwrap());
     db.execute_unprepared("DELETE FROM projects WHERE id = 7")
         .await

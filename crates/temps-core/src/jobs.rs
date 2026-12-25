@@ -63,6 +63,14 @@ pub struct GitPushEventJob {
     /// `#[serde(default)]` keeps jobs queued by older versions compatible.
     #[serde(default)]
     pub commits: Vec<PushedCommit>,
+    /// What the approval gate answered for a deployment asked for by hand
+    /// (ADR-136). The consumer confirms it where it creates the deployment:
+    /// the environment may be protected, or the project changed, while the
+    /// job waits.
+    ///
+    /// `#[serde(default)]` keeps jobs queued by older versions compatible.
+    #[serde(default)]
+    pub clearance: crate::QueuedClearance,
 }
 
 impl GitPushEventJob {
@@ -116,6 +124,25 @@ pub struct PreviewBranchClosedJob {
     pub reason: PreviewBranchCloseReason,
 }
 
+/// What an image-source scan resolved (ADR-140), carried on the deployment
+/// it queued so the deployment records why it exists.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ImageAutomationTrigger {
+    /// `environment_image_sources.id` of the source that was scanned.
+    pub source_id: i32,
+    /// The tag the source's policy selected.
+    pub tag: String,
+    /// The manifest digest that tag resolved to (`sha256:...`).
+    pub digest: String,
+    /// Which attempt of the source this is
+    /// (`environment_image_sources.last_attempt_seq` when it was recorded).
+    /// The consumer creates the deployment only while this is still the
+    /// source's latest attempt: a request delivered late, after a newer scan
+    /// attempted another digest or the operator changed what is followed,
+    /// creates nothing.
+    pub attempt: i64,
+}
+
 /// Request to deploy a prebuilt Docker image to a project (no build step).
 ///
 /// Project-scoped like `GitPushEventJob` — the consumer resolves the target
@@ -142,6 +169,13 @@ pub struct DeployImageRequestedJob {
     /// See [`GitPushEventJob::recovery_of_deployment_id`].
     #[serde(default)]
     pub recovery_of_deployment_id: Option<i32>,
+    /// The deployment whose running workload this one moves to another node,
+    /// after a drain or the loss of its node. The consumer deploys the exact
+    /// image that deployment recorded, not what the tag names by now.
+    /// `None` for a request to deploy an image, and in a job queued before
+    /// this field existed.
+    #[serde(default)]
+    pub continues_deployment_id: Option<i32>,
     /// Whether the principal that asked for this deployment was allowed to
     /// deploy a project holding host Docker access (ADR 045).
     ///
@@ -152,6 +186,11 @@ pub struct DeployImageRequestedJob {
     /// project rather than allowed by omission.
     #[serde(default)]
     pub docker_socket_authorized: bool,
+    /// Set when an image-source scan queued this deployment (ADR-140).
+    /// `None` for every other caller and for jobs queued before the field
+    /// existed.
+    #[serde(default)]
+    pub image_automation: Option<ImageAutomationTrigger>,
 }
 
 /// Rebuild and redeploy an uploaded-source deployment from the source bundle
@@ -827,7 +866,8 @@ pub trait JobReceiver: Send {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeployImageRequestedJob, GitPushEventJob, SavedStatusCheck, StatusCheckCompletedJob,
+        DeployImageRequestedJob, GitPushEventJob, ImageAutomationTrigger, SavedStatusCheck,
+        StatusCheckCompletedJob,
     };
 
     #[test]
@@ -858,6 +898,42 @@ mod tests {
         let read: StatusCheckCompletedJob =
             serde_json::from_str(&queued).expect("job deserializes");
         assert_eq!(read.check, Some(check));
+    }
+
+    #[test]
+    fn an_image_job_queued_before_image_sources_existed_still_deserializes() {
+        // The durable queue can hold jobs written by the previous release.
+        let job: DeployImageRequestedJob = serde_json::from_value(serde_json::json!({
+            "project_id": 42,
+            "target_environment_id": 7,
+            "image_ref": "ghcr.io/org/app:v1"
+        }))
+        .expect("a payload without image_automation must remain deserializable");
+
+        assert_eq!(job.image_automation, None);
+    }
+
+    #[test]
+    fn an_image_job_carries_what_the_scan_resolved() {
+        let trigger = ImageAutomationTrigger {
+            source_id: 3,
+            tag: "v1.4.0".to_string(),
+            digest: "sha256:abc".to_string(),
+            attempt: 12,
+        };
+        let job: DeployImageRequestedJob = serde_json::from_value(serde_json::json!({
+            "project_id": 42,
+            "image_ref": "ghcr.io/org/app@sha256:abc",
+            "image_automation": {
+                "source_id": 3, "tag": "v1.4.0", "digest": "sha256:abc", "attempt": 12
+            }
+        }))
+        .expect("payload");
+
+        assert_eq!(job.image_automation, Some(trigger));
+        let written = serde_json::to_value(&job).expect("json");
+        assert_eq!(written["image_automation"]["source_id"], 3);
+        assert_eq!(written["image_automation"]["attempt"], 12);
     }
 
     #[test]

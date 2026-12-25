@@ -88,6 +88,14 @@ pub struct Model {
     /// and the control plane re-checks it on every record it ingests.
     #[serde(default)]
     pub egress_recording: bool,
+    /// How this environment's deployments receive credentials (ADR-137):
+    /// in the container's configured environment (`env`, the column
+    /// default and what every environment had before the column), or only
+    /// as files under `/run/secrets` (`file`). Applies to containers
+    /// created after it changes. A serialized row from before the column
+    /// reads as `env`.
+    #[serde(default)]
+    pub credential_delivery: super::environment_credential_delivery::EnvironmentCredentialDelivery,
 }
 
 /// Serialize a claim on the global preview-hostname namespace and return any
@@ -193,4 +201,26 @@ impl ActiveModelBehavior for ActiveModel {
 
         Ok(self)
     }
+}
+
+/// Take the lock that orders protecting an environment of `project_id` with
+/// writing how that project is built, for the rest of the transaction.
+///
+/// While second-person approvals are on (ADR-136), changing the build of a
+/// project waits for a second person once one of its environments is
+/// protected. Whoever takes this second sees what the first one wrote. Call
+/// it before any row lock: a project and its environments are locked in
+/// different orders elsewhere, and a holder that waits only for rows cannot
+/// close a cycle.
+pub async fn lock_project_protection<C: ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+) -> Result<(), DbErr> {
+    conn.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [format!("temps-project-protection:{project_id}").into()],
+    ))
+    .await
+    .map(|_| ())
 }

@@ -325,12 +325,41 @@ impl FromRef<Arc<NodeAdminState>> for NodeSshState {
                 app_state.db.clone(),
                 app_state.enrollment_token_service.clone(),
                 app_state.audit_service.clone(),
+                app_state.host_policy.clone(),
             ),
             pairings: Arc::new(MeshPairings(app_state.clone())),
             audit_service: app_state.audit_service.clone(),
             sensitive_action_authorizer: app_state.sensitive_action_authorizer.clone(),
         }
     }
+}
+
+/// The routes for adding a server over SSH, for any state the handlers' own
+/// can be read from.
+pub fn configure_ssh_routes<S>() -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    NodeSshState: FromRef<S>,
+{
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/nodes/ssh/host-key", post(node_ssh_host_key))
+        .route(
+            "/nodes/ssh/enrollments",
+            get(list_node_ssh_enrollments)
+                .post(create_node_ssh_enrollment)
+                // Starting an enrollment creates a pairing, its audit record,
+                // the enrollment and its record, then starts the work. A
+                // console that disconnects part-way must not leave a pairing
+                // without its record or an enrollment nothing drives.
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
+        )
+        .route(
+            "/nodes/ssh/enrollments/{enrollment_id}",
+            get(get_node_ssh_enrollment),
+        )
 }
 
 fn bad_request(title: &str, detail: impl Into<String>) -> Problem {
@@ -358,6 +387,8 @@ fn enrollment_problem(error: NodeSshEnrollmentError) -> Problem {
                      once); wait for one to finish."
                 ))
         }
+        // ADR-135: the typed refusal, naming the capability and this server.
+        NodeSshEnrollmentError::DeniedByHostPolicy { source } => source.into(),
     }
 }
 
@@ -584,7 +615,7 @@ fn valid_fingerprint(fingerprint: &str) -> bool {
         (status = 200, description = "The server's host key", body = SshHostKeyResponse),
         (status = 400, description = "Invalid or unusable host"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)"),
         (status = 428, description = "Re-authentication required"),
         (status = 502, description = "The server could not be reached over SSH")
     ),
@@ -597,6 +628,13 @@ pub async fn node_ssh_host_key(
     Json(request): Json<SshHostKeyRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
+    // ADR-135: reading the host key is the first step of adding a server
+    // over SSH, so a host policy that denies it refuses this too, before any
+    // step-up is asked for or any connection opened.
+    state
+        .enrollments
+        .ensure_allowed()
+        .map_err(enrollment_problem)?;
     // It opens a connection from this server to an address the caller
     // chooses: the same step-up as the enrollment it precedes.
     require_sensitive_action(
@@ -670,7 +708,7 @@ fn probe_outcome<T>(read: &Result<T, Problem>) -> &'static str {
         (status = 202, description = "Enrollment started", body = NodeSshEnrollmentResponse),
         (status = 400, description = "Invalid host, user, fingerprint or name"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)"),
         (status = 409, description = "The mesh is off or not ready, or too many enrollments are running"),
         (status = 428, description = "Re-authentication required"),
         (status = 500, description = "Internal server error")
@@ -684,6 +722,11 @@ pub async fn create_node_ssh_enrollment(
     Json(request): Json<CreateSshEnrollmentRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
+    // ADR-135: before step-up, a pairing or any connection.
+    state
+        .enrollments
+        .ensure_allowed()
+        .map_err(enrollment_problem)?;
     if matches!(request.credentials, SshCredentials::Agent) && !may_use_control_plane_agent(&auth) {
         return Err(agent_not_allowed(&auth));
     }
@@ -885,7 +928,6 @@ mod tests {
     use crate::handlers::node_pairings::problem;
     use axum::body::Body;
     use axum::http::Request;
-    use axum::routing::{get, post};
     use axum::Router;
     use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase, MockExecResult, Value};
     use std::collections::BTreeMap;
@@ -1150,6 +1192,7 @@ mod tests {
         mesh_on: bool,
         reserved: Vec<ReservedNetwork>,
         audits: Arc<Audits>,
+        host_policy: temps_host_policy::LocalHostPolicy,
     }
 
     impl Harness {
@@ -1160,6 +1203,7 @@ mod tests {
                 mesh_on: true,
                 reserved: Vec::new(),
                 audits: Arc::new(Audits::default()),
+                host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
             }
         }
 
@@ -1171,6 +1215,7 @@ mod tests {
                     db.clone(),
                     Arc::new(temps_config::EnrollmentTokenService::new(db)),
                     self.audits.clone(),
+                    self.host_policy,
                 ),
                 pairings: Arc::new(Pairings {
                     mesh_on: self.mesh_on,
@@ -1179,16 +1224,7 @@ mod tests {
                 audit_service: self.audits,
                 sensitive_action_authorizer: Arc::new(Authorizer(self.decision)),
             };
-            let router = Router::new()
-                .route("/nodes/ssh/host-key", post(node_ssh_host_key))
-                .route(
-                    "/nodes/ssh/enrollments",
-                    get(list_node_ssh_enrollments).post(create_node_ssh_enrollment),
-                )
-                .route(
-                    "/nodes/ssh/enrollments/{enrollment_id}",
-                    get(get_node_ssh_enrollment),
-                )
+            let router = configure_ssh_routes()
                 .layer(axum::middleware::from_fn(
                     move |mut request: axum::extract::Request, next: axum::middleware::Next| {
                         let auth = auth.clone();
@@ -1209,6 +1245,8 @@ mod tests {
     fn empty_db() -> MockDatabase {
         MockDatabase::new(DatabaseBackend::Postgres)
     }
+
+    mod disconnects;
 
     fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
         Request::post(uri)
@@ -1437,6 +1475,33 @@ mod tests {
                 "operator-browser/1.0".to_string()
             ))
         );
+    }
+
+    /// ADR-135: a host policy that denies `node_ssh_enrollment` refuses both
+    /// steps with the typed 403, before step-up, a pairing, a connection or
+    /// an audit record; the same requests succeed without it (above).
+    #[tokio::test]
+    async fn a_host_policy_that_denies_ssh_enrollment_refuses_both_steps() {
+        for (name, request) in routes().into_iter().take(2) {
+            let mut harness = Harness::new(empty_db());
+            harness.host_policy = temps_host_policy::LocalHostPolicy::control_plane(Arc::new(
+                temps_host_policy::HostPolicy::from_denials(
+                    [temps_host_policy::HostCapability::NodeSshEnrollment],
+                    temps_host_policy::ComposePins::default(),
+                ),
+            ));
+            // Step-up would answer 428 if it were reached.
+            harness.decision = SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false,
+            };
+            let (app, audits) = harness.app(Some(admin()));
+            let (status, body) = call(app, request).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+            assert_eq!(body["code"], "host_policy_denied", "{name}");
+            assert_eq!(body["capability"], "node_ssh_enrollment", "{name}");
+            assert_eq!(body["node"], "control-plane", "{name}");
+            assert!(audits.0.lock().unwrap().is_empty(), "{name}");
+        }
     }
 
     #[tokio::test]

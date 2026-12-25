@@ -8,6 +8,14 @@ use super::token_refresh::BlockedConnection;
 use super::*;
 use sea_orm::sea_query::Expr;
 
+/// What replacing a connection's token did to who may use it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenReplacement {
+    pub previous_scope: git_provider_connections::GitConnectionScope,
+    pub scope: git_provider_connections::GitConnectionScope,
+    pub account_name: String,
+}
+
 impl GitProviderManager {
     fn url_has_origin(url: &str, expected_host: &str) -> bool {
         let Ok(url) = Url::parse(url) else {
@@ -858,12 +866,17 @@ impl GitProviderManager {
 
     /// Update access token for a connection (for when tokens expire or are rotated)
     /// Validates the new token before updating the database
+    ///
+    /// An App installation given a token becomes that token's connection:
+    /// `replaced_by` owns it, and it is personal until they share it. So does
+    /// a connection nobody owns, which is how one is taken over.
     pub async fn update_connection_token(
         &self,
+        replaced_by: i32,
         connection_id: i32,
         new_access_token: String,
         new_refresh_token: Option<String>,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<TokenReplacement, GitProviderManagerError> {
         let connection = self.get_connection(connection_id).await?;
 
         // When updating a connection token, we're providing a PAT, so validate it as a PAT
@@ -908,12 +921,14 @@ impl GitProviderManager {
                             connection_id
                         );
                         // Continue to save the token
+                        // Keeps installation_id
                         return self
                             .save_updated_connection_token(
                                 new_access_token,
                                 new_refresh_token,
                                 connection_id,
-                                false, // Don't clear installation_id for non-GitHub/GitLab providers
+                                replaced_by,
+                                false,
                             )
                             .await;
                     }
@@ -1013,19 +1028,22 @@ impl GitProviderManager {
             new_access_token,
             new_refresh_token,
             connection_id,
+            replaced_by,
             clear_installation_id,
         )
         .await
     }
 
-    /// Helper method to save updated connection token
+    /// Store a validated token on connection `connection_id`, and say what
+    /// that did to who may use it.
     async fn save_updated_connection_token(
         &self,
         new_access_token: String,
         new_refresh_token: Option<String>,
         connection_id: i32,
+        replaced_by: i32,
         clear_installation_id: bool,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<TokenReplacement, GitProviderManagerError> {
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
         let encrypted_refresh = if let Some(token) = new_refresh_token {
@@ -1046,9 +1064,37 @@ impl GitProviderManager {
             update.refresh_token = Set(encrypted_refresh);
         }
 
+        // The caller's read is older than the validation request. The scope
+        // the connection had is read from the row as locked by this write, so
+        // a change made meanwhile is not misreported in the audit log.
+        let txn = self.db.begin().await?;
+        let not_found = || {
+            GitProviderManagerError::ConnectionNotFound(format!(
+                "no git connection with id {connection_id} to store its new token on"
+            ))
+        };
+        let locked = git_provider_connections::Entity::find_by_id(connection_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(not_found)?;
+
         // Clear installation_id if switching from GitHub App to PAT
         if clear_installation_id {
             update.installation_id = Set(None);
+        }
+        let app_stays = !clear_installation_id
+            && locked
+                .installation_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        let takes_over = clear_installation_id || (locked.owner_id().is_none() && !app_stays);
+        if takes_over {
+            // The connection was the organisation's or nobody's. The token is
+            // the person's who entered it, so sharing it is their choice.
+            // Without an owner nobody could use or share it.
+            update.user_id = Set(Some(replaced_by));
+            update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
         }
 
         // A token entered by the user replaces the grant, so a refresh still in
@@ -1063,19 +1109,26 @@ impl GitProviderManager {
                 Expr::col(git_provider_connections::Column::CredentialGeneration).add(1),
             )
             .filter(git_provider_connections::Column::Id.eq(connection_id))
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await?;
         if result.rows_affected == 0 {
-            return Err(GitProviderManagerError::ConnectionNotFound(format!(
-                "no git connection with id {connection_id} to store its new token on"
-            )));
+            return Err(not_found());
         }
+        txn.commit().await?;
 
         tracing::info!(
             "Successfully updated and validated access token for connection {}",
             connection_id
         );
-        Ok(())
+        Ok(TokenReplacement {
+            previous_scope: locked.scope,
+            scope: if takes_over {
+                git_provider_connections::GitConnectionScope::Personal
+            } else {
+                locked.scope
+            },
+            account_name: locked.account_name,
+        })
     }
 
     /// Mark a connection as expired or not expired
@@ -1440,6 +1493,8 @@ mod tests {
             credential_generation: 0,
             token_refresh_lease_id: None,
             token_refresh_lease_expires_at: None,
+            scope: temps_entities::git_provider_connections::GitConnectionScope::Personal,
+            team_id: None,
             created_at: now,
             updated_at: now,
         };

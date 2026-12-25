@@ -175,4 +175,33 @@ describe('buildPlatformSettingsUpdateBody', () => {
         .error_ingest
     ).toEqual(errorIngest)
   })
+
+  test('sends the session lifetime from the save that edits it', () => {
+    const stored = { session_lifetime_hours: 168 } as PlatformSettings
+    expect(
+      buildPlatformSettingsUpdateBody(stored, {}).session_lifetime_hours
+    ).toBeUndefined()
+    expect(
+      buildPlatformSettingsUpdateBody(
+        { ...stored, session_lifetime_hours: 12 },
+        { session_lifetime_hours: 12 }
+      ).session_lifetime_hours
+    ).toBe(12)
+  })
+
+  test('sends the second-factor rules from the save that edits them', () => {
+    const stored = {
+      require_mfa_for_all_users: false,
+      require_mfa_for_admins: true,
+    } as PlatformSettings
+    const untouched = buildPlatformSettingsUpdateBody(stored, {})
+    expect(untouched.require_mfa_for_all_users).toBeUndefined()
+    expect(untouched.require_mfa_for_admins).toBeUndefined()
+    expect(
+      buildPlatformSettingsUpdateBody(
+        { ...stored, require_mfa_for_all_users: true },
+        { require_mfa_for_all_users: true }
+      ).require_mfa_for_all_users
+    ).toBe(true)
+  })
 })

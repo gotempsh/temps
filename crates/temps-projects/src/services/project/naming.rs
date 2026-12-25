@@ -59,6 +59,16 @@ fn base_project_slug(name: &str) -> String {
     slug
 }
 
+/// What [`ProjectService::persist_named_project`] writes, and what let it.
+#[derive(Clone, Copy)]
+pub(super) enum NamedWrite<'a> {
+    /// A new project, for this caller: whether the creation still needs no
+    /// second person is asked again in the transaction that inserts it.
+    Create(&'a SlugClaimCaller<'a>),
+    /// A project that exists, whose source was checked against this.
+    Update(&'a super::SourceCheck),
+}
+
 impl ProjectService {
     /// Take the row lock and report the rename `new_name` would perform against
     /// the currently-stored name, or `None` when it matches and no write is
@@ -119,7 +129,8 @@ impl ProjectService {
     pub(super) async fn persist_named_project(
         &self,
         active: projects::ActiveModel,
-        inserting: bool,
+        write: NamedWrite<'_>,
+        git_source: GitSourceGrant,
     ) -> Result<projects::Model, ProjectError> {
         let name =
             active.name.clone().take().ok_or_else(|| {
@@ -128,8 +139,12 @@ impl ProjectService {
         let id = active.id.clone().take();
         let slug = active.slug.clone().take().unwrap_or_default();
         let txn = self.db.begin().await?;
-        let mut previous_branch = None;
-        let changing_name = if !inserting {
+        let mut previous = None;
+        let changing_name = if let NamedWrite::Update(checked_source) = write {
+            if let Some(project_id) = id {
+                super::source_check::order_with_protection(&txn, checked_source, project_id)
+                    .await?;
+            }
             let current = projects::Entity::find_by_id(id.ok_or_else(|| {
                 ProjectError::InvalidInput("Project ID is required for an update".to_string())
             })?)
@@ -139,26 +154,62 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound("Project disappeared during update".to_string())
             })?;
-            previous_branch = Some(current.main_branch.clone());
-            current.name.to_lowercase() != name.to_lowercase()
+            super::source_check::ensure_source_unchanged(
+                checked_source,
+                &current,
+                super::source_check::SourceParts::All,
+            )?;
+            // Dropping the transaction on a refusal rolls it back.
+            git_source
+                .check(
+                    &txn,
+                    &current,
+                    *active
+                        .git_provider_connection_id
+                        .try_as_ref()
+                        .filter(|_| active.git_provider_connection_id.is_set())
+                        .unwrap_or(&current.git_provider_connection_id),
+                    active
+                        .repo_owner
+                        .try_as_ref()
+                        .unwrap_or(&current.repo_owner),
+                    active.repo_name.try_as_ref().unwrap_or(&current.repo_name),
+                )
+                .await?;
+            let changing_name = current.name.to_lowercase() != name.to_lowercase();
+            previous = Some(current);
+            changing_name
         } else {
+            git_source
+                .check_new(
+                    &txn,
+                    active
+                        .git_provider_connection_id
+                        .try_as_ref()
+                        .copied()
+                        .flatten(),
+                )
+                .await?;
             true
         };
         // Legacy duplicate display names must not block unrelated edits or
         // recasing. Only a new normalized name claims the shared namespace.
+        let exclude = match write {
+            NamedWrite::Create(_) => None,
+            NamedWrite::Update(_) => id,
+        };
         if changing_name {
-            if let Err(error) = self
-                .lock_project_name_available(&txn, &name, if inserting { None } else { id })
-                .await
-            {
+            if let Err(error) = self.lock_project_name_available(&txn, &name, exclude).await {
                 txn.rollback().await?;
                 return Err(error);
             }
         }
-        let result = if inserting {
-            active.insert(&txn).await
-        } else {
-            active.update(&txn).await
+        let result = match write {
+            NamedWrite::Create(caller) => {
+                super::creation_clearance::require_creation_clearance(&txn, &name, caller).await?;
+                active.insert(&txn).await
+            }
+            NamedWrite::Update(_) => active.update(&txn).await,
         };
         let result = result.map_err(|e| {
             if super::types::is_unique_violation(&e) {
@@ -171,11 +222,13 @@ impl ProjectService {
         })?;
         // The branch is read from the locked row, so a concurrent change
         // cannot slip between the comparison and this write (#2411).
-        if let Some(previous_branch) = previous_branch {
+        if let (Some(previous), NamedWrite::Update(checked_source)) = (previous, write) {
+            super::source_check::ensure_nobody_to_ask(&txn, checked_source, &previous, &result)
+                .await?;
             production_branch::follow_project_branch(
                 &txn,
                 result.id,
-                &previous_branch,
+                &previous.main_branch,
                 &result.main_branch,
             )
             .await?;

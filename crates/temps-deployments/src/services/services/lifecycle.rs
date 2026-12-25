@@ -251,19 +251,6 @@ impl DeploymentService {
             })
     }
 
-    /// A deployment by id, provided it belongs to `project_id`.
-    async fn deployment_of_project(
-        &self,
-        project_id: i32,
-        deployment_id: i32,
-    ) -> Result<deployments::Model, DeploymentError> {
-        deployments::Entity::find_by_id(deployment_id)
-            .filter(deployments::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| DeploymentError::NotFound("Deployment not found".to_string()))
-    }
-
     /// Which of `containers` are microVM replicas, by container id with their
     /// workload. Read from the database, so a plane that is not running in
     /// this process cannot make one look like a container.
@@ -893,6 +880,7 @@ mod lifecycle_transition_tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

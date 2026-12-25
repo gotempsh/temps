@@ -177,6 +177,9 @@ impl ProjectService {
             commit,
             DeployCaller::default(),
             None,
+            &temps_core::Clearance::NotAsked {
+                action: "deploy_to_protected_environment",
+            },
         )
         .await
     }
@@ -187,6 +190,11 @@ impl ProjectService {
     /// deployed image and command as host root, so it is admin-only — deploy
     /// permission on the project is not sufficient. Every other project is
     /// unaffected.
+    ///
+    /// `clearance` is what the approval gate answered (ADR-136). An approval
+    /// is compared again with the project and environment read here; the
+    /// queued job carries it on, for the deployment to be compared with this
+    /// project where it is planned.
     #[allow(clippy::too_many_arguments)]
     pub async fn trigger_pipeline_as(
         &self,
@@ -197,6 +205,7 @@ impl ProjectService {
         commit: Option<String>,
         caller: DeployCaller,
         github_user_id: Option<i32>,
+        clearance: &temps_core::Clearance,
     ) -> Result<(i32, i32, Option<String>, Option<String>, Option<String>), ProjectError> {
         // Get the project to validate it exists and get repository information.
         // A project marked deleted is answered as not found, like every read.
@@ -220,6 +229,13 @@ impl ProjectService {
                     "Environment not found or doesn't belong to project".to_string(),
                 )
             })?;
+
+        clearance.ensure_current(|| {
+            super::source_check::deploy_state(
+                &Self::map_db_project_to_project(project.clone()),
+                &environment,
+            )
+        })?;
 
         // Validate project has repository information
         if project.repo_owner.is_empty() || project.repo_name.is_empty() {
@@ -441,6 +457,7 @@ impl ProjectService {
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: None,
             commits: Vec::new(),
+            clearance: clearance.queued(|| project.built_from()),
         };
 
         // Send the job to the queue

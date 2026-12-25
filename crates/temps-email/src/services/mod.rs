@@ -3,6 +3,7 @@
 
 //! Email services
 
+mod dns_setup;
 mod domain_service;
 mod email_service;
 mod provider_service;
@@ -15,6 +16,7 @@ mod tracking_setup_integration_tests;
 mod tracking_setup_service;
 mod validation;
 
+pub use dns_setup::{set_up_dns_records, DnsSetup, RecordSetup, SetupOutcome};
 pub use domain_service::{
     CreateDomainRequest, DomainService, DomainWithDnsRecords, ImportDomainRequest,
 };

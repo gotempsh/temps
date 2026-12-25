@@ -61,6 +61,8 @@ pub struct AgentAccessService {
     proxy_applied: std::sync::atomic::AtomicU64,
     /// Whether the access data model's copy is complete (ADR-131).
     foundation_copy: crate::foundation_copy::FoundationCopy,
+    /// Says how long an agent key may live at most, below its own ceiling.
+    credential_limits: Arc<dyn temps_core::CredentialLimitsProvider>,
 }
 
 impl AgentAccessService {
@@ -77,7 +79,18 @@ impl AgentAccessService {
             proxy_saved: std::sync::atomic::AtomicU64::new(1),
             proxy_applied: std::sync::atomic::AtomicU64::new(0),
             foundation_copy: Default::default(),
+            credential_limits: Arc::new(temps_core::CredentialLimitsSlot::new()),
         }
+    }
+
+    /// Hold the agent keys this service issues to what `provider` returns.
+    /// Without it the default limits apply.
+    pub fn with_credential_limits(
+        mut self,
+        provider: Arc<dyn temps_core::CredentialLimitsProvider>,
+    ) -> Self {
+        self.credential_limits = provider;
+        self
     }
 
     /// The URL `temps vault run` reaches this instance's API at.

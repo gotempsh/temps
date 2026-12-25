@@ -55,8 +55,7 @@ use super::{ExternalService, RestoreContext, S3Credentials, ServiceConfig, Servi
 /// The `mongodump` image of an archive backup (an image without WAL-G):
 /// release- and digest-pinned, so the dump tool is the same on every node
 /// whatever the service's own image ships.
-pub const MONGODUMP_HELPER_IMAGE: &str =
-    "mongo:7.0.39-jammy@sha256:04582c3a144d088f841c446abfc19f79adcefa8bd00ad4a7fb18e27b9585c5d6";
+pub const MONGODUMP_HELPER_IMAGE: &str = temps_image_pins::MONGODUMP.reference;
 
 /// What WAL-G runs to produce and to replay a backup. The URI comes from the
 /// exec's environment, never the command line.

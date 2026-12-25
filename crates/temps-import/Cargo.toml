@@ -13,7 +13,6 @@ homepage.workspace = true
 
 [dependencies]
 # Workspace dependencies
-temps-docker-util = { path = "../temps-docker-util" }
 temps-import-types = { path = "../temps-import-types" }
 temps-import-docker = { path = "../temps-import-docker" }
 temps-import-kubernetes = { path = "../temps-import-kubernetes" }
@@ -23,6 +22,7 @@ temps-import-caprover = { path = "../temps-import-caprover" }
 temps-import-portainer = { path = "../temps-import-portainer" }
 temps-import-kamal = { path = "../temps-import-kamal" }
 temps-core = { path = "../temps-core" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-entities = { path = "../temps-entities" }
 temps-deployments = { path = "../temps-deployments" }
 temps-projects = { path = "../temps-projects" }
@@ -53,6 +53,7 @@ temps-registry-logins = { path = "../temps-registry-logins" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }
 temps-deployment-logs = { path = "../temps-deployment-logs" }
+temps-host-policy = { path = "../temps-host-policy" }
 temps-environments = { path = "../temps-environments" }
 temps-test-utils = { path = "../temps-test-utils" }
 tempfile = { workspace = true }

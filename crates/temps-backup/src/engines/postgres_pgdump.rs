@@ -111,11 +111,13 @@ impl BackupEngine for PostgresPgDumpEngine {
             .encryption_service
             .decrypt_string(service.config.as_deref().unwrap_or("{}"))
             .unwrap_or_else(|_| "{}".to_string());
-        let pg = load_postgres_params(&config_json);
+        let mut pg = load_postgres_params(&config_json);
+        pg.docker_image = super::image_pull::ensure_image_pulled_v2(&pg.docker_image, ENGINE_KEY)
+            .await?
+            .into_reference();
 
         // ── One-shot pg_dumpall container, streamed into the object ─────────
         let spec = pgdump_spec(&backup_uuid, backup_id, &service.name, &pg);
-        super::image_pull::ensure_image_pulled_v2(&pg.docker_image, ENGINE_KEY).await?;
         let file_size = stream_dump_to_s3(
             &deps.docker,
             &s3_client,

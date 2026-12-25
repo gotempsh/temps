@@ -109,6 +109,7 @@ impl ApiKeyScope {
     pub fn allows_request(&self, method: &Method, path: &str) -> bool {
         let path = relative_api_path(path);
         self.allows_path(path)
+            || follows_own_approvals(method, path)
             || (matches!(*method, Method::GET | Method::HEAD) && self.allows_project_read(path))
     }
 
@@ -210,12 +211,38 @@ impl ApiKeyScope {
                 "variables" | "domains" | "ip-access" | "deployments" | "logs" | "resource-limits"
                 | "scaling",
             ) => true,
+            // The image the environment follows in a registry (ADR-140), and
+            // asking for a scan of it: exactly these two routes. What the key
+            // may do there is still its permissions' to say: reading needs
+            // `deployments:read`, every write `deployments:create`.
+            Some("image-source") => match segments.next() {
+                None => true,
+                Some("sync") => segments.next().is_none(),
+                Some(_) => false,
+            },
             _ => false,
         }
     }
 
     pub fn allows_environment(&self, project_id: i32, environment_id: i32) -> bool {
         self.project_id == project_id && self.environment_id.is_none_or(|id| id == environment_id)
+    }
+}
+
+/// Following and withdrawing approval requests (ADR-136): what a pipeline
+/// needs after its deployment was held for a second person. The approval
+/// service shows a scoped key only the requests that key made, within its
+/// project and environment. Deciding a request and the approval settings
+/// stay closed.
+fn follows_own_approvals(method: &Method, path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    match (method, segments.as_slice()) {
+        (&Method::GET | &Method::HEAD, ["approvals", "requests"]) => true,
+        (&Method::GET | &Method::HEAD, ["approvals", "requests", id])
+        | (&Method::POST, ["approvals", "requests", id, "cancel"]) => {
+            id.parse::<i32>().is_ok_and(|id| id > 0)
+        }
+        _ => false,
     }
 }
 
@@ -366,6 +393,38 @@ mod tests {
     }
 
     #[test]
+    fn scoped_keys_follow_and_withdraw_approvals_but_decide_none() {
+        for environment_id in [None, Some(9)] {
+            let scope = ApiKeyScope {
+                project_id: 7,
+                environment_id,
+            };
+            for (method, path) in [
+                (Method::GET, "/api/approvals/requests"),
+                (Method::GET, "/api/approvals/requests/12"),
+                (Method::POST, "/api/approvals/requests/12/cancel"),
+            ] {
+                assert!(scope.allows_request(&method, path), "{method} {path}");
+            }
+            for (method, path) in [
+                (Method::POST, "/api/approvals/requests/12/approve"),
+                (Method::POST, "/api/approvals/requests/12/reject"),
+                (Method::GET, "/api/approvals/requests/12/cancel"),
+                (Method::POST, "/api/approvals/requests"),
+                (Method::DELETE, "/api/approvals/requests/12"),
+                (Method::GET, "/api/approvals/requests/settings"),
+                (Method::GET, "/api/approvals/requests/"),
+                (Method::GET, "/api/approvals/requests/12/anything"),
+                (Method::GET, "/api/approvals/settings"),
+                (Method::PUT, "/api/approvals/settings"),
+                (Method::GET, "/api/approvals/status"),
+            ] {
+                assert!(!scope.allows_request(&method, path), "{method} {path}");
+            }
+        }
+    }
+
+    #[test]
     fn project_scope_does_not_admit_environment_workflow_credentials() {
         for environment_id in [None, Some(9)] {
             let scope = ApiKeyScope {
@@ -431,6 +490,60 @@ mod tests {
                     &Method::GET,
                     &format!("/api/projects/7/environments/9/deploy/{suffix}")
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_keys_reach_the_image_source_of_their_own_environments_only() {
+        let routes = ["image-source", "image-source/sync"];
+        for environment_id in [None, Some(9)] {
+            let scope = ApiKeyScope {
+                project_id: 7,
+                environment_id,
+            };
+            for route in routes {
+                for method in [Method::GET, Method::PUT, Method::POST, Method::DELETE] {
+                    assert!(
+                        scope.allows_request(
+                            &method,
+                            &format!("/api/projects/7/environments/9/{route}")
+                        ),
+                        "{method} {route} with environment {environment_id:?}"
+                    );
+                    assert!(
+                        !scope.allows_request(
+                            &method,
+                            &format!("/api/projects/8/environments/9/{route}")
+                        ),
+                        "another project: {method} {route}"
+                    );
+                    // A key bound to one environment stays out of its
+                    // siblings; a project key reaches each of the project's.
+                    assert_eq!(
+                        scope.allows_request(
+                            &method,
+                            &format!("/api/projects/7/environments/8/{route}")
+                        ),
+                        environment_id.is_none(),
+                        "a sibling environment: {method} {route}"
+                    );
+                }
+            }
+            // Nothing wider than the two routes.
+            for suffix in [
+                "image-source/sync/extra",
+                "image-source/history",
+                "image-sources",
+                "image-source-credentials",
+            ] {
+                assert!(
+                    !scope.allows_request(
+                        &Method::GET,
+                        &format!("/api/projects/7/environments/9/{suffix}")
+                    ),
+                    "{suffix}"
+                );
             }
         }
     }
@@ -589,6 +702,11 @@ mod tests {
         };
         assert!(scope.allows_request(&Method::GET, "/api/projects/7/environments/9/variables"));
         assert!(scope.allows_request(&Method::GET, "/projects/7/trigger-pipeline"));
+        // Its own environment's image source, which is why the CLI takes that
+        // environment by ID: the list a name is looked up in is refused below,
+        // and so is the project lookup by slug.
+        assert!(scope.allows_request(&Method::GET, "/api/projects/7/environments/9/image-source"));
+        assert!(!scope.allows_request(&Method::GET, "/api/projects/by-slug/web"));
         for path in [
             "/projects/7",
             "/projects/7/deployments",

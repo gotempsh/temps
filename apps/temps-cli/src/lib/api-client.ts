@@ -299,6 +299,26 @@ export function getWebUrl(): string {
 }
 
 /**
+ * The latest expiry allowed, when the server refused an API key for living
+ * too long: past the expiry of the key that asked for it, or past the
+ * server's longest lifetime ({@link serverLifetimeLimit} tells which).
+ */
+export function latestExpiryAllowed(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null || !('latest_expires_at' in error)) return null
+  return typeof error.latest_expires_at === 'string' ? error.latest_expires_at : null
+}
+
+/**
+ * The server's longest lifetime in days, when that is what refused the
+ * expiry. `null` for any other refusal, the login's own expiry included.
+ */
+export function serverLifetimeLimit(error: unknown): number | null {
+  if (typeof error !== 'object' || error === null || !('error_code' in error)) return null
+  if (error.error_code !== 'CREDENTIAL_LIFETIME_TOO_LONG' || !('max_lifetime_days' in error)) return null
+  return typeof error.max_lifetime_days === 'number' ? error.max_lifetime_days : null
+}
+
+/**
  * Extract error message from API error response
  */
 export function getErrorMessage(error: unknown): string {

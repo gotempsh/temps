@@ -1,18 +1,44 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::AppState;
+use crate::services::compose_security::ComposeSecurityService;
 use axum::{
     extract::{Extension, Path, State},
-    Json,
+    routing::get,
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_auth::{project_permission_guard, project_scope_guard, RequireAuth};
-use temps_core::{problemdetails::Problem, AuditOperation, RequestMetadata};
+use temps_core::{problemdetails::Problem, AuditLogger, AuditOperation, RequestMetadata};
 use temps_entities::compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy};
 use temps_presets::compose_security::{ComposeSecurityCheckDefinition, ComposeSecurityCheckExt};
 use utoipa::ToSchema;
+
+/// State for the Compose security routes. Kept separate from the projects
+/// `AppState` so they depend only on what they use.
+pub struct ComposeSecurityAppState {
+    pub compose_security_service: Arc<ComposeSecurityService>,
+    pub audit_service: Arc<dyn AuditLogger>,
+    /// Asked before a policy changes (ADR-136).
+    pub approval_gate: temps_auth::ApprovalGate,
+    /// Team-based project access; `None` when no plugin provides the check.
+    pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+}
+
+pub fn configure_compose_security_routes() -> Router<Arc<ComposeSecurityAppState>> {
+    Router::new()
+        .route(
+            "/projects/{id}/compose-security",
+            get(get_compose_security).put(update_compose_security),
+        )
+        // The policy is saved before its audit record is written. A console
+        // that disconnects in between must not leave a changed policy without
+        // the record, which is also what notifies administrators.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
+}
 
 #[derive(Serialize, ToSchema)]
 pub struct ComposeSecurityResponse {
@@ -20,6 +46,39 @@ pub struct ComposeSecurityResponse {
     pub checks: Vec<ComposeSecurityCheckDefinition>,
     pub can_edit: bool,
     pub legacy_migration_pending: bool,
+    /// Checks this server's host policy file pins. An exception for one of
+    /// them cannot be saved, by anyone, through the API. Empty when the
+    /// server has no host policy.
+    pub host_pinned_checks: Vec<ComposeSecurityCheck>,
+    /// Saved exceptions that stopped applying because this server's host
+    /// policy now pins their check. They are still stored; the next
+    /// deployment that needs one is refused.
+    pub inactive_exceptions: Vec<ComposeSecurityCheck>,
+    /// Why checks are pinned and how to change it. Absent when none are.
+    pub host_policy_notice: Option<String>,
+}
+
+impl ComposeSecurityResponse {
+    fn new(
+        state: &ComposeSecurityAppState,
+        policy: ComposeSecurityPolicy,
+        can_edit: bool,
+        legacy_migration_pending: bool,
+    ) -> Self {
+        let checks = ComposeSecurityCheck::catalog();
+        let report = state
+            .compose_security_service
+            .host_policy_report(&policy, checks.iter().map(|check| check.id));
+        Self {
+            policy,
+            checks,
+            can_edit,
+            legacy_migration_pending,
+            host_pinned_checks: report.pinned_checks,
+            inactive_exceptions: report.inactive_exceptions,
+            host_policy_notice: report.notice,
+        }
+    }
 }
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -37,46 +96,66 @@ pub struct UpdateComposeSecurityRequest {
     params(("id" = i32, Path, description = "Project ID")),
     responses((status = 200, body = ComposeSecurityResponse), (status = 403, description = "Forbidden"), (status = 404, description = "Project not found")))]
 pub async fn get_compose_security(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<ComposeSecurityAppState>>,
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
 ) -> Result<Json<ComposeSecurityResponse>, Problem> {
     project_permission_guard!(auth, ProjectsRead, id, state.project_access_checker);
     project_scope_guard!(auth, id);
-    let policy = state.project_service.compose_security_policy(id).await?;
-    Ok(Json(ComposeSecurityResponse {
+    let policy = state.compose_security_service.policy(id).await?;
+    let legacy_migration_pending = state
+        .compose_security_service
+        .legacy_migration_pending(id)
+        .await?;
+    Ok(Json(ComposeSecurityResponse::new(
+        &state,
         policy,
-        legacy_migration_pending: state
-            .project_service
-            .compose_security_legacy_migration_pending(id)
-            .await?,
-        checks: ComposeSecurityCheck::catalog(),
-        can_edit: auth.is_admin() && auth.has_permission(&temps_auth::Permission::ProjectsWrite),
-    }))
+        auth.is_admin() && auth.has_permission(&temps_auth::Permission::ProjectsWrite),
+        legacy_migration_pending,
+    )))
 }
 
 #[utoipa::path(put, path = "/projects/{id}/compose-security", tag = "Projects",
     params(("id" = i32, Path, description = "Project ID")), request_body = UpdateComposeSecurityRequest,
-    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings or missing acknowledgement"), (status = 409, description = "Policy changed; refresh before retrying"), (status = 403, description = "Instance administrator required"), (status = 404, description = "Project not found")))]
+    responses((status = 200, body = ComposeSecurityResponse), (status = 400, description = "Invalid settings, missing acknowledgement, or a new exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)"), (status = 409, description = "The policy changed; refresh before retrying. Or an approved policy no longer matches the one it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"), (status = 403, description = "Instance administrator required, or the change now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`)"), (status = 404, description = "Project not found")))]
 pub async fn update_compose_security(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<ComposeSecurityAppState>>,
     Path(id): Path<i32>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<UpdateComposeSecurityRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: request,
+        request: held,
+    }: temps_auth::HeldJson<UpdateComposeSecurityRequest>,
 ) -> Result<Json<ComposeSecurityResponse>, Problem> {
     project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
     project_scope_guard!(auth, id);
     require_policy_admin(&auth)?;
+    let clearance = super::approval_gates::compose_security_policy(
+        super::approval_gates::GateCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        id,
+        &request.policy,
+    )
+    .await?;
     let previous = state
-        .project_service
-        .update_compose_security_policy(
+        .compose_security_service
+        .update(
             id,
             auth.user_id(),
-            request.policy.clone(),
-            request.acknowledge_risks,
-            request.expected_policy,
-            request.acknowledge_legacy_migration,
+            crate::services::compose_security::PolicyChange {
+                policy: request.policy.clone(),
+                acknowledged: request.acknowledge_risks,
+                expected_policy: request.expected_policy,
+                acknowledge_legacy_migration: request.acknowledge_legacy_migration,
+            },
+            &clearance,
         )
         .await?;
     let event = ComposeSecurityAudit {
@@ -91,15 +170,16 @@ pub async fn update_compose_security(
     if let Err(error) = state.audit_service.create_audit_log(&event).await {
         tracing::error!(project_id = id, actor = auth.user_id(), %error, "Failed to record Compose security policy audit event");
     }
-    Ok(Json(ComposeSecurityResponse {
-        policy: request.policy,
-        legacy_migration_pending: state
-            .project_service
-            .compose_security_legacy_migration_pending(id)
-            .await?,
-        checks: ComposeSecurityCheck::catalog(),
-        can_edit: true,
-    }))
+    let legacy_migration_pending = state
+        .compose_security_service
+        .legacy_migration_pending(id)
+        .await?;
+    Ok(Json(ComposeSecurityResponse::new(
+        &state,
+        request.policy,
+        true,
+        legacy_migration_pending,
+    )))
 }
 
 fn require_policy_admin(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
@@ -151,6 +231,9 @@ pub fn reject_legacy_sandbox_grants(config: Option<&serde_json::Value>) -> Resul
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) mod disconnect_tests;
 
 #[cfg(test)]
 mod tests {

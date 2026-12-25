@@ -178,6 +178,8 @@ impl FromJobRecord for DeployImageJob {
         // The project's container security opt-in, read now so a change
         // applies to the next deploy and an "allow and redeploy" sees it.
         .allowed_capabilities(project.container_capabilities())
+        .read_only_root(project.read_only_root())
+        .refuse_root_images(project.refuse_root_images)
         .job_id(db_job.job_id.clone())
         .build_job_id(build_job_id)
         .target(DeploymentTarget::Docker {
@@ -211,6 +213,13 @@ impl FromJobRecord for DeployImageJob {
             service.egress_recorder.get().map(std::sync::Arc::as_ref),
         ))
         .egress_recorder(service.egress_recorder.get().cloned())
+        .image_admission(service.image_admission.get().cloned())
+        // The environment's own choice, read now so it applies to this
+        // deployment's replicas whichever host or runtime creates them.
+        .credential_delivery(environment.credential_delivery)
+        .secret_variables(crate::services::credential_delivery::read_secret_variables(
+            config,
+        ))
         .secrets(secrets)
         .resources(resources)
         .log_id(db_job.log_id.clone())

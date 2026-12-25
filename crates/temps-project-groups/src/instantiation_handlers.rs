@@ -66,6 +66,25 @@ pub struct InstantiationAppState {
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
 }
 
+/// Creating services here creates projects as steps of a larger run, which
+/// cannot be held for a second person (ADR-136). While the policy wants one
+/// for creating a project, the run is refused before it starts anything. The
+/// project service asks again where it inserts each project.
+async fn require_creation_not_held(
+    authorizer: &dyn temps_core::SensitiveActionAuthorizer,
+    auth: &temps_authz::context::AuthContext,
+) -> Result<(), Problem> {
+    let _: temps_core::Clearance = temps_authz::second_person::require_unheld(
+        authorizer,
+        auth,
+        temps_core::SensitiveAction::CreateProject,
+        "Create each service on its own with POST /projects or POST /projects/from-template, \
+         which wait for the approval.",
+    )
+    .await?;
+    Ok(())
+}
+
 pub fn router(state: Arc<InstantiationAppState>) -> Router {
     Router::new()
         .route("/templates/{slug}/instantiate", post(instantiate_template))
@@ -395,6 +414,7 @@ pub async fn instantiate_template(
 ) -> Result<impl IntoResponse, Problem> {
     reject_deployment_token(&auth)?;
     require_template_creation_permissions(&auth)?;
+    require_creation_not_held(state.sensitive_action_authorizer.as_ref(), &auth).await?;
     validate_idempotency_key(&request.idempotency_key)?;
     let group_id = match request.target {
         InstantiationTarget::ExistingProject { group_id } => Some(group_id),
@@ -582,12 +602,17 @@ pub async fn instantiate_template(
             ));
         }
         permission_guard!(auth, GitConnectionsRead);
-        // The fork runs later; a connection that is missing or not the
-        // caller's must fail now, before the project is created.
+        // The fork runs later; a connection the caller may not write through
+        // (missing, someone else's and not shared) must fail now, before the
+        // project is created.
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
             .await
             .map_err(Problem::from)?;
     }
@@ -745,6 +770,7 @@ pub async fn import_project_services(
 ) -> Result<impl IntoResponse, Problem> {
     reject_deployment_token(&auth)?;
     require_template_creation_permissions(&auth)?;
+    require_creation_not_held(state.sensitive_action_authorizer.as_ref(), &auth).await?;
     validate_idempotency_key(&request.idempotency_key)?;
     if let Some(existing) = replay(
         &state,
@@ -984,6 +1010,7 @@ pub async fn retry_instantiation(
 ) -> Result<impl IntoResponse, Problem> {
     reject_deployment_token(&auth)?;
     require_template_creation_permissions(&auth)?;
+    require_creation_not_held(state.sensitive_action_authorizer.as_ref(), &auth).await?;
     let model = owned_instantiation(&state, &auth, id).await?;
     let current = state.engine.describe(&model);
     // Only stored states that can still make progress; anything else
@@ -1065,7 +1092,27 @@ pub async fn retry_instantiation(
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
+            .await
+            .map_err(Problem::from)?;
+    } else if let Some(connection_id) = connection_left_to_attach(&plan) {
+        // Its owner may have taken the connection back since the repository
+        // was created through it.
+        state
+            .engine
+            .git
+            .authorize(
+                &temps_git::ConnectionCaller::with_checked_permission(
+                    auth.user_id(),
+                    temps_git::ConnectionAccess::Read,
+                ),
+                connection_id,
+                temps_git::ConnectionAccess::Read,
+            )
             .await
             .map_err(Problem::from)?;
     }
@@ -1098,6 +1145,17 @@ pub async fn retry_instantiation(
     response.status = InstantiationStatus::Running;
     response.error = None;
     Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+/// The connection of the repository `plan` created earlier, if a service that
+/// has yet to be created may be attached to it.
+pub(crate) fn connection_left_to_attach(plan: &InstantiationPlan) -> Option<i32> {
+    plan.fork.as_ref()?;
+    plan.services
+        .iter()
+        .any(|service| service.project_id.is_none())
+        .then(|| plan.repository.as_ref()?.git_provider_connection_id)
+        .flatten()
 }
 
 #[cfg(test)]

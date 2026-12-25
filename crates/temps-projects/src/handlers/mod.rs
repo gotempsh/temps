@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod approval_gates;
 pub(crate) mod audit;
 pub mod custom_domains;
 #[allow(clippy::module_inception)]
@@ -17,5 +18,7 @@ pub use preset_configs::*;
 pub use types::*;
 
 pub mod compose_security;
+#[cfg(test)]
+mod compose_security_host_policy_tests;
 pub mod container_security;
 pub mod identical_builds;

@@ -22,6 +22,8 @@
 //!   runtime that holds them
 //! - `guards`: the Docker-socket grant and external-hosting checks every deploy
 //!   path runs
+//! - `generation_lock`: the environment lock a deployment is inserted under,
+//!   and the second person a deployment started by hand may need by then
 //! - `trigger`: manual pipeline and image deployment triggers
 //! - `redeploy`: redeploys from the recorded source, node drain and failover
 //!   planning
@@ -76,6 +78,7 @@ mod drain_plan;
 mod error;
 mod failover_recovery;
 mod failover_return;
+mod generation_lock;
 mod guards;
 mod images;
 mod lifecycle;
@@ -97,48 +100,15 @@ pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
 pub use failover_recovery::RecoveryPlacement;
 pub use failover_return::{CapacityRestore, ReturnedReplica};
+pub(crate) use generation_lock::{
+    insert_deployment_with_generation_lock, lock_environment_for_deployment_generation,
+    lock_environment_to_deploy, refuse_unasked, DeploymentInsertError, NOBODY_ASKED,
+};
 pub use queries::{is_uploaded_source, RepoReference, SourceUploadRequestMatch};
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
+pub(crate) use reuse::rebuild_state;
 pub(crate) use route_confirm::wait_for_separate_proxies;
 pub use route_confirm::{PROXY_ROUTE_APPLY_TIMEOUT, ROUTE_REMOVAL_CONFIRM_TIMEOUT};
-
-/// Lock the environment row that orders deployment generations. All code paths
-/// that insert a deployment must take this lock before assigning `created_at`
-/// and inserting, so failover recovery can reliably detect newer user work.
-pub(crate) async fn lock_environment_for_deployment_generation(
-    transaction: &DatabaseTransaction,
-    project_id: i32,
-    environment_id: i32,
-) -> Result<environments::Model, DbErr> {
-    environments::Entity::find_by_id(environment_id)
-        .filter(environments::Column::ProjectId.eq(project_id))
-        .filter(environments::Column::DeletedAt.is_null())
-        .lock(sea_orm::sea_query::LockType::Update)
-        .one(transaction)
-        .await?
-        .ok_or_else(|| {
-            DbErr::RecordNotFound(format!(
-                "environment {environment_id} for project {project_id} was not found or is deleted"
-            ))
-        })
-}
-
-/// Insert a deployment under the shared environment generation lock.
-pub(crate) async fn insert_deployment_with_generation_lock(
-    db: &temps_database::DbConnection,
-    project_id: i32,
-    environment_id: i32,
-    mut deployment: deployments::ActiveModel,
-) -> Result<deployments::Model, DbErr> {
-    let transaction = db.begin().await?;
-    lock_environment_for_deployment_generation(&transaction, project_id, environment_id).await?;
-    let generation_time = chrono::Utc::now();
-    deployment.created_at = Set(generation_time);
-    deployment.updated_at = Set(generation_time);
-    let deployment = deployment.insert(&transaction).await?;
-    transaction.commit().await?;
-    Ok(deployment)
-}
 
 struct PipelineTriggerOptions {
     caller: temps_core::docker_socket_grant::DeployCaller,
@@ -147,6 +117,8 @@ struct PipelineTriggerOptions {
     commit: Option<String>,
     rollback_from_deployment_id: Option<i32>,
     recovery_of_deployment_id: Option<i32>,
+    /// What the approval gate answered, for the queue's consumer to confirm.
+    clearance: temps_core::QueuedClearance,
 }
 
 /// True only for a Postgres unique-constraint violation (SQLSTATE 23505).
@@ -172,6 +144,10 @@ pub struct DeploymentService {
     docker_handle: Arc<temps_core::DockerHandle>,
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
     encryption_service: Arc<temps_core::EncryptionService>,
+    /// This control plane's host policy (ADR-135). Every exec session and
+    /// terminal is opened through this service, locally or by asking a
+    /// worker, so a control plane that denies `container_exec` opens none.
+    host_policy: temps_host_policy::LocalHostPolicy,
     /// The logins that pull private images for a rollback or promotion.
     registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     /// Anonymous product telemetry reporter (late-bound, optional). Set via
@@ -223,6 +199,9 @@ pub struct DeploymentService {
     /// replacement replicas would start unrecorded in an environment that
     /// records its outbound connections.
     egress_recorder: std::sync::OnceLock<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on images, shared with the workflow path: a
+    /// promotion or rollback starts containers without a workflow.
+    image_admission: std::sync::OnceLock<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
 }
 
 impl DeploymentService {
@@ -237,10 +216,12 @@ impl DeploymentService {
         deployer: Arc<dyn temps_deployer::ContainerDeployer>,
         image_builder: Arc<dyn temps_deployer::ImageBuilder>,
         encryption_service: Arc<temps_core::EncryptionService>,
+        host_policy: temps_host_policy::LocalHostPolicy,
         registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     ) -> Self {
         DeploymentService {
             db,
+            host_policy,
             log_service,
             config_service,
             queue_service,
@@ -259,6 +240,7 @@ impl DeploymentService {
             workflow_planner: std::sync::OnceLock::new(),
             workload_plane: std::sync::OnceLock::new(),
             egress_recorder: std::sync::OnceLock::new(),
+            image_admission: std::sync::OnceLock::new(),
         }
     }
 
@@ -268,6 +250,44 @@ impl DeploymentService {
         recorder: Arc<temps_workload_egress::local::LocalEgressRecorder>,
     ) {
         let _ = self.egress_recorder.set(recorder);
+    }
+
+    /// Set the plugin asked before a container is created from an image.
+    pub fn set_image_admission(
+        &self,
+        admission: Arc<dyn temps_deployer::image_admission::ImageAdmission>,
+    ) {
+        let _ = self.image_admission.set(admission);
+    }
+
+    /// [`crate::services::image_check::check_image`] on the host a container
+    /// is about to run on.
+    pub async fn check_image_on_node(
+        &self,
+        image: &str,
+        image_use: crate::services::image_check::ImageUse,
+    ) -> Result<Option<String>, crate::services::image_check::ImageCheckError> {
+        let Some(admission) = self.image_admission.get() else {
+            return Ok(None);
+        };
+        let host = match image_use.node_id {
+            None => Ok(self.image_builder.clone()),
+            Some(node_id) => match self.container_operations_for_node(Some(node_id)).await {
+                Ok(operations) => match operations.runtime_health_remote() {
+                    Some(remote) => Ok(remote as Arc<dyn temps_deployer::ImageBuilder>),
+                    None => Err(format!("node {node_id} has no agent").into()),
+                },
+                Err(error) => Err(error.into()),
+            },
+        };
+        crate::services::image_check::check_image(
+            admission.as_ref(),
+            host,
+            Some(self.image_builder.as_ref()),
+            image,
+            image_use,
+        )
+        .await
     }
 
     /// Late-bind the environment-variable resolver (see the field docs). Called
@@ -330,5 +350,7 @@ impl DeploymentService {
     }
 }
 
+#[cfg(test)]
+mod recorded_image_tests;
 #[cfg(test)]
 pub(crate) mod tests;

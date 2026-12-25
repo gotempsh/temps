@@ -297,6 +297,22 @@ pub struct Model {
     #[sea_orm(default_value = "{}")]
     #[serde(default)]
     pub allowed_capabilities: Vec<String>,
+    /// Container security: NULL (the default for every existing and new
+    /// project) gives this project's containers a writable root filesystem.
+    /// A list makes it read-only except for these folders; read it through
+    /// [`Model::read_only_root`], never directly. Changed only by
+    /// `PUT /projects/{id}/container-security/read-only-root`, which is
+    /// audited.
+    #[serde(default)]
+    pub read_only_root_paths: Option<Vec<String>>,
+    /// Container security: whether a deployment of an image that runs as
+    /// root, or whose user cannot be told, is refused. `false`, the default
+    /// for every existing and new project, only warns. Changed only by
+    /// `PUT /projects/{id}/container-security/refuse-root-images`, which is
+    /// audited.
+    #[sea_orm(default_value = "false")]
+    #[serde(default)]
+    pub refuse_root_images: bool,
     /// ADR 114: what this project's builds do when an identical build is
     /// already running. `parallel` (the default for every existing and new
     /// project) builds every time, as before. Changed only by
@@ -313,6 +329,30 @@ pub struct Model {
 }
 
 impl Model {
+    /// Fingerprint of what a deployment of this project is built from: where
+    /// the code is fetched and how it is turned into what runs. An approval
+    /// of a deployment only stands for these (ADR-136), wherever it is
+    /// planned.
+    pub fn built_from(&self) -> String {
+        temps_core::state_fingerprint(&(
+            (
+                &self.source_type,
+                self.git_provider_connection_id,
+                self.git_url.as_deref().filter(|url| !url.is_empty()),
+                self.is_public_repo,
+                &self.repo_owner,
+                &self.repo_name,
+                &self.main_branch,
+            ),
+            (
+                &self.directory,
+                self.pull_only_root_directory,
+                &self.preset,
+                &self.preset_config,
+            ),
+        ))
+    }
+
     /// The project's allowed capabilities as typed values, sorted. A stored
     /// value this build does not know (written by a newer version before a
     /// downgrade) is dropped, never passed on: unknown fails closed.
@@ -322,6 +362,14 @@ impl Model {
         let (kept, _dropped) =
             temps_workload::ContainerCapability::from_stored(&self.allowed_capabilities);
         kept.into_iter().collect()
+    }
+
+    /// The project's read-only root filesystem opt-in; `None` is a writable
+    /// one. A stored folder this build refuses stays read-only.
+    pub fn read_only_root(&self) -> Option<temps_workload::ReadOnlyRoot> {
+        self.read_only_root_paths
+            .as_deref()
+            .map(temps_workload::ReadOnlyRoot::from_stored)
     }
 }
 

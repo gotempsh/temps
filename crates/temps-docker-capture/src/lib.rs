@@ -14,7 +14,8 @@
 //! - Every request is logged ([`FakeDocker::calls`]). Answers come from
 //!   rules ([`FakeDocker::respond`]), then from defaults that let a create
 //!   flow proceed: empty lists, "not found" for inspects, success for
-//!   network and volume creates and image pulls.
+//!   network and volume creates and image pulls. An image that was pulled or
+//!   tagged is found by an inspect afterwards.
 //! - `POST /containers/create` is recorded ([`FakeDocker::creates`]) and
 //!   answered with a 500 by default, so the flow under test stops right
 //!   after building its request.
@@ -90,6 +91,43 @@ struct State {
     calls: Vec<Call>,
     creates: Vec<CapturedCreate>,
     rules: Vec<Rule>,
+    /// Tar archives by the query string that asks for them.
+    archives: Vec<(String, Vec<u8>)>,
+    /// References pulled (`fromImage`) or tagged so far: an inspect finds
+    /// them, as on a real daemon.
+    images: Vec<String>,
+}
+
+/// The reference a pull or a tag call puts on the host.
+fn added_image(method: &Method, path: &str, query: &str) -> Option<String> {
+    let rest = path.strip_prefix("/images/")?;
+    if method != Method::POST {
+        return None;
+    }
+    let tag = query_param(query, "tag").filter(|tag| !tag.is_empty());
+    let name = if rest == "create" {
+        query_param(query, "fromImage")?
+    } else if rest.ends_with("/tag") {
+        query_param(query, "repo")?
+    } else {
+        return None;
+    };
+    Some(match tag {
+        Some(tag) => format!("{name}:{tag}"),
+        None => name,
+    })
+}
+
+/// The inspect of an image that was added.
+fn image_answer(images: &[String], method: &Method, path: &str) -> Option<(StatusCode, Value)> {
+    let name = path.strip_prefix("/images/")?.strip_suffix("/json")?;
+    let name = percent_decode(name);
+    (method == Method::GET && images.contains(&name)).then(|| {
+        (
+            StatusCode::OK,
+            json!({ "Id": format!("sha256:fake-{name}") }),
+        )
+    })
 }
 
 /// A running fake Engine API. Stops when dropped.
@@ -181,6 +219,15 @@ impl FakeDocker {
             201,
             json!({ "Id": format!("fake-{name_part}"), "Warnings": [] }),
         );
+    }
+
+    /// Answer a copy out of any container (`GET /containers/{id}/archive`)
+    /// whose raw query string is `query` (`path=%2Fetc%2Fpasswd`) with the
+    /// tar archive `archive`. A later answer to the same query wins.
+    pub fn respond_archive(&self, query: &str, archive: Vec<u8>) {
+        lock(&self.state)
+            .archives
+            .push((query.to_string(), archive));
     }
 
     fn push_rule(
@@ -321,6 +368,9 @@ fn default_answer(method: &Method, path: &str) -> (StatusCode, Value) {
         // A pull is a JSON-lines progress stream; one status line is a
         // complete, successful one.
         ("POST", "/images/create") => (StatusCode::OK, json!({ "status": "Downloaded" })),
+        ("POST", path) if path.starts_with("/images/") && path.ends_with("/tag") => {
+            (StatusCode::CREATED, Value::Null)
+        }
         ("POST", "/containers/create") => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "message": CAPTURED_MESSAGE }),
@@ -343,12 +393,29 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
 
     let (status, answer) = {
         let mut state = lock(&state);
+        let archive = (method == Method::GET && path.ends_with("/archive"))
+            .then(|| {
+                state
+                    .archives
+                    .iter()
+                    .rev()
+                    .find(|(asked, _)| *asked == query)
+            })
+            .flatten()
+            .map(|(_, archive)| archive.clone());
         state.calls.push(Call {
             method: method.to_string(),
             path: path.clone(),
             query: query.clone(),
             registry_config,
         });
+        if let Some(archive) = archive {
+            return (
+                [(axum::http::header::CONTENT_TYPE, "application/x-tar")],
+                archive,
+            )
+                .into_response();
+        }
         if method == Method::POST && path == "/containers/create" {
             let parsed = serde_json::from_slice(&body)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
@@ -370,10 +437,15 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
                         .is_none_or(|part| query.contains(part))
             })
             .cloned();
-        match rule {
+        let (status, answer) = match rule {
             Some(rule) => (rule.status, rule.body),
-            None => default_answer(&method, &path),
+            None => image_answer(&state.images, &method, &path)
+                .unwrap_or_else(|| default_answer(&method, &path)),
+        };
+        if status.is_success() {
+            state.images.extend(added_image(&method, &path, &query));
         }
+        (status, answer)
     };
 
     let mut response = match answer {

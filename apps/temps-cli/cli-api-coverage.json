@@ -125,6 +125,7 @@
       "entries": [
         "GET /auth/email-status",
         "GET /auth/oidc/providers",
+        "POST /auth/mfa-enrollment",
         "POST /auth/password-change-required",
         "POST /auth/password-reset/request",
         "POST /auth/password-reset/verify",
@@ -216,11 +217,35 @@
       ]
     },
     {
+      "reason": "A signed-in person's own console sessions and single sign-on link (list and sign out their sessions, see their linked identities, allow the next sign-in to link): each answers only to the browser session it is called from and refuses an API key, which is what the CLI holds. Administrators sign a user out and reset their link with `temps users sessions revoke` and `temps users sso-link reset`.",
+      "entries": [
+        "DELETE /users/me/sessions/{session_id}",
+        "GET /users/me/sessions",
+        "GET /users/me/sso-link",
+        "POST /users/me/sessions/revoke-others",
+        "POST /users/me/sso-link/allow"
+      ]
+    },
+    {
       "reason": "Agent session lifecycle, called with an agent key (tkv_) by `temps vault run`, which starts, renews and ends the session itself; the session token must never be printed.",
       "entries": [
         "DELETE /vault-agent/sessions/{session_id}",
         "POST /vault-agent/sessions",
         "POST /vault-agent/sessions/{session_id}/renew"
+      ]
+    },
+    {
+      "reason": "Deciding a second-person approval (ADR-136) needs a signed-in browser session with a recently verified second factor; API keys and CLI tokens can request a change and follow or cancel it (`temps approvals`), but are refused as approvers by design.",
+      "entries": [
+        "POST /approvals/requests/{id}/approve",
+        "POST /approvals/requests/{id}/reject"
+      ]
+    },
+    {
+      "reason": "Running a command and opening a terminal in a deployed container. The CLI has no client for either: `temps exec` is a hidden placeholder that says so, and the terminal is an interactive WebSocket of raw PTY frames for a browser terminal. `temps environments container-exec` turns these routes on or off for an environment and reports whether the server's host policy refuses them.",
+      "entries": [
+        "GET /projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",
+        "POST /projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec"
       ]
     }
   ]

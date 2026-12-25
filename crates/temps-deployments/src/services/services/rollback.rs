@@ -3,7 +3,7 @@
 
 //! Rollback to an earlier deployment of the same environment.
 
-use super::reuse::{clean_up_failed_completion, deployment_asset_origin};
+use super::reuse::deployment_asset_origin;
 use super::*;
 
 /// How long a rollback waits for this control plane's image store to say
@@ -94,6 +94,7 @@ impl DeploymentService {
         &self,
         target: deployments::Model,
         caller: temps_core::docker_socket_grant::DeployCaller,
+        clearance: temps_core::QueuedClearance,
     ) -> Result<Deployment, DeploymentError> {
         let (project_id, environment_id, deployment_id) =
             (target.project_id, target.environment_id, target.id);
@@ -119,6 +120,7 @@ impl DeploymentService {
                 commit: target.commit_sha.clone(),
                 rollback_from_deployment_id: Some(deployment_id),
                 recovery_of_deployment_id: None,
+                clearance,
             },
         )
         .await?;
@@ -233,17 +235,21 @@ impl DeploymentService {
             project_id,
             deployment_id,
             temps_core::docker_socket_grant::DeployCaller::default(),
+            &NOBODY_ASKED,
         )
         .await
     }
 
     /// [`Self::rollback_to_deployment`] for a caller whose authority is known
-    /// (ADR 045).
+    /// (ADR 045), with what the approval gate answered (ADR-136). An
+    /// approval is compared again with the deployment and the project read
+    /// here, which decide what runs.
     pub async fn rollback_to_deployment_as(
         &self,
         project_id: i32,
         deployment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
+        clearance: &temps_core::Clearance,
     ) -> Result<Deployment, DeploymentError> {
         self.guard_granted_project_deploy(project_id, caller)
             .await?;
@@ -288,6 +294,10 @@ impl DeploymentService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DeploymentError::NotFound("Project not found".to_string()))?;
+        clearance.ensure_current(|| rebuild_state(&target_deployment, &project))?;
+        // A rebuild is made from a queue, where the project may have changed
+        // again: it stands for the project compared here.
+        let rebuild = clearance.queued(|| project.built_from());
 
         // An uploaded static bundle may use any static-capable preset (for
         // example Vite). Its retained artifact determines how it is reused,
@@ -352,7 +362,9 @@ impl DeploymentService {
                 target_deployment.commit_sha,
                 deployment_id
             );
-            return self.rollback_by_rebuilding(target_deployment, caller).await;
+            return self
+                .rollback_by_rebuilding(target_deployment, caller, rebuild)
+                .await;
         }
 
         let rollback_asset_origin =
@@ -384,7 +396,9 @@ impl DeploymentService {
                             commit = ?target_deployment.commit_sha,
                             "Rollback: the target's image is no longer on this server; rebuilding its recorded commit"
                         );
-                        return self.rollback_by_rebuilding(target_deployment, caller).await;
+                        return self
+                            .rollback_by_rebuilding(target_deployment, caller, rebuild)
+                            .await;
                     }
                     return Err(DeploymentError::RollbackImageMissing {
                         project_id,
@@ -462,6 +476,7 @@ impl DeploymentService {
             // Re-checked by this deployment's own deploy job.
             runs_as_root: Set(false),
             image_user: Set(None),
+            resolved_image: Set(target_deployment.resolved_image.clone()),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -470,12 +485,11 @@ impl DeploymentService {
             self.db.as_ref(),
             project_id,
             environment_id,
+            clearance,
             new_deployment,
         )
         .await
-        .map_err(|e| {
-            DeploymentError::Other(format!("Failed to create rollback deployment: {}", e))
-        })?;
+        .map_err(|error| DeploymentError::not_inserted("rollback", error))?;
 
         let rollback_deployment_id = rollback_deployment.id;
         info!(
@@ -681,6 +695,8 @@ impl DeploymentService {
                     // The project's container security opt-in, as it is now:
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())
+                    .read_only_root(project.read_only_root())
+                    .refuse_root_images(project.refuse_root_images)
                     // ADR 045: the same audit sink an ordinary deploy uses, so a
                     // rollback/promotion that mounts the socket is recorded rather
                     // than only logged.
@@ -724,23 +740,26 @@ impl DeploymentService {
                     .resolve(&project, &environment, &rollback_deployment)
                     .await?;
                 crate::services::env_resolver::apply_deployment_owned_variables(
-                    &mut resolved,
+                    &mut resolved.values,
                     project.preset,
                     &rollback_asset_origin.slug,
                     (project.preset != temps_entities::preset::Preset::DockerCompose)
                         .then_some(exposed_port),
                 );
-                resolved
+                crate::services::credential_delivery::RuntimeVariables {
+                    secret_names: resolved.secrets.names_in(&resolved.values),
+                    values: resolved.values,
+                }
             } else {
                 tracing::warn!(
                     "Rollback: env resolver not wired — rolled-back container starts with no resolved env vars"
                 );
-                std::collections::HashMap::new()
+                Default::default()
             };
             let deploy_job_model = self
-                .record_reuse_variables(deploy_job_model, &resolved_env)
+                .record_reuse_variables(deploy_job_model, &resolved_env.values)
                 .await?;
-            deploy_builder = deploy_builder.environment_variables(resolved_env.clone());
+            deploy_builder = deploy_builder.environment_variables(resolved_env.values.clone());
 
             deploy_builder = self
                 .configure_reuse_deploy_builder(
@@ -750,7 +769,7 @@ impl DeploymentService {
                     &image_name,
                     &resolved_env,
                 )
-                .await;
+                .await?;
 
             let provenance = match reused_image_provenance {
                 Some(provenance) => provenance,
@@ -778,7 +797,12 @@ impl DeploymentService {
                     .map_err(|e| {
                         DeploymentError::Other(format!("Failed to create deploy job: {}", e))
                     })?
-                    .with_external_image_tag(image_name.clone()),
+                    .with_external_image_tag(
+                        target_deployment
+                            .resolved_image
+                            .clone()
+                            .unwrap_or_else(|| image_name.clone()),
+                    ),
             );
 
             // Create workflow context for the NEW rollback deployment
@@ -833,13 +857,20 @@ impl DeploymentService {
                     active_complete.error_message = Set(Some("Deploy job failed".to_string()));
                     let _ = active_complete.update(self.db.as_ref()).await;
 
-                    // Mark the rollback deployment as failed
-                    let mut active_dep: deployments::ActiveModel =
-                        rollback_deployment.clone().into();
-                    active_dep.state = Set("failed".to_string());
-                    active_dep.finished_at = Set(Some(chrono::Utc::now()));
-                    active_dep.cancelled_reason = Set(Some(failure_message.clone()));
-                    let _ = active_dep.update(self.db.as_ref()).await;
+                    // Only while it is unfinished: a deployment cancelled during
+                    // the deploy step stays cancelled and publishes no failure.
+                    // The caller's fail_reuse_deployment then finds the state
+                    // recorded, or records it when this write failed.
+                    if let Err(error) = self
+                        .record_reuse_failure(rollback_deployment_id, &failure_message)
+                        .await
+                    {
+                        warn!(
+                            deployment_id = rollback_deployment_id,
+                            error = %error,
+                            "Could not record the failed rollback deploy step yet"
+                        );
+                    }
 
                     return Err(DeploymentError::Other(format!(
                         "Failed to deploy image during rollback: {failure_message}"
@@ -910,13 +941,13 @@ impl DeploymentService {
                     // deployment that already reached completed/deployed
                     // alone, so a late failure never tears down a serving
                     // deployment.
-                    let failure_message = clean_up_failed_completion(
-                        &mark_complete_job,
-                        &cleanup_context,
-                        &e,
-                        "rollback",
-                    )
-                    .await;
+                    //
+                    // A job that rejected the deployment already marked it
+                    // failed: its failure is published here, since the
+                    // outer handler then finds nothing left to mark.
+                    let failure_message = self
+                        .end_failed_completion(&mark_complete_job, &cleanup_context, &e, "rollback")
+                        .await;
 
                     let mut active_job: deployment_jobs::ActiveModel = complete_job_model.into();
                     active_job.status = Set(temps_entities::types::JobStatus::Failure);

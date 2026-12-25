@@ -69,6 +69,7 @@ import { registerPreviewGatewayCommands } from './commands/preview-gateway/index
 import { registerEdgeRulesCommands } from './commands/edge-rules/index.js'
 import { registerNetworkPolicyCommands } from './commands/network-policy/index.js'
 import { registerAuditCommands } from './commands/audit/index.js'
+import { registerApprovalsCommands } from './commands/approvals/index.js'
 import { registerProxyLogsCommands } from './commands/proxy-logs/index.js'
 import { registerGlobalLogsCommands } from './commands/global-logs/index.js'
 import { registerEmailDomainsCommands } from './commands/email-domains/index.js'
@@ -86,6 +87,7 @@ import { registerPresetsCommands } from './commands/presets/index.js'
 import { registerAnalyticsCommands } from './commands/analytics/index.js'
 import { registerFunnelsCommands } from './commands/funnels/index.js'
 import { registerNotificationPreferencesCommands } from './commands/notification-preferences/index.js'
+import { registerSecurityNotificationsCommands } from './commands/security-notifications/index.js'
 import { registerSkillsCommands } from './commands/skills/index.js'
 import { registerMcpServersCommands } from './commands/mcp-servers/index.js'
 import { registerMcpCommands } from './commands/mcp/index.js'
@@ -242,6 +244,7 @@ export function createProgram(): Command {
   registerEdgeRulesCommands(program)
   registerNetworkPolicyCommands(program)
   registerAuditCommands(program)
+  registerApprovalsCommands(program)
   registerProxyLogsCommands(program)
   registerGlobalLogsCommands(program)
   registerEmailDomainsCommands(program)
@@ -259,6 +262,7 @@ export function createProgram(): Command {
   registerAnalyticsCommands(program)
   registerFunnelsCommands(program)
   registerNotificationPreferencesCommands(program)
+  registerSecurityNotificationsCommands(program)
   registerSkillsCommands(program)
   registerMcpServersCommands(program)
   registerMcpCommands(program)

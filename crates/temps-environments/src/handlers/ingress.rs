@@ -584,7 +584,7 @@ pub async fn update_ingress_settings(
     project_scope_guard!(auth, project_id);
     // Who may reach the environment's public URL: the same authority the
     // environment's password and security settings need.
-    super::handler::require_granted_project_write_authority(
+    super::granted_project::require_granted_project_write_authority(
         &state.environment_service,
         &auth,
         project_id,
@@ -1817,6 +1817,7 @@ mod tests {
             step_up_expires_at: None,
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
+            created_at: Some(Utc::now()),
         }
     }
 

@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
-use temps_core::UtcDateTime;
+use temps_core::{Clearance, UtcDateTime};
+use temps_entities::approval_settings::confirm;
 use temps_entities::types::RoleType;
+use temps_entities::user_sign_in_networks;
 use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use totp_rs::{Algorithm, Builder};
@@ -64,6 +66,20 @@ pub(crate) fn normalize_user_email(email: &str) -> Option<String> {
     }
 
     Some(normalized)
+}
+
+/// Who the account belongs to. An approval of "make this account an
+/// administrator" is for the person it named then, not for whoever signs in
+/// with it by the time it runs.
+pub(crate) fn owner_fingerprint(user: &temps_entities::users::Model) -> String {
+    temps_core::state_fingerprint(&(
+        user.id,
+        &user.name,
+        &user.email,
+        user.deleted_at,
+        user.oidc_provider_id,
+        &user.oidc_subject,
+    ))
 }
 
 const DELETED_EMAIL_PREFIX: &str = "deleted_";
@@ -211,6 +227,10 @@ pub enum UserServiceError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// What the second-person gate answered no longer holds at the write.
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error("A user with email {email} already exists")]
     EmailTaken { email: String },
 
@@ -250,6 +270,29 @@ pub enum UserServiceError {
 
     #[error("User {user_id} has no MFA enrolled, so there is nothing to reset")]
     MfaNotEnrolled { user_id: i32 },
+
+    #[error("Session {session_id} of user {user_id} not found or already ended")]
+    SessionNotFound { user_id: i32, session_id: i32 },
+
+    #[error(
+        "The single sign-on challenge of user {user_id} ended before their second factor could be prepared; sign in again"
+    )]
+    SsoChallengeEnded { user_id: i32 },
+
+    #[error(
+        "Administrator {user_id} may not set up a second factor with a password alone on this instance"
+    )]
+    PasswordMfaSetupForbidden { user_id: i32 },
+
+    #[error(
+        "Administrator {user_id} may not turn off their second factor while this instance requires one from everybody and from administrators before they sign in: they would be signed out and could not set one up again with a password"
+    )]
+    MfaNeededToSignIn { user_id: i32 },
+
+    #[error(
+        "The second factor of user {user_id} was not removed: they are the only administrator who has one, and this instance requires one from everybody and from administrators before they sign in, so no administrator could sign in"
+    )]
+    LastAdministratorWithMfa { user_id: i32 },
 
     #[error(
         "Second-factor verification for user {user_id} is locked for {retry_after_seconds}s after repeated failures"
@@ -331,6 +374,87 @@ pub async fn current_session_role<C: sea_orm::ConnectionTrait>(
     } else {
         crate::permissions::Role::User
     })
+}
+
+/// Names of the stored roles that administer the instance. A single sign-on
+/// neither links an identity to an account that holds one nor grants one
+/// without a decision by someone already signed in.
+pub(crate) const PRIVILEGED_ROLE_NAMES: [&str; 2] = ["admin", "platform_admin"];
+
+/// Whether `user_id` currently holds any of [`PRIVILEGED_ROLE_NAMES`]. One
+/// joined query, read from the database on every call like
+/// [`current_session_role`].
+pub(crate) async fn holds_privileged_role<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::{JoinType, PaginatorTrait, RelationTrait};
+    let grants = temps_entities::user_roles::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::Role.def(),
+        )
+        .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+        .filter(temps_entities::roles::Column::Name.is_in(PRIVILEGED_ROLE_NAMES))
+        .count(conn)
+        .await?;
+    Ok(grants > 0)
+}
+
+/// Hold off every other change that takes an administrator away until this
+/// transaction ends: an SSO role sync, an administrator removing the role,
+/// or deleting a user. Without it two administrators losing the role at the
+/// same moment would each see the other still holding it.
+///
+/// Taken on the `admin` role's row, after the user's row, by all of them. The
+/// weaker `NO KEY UPDATE` strength does not hold up granting the role, whose
+/// foreign key check only needs the key to stay.
+pub(crate) async fn lock_admin_removals<C: sea_orm::ConnectionTrait>(
+    txn: &C,
+) -> Result<(), sea_orm::DbErr> {
+    temps_entities::roles::Entity::find()
+        .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .lock(sea_orm::sea_query::LockType::NoKeyUpdate)
+        .one(txn)
+        .await?;
+    Ok(())
+}
+
+/// Whether anyone other than `user_id` is an active administrator: holds the
+/// `admin` role and is not deleted. Takes [`lock_admin_removals`] first, so
+/// the answer holds until the transaction ends.
+pub(crate) async fn another_active_admin<C: sea_orm::ConnectionTrait>(
+    txn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::{JoinType, PaginatorTrait, RelationTrait};
+    lock_admin_removals(txn).await?;
+    let others = temps_entities::user_roles::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::Role.def(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            temps_entities::user_roles::Relation::User.def(),
+        )
+        .filter(temps_entities::roles::Column::Name.eq(RoleType::Admin.as_str()))
+        .filter(temps_entities::user_roles::Column::UserId.ne(user_id))
+        .filter(temps_entities::users::Column::DeletedAt.is_null())
+        .count(txn)
+        .await?;
+    Ok(others > 0)
+}
+
+/// What re-authenticates the caller of an MFA enrolment.
+#[derive(Clone, Copy)]
+enum MfaSetupReauth<'a> {
+    /// The account's current password, when it has one.
+    CurrentPassword(Option<&'a str>),
+    /// A pending sign-in challenge opened by single sign-on, keyed by its
+    /// token. The caller checks it first; setup checks again that it is
+    /// still live under the lock it writes under.
+    SsoSignInChallenge(&'a str),
 }
 
 // Add a new struct for MFA setup data
@@ -506,6 +630,14 @@ impl From<temps_entities::roles::Model> for ServiceRole {
     }
 }
 
+/// An account after an update, with what the update replaced.
+#[derive(Debug)]
+pub struct UpdatedUser {
+    pub user: UserWithRoles,
+    /// The address before, when the update changed it.
+    pub previous_email: Option<String>,
+}
+
 pub struct UserService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -536,7 +668,7 @@ where
 
 /// What [`revoke_sessions_except`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RevokedAccess {
+pub struct RevokedAccess {
     /// Console sessions (full or pending) deleted.
     pub sessions: u64,
     /// Temps-login ingress grants revoked.
@@ -554,6 +686,10 @@ pub(crate) struct RevokedAccess {
 /// spared; that browser signs in to the environment again through the same
 /// redirect. Run it inside the caller's transaction so the sweep and the
 /// change that warranted it commit together.
+///
+/// With no session kept, what the account asked a second person to approve is
+/// withdrawn as well (ADR-136): it may have been asked by whoever the sweep
+/// shuts out.
 pub(crate) async fn revoke_sessions_except<C: sea_orm::ConnectionTrait>(
     conn: &C,
     user_id: i32,
@@ -566,10 +702,64 @@ pub(crate) async fn revoke_sessions_except<C: sea_orm::ConnectionTrait>(
     }
     let sessions = query.exec(conn).await?.rows_affected;
     let ingress_grants = crate::ingress_grants::revoke_for_user(conn, user_id).await?;
+    if keep.is_none() {
+        crate::approvals::withdraw::withdraw_requests_of(conn, user_id).await?;
+    }
     Ok(RevokedAccess {
         sessions,
         ingress_grants,
     })
+}
+
+/// The approver of a password reset, who is shown the new password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordRecipient {
+    pub user_id: i32,
+    pub approval_request_id: i32,
+}
+
+impl PasswordRecipient {
+    /// The approver, when the reset runs as an approved change: it then runs
+    /// as them (`caller_id`) and answers them the password.
+    pub fn of_approved(
+        approved: Option<&temps_core::ApprovedChange>,
+        caller_id: i32,
+    ) -> Option<Self> {
+        approved.map(|approved| Self {
+            user_id: caller_id,
+            approval_request_id: approved.request_id(),
+        })
+    }
+
+    /// Record that they were shown a password of `account_id`, next to
+    /// everyone who was shown an earlier one.
+    async fn record<C: sea_orm::ConnectionTrait>(
+        self,
+        conn: &C,
+        account_id: i32,
+    ) -> Result<(), sea_orm::DbErr> {
+        use temps_entities::user_password_recipients as recipients;
+        recipients::Entity::insert(recipients::ActiveModel {
+            user_id: Set(account_id),
+            recipient_id: Set(self.user_id),
+            approval_request_id: Set(self.approval_request_id),
+            received_at: Set(Utc::now()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::columns([
+                recipients::Column::UserId,
+                recipients::Column::RecipientId,
+            ])
+            .update_columns([
+                recipients::Column::ApprovalRequestId,
+                recipients::Column::ReceivedAt,
+            ])
+            .to_owned(),
+        )
+        .exec_without_returning(conn)
+        .await?;
+        Ok(())
+    }
 }
 
 impl UserService {
@@ -677,6 +867,19 @@ impl UserService {
         }
     }
 
+    /// Whether the user holds any of the roles that administer the instance
+    /// (`ADMINISTRATOR_ROLES`), which is wider than [`Self::is_admin`].
+    pub async fn holds_administrator_role(&self, user_id: i32) -> Result<bool, UserServiceError> {
+        use temps_core::security_events::ADMINISTRATOR_ROLES;
+        Ok(temps_entities::roles::Entity::find()
+            .inner_join(temps_entities::user_roles::Entity)
+            .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+            .filter(temps_entities::roles::Column::Name.is_in(ADMINISTRATOR_ROLES.iter().copied()))
+            .one(self.db.as_ref())
+            .await?
+            .is_some())
+    }
+
     pub async fn is_admin(&self, user_id: i32) -> Result<bool, UserServiceError> {
         self.has_role(user_id, RoleType::Admin).await
     }
@@ -696,14 +899,22 @@ impl UserService {
         user_with_roles_in(self.db.as_ref(), user_id).await
     }
 
-    /// Grant `role_type` to `user_id` and return the user with every role
-    /// they now hold. The grant and the read-back are one transaction: when
+    /// An administrator's grant of `role_type` to `user_id`: returns the user
+    /// with every role they now hold. A role request from single sign-on that
+    /// was waiting is withdrawn: confirming it later would replace the roles
+    /// just decided. The grant and the read-back are one transaction: when
     /// the read fails the grant is rolled back, so a caller is never told an
     /// assignment failed while it is in fact stored.
+    ///
+    /// `clearance` is what the second-person gate answered. Here and in every
+    /// other write that takes it, it is confirmed once the account is locked:
+    /// the change is refused when the account is not the one an approver read
+    /// about, or when nobody was asked and approvals are on by now.
     pub async fn assign_role_returning_user(
         &self,
         user_id: i32,
         role_type: RoleType,
+        clearance: &Clearance,
     ) -> Result<UserWithRoles, UserServiceError> {
         let role = self
             .get_role_by_type(role_type.clone())
@@ -712,10 +923,14 @@ impl UserService {
                 UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
             })?;
         let txn = self.db.begin().await?;
-        temps_entities::users::Entity::find_by_id(user_id)
+        // The lock a sign-in recording a role request and a confirmation
+        // take, so neither lands between the grant and the withdrawal.
+        let user = temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        confirm::<_, UserServiceError>(clearance, &txn, || owner_fingerprint(&user)).await?;
         let now = Utc::now();
         temps_entities::user_roles::ActiveModel {
             user_id: Set(user_id),
@@ -726,10 +941,93 @@ impl UserService {
         }
         .insert(&txn)
         .await?;
+        crate::oidc_service::withdraw_role_request(&txn, user_id).await?;
         let updated = user_with_roles_in(&txn, user_id).await?;
         txn.commit().await?;
         info!("Assigned role {} to user {}", role.id, user_id);
         Ok(updated)
+    }
+
+    /// Make `role_type` the only role of `user_id`, in one transaction.
+    ///
+    /// Answers the user with that role and the roles taken away. A role the
+    /// user already has is left as it is, with the date it was given: an
+    /// approver's role has to be old enough. As with a grant or a removal, a
+    /// role request from single sign-on that was waiting is withdrawn:
+    /// confirming it later would undo this decision.
+    pub async fn replace_roles_returning_user(
+        &self,
+        user_id: i32,
+        role_type: RoleType,
+        clearance: &Clearance,
+    ) -> Result<(UserWithRoles, Vec<String>), UserServiceError> {
+        let role = self
+            .get_role_by_type(role_type.clone())
+            .await
+            .map_err(|_| {
+                UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
+            })?;
+        let txn = self.db.begin().await?;
+        let user = temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        // This may take an administrator away, as `remove_role_from_user` does.
+        if role_type != RoleType::Admin {
+            lock_admin_removals(&txn).await?;
+        }
+        confirm::<_, UserServiceError>(clearance, &txn, || owner_fingerprint(&user)).await?;
+        let held = temps_entities::user_roles::Entity::find()
+            .find_also_related(temps_entities::roles::Entity)
+            .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+            .all(&txn)
+            .await?;
+        if !held.iter().any(|(entry, _)| entry.role_id == role.id) {
+            let now = Utc::now();
+            temps_entities::user_roles::ActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role.id),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
+        }
+        let removed: std::collections::BTreeSet<String> = held
+            .into_iter()
+            .filter(|(entry, _)| entry.role_id != role.id)
+            .map(|(entry, held_role)| {
+                held_role.map_or_else(|| entry.role_id.to_string(), |held_role| held_role.name)
+            })
+            .collect();
+        crate::oidc_service::withdraw_role_request(&txn, user_id).await?;
+        if !removed.is_empty() {
+            temps_entities::user_roles::Entity::delete_many()
+                .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+                .filter(temps_entities::user_roles::Column::RoleId.ne(role.id))
+                .exec(&txn)
+                .await?;
+            // As in `remove_role_from_user`: an ingress grant may rest on a
+            // role that is gone now.
+            crate::ingress_grants::revoke_for_user(&txn, user_id)
+                .await
+                .map_err(|e| UserServiceError::IngressGrantRevocation {
+                    user_id,
+                    operation: "replacing a role",
+                    reason: e.to_string(),
+                })?;
+        }
+        let updated = user_with_roles_in(&txn, user_id).await?;
+        txn.commit().await?;
+        info!(
+            user_id,
+            role = role_type.as_str(),
+            ?removed,
+            "Replaced the roles of a user"
+        );
+        Ok((updated, removed.into_iter().collect()))
     }
 
     pub async fn assign_default_role(&self, user_id: i32) -> Result<(), UserServiceError> {
@@ -871,164 +1169,39 @@ impl UserService {
         password: Option<String>,
         roles: Vec<RoleType>,
         must_change_password: bool,
+        clearance: &Clearance,
     ) -> Result<UserWithRoles, UserServiceError> {
-        let now = Utc::now();
-
-        let username = username.trim().to_string();
-        let username_chars = username.chars().count();
-        if !(1..=MAX_USER_NAME_CHARS).contains(&username_chars)
-            || username.chars().any(char::is_control)
-        {
-            return Err(UserServiceError::Validation(format!(
-                "Name must contain between 1 and {MAX_USER_NAME_CHARS} characters"
-            )));
-        }
-
-        let email = normalize_user_email(&email).ok_or_else(|| {
-            UserServiceError::Validation("A valid email address is required".to_string())
-        })?;
-
-        if roles.is_empty() {
-            return Err(UserServiceError::Validation(
-                "At least one valid role is required".to_string(),
-            ));
-        }
-
-        let mut role_names = std::collections::HashSet::new();
-        if roles.iter().any(|role| !role_names.insert(role.as_str())) {
-            return Err(UserServiceError::Validation(
-                "Duplicate roles are not allowed".to_string(),
-            ));
-        }
-
-        if must_change_password && password.is_none() {
-            return Err(UserServiceError::Validation(
-                "A temporary password is required when first-login password change is enabled"
-                    .to_string(),
-            ));
-        }
-
-        // Hash password if provided using Argon2 (same as auth_service for consistency)
-        let password_hash = if let Some(pwd) = password {
-            // Validate password complexity
-            crate::auth_service::validate_password_complexity(&pwd)
-                .map_err(|e| UserServiceError::Validation(e.to_string()))?;
-            debug!("Hashing password with Argon2 for user: {}", username);
-            use argon2::PasswordHasher;
-
-            let argon2 = argon2::Argon2::default();
-            let hash = argon2
-                .hash_password(pwd.as_bytes())
-                .map_err(|e| {
-                    error!(
-                        "Failed to hash password with Argon2 for user {}: {}",
-                        username, e
-                    );
-                    UserServiceError::Internal(format!("Failed to hash password: {}", e))
-                })?
-                .to_string();
-            Some(hash)
-        } else {
-            warn!(
-                "No password provided for user: {} - password_hash will be NULL",
-                username
-            );
-            None
-        };
-
+        let new_user = NewUser::prepare(username, email, password, roles, must_change_password)?;
         let transaction = self.db.begin().await?;
-
-        // Resolve every role before writing the user. This both produces a
-        // precise error and prevents a missing role from creating an account
-        // that cannot be administered as intended.
-        let mut resolved_roles = Vec::with_capacity(roles.len());
-        for role_type in roles {
-            let role = temps_entities::roles::Entity::find()
-                .filter(temps_entities::roles::Column::Name.eq(role_type.as_str()))
-                .one(&transaction)
-                .await?
-                .ok_or_else(|| {
-                    UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
-                });
-
-            match role {
-                Ok(role) => resolved_roles.push(role),
-                Err(error) => {
-                    transaction.rollback().await.map_err(|rollback_error| {
-                        UserServiceError::Database {
-                            reason: format!(
-                                "failed to roll back user creation after {error}: {rollback_error}"
-                            ),
-                        }
-                    })?;
-                    return Err(error);
-                }
-            }
-        }
-
-        // The unique index compares case-sensitively; an account an older
-        // release stored as `Someone@…` must still block `someone@…`.
-        if let Some(holder) = other_user_with_email(&transaction, None, &email).await? {
-            warn!(
-                holder_user_id = holder.id,
-                "Refusing to create user: another account already holds the email"
-            );
-            return Err(UserServiceError::EmailTaken { email });
-        }
-
-        // Create the user and all role assignments atomically. If any write
-        // fails, dropping the uncommitted transaction rolls back every write.
-        let new_user = temps_entities::users::ActiveModel {
-            name: Set(username.clone()),
-            email: Set(email.clone()),
-            deleted_at: Set(None),
-            mfa_enabled: Set(false),
-            mfa_secret: Set(None),
-            mfa_recovery_codes: Set(None),
-            password_hash: Set(password_hash),
-            email_verified: Set(false),
-            email_verification_token: Set(None),
-            email_verification_expires: Set(None),
-            password_reset_token: Set(None),
-            password_reset_expires: Set(None),
-            must_change_password: Set(must_change_password),
-            ..Default::default()
-        };
-
-        let user = new_user
-            .insert(&transaction)
-            .await
-            .map_err(|error| email_taken_or(error, &email))?;
-
+        // Creating overwrites nothing an approver read about.
+        confirm::<_, UserServiceError>(clearance, &transaction, String::new).await?;
         // Build the response from the records already resolved inside this
         // transaction. Once commit succeeds there must be no fallible read
         // that can turn a successfully-created account into an HTTP 500.
-        let response_roles = resolved_roles
-            .iter()
-            .cloned()
-            .map(ServiceRole::from)
-            .collect();
-
-        // Assign roles
-        for role in resolved_roles {
-            let new_user_role = temps_entities::user_roles::ActiveModel {
-                user_id: Set(user.id),
-                role_id: Set(role.id),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            };
-
-            new_user_role.insert(&transaction).await?;
-        }
-
+        let (user, roles) = new_user.insert_on(&transaction).await?;
         transaction.commit().await?;
 
         info!("Created new user with id: {}", user.id);
         Ok(UserWithRoles {
             user: ServiceUser::from(user),
-            roles: response_roles,
+            roles: roles.into_iter().map(ServiceRole::from).collect(),
         })
+    }
+
+    /// [`Self::create_user`] inside the caller's transaction, for an account
+    /// that signs in without a password. On an error the caller must not
+    /// commit.
+    pub(crate) async fn create_passwordless_user_on<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        username: String,
+        email: String,
+        role: RoleType,
+    ) -> Result<temps_entities::users::Model, UserServiceError> {
+        let (user, _) = NewUser::prepare(username, email, None, vec![role], false)?
+            .insert_on(conn)
+            .await?;
+        Ok(user)
     }
 
     pub async fn delete_user(
@@ -1052,6 +1225,8 @@ impl UserService {
             return Err(UserServiceError::AlreadyDeleted(user_id));
         }
 
+        lock_admin_removals(&transaction).await?;
+
         // Soft delete the user by setting deleted_at and changing email to prevent duplicates
         let now = Utc::now();
         let deleted_email = deleted_user_email(now.timestamp(), &user.email);
@@ -1061,6 +1236,17 @@ impl UserService {
         user_update.email = Set(deleted_email);
 
         let deleted_user = user_update.update(&transaction).await?;
+        // The row stays, so the networks the account signed in from do not go
+        // with it by themselves. The update above comes first: a sign-in
+        // being remembered now holds the row until its network is stored, and
+        // one that comes later finds the account deleted.
+        user_sign_in_networks::Entity::delete_many()
+            .filter(user_sign_in_networks::Column::UserId.eq(user_id))
+            .exec(&transaction)
+            .await?;
+        // A role the user's sign-in asked for does not wait for them to be
+        // restored.
+        crate::oidc_service::withdraw_role_request(&transaction, user_id).await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id)
             .await
             .map_err(|e| UserServiceError::IngressGrantRevocation {
@@ -1068,6 +1254,7 @@ impl UserService {
                 operation: "deleting the user",
                 reason: e.to_string(),
             })?;
+        crate::approvals::withdraw::withdraw_requests_of(&transaction, user_id).await?;
         transaction.commit().await?;
 
         info!(
@@ -1093,8 +1280,21 @@ impl UserService {
 
         // Delete the user_role entry. Losing a role can take away the
         // permission a Temps-login ingress grant was minted on, so the
-        // user's grants are revoked in the same transaction.
+        // user's grants are revoked in the same transaction. So is a role
+        // request from single sign-on that was waiting: confirming it later
+        // would undo this decision. The user's row lock, which a sign-in
+        // recording a request and a confirmation take, orders the three.
         let transaction = self.db.begin().await?;
+        temps_entities::users::Entity::find_by_id(user_id_val)
+            .select_only()
+            .column(temps_entities::users::Column::Id)
+            .lock_exclusive()
+            .into_tuple::<i32>()
+            .one(&transaction)
+            .await?;
+        if role_type == RoleType::Admin {
+            lock_admin_removals(&transaction).await?;
+        }
         let delete_result = temps_entities::user_roles::Entity::delete_many()
             .filter(temps_entities::user_roles::Column::UserId.eq(user_id_val))
             .filter(temps_entities::user_roles::Column::RoleId.eq(role.id))
@@ -1109,6 +1309,7 @@ impl UserService {
             )));
         }
 
+        crate::oidc_service::withdraw_role_request(&transaction, user_id_val).await?;
         let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id_val)
             .await
             .map_err(|e| UserServiceError::IngressGrantRevocation {
@@ -1156,7 +1357,22 @@ impl UserService {
         user_id: i32,
         email_p: Option<String>,
         name_p: Option<String>,
+        clearance: &Clearance,
     ) -> Result<UserWithRoles, UserServiceError> {
+        self.update_user_details(user_id, email_p, name_p, clearance)
+            .await
+            .map(|updated| updated.user)
+    }
+
+    /// [`Self::update_user`], also saying which address the account had when
+    /// the update changed it, read under the same lock.
+    pub async fn update_user_details(
+        &self,
+        user_id: i32,
+        email_p: Option<String>,
+        name_p: Option<String>,
+        clearance: &Clearance,
+    ) -> Result<UpdatedUser, UserServiceError> {
         // The same rule `create_user` applies to a new username, checked
         // before touching the database.
         let name = name_p
@@ -1185,6 +1401,10 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        confirm::<_, UserServiceError>(clearance, &transaction, || {
+            owner_fingerprint(&existing_user)
+        })
+        .await?;
 
         let email = match email_p {
             Some(requested) if requested != existing_user.email => {
@@ -1241,6 +1461,12 @@ impl UserService {
             }
         }
 
+        // A deleted account has no address in use to speak of, and an older
+        // address corrected to lower case still is the same mailbox.
+        let previous_email = email
+            .is_some()
+            .then(|| existing_user.email.clone())
+            .filter(|previous| !is_deleted && Some(previous.trim().to_lowercase()) != email);
         let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
         if let Some(stored_email) = &stored_email {
             user_update.email = Set(stored_email.clone());
@@ -1269,7 +1495,10 @@ impl UserService {
         transaction.commit().await?;
 
         info!(user_id, email_changed = email.is_some(), "Updated user");
-        Ok(user_with_roles)
+        Ok(UpdatedUser {
+            user: user_with_roles,
+            previous_email,
+        })
     }
 
     /// Reset another user's password to a freshly generated temporary one and
@@ -1281,9 +1510,15 @@ impl UserService {
     /// any pending reset credential (email link or first-login change session)
     /// is cleared, so nothing issued before the reset keeps working. The
     /// password is never logged.
+    ///
+    /// `shown_to` is who approved the reset, if it needed an approval, and is
+    /// shown the password. It is recorded with the password itself: from then
+    /// on that person and this account can never approve for each other.
     pub async fn admin_reset_password(
         &self,
         user_id: i32,
+        shown_to: Option<PasswordRecipient>,
+        clearance: &Clearance,
     ) -> Result<(temps_entities::users::Model, String), UserServiceError> {
         let temporary_password = generate_temporary_password();
 
@@ -1304,6 +1539,8 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        confirm::<_, UserServiceError>(clearance, &transaction, || owner_fingerprint(&user))
+            .await?;
 
         if user.deleted_at.is_some() {
             return Err(UserServiceError::PasswordResetOnDeletedUser { user_id });
@@ -1316,6 +1553,9 @@ impl UserService {
         user_update.password_reset_expires = Set(None);
         user_update.updated_at = Set(Utc::now());
         let updated_user = user_update.update(&transaction).await?;
+        if let Some(recipient) = shown_to {
+            recipient.record(&transaction, user_id).await?;
+        }
 
         temps_entities::sessions::Entity::delete_many()
             .filter(temps_entities::sessions::Column::UserId.eq(user_id))
@@ -1330,6 +1570,7 @@ impl UserService {
                 operation: "resetting the password",
                 reason: e.to_string(),
             })?;
+        crate::approvals::withdraw::withdraw_requests_of(&transaction, user_id).await?;
 
         transaction.commit().await?;
 
@@ -1350,10 +1591,13 @@ impl UserService {
     ///
     /// Refuses a deleted user (restore them first) and a user with no
     /// factor at all, so an administrator who picked the wrong account is
-    /// told so instead of silently signing that user out everywhere.
+    /// told so instead of silently signing that user out everywhere. Refuses
+    /// the only administrator with a second factor while both rules are on:
+    /// nobody could sign in to turn one of them off.
     pub async fn admin_reset_mfa(
         &self,
         user_id: i32,
+        clearance: &Clearance,
     ) -> Result<ClearedMfaEnrollment, UserServiceError> {
         let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
@@ -1361,12 +1605,23 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        confirm::<_, UserServiceError>(clearance, &transaction, || owner_fingerprint(&user))
+            .await?;
 
         if user.deleted_at.is_some() {
             return Err(UserServiceError::MfaResetOnDeletedUser { user_id });
         }
         if !user.mfa_enabled {
             return Err(UserServiceError::MfaNotEnrolled { user_id });
+        }
+        // Held for the reason `verify_and_disable_mfa` holds them.
+        let settings = crate::auth_service::hold_settings_on(&transaction).await?;
+        if crate::auth_service::needs_to_keep_mfa_on(&transaction, &settings, user_id).await? {
+            // Two administrators resetting each other: the second sees the first.
+            lock_admin_removals(&transaction).await?;
+            if !temps_config::another_administrator_has_mfa(&transaction, user_id).await? {
+                return Err(UserServiceError::LastAdministratorWithMfa { user_id });
+            }
         }
 
         let cleared = clear_mfa_enrollment(&transaction, user).await?;
@@ -1387,16 +1642,67 @@ impl UserService {
     /// Restore then refuses with [`UserServiceError::RestoreEmailTaken`] and
     /// changes nothing: the other account keeps its address. An administrator
     /// can give the deleted user a different email and restore again.
-    pub async fn restore_user(&self, user_id: i32) -> Result<UserWithRoles, UserServiceError> {
+    pub async fn restore_user(
+        &self,
+        user_id: i32,
+        clearance: &Clearance,
+    ) -> Result<UserWithRoles, UserServiceError> {
+        Self::restore_in(self.db.as_ref(), user_id, clearance).await
+    }
+
+    /// The deleted accounts that held `email` when they were deleted, for an
+    /// operator on the host who knows the address and not the ID.
+    pub async fn deleted_users_with_email(
+        db: &DatabaseConnection,
+        email: &str,
+    ) -> Result<Vec<temps_entities::users::Model>, UserServiceError> {
+        let Some(email) = normalize_user_email(email) else {
+            return Ok(Vec::new());
+        };
+        // The stored address carries the moment of the delete in front, so
+        // the query narrows by its end and each row is then decoded.
+        let candidates = temps_entities::users::Entity::find()
+            .filter(temps_entities::users::Column::DeletedAt.is_not_null())
+            .filter(temps_entities::users::Column::Email.ends_with(email.as_str()))
+            .order_by_asc(temps_entities::users::Column::Id)
+            .all(db)
+            .await?;
+        Ok(candidates
+            .into_iter()
+            .filter(|user| {
+                user.deleted_at
+                    .and_then(|deleted_at| {
+                        original_email_of_deleted_user(&user.email, deleted_at.timestamp())
+                    })
+                    .is_some_and(|original| original == email)
+            })
+            .collect())
+    }
+
+    /// [`Self::restore_user`] without a running server, for a host command.
+    pub async fn restore_deleted_user(
+        db: &DatabaseConnection,
+        user_id: i32,
+    ) -> Result<UserWithRoles, UserServiceError> {
+        Self::restore_in(db, user_id, &Clearance::Settled).await
+    }
+
+    async fn restore_in(
+        db: &DatabaseConnection,
+        user_id: i32,
+        clearance: &Clearance,
+    ) -> Result<UserWithRoles, UserServiceError> {
         // The row lock serializes this with a concurrent delete or restore of
         // the same user; the unique index on `users.email` settles a race
         // with another account claiming the address.
-        let transaction = self.db.begin().await?;
+        let transaction = db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
             .lock_exclusive()
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        confirm::<_, UserServiceError>(clearance, &transaction, || owner_fingerprint(&user))
+            .await?;
 
         let Some(deleted_at) = user.deleted_at else {
             return Err(UserServiceError::NotDeleted(user_id));
@@ -1452,6 +1758,28 @@ impl UserService {
         user_id: i32,
         current_password: Option<&str>,
     ) -> Result<MfaSetupData, UserServiceError> {
+        self.setup_mfa_with(user_id, MfaSetupReauth::CurrentPassword(current_password))
+            .await
+    }
+
+    /// [`Self::setup_mfa`] for a user who has just signed in through single
+    /// sign-on and must enrol before their sign-in completes: the identity
+    /// provider's sign-in, held as a pending challenge, stands in for the
+    /// password re-check. Callers verify that challenge first.
+    pub(crate) async fn setup_mfa_at_sso_sign_in(
+        &self,
+        user_id: i32,
+        challenge_token: &str,
+    ) -> Result<MfaSetupData, UserServiceError> {
+        self.setup_mfa_with(user_id, MfaSetupReauth::SsoSignInChallenge(challenge_token))
+            .await
+    }
+
+    async fn setup_mfa_with(
+        &self,
+        user_id: i32,
+        reauth: MfaSetupReauth<'_>,
+    ) -> Result<MfaSetupData, UserServiceError> {
         // Serialize setup per user and cap total Argon2 work across accounts.
         // This guard is acquired before any database or CPU work so repeated
         // requests cannot amplify password hashing for one account.
@@ -1471,8 +1799,15 @@ impl UserService {
 
         // Re-authenticate via current password before generating any new
         // credentials. Accounts with no password set (SSO-only) skip this
-        // check entirely — there is nothing to re-verify.
-        if let Some(hash) = &initial_user.password_hash {
+        // check entirely — there is nothing to re-verify, and so does an
+        // enrolment the caller holds a fresh SSO sign-in challenge for.
+        let current_password = match reauth {
+            MfaSetupReauth::CurrentPassword(current_password) => Some(current_password),
+            MfaSetupReauth::SsoSignInChallenge(_) => None,
+        };
+        if let (Some(current_password), Some(hash)) =
+            (current_password, &initial_user.password_hash)
+        {
             let provided = current_password
                 .filter(|p| !p.is_empty())
                 .ok_or(UserServiceError::CurrentPasswordRequired { user_id })?;
@@ -1519,6 +1854,52 @@ impl UserService {
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
         if user.mfa_enabled {
             return Err(UserServiceError::MfaAlreadyEnabled(user_id));
+        }
+        // An enrolment authorized by a single sign-on challenge writes only
+        // while that challenge is still live: waiting for the setup permit
+        // and generating the candidate take time, and a challenge revoked
+        // (a link reset, a provider teardown) or expired meanwhile no longer
+        // authorizes anything. The challenge row is held `FOR SHARE` until
+        // this commits: a revocation that deletes it first is waited for and
+        // the row is then gone, and one that comes later waits for this
+        // commit. That holds whether or not the revocation takes the user
+        // lock (provider teardown does not).
+        if let MfaSetupReauth::SsoSignInChallenge(token) = reauth {
+            let challenge = temps_entities::sessions::Entity::find()
+                .filter(
+                    temps_entities::sessions::Column::SessionToken
+                        .eq(crate::auth_service::stored_session_token(token)),
+                )
+                .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+                .filter(temps_entities::sessions::Column::MfaPending.eq(true))
+                .lock_shared()
+                .one(&transaction)
+                .await?
+                // Expiry is judged once the lock is held: the read can wait
+                // on a revocation that then rolls back, and a cutoff taken
+                // before that wait would accept a challenge that expired
+                // during it.
+                .filter(|challenge| challenge.expires_at > Utc::now());
+            let Some(challenge) = challenge else {
+                warn!(
+                    user_id,
+                    "MFA enrolment refused: its single sign-on challenge ended while the second factor was prepared"
+                );
+                return Err(UserServiceError::SsoChallengeEnded { user_id });
+            };
+            // A password challenge also stands on the rule for
+            // administrators, which may have been turned on, or come to cover
+            // this user, while the second factor was prepared.
+            if !crate::auth_service::opened_by_sso(&challenge)
+                && crate::auth_service::password_may_not_set_up_mfa_on(&transaction, user_id)
+                    .await?
+            {
+                warn!(
+                    user_id,
+                    "MFA enrolment refused: administrators may not set up a second factor with a password alone"
+                );
+                return Err(UserServiceError::PasswordMfaSetupForbidden { user_id });
+            }
         }
 
         // Only the encrypted seed is persisted; the plaintext goes back to the
@@ -1706,49 +2087,62 @@ impl UserService {
         }
     }
 
-    async fn disable_mfa(&self, user_id: i32) -> Result<(), UserServiceError> {
+    /// Turn off the user's own second factor, given a valid code for it.
+    pub async fn verify_and_disable_mfa(
+        &self,
+        user_id: i32,
+        code: &str,
+    ) -> Result<(), UserServiceError> {
+        // One transaction, so a refusal spends no recovery code.
         let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
             .lock_exclusive()
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
-
-        let mut user_update: temps_entities::users::ActiveModel = user.into();
-        user_update.mfa_secret = Set(None);
-        user_update.mfa_enabled = Set(false);
-        user_update.mfa_recovery_codes = Set(None);
-
-        user_update.update(&transaction).await?;
-
-        temps_entities::sessions::Entity::update_many()
-            .col_expr(
-                temps_entities::sessions::Column::StepUpExpiresAt,
-                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<Utc>>::None),
-            )
-            .filter(temps_entities::sessions::Column::UserId.eq(user_id))
-            .exec(&transaction)
-            .await?;
-        transaction.commit().await?;
-
-        Ok(())
-    }
-
-    pub async fn verify_and_disable_mfa(
-        &self,
-        user_id: i32,
-        code: &str,
-    ) -> Result<(), UserServiceError> {
-        // First verify the code
-        if !self.verify_mfa_code(user_id, code).await? {
+        // Held, so that a save that starts to require a second factor either
+        // is seen here or sees this one gone.
+        let settings = crate::auth_service::hold_settings_on(&transaction).await?;
+        if crate::auth_service::needs_to_keep_mfa_on(&transaction, &settings, user_id).await? {
+            return Err(UserServiceError::MfaNeededToSignIn { user_id });
+        }
+        if !self
+            .verify_mfa_code_in_transaction(&transaction, user_id, code)
+            .await?
+        {
+            // Committed, so the wrong code counts towards the lockout.
+            transaction.commit().await?;
             return Err(UserServiceError::Validation(
                 "Invalid verification code".to_string(),
             ));
         }
-
-        // If verification succeeds, disable MFA
-        self.disable_mfa(user_id).await
+        disable_mfa_in(&transaction, user).await?;
+        transaction.commit().await?;
+        Ok(())
     }
+}
+
+/// Clear the user's second factor and every recent verification made with it.
+async fn disable_mfa_in(
+    transaction: &DatabaseTransaction,
+    user: temps_entities::users::Model,
+) -> Result<(), sea_orm::DbErr> {
+    let user_id = user.id;
+    let mut user_update: temps_entities::users::ActiveModel = user.into();
+    user_update.mfa_secret = Set(None);
+    user_update.mfa_enabled = Set(false);
+    user_update.mfa_recovery_codes = Set(None);
+    user_update.update(transaction).await?;
+
+    temps_entities::sessions::Entity::update_many()
+        .col_expr(
+            temps_entities::sessions::Column::StepUpExpiresAt,
+            sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<Utc>>::None),
+        )
+        .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+        .exec(transaction)
+        .await?;
+    Ok(())
 }
 
 /// A duplicate email on insert is the caller's to fix, not a database
@@ -1762,6 +2156,181 @@ fn email_taken_or(error: sea_orm::DbErr, email: &str) -> UserServiceError {
         }
     } else {
         error.into()
+    }
+}
+
+/// An account checked and ready to be written.
+struct NewUser {
+    username: String,
+    email: String,
+    password_hash: Option<String>,
+    roles: Vec<RoleType>,
+    must_change_password: bool,
+}
+
+impl NewUser {
+    /// Check what the caller asked for and hash the password, which takes
+    /// long enough to keep out of the transaction that writes the account.
+    fn prepare(
+        username: String,
+        email: String,
+        password: Option<String>,
+        roles: Vec<RoleType>,
+        must_change_password: bool,
+    ) -> Result<Self, UserServiceError> {
+        let username = username.trim().to_string();
+        let username_chars = username.chars().count();
+        if !(1..=MAX_USER_NAME_CHARS).contains(&username_chars)
+            || username.chars().any(char::is_control)
+        {
+            return Err(UserServiceError::Validation(format!(
+                "Name must contain between 1 and {MAX_USER_NAME_CHARS} characters"
+            )));
+        }
+
+        let email = normalize_user_email(&email).ok_or_else(|| {
+            UserServiceError::Validation("A valid email address is required".to_string())
+        })?;
+
+        if roles.is_empty() {
+            return Err(UserServiceError::Validation(
+                "At least one valid role is required".to_string(),
+            ));
+        }
+
+        let mut role_names = std::collections::HashSet::new();
+        if roles.iter().any(|role| !role_names.insert(role.as_str())) {
+            return Err(UserServiceError::Validation(
+                "Duplicate roles are not allowed".to_string(),
+            ));
+        }
+
+        if must_change_password && password.is_none() {
+            return Err(UserServiceError::Validation(
+                "A temporary password is required when first-login password change is enabled"
+                    .to_string(),
+            ));
+        }
+
+        // Hash password if provided using Argon2 (same as auth_service for consistency)
+        let password_hash = if let Some(pwd) = password {
+            // Validate password complexity
+            crate::auth_service::validate_password_complexity(&pwd)
+                .map_err(|e| UserServiceError::Validation(e.to_string()))?;
+            debug!("Hashing password with Argon2 for user: {}", username);
+            use argon2::PasswordHasher;
+
+            let argon2 = argon2::Argon2::default();
+            let hash = argon2
+                .hash_password(pwd.as_bytes())
+                .map_err(|e| {
+                    error!(
+                        "Failed to hash password with Argon2 for user {}: {}",
+                        username, e
+                    );
+                    UserServiceError::Internal(format!("Failed to hash password: {}", e))
+                })?
+                .to_string();
+            Some(hash)
+        } else {
+            warn!(
+                "No password provided for user: {} - password_hash will be NULL",
+                username
+            );
+            None
+        };
+
+        Ok(Self {
+            username,
+            email,
+            password_hash,
+            roles,
+            must_change_password,
+        })
+    }
+
+    /// Write the account and its roles through `conn`. The caller's
+    /// transaction makes it all or nothing: on an error it must not commit.
+    async fn insert_on<C: sea_orm::ConnectionTrait>(
+        self,
+        conn: &C,
+    ) -> Result<
+        (
+            temps_entities::users::Model,
+            Vec<temps_entities::roles::Model>,
+        ),
+        UserServiceError,
+    > {
+        let Self {
+            username,
+            email,
+            password_hash,
+            roles,
+            must_change_password,
+        } = self;
+        let now = Utc::now();
+
+        // Resolve every role before writing the user. This both produces a
+        // precise error and prevents a missing role from creating an account
+        // that cannot be administered as intended.
+        let mut resolved_roles = Vec::with_capacity(roles.len());
+        for role_type in roles {
+            let role = temps_entities::roles::Entity::find()
+                .filter(temps_entities::roles::Column::Name.eq(role_type.as_str()))
+                .one(conn)
+                .await?
+                .ok_or_else(|| {
+                    UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
+                })?;
+            resolved_roles.push(role);
+        }
+
+        // The unique index compares case-sensitively; an account an older
+        // release stored as `Someone@…` must still block `someone@…`.
+        if let Some(holder) = other_user_with_email(conn, None, &email).await? {
+            warn!(
+                holder_user_id = holder.id,
+                "Refusing to create user: another account already holds the email"
+            );
+            return Err(UserServiceError::EmailTaken { email });
+        }
+
+        let new_user = temps_entities::users::ActiveModel {
+            name: Set(username.clone()),
+            email: Set(email.clone()),
+            deleted_at: Set(None),
+            mfa_enabled: Set(false),
+            mfa_secret: Set(None),
+            mfa_recovery_codes: Set(None),
+            password_hash: Set(password_hash),
+            email_verified: Set(false),
+            email_verification_token: Set(None),
+            email_verification_expires: Set(None),
+            password_reset_token: Set(None),
+            password_reset_expires: Set(None),
+            must_change_password: Set(must_change_password),
+            ..Default::default()
+        };
+
+        let user = new_user
+            .insert(conn)
+            .await
+            .map_err(|error| email_taken_or(error, &email))?;
+
+        // Assign roles
+        for role in &resolved_roles {
+            let new_user_role = temps_entities::user_roles::ActiveModel {
+                user_id: Set(user.id),
+                role_id: Set(role.id),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+
+            new_user_role.insert(conn).await?;
+        }
+
+        Ok((user, resolved_roles))
     }
 }
 
@@ -1827,6 +2396,9 @@ async fn user_with_roles_in<C: sea_orm::ConnectionTrait>(
         roles: roles.into_iter().map(|r| r.into()).collect(),
     })
 }
+
+mod sessions;
+pub use sessions::UserSessionView;
 
 #[cfg(test)]
 mod tests {
@@ -1906,12 +2478,15 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             }]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_errors([DbErr::Custom("connection reset".to_string())])
             .into_connection();
         let db = Arc::new(db);
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
-        let result = service.assign_role_returning_user(7, RoleType::Admin).await;
+        let result = service
+            .assign_role_returning_user(7, RoleType::Admin, &Clearance::Settled)
+            .await;
         assert!(result.is_err(), "a failed read-back is reported");
 
         drop(service);
@@ -1941,6 +2516,7 @@ mod tests {
             .append_query_results([vec![role(RoleType::Admin)]])
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![grant.clone()]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_results([vec![user(false, None)]])
             .append_query_results([vec![grant]])
             .append_query_results([vec![role(RoleType::Admin)]])
@@ -1948,12 +2524,150 @@ mod tests {
         let service = UserService::new(Arc::new(db), crate::mfa_guard::test_support::encryption());
 
         let updated = service
-            .assign_role_returning_user(7, RoleType::Admin)
+            .assign_role_returning_user(7, RoleType::Admin, &Clearance::Settled)
             .await
             .unwrap();
         assert_eq!(updated.user.id, 7);
         assert_eq!(updated.roles.len(), 1);
         assert_eq!(updated.roles[0].id, 1);
+    }
+
+    fn held_role(id: i32, role_type: RoleType) -> temps_entities::user_roles::Model {
+        let given = Utc::now() - chrono::Duration::days(90);
+        temps_entities::user_roles::Model {
+            id,
+            user_id: 7,
+            role_id: role(role_type).id,
+            created_at: given,
+            updated_at: given,
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_role_gives_the_new_one_and_takes_the_others_in_one_transaction() {
+        let deleted = MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let new = held_role(12, RoleType::Admin);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![(
+                held_role(11, RoleType::User),
+                Some(role(RoleType::User)),
+            )]])
+            .append_query_results([vec![new.clone()]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![new]])
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_exec_results([deleted.clone(), deleted.clone(), deleted])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+
+        let (updated, removed) = service
+            .replace_roles_returning_user(7, RoleType::Admin, &Clearance::Settled)
+            .await
+            .expect("replaced");
+        assert_eq!(updated.roles.len(), 1);
+        assert_eq!(removed, ["user"]);
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service was the only other owner");
+        let log = format!("{:?}", db.into_transaction_log());
+        let inserted = log.find("INSERT INTO").expect("the new role is given");
+        let taken = log.find("DELETE FROM").expect("the old role is taken");
+        assert!(inserted < taken, "{log}");
+        assert_eq!(log.matches("COMMIT").count(), 1, "{log}");
+        assert!(log.contains("FOR UPDATE"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn replacing_a_role_with_itself_keeps_the_date_it_was_given() {
+        // How long an administrator has been one decides whether they may
+        // approve, so the row must not be written again.
+        let kept = held_role(11, RoleType::Admin);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![(kept.clone(), Some(role(RoleType::Admin)))]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![kept]])
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+
+        let (_, removed) = service
+            .replace_roles_returning_user(7, RoleType::Admin, &Clearance::Settled)
+            .await
+            .expect("nothing to do");
+        assert!(removed.is_empty());
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service was the only other owner");
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(
+            !log.contains("INSERT") && !log.contains(r#"DELETE FROM \"user_roles\""#),
+            "{log}"
+        );
+        // Deciding the role withdraws what single sign-on asked for, though.
+        assert!(
+            log.contains(r#"DELETE FROM \"sso_role_elevations\""#),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_the_admin_role_withdraws_a_role_request_and_holds_off_other_removals() {
+        let done = MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let new = held_role(12, RoleType::User);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::User)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![(
+                held_role(11, RoleType::Admin),
+                Some(role(RoleType::Admin)),
+            )]])
+            .append_query_results([vec![new.clone()]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![new]])
+            .append_query_results([vec![role(RoleType::User)]])
+            .append_exec_results([done.clone(), done.clone(), done])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+
+        let (_, removed) = service
+            .replace_roles_returning_user(7, RoleType::User, &Clearance::Settled)
+            .await
+            .expect("replaced");
+        assert_eq!(removed, ["admin"]);
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service was the only other owner");
+        let log = format!("{:?}", db.into_transaction_log());
+        let locked = log
+            .find("FOR NO KEY UPDATE")
+            .expect("other removals of an administrator wait");
+        let taken = log
+            .find(r#"DELETE FROM \"user_roles\""#)
+            .expect("the role is taken");
+        assert!(locked < taken, "{log}");
+        assert!(
+            log.contains(r#"DELETE FROM \"sso_role_elevations\""#),
+            "{log}"
+        );
+        assert_eq!(log.matches("COMMIT").count(), 1, "{log}");
     }
 
     #[test]
@@ -1981,6 +2695,7 @@ mod tests {
                 None,
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await;
         assert!(matches!(blank_name, Err(UserServiceError::Validation(_))));
@@ -1992,6 +2707,7 @@ mod tests {
                 None,
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await;
         assert!(matches!(
@@ -2014,6 +2730,7 @@ mod tests {
                 None,
                 vec![],
                 false,
+                &Clearance::Settled,
             )
             .await;
 
@@ -2034,6 +2751,7 @@ mod tests {
                 None,
                 vec![RoleType::User, RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await;
 
@@ -2056,6 +2774,7 @@ mod tests {
                 None,
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await;
 
@@ -2099,6 +2818,7 @@ mod tests {
                 None,
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await;
 
@@ -2148,6 +2868,7 @@ mod tests {
                 None,
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await
             .expect("committed user should be returned without another query");
@@ -2514,7 +3235,9 @@ mod tests {
         );
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
-        let result = service.admin_reset_password(7).await;
+        let result = service
+            .admin_reset_password(7, None, &Clearance::Settled)
+            .await;
         assert!(matches!(
             result,
             Err(UserServiceError::PasswordResetOnDeletedUser { user_id: 7 })
@@ -2535,26 +3258,20 @@ mod tests {
     async fn disabling_mfa_clears_every_session_elevation() {
         let enabled = user(true, None);
         let disabled = user(false, None);
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![enabled], vec![disabled]])
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 2,
-                }])
-                .into_connection(),
-        );
-        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
-
-        service
-            .disable_mfa(7)
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![disabled]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 2,
+            }])
+            .into_connection();
+        let transaction = db.begin().await.unwrap();
+        disable_mfa_in(&transaction, enabled)
             .await
             .expect("MFA disable should clear elevations");
+        transaction.commit().await.unwrap();
 
-        drop(service);
-        let log = Arc::try_unwrap(db)
-            .expect("service released the database")
-            .into_transaction_log();
+        let log = db.into_transaction_log();
         let statements: Vec<_> = log
             .iter()
             .flat_map(|transaction| transaction.statements())
@@ -2749,7 +3466,10 @@ mod tests {
         }
 
         let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
-        let cleared = service.admin_reset_mfa(users[0].0).await.unwrap();
+        let cleared = service
+            .admin_reset_mfa(users[0].0, &Clearance::Settled)
+            .await
+            .unwrap();
         assert_eq!(cleared.sessions_revoked, 1);
         assert!(
             crate::ingress_grants::test_support::is_revoked(&db.db, users[0].1).await,
@@ -2926,6 +3646,65 @@ mod tests {
         }
     }
 
+    /// Deleting an account only marks it, so the networks it signed in from
+    /// are deleted with it here and not by the database. Another account that
+    /// signed in from the same network keeps its own.
+    #[tokio::test]
+    async fn deleting_a_user_forgets_the_networks_they_signed_in_from() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let mut ids = Vec::new();
+        for email in ["leaving@example.test", "staying@example.test"] {
+            let created = service
+                .create_user(
+                    "Administrator".to_string(),
+                    email.to_string(),
+                    Some("Password123!".to_string()),
+                    vec![RoleType::Admin],
+                    false,
+                    &Clearance::Settled,
+                )
+                .await
+                .unwrap();
+            ids.push(created.user.id);
+            user_sign_in_networks::Entity::insert(user_sign_in_networks::ActiveModel {
+                user_id: Set(created.user.id),
+                network_key: Set("as64500:PT".to_string()),
+                first_seen_at: Set(Utc::now()),
+                last_seen_at: Set(Utc::now()),
+            })
+            .exec_without_returning(db.db.as_ref())
+            .await
+            .unwrap();
+        }
+
+        service.delete_user(ids[0]).await.unwrap();
+
+        let kept: Vec<i32> = user_sign_in_networks::Entity::find()
+            .all(db.db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|network| network.user_id)
+            .collect();
+        assert_eq!(kept, [ids[1]]);
+        // Restored, the account has no known network until it signs in again.
+        service
+            .restore_user(ids[0], &Clearance::Settled)
+            .await
+            .unwrap();
+        assert_eq!(
+            user_sign_in_networks::Entity::find()
+                .all(db.db.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn restoring_a_deleted_user_puts_back_their_original_email() {
         let Some(db) = email_update_db().await else {
@@ -2940,6 +3719,7 @@ mod tests {
                 Some("Password123!".to_string()),
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await
             .unwrap();
@@ -2948,7 +3728,10 @@ mod tests {
         let deleted = service.delete_user(user_id).await.unwrap();
         assert_ne!(deleted.email, "restored@example.test");
 
-        let restored = service.restore_user(user_id).await.unwrap();
+        let restored = service
+            .restore_user(user_id, &Clearance::Settled)
+            .await
+            .unwrap();
         assert_eq!(restored.user.email, "restored@example.test");
         assert!(restored.user.deleted_at.is_none());
         assert_eq!(restored.roles.len(), 1, "roles survive the round trip");
@@ -2969,6 +3752,7 @@ mod tests {
                 Some("Password123!".to_string()),
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await;
         assert!(
@@ -2991,6 +3775,7 @@ mod tests {
                 Some("Password123!".to_string()),
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await
             .unwrap();
@@ -3004,6 +3789,7 @@ mod tests {
                 Some("Password123!".to_string()),
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await
             .unwrap();
@@ -3014,7 +3800,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let result = service.restore_user(original.user.id).await;
+        let result = service
+            .restore_user(original.user.id, &Clearance::Settled)
+            .await;
         assert!(
             matches!(
                 &result,
@@ -3064,7 +3852,7 @@ mod tests {
         .await
         .unwrap();
 
-        let result = service.restore_user(deleted.id).await;
+        let result = service.restore_user(deleted.id, &Clearance::Settled).await;
         assert!(
             matches!(
                 &result,
@@ -3103,7 +3891,10 @@ mod tests {
         .await
         .unwrap();
 
-        let restored = service.restore_user(deleted.id).await.unwrap();
+        let restored = service
+            .restore_user(deleted.id, &Clearance::Settled)
+            .await
+            .unwrap();
 
         assert!(restored.user.deleted_at.is_none());
         assert_eq!(restored.user.email, legacy, "not stripped to legacy@...");
@@ -3144,7 +3935,7 @@ mod tests {
         .await
         .unwrap();
 
-        let result = service.restore_user(deleted.id).await;
+        let result = service.restore_user(deleted.id, &Clearance::Settled).await;
         assert!(
             matches!(
                 &result,
@@ -3184,6 +3975,7 @@ mod tests {
                     Some("Password123!".to_string()),
                     vec![RoleType::User],
                     false,
+                    &Clearance::Settled,
                 )
                 .await
                 .unwrap();
@@ -3191,7 +3983,12 @@ mod tests {
             service.delete_user(user_id).await.unwrap();
 
             let edited = service
-                .update_user(user_id, Some(replacement.to_string()), None)
+                .update_user(
+                    user_id,
+                    Some(replacement.to_string()),
+                    None,
+                    &Clearance::Settled,
+                )
                 .await
                 .unwrap();
             assert!(edited.user.deleted_at.is_some());
@@ -3200,7 +3997,10 @@ mod tests {
                 "a deleted account does not hold the plain address"
             );
 
-            let restored = service.restore_user(user_id).await.unwrap();
+            let restored = service
+                .restore_user(user_id, &Clearance::Settled)
+                .await
+                .unwrap();
             assert!(restored.user.deleted_at.is_none());
             restored_emails.push(restored.user.email);
         }
@@ -3228,7 +4028,12 @@ mod tests {
         let before = stored_user(&db, deleted_id).await;
 
         let error = service
-            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .update_user(
+                deleted_id,
+                Some("alice@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await
             .expect_err("the stored form collides with the active account");
 
@@ -3251,10 +4056,18 @@ mod tests {
 
         // The deleted account still comes back with its own address, and the
         // requested one was free all along.
-        let restored = service.restore_user(deleted_id).await.unwrap();
+        let restored = service
+            .restore_user(deleted_id, &Clearance::Settled)
+            .await
+            .unwrap();
         assert_eq!(restored.user.email, "gone@example.test");
         let edited = service
-            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .update_user(
+                deleted_id,
+                Some("alice@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await
             .unwrap();
         assert_eq!(edited.user.email, "alice@example.test");
@@ -3277,6 +4090,7 @@ mod tests {
                 Some("Password123!".to_string()),
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await
             .unwrap();
@@ -3309,7 +4123,10 @@ mod tests {
             "stored {:?}",
             deleted.email
         );
-        let restored = service.restore_user(user_id).await.unwrap();
+        let restored = service
+            .restore_user(user_id, &Clearance::Settled)
+            .await
+            .unwrap();
         assert_eq!(restored.user.email, "new@example.test");
     }
 
@@ -3342,6 +4159,7 @@ mod tests {
                 Some("Password123!".to_string()),
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await
             .unwrap_or_else(|error| panic!("creating {email} failed: {error:?}"))
@@ -3376,7 +4194,12 @@ mod tests {
         let mover_before = stored_user(&db, mover).await;
 
         let result = service
-            .update_user(mover, Some("holder@example.test".to_string()), None)
+            .update_user(
+                mover,
+                Some("holder@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await;
 
         assert!(
@@ -3410,7 +4233,7 @@ mod tests {
 
         for variant in ["HOLDER@example.test", "Holder@Example.Test"] {
             let result = service
-                .update_user(mover, Some(variant.to_string()), None)
+                .update_user(mover, Some(variant.to_string()), None, &Clearance::Settled)
                 .await;
             assert!(
                 matches!(&result, Err(UserServiceError::EmailTaken { .. })),
@@ -3443,7 +4266,12 @@ mod tests {
             "   ",
         ] {
             let result = service
-                .update_user(user_id, Some(invalid.to_string()), None)
+                .update_user(
+                    user_id,
+                    Some(invalid.to_string()),
+                    None,
+                    &Clearance::Settled,
+                )
                 .await;
             assert!(
                 matches!(&result, Err(UserServiceError::Validation(_))),
@@ -3473,6 +4301,7 @@ mod tests {
                 user_id,
                 Some("  New.Address@Example.Test  ".to_string()),
                 None,
+                &Clearance::Settled,
             )
             .await
             .expect("a valid address is accepted");
@@ -3487,7 +4316,12 @@ mod tests {
         // Re-stating the account's own address in another case is not a
         // conflict with itself.
         let same = service
-            .update_user(user_id, Some("NEW.ADDRESS@EXAMPLE.TEST".to_string()), None)
+            .update_user(
+                user_id,
+                Some("NEW.ADDRESS@EXAMPLE.TEST".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await
             .expect("an account may restate its own address");
         assert_eq!(same.user.email, "new.address@example.test");
@@ -3540,7 +4374,12 @@ mod tests {
 
         // A name-only edit, with and without the unchanged email resent.
         service
-            .update_user(upper, None, Some("Upper Renamed".to_string()))
+            .update_user(
+                upper,
+                None,
+                Some("Upper Renamed".to_string()),
+                &Clearance::Settled,
+            )
             .await
             .expect("an edit that does not touch the email still works");
         service
@@ -3548,6 +4387,7 @@ mod tests {
                 upper,
                 Some("SHARED@example.test".to_string()),
                 Some("Upper Renamed Again".to_string()),
+                &Clearance::Settled,
             )
             .await
             .expect("resending the stored email unchanged is not an email change");
@@ -3561,7 +4401,12 @@ mod tests {
         // Moving the mixed-case row onto its twin's exact address is a
         // collision, not a normalization: refused, nothing written.
         let result = service
-            .update_user(upper, Some("shared@example.test".to_string()), None)
+            .update_user(
+                upper,
+                Some("shared@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await;
         assert!(
             matches!(&result, Err(UserServiceError::EmailTaken { email }) if email == "shared@example.test"),
@@ -3575,7 +4420,12 @@ mod tests {
         // And a third account cannot join them, by update or by create.
         let third = create_account(&service, "Third", "third@example.test").await;
         let result = service
-            .update_user(third, Some("Shared@Example.Test".to_string()), None)
+            .update_user(
+                third,
+                Some("Shared@Example.Test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await;
         assert!(
             matches!(&result, Err(UserServiceError::EmailTaken { .. })),
@@ -3597,11 +4447,32 @@ mod tests {
         let solo = insert_legacy_account(&db, "Solo", "Solo@Example.test").await;
 
         let updated = service
-            .update_user(solo, Some("solo@example.test".to_string()), None)
+            .update_user_details(
+                solo,
+                Some("solo@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await
             .expect("an address only this account holds is free for it to take");
-        assert_eq!(updated.user.email, "solo@example.test");
+        assert_eq!(updated.user.user.email, "solo@example.test");
         assert_eq!(stored_user(&db, solo).await.email, "solo@example.test");
+        // The same mailbox: nobody is told that their address was replaced.
+        assert_eq!(updated.previous_email, None);
+
+        let replaced = service
+            .update_user_details(
+                solo,
+                Some("other@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            replaced.previous_email.as_deref(),
+            Some("solo@example.test")
+        );
     }
 
     /// Reproduces the create side of #2448's case problem: `create_user`
@@ -3623,6 +4494,7 @@ mod tests {
                 Some("Password123!".to_string()),
                 vec![RoleType::User],
                 false,
+                &Clearance::Settled,
             )
             .await;
         assert!(
@@ -3655,7 +4527,12 @@ mod tests {
         let bystander_before = stored_user(&db, bystander).await;
 
         service
-            .update_user(mover, Some("moved@example.test".to_string()), None)
+            .update_user(
+                mover,
+                Some("moved@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await
             .expect("an unused address is free to take");
 
@@ -3668,7 +4545,12 @@ mod tests {
 
         // The address the mover left is free for the bystander to take.
         service
-            .update_user(bystander, Some("mover@example.test".to_string()), None)
+            .update_user(
+                bystander,
+                Some("mover@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await
             .expect("a released address can be claimed");
         assert_eq!(
@@ -3687,7 +4569,12 @@ mod tests {
         let service = user_service_with_roles(&db).await;
 
         let result = service
-            .update_user(987_654, Some("ghost@example.test".to_string()), None)
+            .update_user(
+                987_654,
+                Some("ghost@example.test".to_string()),
+                None,
+                &Clearance::Settled,
+            )
             .await;
         assert!(
             matches!(&result, Err(UserServiceError::NotFound(message)) if message.contains("987654")),

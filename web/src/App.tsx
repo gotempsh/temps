@@ -39,6 +39,11 @@ import {
 } from 'react-router'
 import { toast, Toaster } from 'sonner'
 import { gitProviderSetupPath, problemSetupPath } from '@/lib/api-problem'
+import {
+  approvalRequiredToast,
+  isApprovalRequired,
+  isApprovalsQuery,
+} from '@/lib/approvals'
 import { useScrollToLinkedSection } from '@/hooks/useOpenSectionFromHash'
 import {
   nodeCapabilityQueryKey,
@@ -74,6 +79,7 @@ import {
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
 import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
+import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
 import { ProtectedLayout } from './components/layout/ProtectedLayout'
 import SandboxPreviewAccess from './pages/SandboxPreviewAccess'
@@ -446,6 +452,16 @@ const ShieldProposalsPage = lazy(() =>
     default: m.ShieldProposalsPage,
   }))
 )
+const ApprovalRequestsPage = lazy(() =>
+  import('./pages/settings/ApprovalRequestsPage').then((m) => ({
+    default: m.ApprovalRequestsPage,
+  }))
+)
+const ApprovalSettingsPage = lazy(() =>
+  import('./pages/settings/ApprovalSettingsPage').then((m) => ({
+    default: m.ApprovalSettingsPage,
+  }))
+)
 const RateLimitingPage = lazy(() =>
   import('./pages/settings/RateLimitingPage').then((m) => ({
     default: m.RateLimitingPage,
@@ -529,6 +545,11 @@ const NodesPage = lazy(() =>
 const McpServerPage = lazy(() =>
   import('./pages/settings/McpServerPage').then((m) => ({
     default: m.McpServerPage,
+  }))
+)
+const OutboundConnectionsPage = lazy(() =>
+  import('./pages/settings/OutboundConnectionsPage').then((m) => ({
+    default: m.OutboundConnectionsPage,
   }))
 )
 const TelemetrySettingsPage = lazy(() =>
@@ -713,6 +734,8 @@ const FullAppRoutes = () => {
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
               <AcmeContactEmailBanner />
+              {/* A plugin's rule is set and the plugin is not running. */}
+              <UnenforcedRulesBanner />
               {/* No allowlist limits who can open the console. */}
               <ConsoleOpenBanner />
               {/* Deployed containers cannot reach this instance: their API
@@ -1077,6 +1100,14 @@ const FullAppRoutes = () => {
                             element={<ShieldProposalsPage />}
                           />
                           <Route
+                            path="approvals"
+                            element={<ApprovalRequestsPage />}
+                          />
+                          <Route
+                            path="approvals/settings"
+                            element={<ApprovalSettingsPage />}
+                          />
+                          <Route
                             path="rate-limiting"
                             element={<RateLimitingPage />}
                           />
@@ -1112,6 +1143,10 @@ const FullAppRoutes = () => {
                           <Route
                             path="telemetry"
                             element={<TelemetrySettingsPage />}
+                          />
+                          <Route
+                            path="outbound"
+                            element={<OutboundConnectionsPage />}
                           />
                           <Route path="nodes" element={<NodesPage />} />
                           <Route
@@ -1547,7 +1582,27 @@ const queryClient = new QueryClient({
   // failure, a handler that also awaits the mutation without a catch must not
   // have it announced a second time by the unhandled-rejection reporter.
   mutationCache: new MutationCache({
-    onError: (error) => markErrorReported(error),
+    onError: (error) => {
+      markErrorReported(error)
+      // A change held for a second person (ADR-136) has not failed: it is
+      // recorded and runs once another administrator approves it. Announced
+      // here, where every mutation passes, so a page with its own `onError`
+      // still says so; the default `onError` below stays silent for it.
+      if (isApprovalRequired(error)) {
+        const held = approvalRequiredToast(error)
+        toast.info(held.title, {
+          description: held.description,
+          duration: 10000,
+          action: {
+            label: held.actionLabel,
+            onClick: () => window.location.assign(held.actionPath),
+          },
+        })
+        void queryClient.invalidateQueries({
+          predicate: (query) => isApprovalsQuery(query.queryKey),
+        })
+      }
+    },
   }),
   queryCache: new QueryCache({
     onError: (error, query) => {
@@ -1622,6 +1677,9 @@ const queryClient = new QueryClient({
           (problemDetails as ProblemDetails & { error_code?: string })
             .error_code ?? problemDetails.extensions?.error_code
         if (errorCode === 'STEP_UP_REQUIRED') return
+
+        // A held change is announced by the mutation cache above.
+        if (isApprovalRequired(problemDetails)) return
 
         if (problemDetails.title === 'Git Provider Rate Limit') {
           const safeSetupPath = gitProviderSetupPath(problemDetails)

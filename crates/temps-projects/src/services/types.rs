@@ -214,6 +214,12 @@ pub struct SlugClaimCaller<'a> {
     /// caller (an application's starter project) still knows who they are.
     /// `None` for importers and internal callers.
     pub creator_user_id: Option<i32>,
+    /// What the approval gate answered for this creation (ADR-136). `None`
+    /// for a path that does not ask it (importers, application workspaces,
+    /// template runs). The project service refuses those while approvals are
+    /// on, and a creation the gate let through because they were off, up to
+    /// the insert itself.
+    pub clearance: Option<temps_core::Clearance>,
 }
 
 /// The step-up half of [`SlugClaimCaller`].
@@ -233,6 +239,7 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::from_instance_admin(auth.is_instance_admin()),
             step_up: Some(SlugClaimStepUp { authorizer, auth }),
             creator_user_id: auth.user_id_opt(),
+            clearance: None,
         }
     }
 
@@ -243,7 +250,15 @@ impl<'a> SlugClaimCaller<'a> {
             authority: SlugClaimAuthority::ProjectWriter,
             step_up: None,
             creator_user_id: None,
+            clearance: None,
         }
+    }
+
+    /// The same caller, with what `ApprovalGate::require` answered for
+    /// `SensitiveAction::CreateProject`. Only a handler that asked it has one.
+    pub fn cleared(mut self, clearance: temps_core::Clearance) -> Self {
+        self.clearance = Some(clearance);
+        self
     }
 
     /// The same caller, recording `user_id` as the project's creator.
@@ -324,6 +339,10 @@ pub struct UpdateProjectSettingsParams {
     /// project to the platform log ingestion budget; `Some(Some(0))` lifts it.
     pub log_ingest_lines_per_sec: Option<Option<i32>>,
     pub log_ingest_kib_per_sec: Option<Option<i32>>,
+    /// ADR-136: what the caller's approval gate decided from. Each write of
+    /// the source is refused if the locked row no longer has the source the
+    /// gate read, or if nobody approved a change that by now needs it.
+    pub checked_source: crate::services::project::SourceCheck,
 }
 
 /// A display-name change that actually happened.
@@ -542,6 +561,19 @@ pub enum ProjectError {
     #[error("Git provider connection {connection_id} not found or not accessible")]
     GitProviderConnectionNotFound { connection_id: i32 },
 
+    /// The caller may not attach this git connection to a project.
+    #[error(transparent)]
+    GitConnectionAccess(#[from] temps_git::ConnectionAccessError),
+    #[error("The connection or repository of project {project_id} changed while this request was being saved, so git connection {connection_id} was not checked for it. Reload the project and try again")]
+    GitSourceChangedMeanwhile { project_id: i32, connection_id: i32 },
+    /// Another change of the project's git settings or webhooks is still
+    /// talking to the git provider. Nothing was changed.
+    #[error("Another change to the git settings or webhook of project {project_id} was still running after {waited_seconds} seconds, so this one was not made. Try again in a moment")]
+    GitChangeInProgress {
+        project_id: i32,
+        waited_seconds: u64,
+    },
+
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 
@@ -550,6 +582,26 @@ pub enum ProjectError {
 
     #[error("A project with slug '{slug}' was created concurrently. Please retry.")]
     SlugConflict { slug: String },
+
+    /// ADR-136: the source changed between the request's approval check and
+    /// its write.
+    #[error(
+        "The source of project {project_id} changed after this request was checked, so the request \
+         was refused without changing the source. Reload the project and try again"
+    )]
+    SourceChangedWhileSaving { project_id: i32 },
+
+    /// ADR-136: approvals or the protection of an environment were turned on
+    /// between the request's approval check and its write.
+    #[error(
+        "Changing the source or the build settings of project {project_id} needs a second person's \
+         approval since this request was checked, so they were not changed. Send the request again \
+         to have it held for approval"
+    )]
+    SourceNeedsSecondPerson { project_id: i32 },
+    /// What let the request past its approval gate no longer holds (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
 
     /// Another active project already uses this display name. Names are what
     /// the console, CLI and notifications show, so two projects called the
@@ -627,6 +679,13 @@ pub enum ProjectError {
         project_id: i32,
         service_ids: Vec<i32>,
     },
+
+    #[error(
+        "Project '{name}' was not created: second-person approvals are on, and a project created \
+         this way cannot be held for approval. Create it with POST /projects or \
+         POST /projects/from-template, which wait for the approval"
+    )]
+    CreationNeedsSecondPerson { name: String },
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),

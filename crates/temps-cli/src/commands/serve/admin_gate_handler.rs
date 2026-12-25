@@ -158,6 +158,7 @@ impl From<AdminGateServiceError> for Problem {
                     .with_title("Lockout Prevented")
                     .with_detail(err.to_string())
             }
+            ChangeRefused(refusal) => refusal.to_problem(),
             Database(_) | Serde(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(err.to_string()),
@@ -280,6 +281,10 @@ pub fn configure_routes(state: Arc<AdminGateAppState>) -> Router {
             "/admin/gate-settings",
             get(get_admin_gate).patch(patch_admin_gate),
         )
+        // A changed gate is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
         .with_state(state)
 }
 

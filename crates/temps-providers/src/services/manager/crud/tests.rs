@@ -2808,6 +2808,153 @@ async fn a_port_edit_is_checked_before_it_is_saved() {
     );
 }
 
+/// A Docker daemon with one container, `name`: Redis published on host port
+/// `host_port`, its data on the volume `volume`. It refuses anything that
+/// would change it.
+async fn daemon_with_redis(name: &str, host_port: &str, volume: &str) -> bollard::Docker {
+    let inspected = serde_json::json!({
+        "Id": "a1b2c3",
+        "Name": format!("/{name}"),
+        "Config": {"Image": "redis:8-alpine", "Env": [], "Cmd": ["redis-server"]},
+        "HostConfig": {
+            "PortBindings": {"6379/tcp": [{"HostIp": "127.0.0.1", "HostPort": host_port}]}
+        },
+        "Mounts": [{
+            "Type": "volume", "Name": volume, "Source": format!("/volumes/{volume}"),
+            "Destination": "/data", "RW": true
+        }],
+        "State": {"Running": true, "Status": "running"}
+    });
+    let path = format!("/containers/{name}/json");
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let known =
+            request.method() == axum::http::Method::GET && request.uri().path().ends_with(&path);
+        let answer = if known {
+            (axum::http::StatusCode::OK, axum::Json(inspected.clone()))
+        } else {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({"message": "refused by the test daemon"})),
+            )
+        };
+        async move { answer }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the test daemon");
+    let address = listener.local_addr().expect("the test daemon's address");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    bollard::Docker::connect_with_http(
+        &format!("http://{address}"),
+        30,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .expect("an HTTP Docker client for the test daemon")
+}
+
+/// A stored host port the container never took (#2454): the container cannot
+/// be replaced without losing its data, and every later save kept it and
+/// reported success, so the service named a port nothing answered on. Such a
+/// save is refused with both ports, and saving the port the container uses,
+/// which replaces nothing, is not. A container whose data would come along is
+/// never refused.
+#[tokio::test]
+async fn a_stored_port_the_container_never_took_is_not_reported_as_applied() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!(
+                "Skipping a_stored_port_the_container_never_took_is_not_reported_as_applied: \
+                 {error}"
+            );
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let service_with_volume = |name: &'static str, volume: &'static str| {
+        let db = db.clone();
+        async move {
+            let mut stored = encrypted_service_model(0, serde_json::json!({"port": "6390"}));
+            stored.name = name.to_string();
+            stored.slug = Some(name.to_string());
+            stored.service_type = "redis".to_string();
+            stored.status = "running".to_string();
+            let mut stored: external_services::ActiveModel = stored.into();
+            stored.id = sea_orm::ActiveValue::NotSet;
+            let stored = sea_orm::ActiveModelTrait::insert(stored, db.as_ref())
+                .await
+                .expect("insert the service");
+            let docker = daemon_with_redis(&format!("redis-{name}"), "6379", volume).await;
+            let manager = ExternalServiceManager::new(
+                db.clone(),
+                Arc::new(EncryptionService::new_from_password(
+                    "service-parameter-reveal-test",
+                )),
+                Arc::new(docker),
+                Arc::new(temps_dns::DnsRegistry::new(db)),
+            );
+            (stored.id, manager)
+        }
+    };
+    let save = |parameters: HashMap<String, JsonValue>| UpdateExternalServiceRequest {
+        name: None,
+        parameters,
+        docker_image: None,
+    };
+
+    let (id, manager) = service_with_volume("unmoved-cache", "a-volume-of-its-own").await;
+    let refused = manager
+        .update_service(id, save(HashMap::new()))
+        .await
+        .expect_err("the container is not on the stored port and cannot be moved there");
+    assert!(
+        matches!(&refused, ExternalServiceError::DataSafetyRefusal { service_id, .. } if *service_id == id),
+        "{refused:?}"
+    );
+    let message = refused.to_string();
+    assert!(
+        message.contains("host port for 6379/tcp is 6379, not 6390"),
+        "{message}"
+    );
+    assert!(message.contains("save the port it uses now"), "{message}");
+
+    // Past the check, the save goes on to the engine, which the daemon
+    // refuses: what matters is that it was stored.
+    let put_back = manager
+        .update_service(
+            id,
+            save(HashMap::from([(
+                "port".to_string(),
+                JsonValue::from("6379"),
+            )])),
+        )
+        .await;
+    assert!(
+        !matches!(
+            put_back,
+            Err(ExternalServiceError::DataSafetyRefusal { .. })
+        ),
+        "the container already is on that port: {put_back:?}"
+    );
+    let port = manager
+        .get_service_parameters(id)
+        .await
+        .expect("read the stored parameters")
+        .get("port")
+        .cloned();
+    assert_eq!(port, Some(JsonValue::from("6379")));
+
+    let volume = crate::externalsvc::redis::redis_volume_names("movable-cache")[0].clone();
+    let volume: &'static str = Box::leak(volume.into_boxed_str());
+    let (id, manager) = service_with_volume("movable-cache", volume).await;
+    let movable = manager.update_service(id, save(HashMap::new())).await;
+    assert!(
+        !matches!(movable, Err(ExternalServiceError::DataSafetyRefusal { .. })),
+        "its data comes along, so nothing is refused: {movable:?}"
+    );
+}
+
 /// A new service whose parameters are refused while it initializes reports
 /// the refusal as a validation failure under its own ID, not as a failed
 /// start wrapping a placeholder ID.

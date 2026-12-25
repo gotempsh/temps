@@ -4,6 +4,7 @@
 import {
   Activity,
   ArrowUpCircle,
+  ArrowUpRight,
   BarChart3,
   Boxes,
   Clock,
@@ -24,6 +25,7 @@ import {
   Settings2,
   Shield,
   ShieldCheck,
+  UserCheck,
   Users,
   UsersRound,
   Waypoints,
@@ -179,6 +181,28 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         keywords: ['learning', 'attackers', 'approve', 'block', 'review'],
       },
       {
+        title: 'Approvals',
+        url: '/settings/approvals',
+        icon: UserCheck,
+        description: 'Changes that wait for a second person.',
+        keywords: [
+          'second person',
+          'four eyes',
+          'approve',
+          'reject',
+          'pending',
+          'protected environment',
+        ],
+        tabs: [
+          { title: 'Requests', url: '/settings/approvals', icon: UserCheck },
+          {
+            title: 'Settings',
+            url: '/settings/approvals/settings',
+            icon: Settings2,
+          },
+        ],
+      },
+      {
         title: 'Network policy',
         url: '/settings/network-policy',
         icon: Network,
@@ -329,6 +353,21 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
           'anonymous',
           'usage data',
           'opt out',
+        ],
+      },
+      {
+        title: 'Outgoing connections',
+        url: '/settings/outbound',
+        icon: ArrowUpRight,
+        description: 'Every address this server contacts, and what stops it.',
+        keywords: [
+          'private server',
+          'firewall',
+          'allow-list',
+          'air gap',
+          'egress',
+          'public address',
+          'update check',
         ],
       },
       {
