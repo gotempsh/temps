@@ -23,6 +23,7 @@ use sea_orm::{
     EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 use temps_auth::context::AuthContext;
+use temps_auth::permissions::Permission;
 use temps_core::{AuditContext, AuditLogger, ErrorGroupOpenedJob, ProjectAccessChecker};
 use temps_entities::{
     ai_application_projects, ai_applications, ai_conversations, ai_messages,
@@ -43,7 +44,8 @@ use super::{
     AutofixSettingsResponse, EventDetails, UpdateAutofixSettingsRequest, INCIDENT_METADATA_KEY,
 };
 use crate::sandbox_link::SandboxLinkService;
-use crate::{ApplicationService, ConversationService};
+use crate::unattended::UnattendedPrincipal;
+use crate::{ApplicationService, ConversationService, ToolAuthorizationRefreshError};
 
 /// Incidents allowed to wait behind the running one before new ones are
 /// refused (ADR-054 section 9).
@@ -247,12 +249,25 @@ impl AutofixService {
 
     /// Change the policy. The caller becomes the owner automatic incidents
     /// act as: changing who the server acts for always takes an explicit
-    /// write by that person.
+    /// write by that person. Through an API key, incidents act with what that
+    /// key allows, so a policy that starts them is refused to a key that could
+    /// not run one.
     pub async fn update_settings(
         &self,
         project_id: i32,
-        user_id: i32,
+        owner: UnattendedPrincipal,
         request: UpdateAutofixSettingsRequest,
+    ) -> Result<AutofixSettingsResponse, AutofixError> {
+        self.write_settings(project_id, owner, request, None).await
+    }
+
+    /// Write the policy and, when `paused` is given, the pause with it.
+    async fn write_settings(
+        &self,
+        project_id: i32,
+        owner: UnattendedPrincipal,
+        request: UpdateAutofixSettingsRequest,
+        paused: Option<bool>,
     ) -> Result<AutofixSettingsResponse, AutofixError> {
         self.project(project_id).await?;
         let validation = |message: String| AutofixError::Validation {
@@ -308,6 +323,17 @@ impl AutofixService {
         }
 
         let existing = self.settings_row(project_id).await?;
+        let starts_incidents = {
+            let mode = request
+                .mode
+                .as_deref()
+                .or(existing.as_ref().map(|row| row.mode.as_str()));
+            let paused = paused.unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.paused));
+            mode.is_some_and(|mode| mode != "off") && !paused
+        };
+        if starts_incidents {
+            self.owner_authorization(project_id, &owner).await?;
+        }
         let now = Utc::now();
         let clear = |value: Option<String>, current: Option<String>| match value {
             Some(value) if value.trim().is_empty() => None,
@@ -317,8 +343,13 @@ impl AutofixService {
         let row = match existing {
             Some(row) => {
                 let mut active: project_autofix_settings::ActiveModel = row.clone().into();
+                // Only what the request names is written, so a concurrent
+                // change of the rest is kept.
                 if let Some(mode) = request.mode {
                     active.mode = Set(mode);
+                }
+                if let Some(paused) = paused {
+                    active.paused = Set(paused);
                 }
                 if let Some(value) = request.min_confidence {
                     active.min_confidence = Set(value);
@@ -329,7 +360,10 @@ impl AutofixService {
                 active.test_command = Set(clear(request.test_command, row.test_command));
                 active.ai_provider = Set(clear(request.ai_provider, row.ai_provider));
                 active.ai_model = Set(clear(request.ai_model, row.ai_model));
-                active.owner_user_id = Set(Some(user_id));
+                active.owner_user_id = Set(Some(owner.user_id));
+                active.owner_api_key_id = Set(owner.api_key_id());
+                active.owner_api_key_source = Set(owner.api_key_source());
+                active.owner_access_recorded = Set(true);
                 active.updated_at = Set(now);
                 active
                     .update(self.db.as_ref())
@@ -344,8 +378,11 @@ impl AutofixService {
                     request.protected_paths.unwrap_or_default(),
                 )),
                 test_command: Set(clear(request.test_command, None)),
-                paused: Set(false),
-                owner_user_id: Set(Some(user_id)),
+                paused: Set(paused.unwrap_or(false)),
+                owner_user_id: Set(Some(owner.user_id)),
+                owner_api_key_id: Set(owner.api_key_id()),
+                owner_api_key_source: Set(owner.api_key_source()),
+                owner_access_recorded: Set(true),
                 application_id: Set(None),
                 ai_provider: Set(clear(request.ai_provider, None)),
                 ai_model: Set(clear(request.ai_model, None)),
@@ -364,39 +401,46 @@ impl AutofixService {
     pub async fn set_paused(
         &self,
         project_id: i32,
-        user_id: i32,
+        owner: UnattendedPrincipal,
         paused: bool,
     ) -> Result<AutofixSettingsResponse, AutofixError> {
-        let current = self.update_settings(
-            project_id,
-            user_id,
-            UpdateAutofixSettingsRequest {
-                mode: None,
-                min_confidence: None,
-                protected_paths: None,
-                test_command: None,
-                ai_provider: None,
-                ai_model: None,
-            },
-        );
-        current.await?;
-        project_autofix_settings::Entity::update_many()
-            .filter(project_autofix_settings::Column::ProjectId.eq(project_id))
-            .col_expr(
-                project_autofix_settings::Column::Paused,
-                Expr::value(paused),
-            )
-            .col_expr(
-                project_autofix_settings::Column::UpdatedAt,
-                Expr::value(Utc::now()),
-            )
-            .exec(self.db.as_ref())
-            .await
-            .map_err(AutofixError::db("pausing the project's autofix"))?;
+        let unchanged = UpdateAutofixSettingsRequest {
+            mode: None,
+            min_confidence: None,
+            protected_paths: None,
+            test_command: None,
+            ai_provider: None,
+            ai_model: None,
+        };
+        let settings = self
+            .write_settings(project_id, owner, unchanged, Some(paused))
+            .await?;
         if !paused {
             self.wake.notify_one();
         }
-        self.settings(project_id).await
+        Ok(settings)
+    }
+
+    /// Why automatic incidents cannot run as the settings' owner any more.
+    /// `None` when they can, or when nothing starts them (off or paused).
+    async fn owner_problem(
+        &self,
+        project_id: i32,
+        settings: Option<&project_autofix_settings::Model>,
+    ) -> Result<Option<String>, AutofixError> {
+        let Some(settings) = settings.filter(|row| row.mode != "off" && !row.paused) else {
+            return Ok(None);
+        };
+        let Some(owner) = settings_owner(settings) else {
+            return Ok(Some(format!(
+                "Autofix for project {project_id} has nobody to act as. Someone with access must save the project's autofix settings to take it over"
+            )));
+        };
+        match self.owner_authorization(project_id, &owner).await {
+            Ok(_) => Ok(None),
+            Err(error @ AutofixError::OwnerCannotAct { .. }) => Ok(Some(error.to_string())),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether autofix can run for the project and what a fix would become.
@@ -405,8 +449,9 @@ impl AutofixService {
         project_id: i32,
     ) -> Result<AutofixCapabilityResponse, AutofixError> {
         let project = self.project(project_id).await?;
-        let settings =
-            AutofixSettingsResponse::from_row(project_id, self.settings_row(project_id).await?);
+        let settings = self.settings_row(project_id).await?;
+        let owner_problem = self.owner_problem(project_id, settings.as_ref()).await?;
+        let settings = AutofixSettingsResponse::from_row(project_id, settings);
         let (configured, reason, setup_path) = if self.sandboxes.is_none() {
             (
                 false,
@@ -474,6 +519,7 @@ impl AutofixService {
             source_kind,
             delivery,
             delivery_reason,
+            owner_problem,
             settings,
         })
     }
@@ -508,17 +554,19 @@ impl AutofixService {
 
     /// Open an incident for an error group, or return the open one. `trigger`
     /// is `manual` (a user asked) or `automatic` (ingest saw a new crash).
+    /// The incident acts as `owner`: the caller, or the settings' owner.
     pub async fn open_incident(
         &self,
         project_id: i32,
         group_id: i32,
-        owner_user_id: i32,
+        owner: UnattendedPrincipal,
         trigger: &str,
     ) -> Result<(autofix_incidents::Model, bool), AutofixError> {
         self.project(project_id).await?;
         // An automatic incident acts as the stored settings owner; one who has
         // since lost the project must not be handed its crashes.
-        self.owner_authorization(project_id, owner_user_id).await?;
+        self.owner_authorization(project_id, &owner).await?;
+        let owner_user_id = owner.user_id;
         let group = error_groups::Entity::find_by_id(group_id)
             .filter(error_groups::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
@@ -609,6 +657,8 @@ impl AutofixService {
             status: Set("open".into()),
             phase: Set("queued".into()),
             owner_user_id: Set(owner_user_id),
+            owner_api_key_id: Set(owner.api_key_id()),
+            owner_api_key_source: Set(owner.api_key_source()),
             attempts: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
@@ -661,6 +711,7 @@ impl AutofixService {
                 error_group_id: group_id,
                 incident_id: incident.public_id.clone(),
                 trigger: trigger.to_string(),
+                api_key_id: owner.api_key_id(),
             })
             .await;
         }
@@ -679,29 +730,53 @@ impl AutofixService {
     }
 
     /// The owner's authorization, re-derived from their current account and
-    /// role, refused when they can no longer reach `project_id`.
+    /// role and from the API key they acted through, if any. Refused when it
+    /// can no longer reach `project_id` or run an incident in it.
     async fn owner_authorization(
         &self,
         project_id: i32,
-        owner_user_id: i32,
+        owner: &UnattendedPrincipal,
     ) -> Result<AuthContext, AutofixError> {
+        let owner_user_id = owner.user_id;
         let cannot_act = |reason: String| AutofixError::OwnerCannotAct {
             project_id,
             owner_user_id,
             reason,
         };
-        let auth = self
-            .conversations
-            .authorization_for_unattended(owner_user_id)
-            .await
-            .map_err(cannot_act)?;
+        let auth = match self.conversations.authorization_for_unattended(owner).await {
+            Ok(auth) => auth,
+            Err(ToolAuthorizationRefreshError::Database(source)) => {
+                return Err(AutofixError::Database {
+                    operation: "reading who the incident acts as",
+                    source,
+                })
+            }
+            Err(error) => {
+                return Err(cannot_act(match (error, owner.api_key_id()) {
+                    (ToolAuthorizationRefreshError::PrincipalInactive, Some(key_id)) => format!(
+                        "API key {key_id} was revoked, has expired or may not be used from where it was used"
+                    ),
+                    (error, _) => error.to_string(),
+                }))
+            }
+        };
+        if let Some(missing) = missing_permission(&auth) {
+            return Err(cannot_act(match owner.api_key_id() {
+                Some(key_id) => format!("API key {key_id} does not hold the {missing} permission"),
+                None => format!("user {owner_user_id} does not hold the {missing} permission"),
+            }));
+        }
         let allowed =
             owner_may_access_project(&auth, project_id, self.project_access_checker.get())
                 .await
                 .map_err(cannot_act)?;
         if !allowed {
             return Err(cannot_act(format!(
-                "user {owner_user_id} no longer has access to project {project_id}"
+                "{} has no access to project {project_id}",
+                match owner.api_key_id() {
+                    Some(key_id) => format!("API key {key_id} of user {owner_user_id}"),
+                    None => format!("user {owner_user_id}"),
+                }
             )));
         }
         Ok(auth)
@@ -738,7 +813,7 @@ impl AutofixService {
         if settings.mode == "off" || settings.paused {
             return;
         }
-        let Some(owner) = settings.owner_user_id else {
+        let Some(owner) = settings_owner(&settings) else {
             tracing::warn!(
                 project_id = job.project_id,
                 "autofix is on for project {} but it has no owner to act as",
@@ -1495,7 +1570,8 @@ impl AutofixService {
         let project = self.project(incident.project_id).await?;
         // Nothing (chat, sandbox, source) is made for an owner who has lost
         // the project since the incident was queued.
-        self.owner_authorization(project.id, owner).await?;
+        self.owner_authorization(project.id, &incident_owner(incident))
+            .await?;
         let settings = self.settings_row(project.id).await?;
         let crash = self.crash_context(incident).await?;
 
@@ -1573,9 +1649,7 @@ impl AutofixService {
             Some((_, work_dir)) => fix_prompt(incident, &project.name, &crash, &plan, work_dir),
             None => report_prompt(incident, &project.name, &crash, &plan),
         };
-        let report = self
-            .run_agent(incident, owner, &conversation, &prompt)
-            .await?;
+        let report = self.run_agent(incident, &conversation, &prompt).await?;
         let summary = report.as_ref().and_then(AgentReport::summary);
         if let Some(summary) = &summary {
             let summary = summary.clone();
@@ -2098,7 +2172,9 @@ impl AutofixService {
                     reason: "Git integration is not available on this server".into(),
                 })?;
                 let caller = temps_git::ConnectionCaller::from_auth(
-                    &self.owner_authorization(project.id, owner).await?,
+                    &self
+                        .owner_authorization(project.id, &incident_owner(incident))
+                        .await?,
                 );
                 git.authorize(&caller, *connection_id, temps_git::ConnectionAccess::Read)
                     .await
@@ -2359,7 +2435,6 @@ impl AutofixService {
     async fn run_agent(
         &self,
         incident: &autofix_incidents::Model,
-        owner: i32,
         conversation: &ai_conversations::Model,
         prompt: &str,
     ) -> Result<Option<AgentReport>, AutofixError> {
@@ -2371,7 +2446,9 @@ impl AutofixService {
             // Every turn spends AI quota and writes to the timeline: start
             // one only while the persisted incident is still running.
             self.ensure_running(incident).await?;
-            let auth = self.owner_authorization(incident.project_id, owner).await?;
+            let auth = self
+                .owner_authorization(incident.project_id, &incident_owner(incident))
+                .await?;
             let conversation = ai_conversations::Entity::find_by_id(conversation.id)
                 .one(self.db.as_ref())
                 .await
@@ -2988,8 +3065,29 @@ impl AutofixService {
         // current permissions, through a connection they connected or one
         // shared with the team.
         let caller = temps_git::ConnectionCaller::from_auth(
-            &self.owner_authorization(incident.project_id, owner).await?,
+            &self
+                .owner_authorization(incident.project_id, &incident_owner(incident))
+                .await?,
         );
+        // Asked before anything is prepared for the push. The push and the
+        // pull request ask again, each when it happens.
+        if let Err(error) = git
+            .authorize(
+                &caller,
+                target.connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
+            .await
+        {
+            let error = GitProviderManagerError::ConnectionAccess(error);
+            return match pull_request_refusal(&error, target.main_branch) {
+                Some(reason) => {
+                    self.fall_back_to_patch(incident, &collected.patch, &reason)
+                        .await
+                }
+                None => Err(AutofixError::step(id, "push the fix", error)),
+            };
+        }
         if !collected.deleted.is_empty() {
             return self
                 .fall_back_to_patch(
@@ -3910,6 +4008,40 @@ async fn owner_may_access_project(
         })
 }
 
+/// What an incident needs from whoever it acts as: what the routes that start
+/// one require, and running commands in its sandbox.
+fn missing_permission(auth: &AuthContext) -> Option<Permission> {
+    [Permission::ProjectsWrite, Permission::SandboxesExec]
+        .into_iter()
+        .find(|permission| !auth.has_permission(permission))
+}
+
+fn incident_owner(incident: &autofix_incidents::Model) -> UnattendedPrincipal {
+    UnattendedPrincipal::from_stored(
+        incident.owner_user_id,
+        incident.owner_api_key_id,
+        incident.owner_api_key_source.as_deref(),
+    )
+}
+
+/// Who automatic incidents act as. `None` once that user is deleted.
+///
+/// Settings saved before the key was recorded
+/// (`owner_access_recorded = false`) act as the user with their current role;
+/// the settings page asks for them to be saved again.
+fn settings_owner(settings: &project_autofix_settings::Model) -> Option<UnattendedPrincipal> {
+    settings.owner_user_id.map(|user_id| {
+        UnattendedPrincipal::from_stored(
+            user_id,
+            settings.owner_api_key_id,
+            settings.owner_api_key_source.as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod owner_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4306,6 +4438,8 @@ mod tests {
             source_kind: None,
             delivery: None,
             owner_user_id: 1,
+            owner_api_key_id: None,
+            owner_api_key_source: None,
             application_id: None,
             conversation_id: None,
             sandbox_id: None,

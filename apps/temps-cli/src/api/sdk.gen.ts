@@ -11053,7 +11053,9 @@ export const listAutofixIncidents = <ThrowOnError extends boolean = false>(optio
 
 /**
  * Ask autofix to reproduce and fix an error group. Returns the open
- * incident of the group when there already is one.
+ * incident of the group when there already is one. Started through an API
+ * key, the work can do no more than that key allows, and stops when the key
+ * expires or is revoked.
  */
 export const openAutofixIncident = <ThrowOnError extends boolean = false>(options: Options<OpenAutofixIncidentData, ThrowOnError>): RequestResult<OpenAutofixIncidentResponses, OpenAutofixIncidentErrors, ThrowOnError> => (options.client ?? client).post<OpenAutofixIncidentResponses, OpenAutofixIncidentErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -11133,7 +11135,8 @@ export const setAutofixPaused = <ThrowOnError extends boolean = false>(options: 
 
 /**
  * Change the project's autofix policy. The caller becomes the user that
- * automatic incidents act as.
+ * automatic incidents act as; through an API key, they can do no more than
+ * that key allows, and stop when it expires or is revoked.
  */
 export const updateAutofixSettings = <ThrowOnError extends boolean = false>(options: Options<UpdateAutofixSettingsData, ThrowOnError>): RequestResult<UpdateAutofixSettingsResponses, UpdateAutofixSettingsErrors, ThrowOnError> => (options.client ?? client).patch<UpdateAutofixSettingsResponses, UpdateAutofixSettingsErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

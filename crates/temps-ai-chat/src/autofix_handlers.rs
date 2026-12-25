@@ -36,6 +36,7 @@ use crate::autofix::{
     CloseIncidentRequest, EventDetails, OpenIncidentRequest, OpenIncidentResponse,
     PauseAutofixRequest, UpdateAutofixSettingsRequest,
 };
+use crate::unattended::UnattendedPrincipal;
 
 pub struct AutofixState {
     pub autofix: Arc<AutofixService>,
@@ -152,7 +153,8 @@ pub async fn get_capability(
 }
 
 /// Change the project's autofix policy. The caller becomes the user that
-/// automatic incidents act as.
+/// automatic incidents act as; through an API key, they can do no more than
+/// that key allows, and stop when it expires or is revoked.
 #[utoipa::path(
     patch, tag = "Autofix",
     operation_id = "update_autofix_settings",
@@ -182,7 +184,7 @@ pub async fn update_settings(
     project_access_guard!(auth, project_id, state.project_access_checker);
     let settings = state
         .autofix
-        .update_settings(project_id, auth.user_id(), request)
+        .update_settings(project_id, UnattendedPrincipal::from_auth(&auth), request)
         .await?;
     state
         .audit(&AutofixSettingsUpdatedAudit {
@@ -192,6 +194,7 @@ pub async fn update_settings(
             min_confidence: settings.min_confidence,
             protected_paths: settings.protected_paths.clone(),
             has_test_command: settings.test_command.is_some(),
+            api_key_id: auth.api_key_id(),
         })
         .await;
     Ok(Json(settings))
@@ -227,13 +230,18 @@ pub async fn set_paused(
     project_access_guard!(auth, project_id, state.project_access_checker);
     let settings = state
         .autofix
-        .set_paused(project_id, auth.user_id(), request.paused)
+        .set_paused(
+            project_id,
+            UnattendedPrincipal::from_auth(&auth),
+            request.paused,
+        )
         .await?;
     state
         .audit(&AutofixPausedAudit {
             context: audit_context(&auth, &metadata),
             project_id,
             paused: request.paused,
+            api_key_id: auth.api_key_id(),
         })
         .await;
     Ok(Json(settings))
@@ -281,7 +289,9 @@ pub async fn list_incidents(
 }
 
 /// Ask autofix to reproduce and fix an error group. Returns the open
-/// incident of the group when there already is one.
+/// incident of the group when there already is one. Started through an API
+/// key, the work can do no more than that key allows, and stops when the key
+/// expires or is revoked.
 #[utoipa::path(
     post, tag = "Autofix",
     operation_id = "open_autofix_incident",
@@ -315,7 +325,12 @@ pub async fn open_incident(
     project_access_guard!(auth, project_id, state.project_access_checker);
     let (incident, created) = state
         .autofix
-        .open_incident(project_id, request.error_group_id, auth.user_id(), "manual")
+        .open_incident(
+            project_id,
+            request.error_group_id,
+            UnattendedPrincipal::from_auth(&auth),
+            "manual",
+        )
         .await?;
     if created {
         state
@@ -325,6 +340,7 @@ pub async fn open_incident(
                 error_group_id: request.error_group_id,
                 incident_id: incident.public_id.clone(),
                 trigger: "manual".into(),
+                api_key_id: auth.api_key_id(),
             })
             .await;
     }
@@ -677,7 +693,7 @@ mod tests {
             status_of(AutofixError::OwnerCannotAct {
                 project_id: 1,
                 owner_user_id: 7,
-                reason: "user 7 no longer has access to project 1".into()
+                reason: "user 7 has no access to project 1".into()
             }),
             403
         );
