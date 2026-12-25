@@ -295,6 +295,8 @@ pub use anyhow;
 pub use async_trait;
 pub use chrono;
 pub use cookie_crypto::{CookieCrypto, CryptoError};
+pub use encryption::keys as data_keys;
+pub use encryption::stored as stored_encryption;
 pub use encryption::{EncryptionError, EncryptionService, PasswordEncryptionError};
 pub use preview_grant::{
     encode_preview_session_grant, sanitize_preview_next, sanitize_preview_next_ref,

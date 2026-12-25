@@ -3,6 +3,7 @@
 
 mod app_settings;
 pub mod cluster_ca;
+pub mod data_keys;
 pub mod deployment_config;
 pub mod disk_status;
 pub mod domain_ownership;

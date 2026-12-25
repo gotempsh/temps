@@ -322,6 +322,11 @@ impl ProxyCommand {
         let db = rt.block_on(temps_schema::establish_connection(&database_url))?;
         // Before anything that refreshes a list or a database starts.
         rt.block_on(temps_config::private_server::publish_stored(&db))?;
+        // Certificates and the gate's key can be sealed with a data key.
+        let data_keys =
+            temps_config::data_keys::DataKeys::new(db.clone(), encryption_service.clone());
+        rt.block_on(data_keys.open())?;
+        rt.spawn(data_keys.keep_open());
 
         // Services are now available for use
         debug!("Cookie crypto and encryption services initialized");
