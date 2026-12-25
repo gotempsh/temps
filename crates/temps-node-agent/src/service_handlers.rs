@@ -230,6 +230,8 @@ pub mod operation;
 mod overlay_address;
 pub(crate) use overlay_address::attach_to_overlay_if_present;
 use overlay_address::{created_as_managed_service, extract_overlay_ip};
+mod s3_env;
+use s3_env::{build_s3_env, build_s3_restore_env};
 mod started_container;
 use started_container::{assigned_host_port, started_container_id, started_host_port};
 
@@ -2993,71 +2995,6 @@ pub async fn restore_service(
         }),
         response_permit,
     )
-}
-
-/// Build S3 environment variables for backup commands (WAL-G, etc.)
-fn build_s3_env(request: &ServiceBackupRequest) -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    env.insert(
-        "AWS_ACCESS_KEY_ID".to_string(),
-        request.s3.access_key_id.clone(),
-    );
-    env.insert(
-        "AWS_SECRET_ACCESS_KEY".to_string(),
-        request.s3.secret_key.clone(),
-    );
-    env.insert("AWS_REGION".to_string(), request.s3.region.clone());
-    env.insert(
-        "WALG_S3_PREFIX".to_string(),
-        format!("s3://{}/{}", request.s3.bucket_name, request.s3_path),
-    );
-    if let Some(ref endpoint) = request.s3.endpoint {
-        env.insert(
-            "AWS_ENDPOINT".to_string(),
-            temps_core::s3_endpoint::endpoint_url(endpoint),
-        );
-    }
-    if request.s3.force_path_style
-        || request
-            .s3
-            .endpoint
-            .as_deref()
-            .is_some_and(temps_core::s3_endpoint::endpoint_host_is_ip_literal)
-    {
-        env.insert("AWS_S3_FORCE_PATH_STYLE".to_string(), "true".to_string());
-    }
-    env
-}
-
-/// Build S3 environment variables for restore commands.
-fn build_s3_restore_env(request: &ServiceRestoreRequest) -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    env.insert(
-        "AWS_ACCESS_KEY_ID".to_string(),
-        request.s3.access_key_id.clone(),
-    );
-    env.insert(
-        "AWS_SECRET_ACCESS_KEY".to_string(),
-        request.s3.secret_key.clone(),
-    );
-    env.insert("AWS_REGION".to_string(), request.s3.region.clone());
-    env.insert("WALG_S3_PREFIX".to_string(), request.s3_location.clone());
-    if let Some(ref endpoint) = request.s3.endpoint {
-        env.insert(
-            "AWS_ENDPOINT".to_string(),
-            temps_core::s3_endpoint::endpoint_url(endpoint),
-        );
-    }
-    if request.s3.force_path_style
-        || request
-            .s3
-            .endpoint
-            .as_deref()
-            .is_some_and(temps_core::s3_endpoint::endpoint_host_is_ip_literal)
-    {
-        env.insert("AWS_S3_FORCE_PATH_STYLE".to_string(), "true".to_string());
-    }
-    env
 }
 
 /// Start a service container. Docker does not reserve a stopped
