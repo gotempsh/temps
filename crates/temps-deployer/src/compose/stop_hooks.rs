@@ -237,6 +237,54 @@ impl ComposeExecutor {
         }
     }
 
+    /// Stop the `providers` a failed deployment may have started, except those
+    /// the stack it did not replace has too: Compose knows a provider by its
+    /// project and service, so stopping one takes it from both. When that stack
+    /// does not say which it has, none is stopped.
+    pub(super) async fn stop_added_providers(
+        &self,
+        project_name: &str,
+        mut providers: Map<String, Value>,
+    ) {
+        if providers.is_empty() {
+            return;
+        }
+        match self.providers_in_use(project_name).await {
+            Ok(Some(in_use)) => providers.retain(|name, _| !in_use.contains_key(name)),
+            Ok(None) => {
+                warn!(project = %project_name, "The previous Compose stack is from an earlier version and does not say which providers it uses; those of the failed deployment were not stopped");
+                return;
+            }
+            Err(error) => {
+                warn!(project = %project_name, %error, "Cannot tell which providers the previous Compose stack uses; those of the failed deployment were not stopped");
+                return;
+            }
+        }
+        self.stop_providers(project_name, providers).await;
+    }
+
+    /// The providers of the project's containers. `None` when a container was
+    /// started by a version that did not record them.
+    async fn providers_in_use(
+        &self,
+        project_name: &str,
+    ) -> Result<Option<Map<String, Value>>, ComposeError> {
+        let mut in_use = Map::new();
+        for container in self.project_containers(project_name).await? {
+            let recorded = container
+                .labels
+                .as_ref()
+                .is_some_and(|labels| matches!(started_from(labels), StartedFrom::Prepared));
+            if !recorded {
+                return Ok(None);
+            }
+            if let Some((_, _, on_stop)) = self.on_stop_of(project_name, container).await? {
+                in_use.extend(on_stop.providers);
+            }
+        }
+        Ok(Some(in_use))
+    }
+
     async fn compose_on_model(
         &self,
         project_name: &str,

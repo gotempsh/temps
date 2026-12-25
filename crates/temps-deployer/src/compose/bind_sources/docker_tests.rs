@@ -2334,6 +2334,36 @@ async fn deployments_with_a_provider_fail() {
         assert_eq!(failure.containers.len(), containers, "{}", failure.error);
         assert_eq!(stack.containers("app").len(), containers);
     }
+
+    // The stack that is given back keeps the provider it has too.
+    let Some(mut stack) = Stack::new("provider-back").await else {
+        return;
+    };
+    stack.disabled_checks = vec![PolicyCheck::Provider];
+    let compose = |app: &str, providers: &[&str]| {
+        let mut compose = service(&format!(
+            "{app}    depends_on: [{}]\n",
+            providers.join(", ")
+        ));
+        for name in providers {
+            compose.push_str(&format!(
+                "  {name}:\n    provider:\n      type: {TEST_PROVIDER}\n"
+            ));
+        }
+        compose
+    };
+    stack.deploy(&compose("", &["shared"]), &[]).await;
+    let candidate = stack
+        .prepare(&compose("    cpus: 9999\n", &["shared", "added"]), &[])
+        .await
+        .expect("prepare");
+    stack.stop_for(&candidate).await.expect("stop");
+    let failure = stack.try_start(candidate).await.unwrap_err();
+    assert_eq!(
+        failure.previous_stack,
+        PreviousStack::StartedAgain,
+        "{failure}"
+    );
 }
 
 /// Whether or not it got as far as creating a container.
@@ -2351,6 +2381,17 @@ async fn a_failed_deployment_stops_its_providers() {
         .unwrap_or_default();
     if compose_plugin.is_empty() || !docker_compose_available().await {
         println!("Docker Compose is unavailable; skipping runtime test");
+        return;
+    }
+    let version = std::process::Command::new("docker")
+        .args(["compose", "version", "--short"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let mut numbers = version.trim_start_matches('v').split('.');
+    let mut number = || numbers.next().and_then(|part| part.parse::<u32>().ok());
+    if (number(), number()) < (Some(2), Some(36)) {
+        println!("Docker Compose {version} runs no provider plugins; skipping runtime test");
         return;
     }
     let config = tempfile::tempdir().unwrap();
@@ -2382,12 +2423,17 @@ async fn a_failed_deployment_stops_its_providers() {
         log.lines()
             .any(|line| line.contains(command) && line.ends_with(service))
     };
-    for service in ["uncreated", "exits"] {
+    for service in ["uncreated", "exits", "added"] {
         assert!(
             ran(" up ", service) && ran(" down ", service),
             "{service}: {log}\n{output:?}"
         );
     }
+    let last_of_shared = log.lines().rfind(|line| line.ends_with("shared"));
+    assert!(
+        last_of_shared.is_some_and(|line| line.contains(" up ")),
+        "{log}\n{output:?}"
+    );
 }
 
 /// The stack that runs decides which hooks run, not the one that failed.
