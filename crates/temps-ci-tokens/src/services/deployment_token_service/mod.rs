@@ -1395,8 +1395,7 @@ impl DeploymentTokenService {
     /// [withheld](DeploymentTokenForDeploy::Withheld) instead of replaced.
     /// Only when the scope has no injected token at all (none yet, or it was
     /// deleted) is a new one minted, with the permissions the project gives
-    /// its deployments. One that gives them no token, as a new project does
-    /// unless the instance's default says otherwise, gets
+    /// its deployments. One that gives them no token gets
     /// [`TurnedOff`](DeploymentTokenForDeploy::TurnedOff).
     pub async fn get_or_create_deployment_token(
         &self,

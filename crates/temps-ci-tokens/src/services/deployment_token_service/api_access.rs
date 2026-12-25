@@ -6,8 +6,8 @@
 //!
 //! A project chooses between no API token, one limited to the features it
 //! uses, and full access. A new project starts with the instance's default,
-//! no token unless changed; one without a stored choice, from before there was
-//! any, has full access. The choice applies to the token its running deployments already hold as well as
+//! full access unless changed, and one without a stored choice has full
+//! access. The choice applies to the token its running deployments already hold as well as
 //! to the ones minted later. It changes what a token may do and never whether
 //! it is active, so a token its owner revoked stays revoked.
 

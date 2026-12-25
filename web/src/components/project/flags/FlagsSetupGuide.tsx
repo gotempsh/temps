@@ -93,7 +93,7 @@ export function FlagsSetupGuide({
         <CardHeader>
           <CardTitle className="text-base">1. Credentials</CardTitle>
           <CardDescription>
-            Apps deployed on this instance get these once the project allows
+            Apps deployed on this instance get these if the project allows
             feature flags. Set them yourself only when running locally or
             somewhere else — a deployment token pins the service and
             environment, so no app can read another service&apos;s flags.
