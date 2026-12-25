@@ -664,10 +664,22 @@ fn promotion_end_status(
 /// The phase and sentence a failed switchover ends with.
 fn failure_status(error: &SwitchoverError, target: &str) -> (SwitchoverPhase, String) {
     match error {
-        SwitchoverError::Refused(refusal) => (
-            SwitchoverPhase::Refused,
-            format!("Switchover to '{target}' refused, nothing changed: {refusal}"),
-        ),
+        SwitchoverError::Refused(refusal) => {
+            let changed = match refusal {
+                SwitchoverRefusal::OperationRefused {
+                    lifted_from: Some(member),
+                    ..
+                } => format!(
+                    "the primary was not changed, and a read-only fence '{member}' kept from an \
+                     earlier switchover was lifted"
+                ),
+                _ => "nothing changed".to_string(),
+            };
+            (
+                SwitchoverPhase::Refused,
+                format!("Switchover to '{target}' refused, {changed}: {refusal}"),
+            )
+        }
         SwitchoverError::Failed {
             stage,
             primary,
@@ -2427,10 +2439,13 @@ mod tests {
             let stopped = SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
                 member: "pg-1".into(),
                 refusal,
+                lifted_from: Some("pg-2".into()),
             });
             let (phase, detail) = failure_status(&stopped, "pg-2");
             assert_eq!(phase, SwitchoverPhase::Refused);
             assert!(detail.contains("worker-1"), "{detail}");
+            assert!(!detail.contains("nothing changed"), "{detail}");
+            assert!(detail.contains("'pg-2' kept"), "{detail}");
             // What the promote endpoint answers.
             let answer = start_failure(7, "pg-2".into(), stopped);
             let problem = temps_providers_core::service_errors::service_operation_refused(&answer)

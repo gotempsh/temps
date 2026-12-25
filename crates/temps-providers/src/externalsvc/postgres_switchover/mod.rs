@@ -108,6 +108,9 @@ pub enum SwitchoverRefusal {
     OperationRefused {
         member: String,
         refusal: command::OperationRefusal,
+        /// The target whose earlier fence had been lifted by then: the one
+        /// change such a refusal leaves behind.
+        lifted_from: Option<String>,
     },
 
     #[error("'{target}' is '{state}', not a streaming secondary")]

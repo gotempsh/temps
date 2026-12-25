@@ -64692,7 +64692,7 @@ export type TestS3SourceConnectionErrors = {
      */
     404: ProblemDetails;
     /**
-     * The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked
+     * The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run
      */
     409: ProblemDetails;
     /**
@@ -72459,7 +72459,7 @@ export type PromoteClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): nothing changed
+     * Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed
      */
     403: unknown;
     /**
@@ -72467,7 +72467,7 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): nothing changed
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed
      */
     409: unknown;
     /**

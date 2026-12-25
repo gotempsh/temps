@@ -3030,9 +3030,9 @@ async fn remove_cluster_member(
     responses(
         (status = 202, description = "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`", body = SwitchoverStatus),
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
-        (status = 403, description = "Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): nothing changed"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): nothing changed"),
+        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed"),
         (status = 500, description = "Internal error")
     ),
     params(

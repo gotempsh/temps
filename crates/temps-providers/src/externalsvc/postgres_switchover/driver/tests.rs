@@ -930,12 +930,72 @@ async fn a_node_that_turns_a_step_down_refuses_the_switchover_with_its_reason() 
                 SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
                     member: refused,
                     refusal: kept,
+                    lifted_from: None,
                 }) if refused == member && *kept == refusal
             ),
             "{error}"
         );
         assert_eq!(host.calls(), calls);
     }
+}
+
+fn outdated_agent() -> Result<ScriptOutput, CommandError> {
+    Err(CommandError::TurnedDown {
+        command: "the call".to_string(),
+        refusal: OperationRefusal::AgentOutdated {
+            node: "worker-1".to_string(),
+            operation: "check_standby_catch_up",
+        },
+    })
+}
+
+/// The primary's node refuses its fence after the target's earlier one was
+/// lifted: the refusal says so.
+#[tokio::test]
+async fn a_refusal_on_the_primary_names_the_fence_already_lifted_from_the_target() {
+    let host = Scripted::new(vec![protected()]);
+    *host.standby_lift.lock().unwrap() = [ok("temps-standby:lifted\n")].into();
+    *host.fence.lock().unwrap() = [outdated_agent()].into();
+    let error = start(&host).await.expect_err("refused");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                member,
+                lifted_from: Some(target),
+                ..
+            }) if member == "pg-1" && target == "pg-2"
+        ),
+        "{error:?}"
+    );
+}
+
+/// A refused catch-up check is asked for once: the primary is writable again
+/// right away, not after the catch-up deadline.
+#[tokio::test]
+async fn a_refused_catch_up_check_lifts_the_fence_without_asking_again() {
+    let host = Scripted::new(vec![protected()]);
+    *host.catch_up.lock().unwrap() = [outdated_agent()].into();
+    let error = start(&host).await.expect_err("stopped");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Failed {
+                stage: SwitchoverStage::CatchUp,
+                primary_after: PrimaryAfterFailure::WritableAgain,
+                reason,
+                ..
+            } if reason.contains("worker-1")
+        ),
+        "{error:?}"
+    );
+    let calls = host.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "catch-up:pg-1").count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(calls.iter().any(|c| c == "unfence:pg-1"), "{calls:?}");
 }
 
 fn back_as_standby_rows() -> Vec<MonitorNode> {

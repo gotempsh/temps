@@ -2208,7 +2208,7 @@ async fn set_default_s3_source(
         (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 400, description = "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)", body = ProblemDetails),
         (status = 404, description = "S3 source or service not found", body = ProblemDetails),
-        (status = 409, description = "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked", body = ProblemDetails),
+        (status = 409, description = "The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))

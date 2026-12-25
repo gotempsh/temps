@@ -445,6 +445,7 @@ pub async fn start_switchover(
         parse_standby_lift,
     )
     .await;
+    let lifted_from = matches!(lifted, Ok(StandbyLift::Lifted)).then(|| target.clone());
     match lifted {
         Ok(StandbyLift::Unfenced) => {}
         Ok(StandbyLift::Lifted) => {
@@ -472,6 +473,7 @@ pub async fn start_switchover(
                 return Err(SwitchoverRefusal::OperationRefused {
                     member: target,
                     refusal,
+                    lifted_from: None,
                 }
                 .into());
             }
@@ -521,6 +523,7 @@ pub async fn start_switchover(
                 return Err(SwitchoverRefusal::OperationRefused {
                     member: primary.clone(),
                     refusal,
+                    lifted_from,
                 }
                 .into());
             }
@@ -593,6 +596,12 @@ pub async fn start_switchover(
             Ok(CatchUp::Reached { flushed }) => break flushed,
             Ok(CatchUp::Behind { flushed }) => format!("flushed up to {}", format_lsn(flushed)),
             Ok(CatchUp::NotStreaming) => "not streaming from the primary".to_string(),
+            // Asking again gets the same answer, and the primary is read-only
+            // meanwhile.
+            Err(error) if error.refusal().is_some() => {
+                let after = release_fence(host, timings, &primary).await;
+                return Err(failed(SwitchoverStage::CatchUp, error.to_string(), after));
+            }
             Err(error) => error.to_string(),
         };
         if Instant::now() >= deadline {
