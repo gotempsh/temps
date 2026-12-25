@@ -7,9 +7,9 @@
 //! `project_deployment_api_access` holds a project's choice. A project without
 //! a row has full access, as before, so nothing changes for the projects that
 //! exist when this runs. The insert trigger records the instance's default for
-//! projects created later, whichever code path creates them: no token, unless
-//! an administrator chose another default. It writes no row only when that
-//! default is full access.
+//! projects created later, whichever code path creates them. It writes no row
+//! when that default is full access, which it is until an administrator chooses
+//! another one. A default it does not know gives no token.
 //!
 //! `deployment_tokens.managed_purpose` marks a token Temps mints for one
 //! purpose: `telemetry` is the one the OTLP exporter of a deployment
@@ -57,7 +57,7 @@ impl MigrationTrait for Migration {
                                          THEN ''features'' ELSE ''none'' END
                          FROM (SELECT (SELECT data::jsonb ->> ''default_deployment_api_access''
                                        FROM %1$I.settings WHERE id = 1) AS mode) AS chosen
-                         WHERE chosen.mode IS DISTINCT FROM ''full''
+                         WHERE COALESCE(chosen.mode, ''full'') <> ''full''
                          ON CONFLICT (project_id) DO NOTHING',
                         TG_TABLE_SCHEMA
                     ) USING NEW.id;
@@ -125,10 +125,10 @@ mod tests {
         .collect()
     }
 
-    /// Projects that exist keep full access. A new one gets no token until the
-    /// instance's default says otherwise, also with no settings stored, with
-    /// settings from before the default existed, and with a default this
-    /// release does not know. Applying it twice changes nothing, and `down`
+    /// Projects that exist keep full access, and so does a new one until the
+    /// instance's default says otherwise, also with no settings stored or with
+    /// settings from before the default existed. A default this release does
+    /// not know gives no token. Applying it twice changes nothing, and `down`
     /// takes the telemetry tokens with it and leaves the others.
     #[tokio::test]
     async fn only_new_projects_follow_the_default_and_down_keeps_other_tokens() {
@@ -153,7 +153,7 @@ mod tests {
         db.execute_unprepared("INSERT INTO projects (id) VALUES (20)")
             .await
             .unwrap();
-        assert_eq!(modes(db.as_ref()).await, [(20, "none".to_string())]);
+        assert_eq!(modes(db.as_ref()).await, []);
 
         db.execute_unprepared(
             r#"INSERT INTO settings VALUES (1, '{"preview_domain":"localho.st"}');
@@ -170,8 +170,6 @@ mod tests {
         .await
         .unwrap();
         let expected: Vec<(i32, String)> = [
-            (20, "none"),
-            (25, "none"),
             (30, "features"),
             (40, "none"),
             (60, "none"),

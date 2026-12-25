@@ -228,7 +228,7 @@ Traces, metrics and logs do not depend on it. Every environment has a second tok
 
 Temps can tell from its own records that a project uses feature flags, email or the AI gateway. Check the code for the others (visitors, analytics, errors, KV and Blob) before you limit them. Uploading source maps during a build needs full access. Without it, set `SENTRY_AUTH_TOKEN` in the project to a full-access token you made for that.
 
-A new project starts with `none`: choose the features its apps use before you rely on them. To start new projects with full access instead, change **Settings → Security → App access to the Temps API**, or run `temps settings apply default_deployment_api_access=full`. Projects from before this choice existed keep full access until you limit them.
+A project has full access until you limit it. To start new projects without a token, change **Settings → Security → App access to the Temps API**, or run `temps settings apply default_deployment_api_access=none`. Whoever sets up a project then chooses the features its apps use. Projects that exist are not changed.
 
 These credentials are separate and keep their own permissions: a `TEMPS_API_TOKEN` you set yourself, a workspace sandbox's token, an agent run's token, and the tokens and API keys people create.
 

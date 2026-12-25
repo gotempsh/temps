@@ -387,11 +387,11 @@ pub struct AppSettings {
     pub require_mfa_for_all_users: bool,
 
     /// What the deployments of a project created from now on may do in the
-    /// Temps API, until the project chooses for itself. `none`, the default,
-    /// gives them no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from
-    /// the stored settings row, by this name, and takes a missing one as
-    /// `none` too. Projects that exist are not changed: one from before the
-    /// choice existed keeps full access.
+    /// Temps API, until the project chooses for itself. `full`, the default,
+    /// is what every project had before the choice existed; `none` gives them
+    /// no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+    /// settings row, by this name, and takes a missing one as `full` too.
+    /// Projects that exist are not changed.
     #[serde(default = "default_deployment_api_access")]
     pub default_deployment_api_access: DeploymentApiAccess,
     /// How long a console session lasts after sign-in, in hours. Applies to

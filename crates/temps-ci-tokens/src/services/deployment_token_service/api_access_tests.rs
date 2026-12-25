@@ -71,11 +71,11 @@ fn a_feature_is_stored_under_the_name_it_is_sent_with() {
     }
 }
 
-/// A new project's deployments get no API token until somebody chooses, and
-/// can still send telemetry. Choosing gives them one, and full access as the
-/// instance's default gives it to the projects created from then on.
+/// A new project has full access until the instance's default says otherwise.
+/// With no token as the default, its deployments get none until somebody
+/// chooses, and can still send telemetry.
 #[tokio::test]
-async fn a_new_project_starts_without_a_token_unless_the_default_says_otherwise() {
+async fn a_new_project_follows_the_instances_default() {
     use temps_entities::{projects, settings};
     let Some((db, service, before)) = setup_test_env().await else {
         return;
@@ -86,6 +86,24 @@ async fn a_new_project_starts_without_a_token_unless_the_default_says_otherwise(
         project.slug = Set(slug.to_string());
         project.insert(db.db.as_ref())
     };
+    let opened = new_project("open").await.unwrap();
+    let access = service.deployment_api_access(opened.id).await.unwrap();
+    assert_eq!(access.mode, DeploymentApiAccess::Full);
+
+    settings::Entity::insert(settings::ActiveModel {
+        id: Set(1),
+        data: Set(serde_json::json!({ "default_deployment_api_access": "none" })),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::column(settings::Column::Id)
+            .update_column(settings::Column::Data)
+            .to_owned(),
+    )
+    .exec_without_returning(db.db.as_ref())
+    .await
+    .unwrap();
     let project = new_project("closed-by-default").await.unwrap();
     let environment = environment_with_deployment(&db, project.id, "production")
         .await
@@ -124,24 +142,6 @@ async fn a_new_project_starts_without_a_token_unless_the_default_says_otherwise(
         permissions(&service, project.id, token.token_id).await,
         ["flags:read", "events:write"]
     );
-
-    settings::Entity::insert(settings::ActiveModel {
-        id: Set(1),
-        data: Set(serde_json::json!({ "default_deployment_api_access": "full" })),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
-    })
-    .on_conflict(
-        OnConflict::column(settings::Column::Id)
-            .update_column(settings::Column::Data)
-            .to_owned(),
-    )
-    .exec_without_returning(db.db.as_ref())
-    .await
-    .unwrap();
-    let opened = new_project("opened-on-purpose").await.unwrap();
-    let access = service.deployment_api_access(opened.id).await.unwrap();
-    assert_eq!(access.mode, DeploymentApiAccess::Full);
 }
 
 /// A project from before the choice behaves as before: full access.
