@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 pub mod keys;
 mod project_keys;
+pub mod provider;
 pub mod stored;
 
 const NONCE_LENGTH: usize = 12;
@@ -398,7 +399,7 @@ impl EncryptionService {
         let key = ring
             .sealing(&id)
             .ok_or(EncryptionError::UnknownDataKey { key_id: id })?;
-        keys::open_with(key.bytes(), body, associated_data)
+        keys::open_with(key.expose(), body, associated_data)
     }
 
     /// Encrypts a string and returns base64 encoded encrypted data
@@ -425,7 +426,7 @@ impl EncryptionService {
     /// stored, and stays the same when the installation key is replaced.
     pub fn derive_subkey(&self, domain: &str) -> [u8; 32] {
         match self.ring.load().derivation() {
-            Some(key) => derive(key.bytes(), domain),
+            Some(key) => derive(key.expose(), domain),
             None => self.derive_from_installation_key(domain),
         }
     }

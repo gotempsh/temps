@@ -20,6 +20,8 @@ temps-core = { path = "../temps-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 yaml_serde = { workspace = true }
+# The key provider file, read before a database exists (`key_provider_file`).
+toml = { workspace = true }
 tokio = { workspace = true }
 dirs = { workspace = true }
 thiserror = { workspace = true }

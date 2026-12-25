@@ -8,7 +8,12 @@
 //! `encryption_data_key_wraps`, sealed by the installation key (or whatever
 //! key provider holds it). It is a separate table because a key is sealed
 //! twice while the installation key is being replaced: once for the old key
-//! and once for the new.
+//! and once for the new. `check_value` recognizes the key, so a provider that
+//! answers with another one is caught before that key is used.
+//!
+//! `encryption_installation` is one row with a random id of this installation.
+//! Wrapped keys are bound to it, so two installations that share a provider's
+//! key cannot open each other's.
 //!
 //! No backfill: every stored value stays readable as it is, and the control
 //! plane adds the first row (the derivation key) when it starts.
@@ -31,6 +36,7 @@ impl MigrationTrait for Migration {
                 "CREATE TABLE IF NOT EXISTS encryption_data_keys (
                      id text PRIMARY KEY CHECK (id ~ '^[a-z0-9]{1,32}$'),
                      purpose text NOT NULL,
+                     check_value text NOT NULL,
                      created_at timestamptz NOT NULL DEFAULT now()
                  );
                  CREATE UNIQUE INDEX IF NOT EXISTS encryption_data_keys_one_derivation
@@ -42,7 +48,15 @@ impl MigrationTrait for Migration {
                      wrapped_key text NOT NULL,
                      created_at timestamptz NOT NULL DEFAULT now(),
                      PRIMARY KEY (data_key_id, key_ref)
-                 );",
+                 );
+                 CREATE TABLE IF NOT EXISTS encryption_installation (
+                     id integer PRIMARY KEY CHECK (id = 1),
+                     installation_id text NOT NULL,
+                     created_at timestamptz NOT NULL DEFAULT now()
+                 );
+                 INSERT INTO encryption_installation (id, installation_id)
+                     VALUES (1, gen_random_uuid()::text)
+                     ON CONFLICT (id) DO NOTHING;",
             )
             .await?;
         Ok(())
@@ -64,7 +78,8 @@ impl MigrationTrait for Migration {
                      END IF;
                  END $$;
                  DROP TABLE IF EXISTS encryption_data_key_wraps;
-                 DROP TABLE IF EXISTS encryption_data_keys;",
+                 DROP TABLE IF EXISTS encryption_data_keys;
+                 DROP TABLE IF EXISTS encryption_installation;",
             )
             .await?;
         Ok(())
@@ -96,7 +111,7 @@ mod tests {
             return;
         };
         for sql in [
-            "INSERT INTO encryption_data_keys (id, purpose) VALUES ('d1', 'derivation')",
+            "INSERT INTO encryption_data_keys (id, purpose, check_value) VALUES ('d1', 'derivation', '00')",
             "INSERT INTO encryption_data_key_wraps (data_key_id, key_ref, wrapped_key) \
              VALUES ('d1', 'local:00', 'sealed')",
         ] {
@@ -121,7 +136,8 @@ mod tests {
         };
         database
             .execute_sql(
-                "INSERT INTO encryption_data_keys (id, purpose) VALUES ('c1', 'certificates')",
+                "INSERT INTO encryption_data_keys (id, purpose, check_value) \
+                 VALUES ('c1', 'certificates', '00')",
             )
             .await
             .expect("the key is stored");
@@ -141,9 +157,38 @@ mod tests {
             return;
         };
         let insert = |id: &str| {
-            format!("INSERT INTO encryption_data_keys (id, purpose) VALUES ('{id}', 'derivation')")
+            format!(
+                "INSERT INTO encryption_data_keys (id, purpose, check_value) \
+                 VALUES ('{id}', 'derivation', '00')"
+            )
         };
         database.execute_sql(&insert("d1")).await.expect("one key");
         assert!(database.execute_sql(&insert("d2")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_installation_has_one_id_and_keeps_it() {
+        let Some(database) = migrated().await else {
+            return;
+        };
+        let id = || async {
+            let rows = database
+                .query_sql("SELECT installation_id FROM encryption_installation")
+                .await
+                .expect("the id is read");
+            assert_eq!(rows.len(), 1);
+            rows[0].try_get::<String>("", "installation_id").unwrap()
+        };
+        let before = id().await;
+        assert!(temps_core::key_provider::InstallationId::parse(&before).is_some());
+        Migration
+            .up(&SchemaManager::new(database.connection()))
+            .await
+            .expect("twice is harmless");
+        assert_eq!(id().await, before);
+        assert!(database
+            .execute_sql("INSERT INTO encryption_installation VALUES (2, 'second')")
+            .await
+            .is_err());
     }
 }

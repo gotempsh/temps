@@ -202,12 +202,15 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     // fails with nothing changed.
     let key = crate::server_secrets::encryption_key(&data_dir, &database).await?;
     key.announce();
+    let key_provider = crate::key_providers::chosen(&data_dir)?;
     let encryption = Arc::new(key.into_encryption()?);
+    let key_provider = key_provider.build(&encryption).await?;
     if !stateless {
         temps_schema::ensure_no_unprotected_upgrade(db.as_ref()).await?;
         temps_schema::run_migrations(db.as_ref()).await?;
     }
-    temps_config::data_keys::open_data_keys(db.as_ref(), &encryption).await?;
+    temps_config::data_keys::open_data_keys(db.as_ref(), &encryption, key_provider.as_ref())
+        .await?;
     let link = load_cloud_link(&data_dir, encryption, db.clone(), database_url, stateless).await?;
     let compression = temps_config::stored_clickhouse_compression(db.as_ref()).await;
     let source = build_source(&args, db.clone(), compression)?;

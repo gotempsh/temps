@@ -8,10 +8,18 @@
 //! an encrypted value, then on an interval, so a key added by another process
 //! opens here without a restart. No request waits for it.
 //!
-//! A key that does not open never stops a process: values it sealed fail one
-//! by one with an error that names it, as a value sealed with a foreign key
-//! always has, and everything else keeps working.
+//! A key is unwrapped once and then stays open until the process ends: a
+//! refresh only adds keys, so a provider that stops answering takes nothing
+//! away from a running process.
+//!
+//! With the installation key as provider, a key that does not open does not
+//! stop the process: values it sealed fail one by one with an error that names
+//! it, as a value sealed with a foreign key always has. With a provider the
+//! administrator named, it does stop the process, which would otherwise run on
+//! the installation key alone without anybody having asked for that.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,15 +28,19 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
 };
-use temps_core::data_keys::{
-    KeyId, KeyProvider, KeyProviderError, KeyPurpose, KeyRing, WrappedKey,
+use temps_core::data_keys::{DataKey, KeyId, KeyPurpose};
+use temps_core::key_provider::{
+    InstallationId, KeyBinding, KeyProvider, KeyProviderError, KeyRef, WrappedKey,
 };
 use temps_core::{EncryptionError, EncryptionService};
-use temps_entities::{encryption_data_key_wraps, encryption_data_keys};
+use temps_entities::{encryption_data_key_wraps, encryption_data_keys, encryption_installation};
 use tracing::{error, info, warn};
 
 /// How soon a process opens a key another one added.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When to give up on a provider that ignores its own limit.
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DataKeyError {
@@ -44,23 +56,69 @@ pub enum DataKeyError {
         source: EncryptionError,
     },
 
-    #[error(transparent)]
-    Provider(#[from] KeyProviderError),
+    #[error(
+        "the database has no usable installation id (table encryption_installation), so its data \
+         keys cannot be opened"
+    )]
+    NoInstallationId,
+
+    #[error("could not wrap data key {key_id} ({purpose}) with {key_ref}: {source}")]
+    Wrap {
+        key_id: KeyId,
+        purpose: &'static str,
+        key_ref: KeyRef,
+        source: Box<KeyProviderError>,
+    },
+
+    #[error("could not open data key {key_id} ({purpose}) with {key_ref}: {source}")]
+    Unwrap {
+        key_id: KeyId,
+        purpose: &'static str,
+        key_ref: KeyRef,
+        source: Box<KeyProviderError>,
+    },
+
+    #[error(
+        "{key_ref} opened data key {key_id} ({purpose}) as a different key than the one this \
+         installation uses, so it is not used"
+    )]
+    DifferentKey {
+        key_id: KeyId,
+        purpose: &'static str,
+        key_ref: KeyRef,
+    },
+
+    #[error(
+        "data key {key_id} ({purpose}) is not protected by {key_ref}, the key this process runs \
+         with"
+    )]
+    NotProtected {
+        key_id: KeyId,
+        purpose: &'static str,
+        key_ref: KeyRef,
+    },
 }
 
 fn database(operation: &'static str) -> impl Fn(DbErr) -> DataKeyError {
     move |source| DataKeyError::Database { operation, source }
 }
 
-/// A stored key, with what the provider's key sealed of it.
+/// The stored keys, with what one provider sealed of each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredKeys {
+    installation: InstallationId,
+    keys: Vec<StoredKey>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredKey {
     id: String,
     purpose: String,
+    check_value: String,
     wrapped: Option<WrappedKey>,
 }
 
-/// What a process could open.
+/// What a process has open.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenedKeys {
     pub opened: usize,
@@ -76,13 +134,9 @@ pub struct DataKeys {
 }
 
 impl DataKeys {
-    /// Keys protected by the installation key `encryption` runs with.
-    pub fn new(db: Arc<DatabaseConnection>, encryption: Arc<EncryptionService>) -> Self {
-        let provider = Arc::new(encryption.local_key_provider());
-        Self::with_provider(db, encryption, provider)
-    }
-
-    pub fn with_provider(
+    /// Keys protected by `provider`: the installation key `encryption` runs
+    /// with, or the provider the installation's key provider file names.
+    pub fn new(
         db: Arc<DatabaseConnection>,
         encryption: Arc<EncryptionService>,
         provider: Arc<dyn KeyProvider>,
@@ -97,6 +151,11 @@ impl DataKeys {
     /// Store the installation key as the derivation key, unless one is stored.
     /// Values Temps derives then survive a new installation key. Only the
     /// control plane does this, after its migrations.
+    ///
+    /// The key is always wrapped with the installation key, and with the named
+    /// provider's as well when there is one: an installation goes back to its
+    /// key file by removing the key provider file, until an administrator
+    /// removes that way back.
     pub async fn ensure_derivation_key(&self) -> Result<(), DataKeyError> {
         let purpose = KeyPurpose::Derivation;
         let exists = encryption_data_keys::Entity::find()
@@ -112,10 +171,18 @@ impl DataKeys {
             purpose: purpose.as_str(),
             source,
         })?;
-        let wrapped = self
-            .provider
-            .wrap(&id, purpose, &self.encryption.original_derivation_key())
-            .await?;
+        let key = self.encryption.original_derivation_key();
+        let binding = KeyBinding::new(installation_id(&self.db).await?, id.clone(), purpose);
+        let local = self.encryption.local_key_provider();
+        let mut wraps = vec![(local.key_ref().clone(), wrap(&local, &key, &binding).await?)];
+        if self.provider.key_ref() != local.key_ref() {
+            let provider = self.provider.as_ref();
+            wraps.push((
+                provider.key_ref().clone(),
+                wrap(provider, &key, &binding).await?,
+            ));
+        }
+
         let created_at = chrono::Utc::now();
         let transaction = self.db.begin().await.map_err(database("storing"))?;
         // Two control planes starting together both get here: the unique index
@@ -123,6 +190,7 @@ impl DataKeys {
         let stored = encryption_data_keys::Entity::insert(encryption_data_keys::ActiveModel {
             id: Set(id.to_string()),
             purpose: Set(purpose.as_str().to_string()),
+            check_value: Set(key.check_value(&id)),
             created_at: Set(created_at),
         })
         .on_conflict(OnConflict::new().do_nothing().to_owned())
@@ -130,12 +198,14 @@ impl DataKeys {
         .await
         .map_err(database("storing"))?;
         if stored > 0 {
-            encryption_data_key_wraps::Entity::insert(encryption_data_key_wraps::ActiveModel {
-                data_key_id: Set(id.to_string()),
-                key_ref: Set(self.provider.key_ref().to_string()),
-                wrapped_key: Set(wrapped.as_str().to_string()),
-                created_at: Set(created_at),
-            })
+            encryption_data_key_wraps::Entity::insert_many(wraps.into_iter().map(
+                |(key_ref, wrapped)| encryption_data_key_wraps::ActiveModel {
+                    data_key_id: Set(id.to_string()),
+                    key_ref: Set(key_ref.to_string()),
+                    wrapped_key: Set(wrapped.as_str().to_string()),
+                    created_at: Set(created_at),
+                },
+            ))
             .exec_without_returning(&transaction)
             .await
             .map_err(database("storing"))?;
@@ -143,40 +213,40 @@ impl DataKeys {
         transaction.commit().await.map_err(database("storing"))
     }
 
-    /// Open every stored key and hand the ones that opened to the encryption
-    /// service.
+    /// Open every stored key that is not open yet and hand it to the encryption
+    /// service. With a named provider, a key that does not open is an error.
     pub async fn open(&self) -> Result<OpenedKeys, DataKeyError> {
-        let stored = self.stored().await?;
-        Ok(install(self.provider.as_ref(), &self.encryption, &stored).await)
+        open_stored(self.db.as_ref(), &self.encryption, self.provider.as_ref()).await
     }
 
     /// Keep opening keys other processes add, until the task is dropped with
     /// its runtime. One small query a minute.
     pub async fn keep_open(self) {
-        let mut installed = None;
+        let mut reported = None;
         let mut interval = tokio::time::interval(REFRESH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            match self.stored().await {
-                Ok(stored) if installed.as_ref() != Some(&stored) => {
-                    let result = install(self.provider.as_ref(), &self.encryption, &stored).await;
-                    info!(
-                        opened = result.opened,
-                        unopened = result.unopened.len(),
-                        "Data keys loaded"
-                    );
-                    installed = Some(stored);
+            match stored(self.db.as_ref(), self.provider.key_ref()).await {
+                Ok(Some(stored)) => {
+                    let (result, failures) =
+                        open_missing(self.provider.as_ref(), &self.encryption, &stored).await;
+                    // Said once, not every minute.
+                    if reported.as_ref() != Some(&result) {
+                        report(&failures);
+                        info!(
+                            opened = result.opened,
+                            unopened = result.unopened.len(),
+                            "Data keys loaded"
+                        );
+                        reported = Some(result);
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 // The keys already open stay in use.
                 Err(source) => warn!(error = %source, "Could not refresh the data keys"),
             }
         }
-    }
-
-    async fn stored(&self) -> Result<Vec<StoredKey>, DataKeyError> {
-        stored(self.db.as_ref(), self.provider.as_ref()).await
     }
 }
 
@@ -184,10 +254,34 @@ impl DataKeys {
 pub async fn open_data_keys(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
+    provider: &dyn KeyProvider,
 ) -> Result<OpenedKeys, DataKeyError> {
-    let provider = encryption.local_key_provider();
-    let stored = stored(db, &provider).await?;
-    Ok(install(&provider, encryption, &stored).await)
+    open_stored(db, encryption, provider).await
+}
+
+async fn open_stored(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    provider: &dyn KeyProvider,
+) -> Result<OpenedKeys, DataKeyError> {
+    let Some(stored) = stored(db, provider.key_ref()).await? else {
+        return Ok(OpenedKeys::default());
+    };
+    let (result, mut failures) = open_missing(provider, encryption, &stored).await;
+    if !provider.key_ref().is_local() && !failures.is_empty() {
+        return Err(failures.swap_remove(0));
+    }
+    report(&failures);
+    Ok(result)
+}
+
+fn report(failures: &[DataKeyError]) {
+    for failure in failures {
+        error!(
+            error = %failure,
+            "A data key is not open, so values it encrypted cannot be read here"
+        );
+    }
 }
 
 /// Whether the tables exist: a separate proxy can be newer than the control
@@ -202,45 +296,131 @@ async fn is_migrated(db: &DatabaseConnection) -> Result<bool, DbErr> {
     row.map_or(Ok(false), |row| row.try_get("", "migrated"))
 }
 
+async fn installation_id(db: &DatabaseConnection) -> Result<InstallationId, DataKeyError> {
+    encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
+        .one(db)
+        .await
+        .map_err(database("reading"))?
+        .and_then(|row| InstallationId::parse(&row.installation_id))
+        .ok_or(DataKeyError::NoInstallationId)
+}
+
+/// The stored keys, or `None` when there are none.
 async fn stored(
     db: &DatabaseConnection,
-    provider: &dyn KeyProvider,
-) -> Result<Vec<StoredKey>, DataKeyError> {
+    key_ref: &KeyRef,
+) -> Result<Option<StoredKeys>, DataKeyError> {
     if !is_migrated(db).await.map_err(database("looking for"))? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let keys = encryption_data_keys::Entity::find()
         .order_by_asc(encryption_data_keys::Column::Id)
         .all(db)
         .await
         .map_err(database("reading"))?;
-    let mut wraps: std::collections::HashMap<String, String> =
-        encryption_data_key_wraps::Entity::find()
-            .filter(encryption_data_key_wraps::Column::KeyRef.eq(provider.key_ref().as_str()))
-            .all(db)
-            .await
-            .map_err(database("reading"))?
-            .into_iter()
-            .map(|wrap| (wrap.data_key_id, wrap.wrapped_key))
-            .collect();
-    Ok(keys
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let mut wraps: HashMap<String, String> = encryption_data_key_wraps::Entity::find()
+        .filter(encryption_data_key_wraps::Column::KeyRef.eq(key_ref.as_str()))
+        .all(db)
+        .await
+        .map_err(database("reading"))?
         .into_iter()
-        .map(|key| StoredKey {
-            wrapped: wraps.remove(&key.id).map(WrappedKey::new),
-            id: key.id,
-            purpose: key.purpose,
-        })
-        .collect())
+        .map(|wrap| (wrap.data_key_id, wrap.wrapped_key))
+        .collect();
+    Ok(Some(StoredKeys {
+        installation: installation_id(db).await?,
+        keys: keys
+            .into_iter()
+            .map(|key| StoredKey {
+                wrapped: wraps.remove(&key.id).map(WrappedKey::new),
+                id: key.id,
+                purpose: key.purpose,
+                check_value: key.check_value,
+            })
+            .collect(),
+    }))
 }
 
-async fn install(
+/// Wrap `key` and open the result again: nothing is stored that the provider
+/// does not give back.
+async fn wrap(
+    provider: &dyn KeyProvider,
+    key: &DataKey,
+    binding: &KeyBinding,
+) -> Result<WrappedKey, DataKeyError> {
+    let failed = |source| DataKeyError::Wrap {
+        key_id: binding.key_id().clone(),
+        purpose: binding.purpose().as_str(),
+        key_ref: provider.key_ref().clone(),
+        source: Box::new(source),
+    };
+    let wrapped = in_time(provider, provider.wrap(key, binding))
+        .await
+        .map_err(failed)?;
+    let opened = in_time(provider, provider.unwrap(&wrapped, binding))
+        .await
+        .map_err(failed)?;
+    if !opened.is_same_as(key) {
+        return Err(different_key(provider, binding));
+    }
+    Ok(wrapped)
+}
+
+async fn unwrap(
+    provider: &dyn KeyProvider,
+    wrapped: &WrappedKey,
+    check_value: &str,
+    binding: &KeyBinding,
+) -> Result<DataKey, DataKeyError> {
+    let key = in_time(provider, provider.unwrap(wrapped, binding))
+        .await
+        .map_err(|source| DataKeyError::Unwrap {
+            key_id: binding.key_id().clone(),
+            purpose: binding.purpose().as_str(),
+            key_ref: provider.key_ref().clone(),
+            source: Box::new(source),
+        })?;
+    if !key.matches_check_value(binding.key_id(), check_value) {
+        return Err(different_key(provider, binding));
+    }
+    Ok(key)
+}
+
+fn different_key(provider: &dyn KeyProvider, binding: &KeyBinding) -> DataKeyError {
+    DataKeyError::DifferentKey {
+        key_id: binding.key_id().clone(),
+        purpose: binding.purpose().as_str(),
+        key_ref: provider.key_ref().clone(),
+    }
+}
+
+/// `call`, or [`KeyProviderError::Unavailable`] when it takes too long.
+async fn in_time<T>(
+    provider: &dyn KeyProvider,
+    call: impl Future<Output = Result<T, KeyProviderError>>,
+) -> Result<T, KeyProviderError> {
+    match tokio::time::timeout(PROVIDER_TIMEOUT, call).await {
+        Ok(answer) => answer,
+        Err(_) => Err(KeyProviderError::Unavailable {
+            provider: provider.key_ref().provider().to_string(),
+            reason: format!("no answer within {} seconds", PROVIDER_TIMEOUT.as_secs()),
+        }),
+    }
+}
+
+/// Unwrap the stored keys that are not open yet. The open ones stay.
+async fn open_missing(
     provider: &dyn KeyProvider,
     encryption: &EncryptionService,
-    stored: &[StoredKey],
-) -> OpenedKeys {
-    let mut ring = KeyRing::default();
+    stored: &StoredKeys,
+) -> (OpenedKeys, Vec<DataKeyError>) {
+    let mut ring = encryption.data_keys().as_ref().clone();
     let mut result = OpenedKeys::default();
-    for key in stored {
+    let mut failures = Vec::new();
+    let mut added = false;
+    for key in &stored.keys {
         let (Some(id), Some(purpose)) = (KeyId::parse(&key.id), KeyPurpose::parse(&key.purpose))
         else {
             warn!(
@@ -251,37 +431,37 @@ async fn install(
             result.unopened.push(key.id.clone());
             continue;
         };
+        if ring.contains(&id) {
+            result.opened += 1;
+            continue;
+        }
         let opened = match &key.wrapped {
-            Some(wrapped) => provider.unwrap(&id, purpose, wrapped).await,
-            None => {
-                warn!(
-                    key_id = %id,
-                    purpose = purpose.as_str(),
-                    key_ref = %provider.key_ref(),
-                    "A data key is not protected by the installation key this process runs \
-                     with, so values it encrypted cannot be read here"
-                );
-                result.unopened.push(key.id.clone());
-                continue;
+            Some(wrapped) => {
+                let binding = KeyBinding::new(stored.installation.clone(), id.clone(), purpose);
+                unwrap(provider, wrapped, &key.check_value, &binding).await
             }
+            None => Err(DataKeyError::NotProtected {
+                key_id: id.clone(),
+                purpose: purpose.as_str(),
+                key_ref: provider.key_ref().clone(),
+            }),
         };
         match opened {
             Ok(opened) => {
                 ring.insert(id, purpose, opened);
+                added = true;
                 result.opened += 1;
             }
-            Err(source) => {
-                error!(
-                    key_id = %id,
-                    error = %source,
-                    "A data key could not be opened, so values it encrypted cannot be read here"
-                );
+            Err(failure) => {
+                failures.push(failure);
                 result.unopened.push(key.id.clone());
             }
         }
     }
-    encryption.install_data_keys(ring);
-    result
+    if added {
+        encryption.install_data_keys(ring);
+    }
+    (result, failures)
 }
 
 #[cfg(test)]

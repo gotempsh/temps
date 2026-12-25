@@ -429,26 +429,32 @@ fn is_test_file(path: &str) -> bool {
         || path.contains("/temps-test-")
 }
 
-/// `source` up to its inline test module, without comment lines.
+/// `source` without its inline test modules and comment lines.
 fn production_code(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
-    let end = lines
-        .iter()
-        .enumerate()
-        .position(|(index, line)| {
-            line.starts_with("#[cfg(") && line.contains("test") && {
-                lines[index + 1..]
-                    .iter()
-                    .find(|next| !next.starts_with("#["))
-                    .is_some_and(|next| next.contains("mod ") && next.ends_with('{'))
-            }
-        })
-        .unwrap_or(lines.len());
-    lines[..end]
-        .iter()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| [*line, "\n"])
-        .collect()
+    let opens_test_module = |index: usize| {
+        let line = lines[index];
+        line.starts_with("#[cfg(")
+            && line.contains("test")
+            && lines[index + 1..]
+                .iter()
+                .find(|next| !next.starts_with("#["))
+                .is_some_and(|next| next.contains("mod ") && next.ends_with('{'))
+    };
+    let mut code = String::new();
+    let mut in_test_module = false;
+    for (index, line) in lines.iter().enumerate() {
+        if in_test_module {
+            // As rustfmt writes the end of a module at the top level.
+            in_test_module = *line != "}";
+        } else if opens_test_module(index) {
+            in_test_module = true;
+        } else if !line.trim_start().starts_with("//") {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    code
 }
 
 /// Production Rust sources below `crates/`, by path relative to it.
@@ -624,6 +630,12 @@ fn an_inline_test_module_and_comments_are_not_production_code() {
     let source = "fn seal() {}\n// .encrypt(\n#[cfg(test)]\n#[allow(unused)]\nmod tests {\n    \
                   x.encrypt(\n}\n";
     assert_eq!(production_code(source), "fn seal() {}\n");
+    // A test module in the middle of a file hides nothing after it.
+    let after = format!("{source}fn after() {{ x.encrypt( }}\n");
+    assert_eq!(
+        production_code(&after),
+        "fn seal() {}\nfn after() { x.encrypt( }\n"
+    );
     let declared = "#[cfg(test)]\nmod tests;\nfn seal() { x.encrypt( }\n";
     assert!(production_code(declared).contains(".encrypt("));
 }

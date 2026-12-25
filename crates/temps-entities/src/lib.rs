@@ -126,6 +126,7 @@ pub mod email_providers;
 pub mod emails;
 pub mod encryption_data_key_wraps;
 pub mod encryption_data_keys;
+pub mod encryption_installation;
 pub mod env_var_environments;
 pub mod env_vars;
 pub mod environment_delivery_settings;

@@ -11,17 +11,17 @@
 //! the installation key.
 //!
 //! Data keys are stored in the database, sealed ("wrapped") by a
-//! [`KeyProvider`]. One of them, the derivation key, seals nothing: names,
+//! [`KeyProvider`](super::provider::KeyProvider). One of them, the derivation key, seals nothing: names,
 //! signatures and tokens Temps derives come from it, so they stay the same
 //! when the installation key changes.
 
 use super::{describe_base64_error, EncryptionError, EncryptionService, BASE64, NONCE_LENGTH};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use async_trait::async_trait;
 use base64::Engine;
 use std::collections::BTreeMap;
 use std::fmt;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// In front of every value sealed with a data key.
@@ -29,6 +29,7 @@ pub const DATA_KEY_PREFIX: &str = "tk1:";
 
 const KEY_ID_BYTES: usize = 8;
 const KEY_ID_MAX_LENGTH: usize = 32;
+const CHECK_VALUE_BYTES: usize = 16;
 
 /// Names a data key in every value it seals. Never derived from the key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -116,12 +117,38 @@ impl DataKey {
         Ok(Self(key))
     }
 
-    pub(super) fn from_bytes(bytes: [u8; 32]) -> Self {
+    /// The key a provider unwrapped. Copies of `bytes` the caller keeps are the
+    /// caller's to erase.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(Zeroizing::new(bytes))
     }
 
-    pub(super) fn bytes(&self) -> &[u8; 32] {
+    /// The key itself, for a provider to wrap. Never log it, store it or put it
+    /// in an error.
+    pub fn expose(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// Whether both are the same key, in constant time.
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        self.0.as_slice().ct_eq(other.0.as_slice()).into()
+    }
+
+    /// A value stored beside the wrapped key that recognizes this key and tells
+    /// nothing about it: an HMAC under a random 256-bit key. An unwrapped key
+    /// is compared with it before it is used, so a provider that answers with
+    /// another key is caught before anything is sealed with that key.
+    pub fn check_value(&self, id: &KeyId) -> String {
+        let check = super::derive(&self.0, &format!("temps/data-key-check/v1/{id}"));
+        super::bytes_to_hex(&check[..CHECK_VALUE_BYTES])
+    }
+
+    /// Whether `stored` is this key's [`Self::check_value`].
+    pub fn matches_check_value(&self, id: &KeyId, stored: &str) -> bool {
+        self.check_value(id)
+            .as_bytes()
+            .ct_eq(stored.as_bytes())
+            .into()
     }
 }
 
@@ -135,7 +162,7 @@ impl fmt::Debug for DataKey {
 #[derive(Debug, Clone, Default)]
 pub struct KeyRing {
     sealing: BTreeMap<KeyId, DataKey>,
-    derivation: Option<DataKey>,
+    derivation: Option<(KeyId, DataKey)>,
 }
 
 impl KeyRing {
@@ -143,7 +170,7 @@ impl KeyRing {
     /// that names it does not open.
     pub fn insert(&mut self, id: KeyId, purpose: KeyPurpose, key: DataKey) {
         if purpose == KeyPurpose::Derivation {
-            self.derivation = Some(key);
+            self.derivation = Some((id, key));
         } else {
             self.sealing.insert(id, key);
         }
@@ -154,175 +181,21 @@ impl KeyRing {
     }
 
     pub(super) fn derivation(&self) -> Option<&DataKey> {
-        self.derivation.as_ref()
+        self.derivation.as_ref().map(|(_, key)| key)
+    }
+
+    /// Whether the key `id` is open, whatever it is for.
+    pub fn contains(&self, id: &KeyId) -> bool {
+        self.sealing.contains_key(id)
+            || self
+                .derivation
+                .as_ref()
+                .is_some_and(|(derivation, _)| derivation == id)
     }
 
     /// Ids of the keys that seal values, in order.
     pub fn sealing_ids(&self) -> impl Iterator<Item = &KeyId> {
         self.sealing.keys()
-    }
-}
-
-/// Names the key a provider wraps with, not its content.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct KeyRef(String);
-
-impl KeyRef {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for KeyRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// A data key sealed by a provider, as stored.
-#[derive(Clone, PartialEq, Eq)]
-pub struct WrappedKey(String);
-
-impl WrappedKey {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for WrappedKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("WrappedKey(***)")
-    }
-}
-
-/// Why a provider could not wrap or unwrap a data key. No variant carries key
-/// material.
-#[derive(Debug, thiserror::Error)]
-pub enum KeyProviderError {
-    #[error("data key {key_id} ({}) could not be {operation} with key {key_ref}: {source}", purpose.as_str())]
-    Local {
-        key_id: KeyId,
-        purpose: KeyPurpose,
-        key_ref: KeyRef,
-        operation: &'static str,
-        source: EncryptionError,
-    },
-
-    #[error("data key {key_id} ({}), opened with key {key_ref}, is {length} bytes instead of 32", purpose.as_str())]
-    KeyLength {
-        key_id: KeyId,
-        purpose: KeyPurpose,
-        key_ref: KeyRef,
-        length: usize,
-    },
-
-    #[error("the key provider holding {key_ref} is unavailable: {reason}")]
-    Unavailable { key_ref: KeyRef, reason: String },
-}
-
-/// Holds the key that protects the data keys. Called when a process starts and
-/// when a new data key appears, never to serve a request.
-#[async_trait]
-pub trait KeyProvider: Send + Sync {
-    /// The key this provider wraps with, stored next to what it wrapped.
-    fn key_ref(&self) -> &KeyRef;
-
-    async fn wrap(
-        &self,
-        id: &KeyId,
-        purpose: KeyPurpose,
-        key: &DataKey,
-    ) -> Result<WrappedKey, KeyProviderError>;
-
-    async fn unwrap(
-        &self,
-        id: &KeyId,
-        purpose: KeyPurpose,
-        wrapped: &WrappedKey,
-    ) -> Result<DataKey, KeyProviderError>;
-}
-
-/// Wraps data keys with the installation key: the file in the data directory,
-/// or the injected value.
-pub struct LocalKeyProvider {
-    installation_key: DataKey,
-    key_ref: KeyRef,
-}
-
-impl fmt::Debug for LocalKeyProvider {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalKeyProvider")
-            .field("key_ref", &self.key_ref)
-            .finish()
-    }
-}
-
-fn wrapping_scope(id: &KeyId, purpose: KeyPurpose) -> Vec<u8> {
-    format!("temps/data-key/v1/{}/{id}", purpose.as_str()).into_bytes()
-}
-
-#[async_trait]
-impl KeyProvider for LocalKeyProvider {
-    fn key_ref(&self) -> &KeyRef {
-        &self.key_ref
-    }
-
-    async fn wrap(
-        &self,
-        id: &KeyId,
-        purpose: KeyPurpose,
-        key: &DataKey,
-    ) -> Result<WrappedKey, KeyProviderError> {
-        seal_with(
-            self.installation_key.bytes(),
-            key.bytes(),
-            &wrapping_scope(id, purpose),
-        )
-        .map(WrappedKey)
-        .map_err(|source| KeyProviderError::Local {
-            key_id: id.clone(),
-            purpose,
-            key_ref: self.key_ref.clone(),
-            operation: "sealed",
-            source,
-        })
-    }
-
-    async fn unwrap(
-        &self,
-        id: &KeyId,
-        purpose: KeyPurpose,
-        wrapped: &WrappedKey,
-    ) -> Result<DataKey, KeyProviderError> {
-        let opened = open_with(
-            self.installation_key.bytes(),
-            wrapped.as_str(),
-            &wrapping_scope(id, purpose),
-        )
-        .map(Zeroizing::new)
-        .map_err(|source| KeyProviderError::Local {
-            key_id: id.clone(),
-            purpose,
-            key_ref: self.key_ref.clone(),
-            operation: "opened",
-            source,
-        })?;
-        let bytes =
-            <[u8; 32]>::try_from(opened.as_slice()).map_err(|_| KeyProviderError::KeyLength {
-                key_id: id.clone(),
-                purpose,
-                key_ref: self.key_ref.clone(),
-                length: opened.len(),
-            })?;
-        Ok(DataKey::from_bytes(bytes))
     }
 }
 
@@ -438,17 +311,17 @@ impl EncryptionService {
         let key = ring
             .sealing(id)
             .ok_or_else(|| EncryptionError::UnknownDataKey { key_id: id.clone() })?;
-        let body = seal_with(key.bytes(), data, associated_data)?;
+        let body = seal_with(key.expose(), data, associated_data)?;
         Ok(format!("{DATA_KEY_PREFIX}{id}:{body}"))
     }
 
     /// Wraps data keys with this service's installation key.
-    pub fn local_key_provider(&self) -> LocalKeyProvider {
+    pub fn local_key_provider(&self) -> super::provider::LocalKeyProvider {
         let reference = self.derive_from_installation_key("temps/installation-key-ref/v1");
-        LocalKeyProvider {
-            installation_key: DataKey::from_bytes(*self.master_key),
-            key_ref: KeyRef::new(format!("local:{}", super::bytes_to_hex(&reference[..8]))),
-        }
+        super::provider::LocalKeyProvider::new(
+            DataKey::from_bytes(*self.master_key),
+            &super::bytes_to_hex(&reference[..8]),
+        )
     }
 
     /// The installation key as the first derivation key, so what was derived
@@ -610,43 +483,40 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn the_local_provider_opens_only_what_it_wrapped_for_that_id_and_purpose() {
-        let service = EncryptionService::new(KEY).unwrap();
-        let provider = service.local_key_provider();
-        let id = KeyId::generate().unwrap();
-        let key = DataKey::generate().unwrap();
-        let wrapped = provider
-            .wrap(&id, KeyPurpose::Certificates, &key)
-            .await
-            .unwrap();
-        let opened = provider
-            .unwrap(&id, KeyPurpose::Certificates, &wrapped)
-            .await
-            .unwrap();
-        assert_eq!(opened.bytes(), key.bytes());
+    #[test]
+    fn a_check_value_recognizes_its_key_and_no_other() {
+        let id = KeyId::parse("k1").unwrap();
+        let key = DataKey::from_bytes([7; 32]);
+        let check = key.check_value(&id);
+        assert_eq!(check.len(), 32);
+        assert!(key.matches_check_value(&id, &check));
+        assert!(DataKey::from_bytes([7; 32]).is_same_as(&key));
 
-        assert!(provider
-            .unwrap(&id, KeyPurpose::ProviderCredentials, &wrapped)
-            .await
-            .is_err());
-        assert!(provider
-            .unwrap(
-                &KeyId::generate().unwrap(),
-                KeyPurpose::Certificates,
-                &wrapped
-            )
-            .await
-            .is_err());
-        let other = EncryptionService::new(OTHER_KEY)
-            .unwrap()
-            .local_key_provider();
-        assert_ne!(other.key_ref(), provider.key_ref());
-        let error = other
-            .unwrap(&id, KeyPurpose::Certificates, &wrapped)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains(id.as_str()), "{error}");
+        let other = DataKey::from_bytes([8; 32]);
+        assert!(!other.matches_check_value(&id, &check));
+        assert!(!other.is_same_as(&key));
+        assert!(!key.matches_check_value(&KeyId::parse("k2").unwrap(), &check));
+        for damaged in ["", &check[..31]] {
+            assert!(!key.matches_check_value(&id, damaged));
+        }
+    }
+
+    #[test]
+    fn a_ring_knows_the_keys_it_holds() {
+        let (sealing, derivation) = (KeyId::parse("s1").unwrap(), KeyId::parse("d1").unwrap());
+        let mut ring = KeyRing::default();
+        assert!(!ring.contains(&sealing) && !ring.contains(&derivation));
+        ring.insert(
+            sealing.clone(),
+            KeyPurpose::Certificates,
+            DataKey::generate().unwrap(),
+        );
+        ring.insert(
+            derivation.clone(),
+            KeyPurpose::Derivation,
+            DataKey::generate().unwrap(),
+        );
+        assert!(ring.contains(&sealing) && ring.contains(&derivation));
     }
 
     #[test]
@@ -662,9 +532,8 @@ mod tests {
             format!("{ring:?}"),
             format!("{:?}", service.local_key_provider()),
             format!("{:?}", service.original_derivation_key()),
-            format!("{:?}", WrappedKey::new("wrapped-value")),
         ] {
-            assert!(!printed.contains(KEY) && !printed.contains("wrapped-value"));
+            assert!(!printed.contains(KEY));
             assert!(!printed.contains("49, 50"), "{printed}");
         }
     }

@@ -18,6 +18,10 @@ pub struct Model {
     /// A `temps_core::data_keys::KeyPurpose`.
     #[sea_orm(column_type = "Text")]
     pub purpose: String,
+    /// `temps_core::data_keys::DataKey::check_value`: recognizes the key and
+    /// tells nothing about it.
+    #[sea_orm(column_type = "Text")]
+    pub check_value: String,
     pub created_at: DBDateTime,
 }
 
