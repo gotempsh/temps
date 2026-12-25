@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
     QuerySelect,
@@ -143,20 +144,29 @@ impl HostPolicyOverviewService {
     }
 
     /// The control plane's policy, each worker's advertisement, and the
-    /// per-capability view. Reads the node names and capacities only.
+    /// per-capability view. Reads each node's name and the host policy in
+    /// its capacity only: the rest of a capacity document (Docker and GPU
+    /// details, sidecar versions) is not read for a page that shows none of
+    /// it.
     pub async fn overview(&self) -> Result<HostPolicyOverview, HostPolicyOverviewError> {
-        // Only the three columns the overview reads, by name.
         #[derive(FromQueryResult)]
         struct NodeAdvertisement {
             id: i32,
             name: String,
-            capacity: serde_json::Value,
+            /// SQL `NULL` when the capacity has no such key.
+            host_policy: Option<serde_json::Value>,
         }
         let rows = nodes::Entity::find()
             .select_only()
             .column(nodes::Column::Id)
             .column(nodes::Column::Name)
-            .column(nodes::Column::Capacity)
+            .column_as(
+                Expr::cust_with_values(
+                    "capacity -> $1::text",
+                    [temps_host_policy::NODE_CAPACITY_KEY],
+                ),
+                "host_policy",
+            )
             .order_by_asc(nodes::Column::Name)
             .into_model::<NodeAdvertisement>()
             .all(self.db.as_ref())
@@ -164,8 +174,15 @@ impl HostPolicyOverviewService {
             .map_err(database("read the nodes' advertised host policies"))?;
         let workers: Vec<MachineHostPolicy> = rows
             .into_iter()
-            .map(|NodeAdvertisement { id, name, capacity }| {
-                let advertised = HostPolicyAdvertisement::from_capacity(&capacity);
+            .map(|row| {
+                let NodeAdvertisement {
+                    id,
+                    name,
+                    host_policy,
+                } = row;
+                let advertised = host_policy
+                    .as_ref()
+                    .and_then(HostPolicyAdvertisement::from_reported);
                 MachineHostPolicy {
                     node_id: Some(id),
                     node: name,
@@ -333,42 +350,60 @@ mod tests {
         }
     }
 
+    /// A row as the overview selects it: the host policy part of a
+    /// `capacity`, SQL `NULL` without one.
     fn node_row(
         id: i32,
         name: &str,
         capacity: serde_json::Value,
     ) -> BTreeMap<String, sea_orm::Value> {
+        let host_policy = capacity.get("host_policy").cloned().map(Box::new);
         BTreeMap::from([
             ("id".to_string(), sea_orm::Value::Int(Some(id))),
             (
                 "name".to_string(),
                 sea_orm::Value::String(Some(Box::new(name.to_string()))),
             ),
-            (
-                "capacity".to_string(),
-                sea_orm::Value::Json(Some(Box::new(capacity))),
-            ),
+            ("host_policy".to_string(), sea_orm::Value::Json(host_policy)),
         ])
     }
 
     #[tokio::test]
     async fn the_overview_reads_each_workers_advertisement_and_marks_silent_ones_unknown() {
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![
-                node_row(
-                    1,
-                    "worker-1",
-                    serde_json::json!({"host_policy": {"denied_capabilities": ["container_exec"]}}),
-                ),
-                node_row(2, "worker-2", serde_json::json!({"cpu_cores": 2})),
-            ]])
-            .into_connection();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![
+                    node_row(
+                        1,
+                        "worker-1",
+                        serde_json::json!({"host_policy": {
+                            "denied_capabilities": ["container_exec"],
+                            "pinned_compose_checks": []
+                        }}),
+                    ),
+                    node_row(2, "worker-2", serde_json::json!({"cpu_cores": 2})),
+                ]])
+                .into_connection(),
+        );
         let service = HostPolicyOverviewService::new(
-            Arc::new(db),
+            db.clone(),
             control_plane(&[HostCapability::SelfUpdate]),
             Arc::new(Recording::default()),
         );
         let overview = service.overview().await.unwrap();
+        // Only the host policy of each capacity is read, never the document.
+        drop(service);
+        let statements = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the service is gone")
+                .into_transaction_log()
+        );
+        assert!(
+            statements.contains(r#"capacity -> $1::text AS \"host_policy\""#),
+            "{statements}"
+        );
+        assert!(!statements.contains(r#"\"capacity\""#), "{statements}");
         assert_eq!(overview.control_plane.node, "control-plane");
         assert_eq!(
             overview.control_plane.policy.denied_capabilities,

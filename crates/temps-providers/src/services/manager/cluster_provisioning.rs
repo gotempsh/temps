@@ -1558,6 +1558,7 @@ impl ExternalServiceManager {
         params
             .resource_limits
             .apply_to_host_config(&mut cluster_host_config);
+        crate::utils::limit_service_privileges(&params.image, &mut cluster_host_config);
         let container_config = ContainerCreateBody {
             image: Some(params.image.clone()),
             env: Some(env),
@@ -1571,7 +1572,7 @@ impl ExternalServiceManager {
             // localhost socket.
             exposed_ports: Some(exposed_ports),
             host_config: Some(cluster_host_config),
-            labels: Some(HashMap::from([
+            labels: Some(crate::utils::pinned_labels(HashMap::from([
                 ("sh.temps.managed".to_string(), "true".to_string()),
                 ("sh.temps.service".to_string(), "true".to_string()),
                 (
@@ -1582,7 +1583,7 @@ impl ExternalServiceManager {
                     "sh.temps.service.name".to_string(),
                     container_name.to_string(),
                 ),
-            ])),
+            ]))),
             ..Default::default()
         };
 

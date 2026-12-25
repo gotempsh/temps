@@ -7,7 +7,8 @@
  * - `free`: the project decides.
  * - `pinned`: the host policy keeps it enforced; no exception can be saved.
  * - `inactive_exception`: the project stored an exception before the host
- *   policy pinned the check. It is kept but no longer applies.
+ *   policy pinned the check. It is kept but does not apply while the pin
+ *   lasts.
  */
 export type ComposeCheckHostState = 'free' | 'pinned' | 'inactive_exception'
 
@@ -29,17 +30,16 @@ export function effectiveDisabledChecks<T extends string>(
 }
 
 /**
- * The policy to save after turning one check on or off. Pinned checks are
- * dropped: the server refuses to store an exception for one, so carrying an
- * inactive exception along would make every later save fail.
+ * The policy to save after turning one check on or off. A save replaces the
+ * whole list, so every other stored exception is sent back as it was,
+ * including those the host policy suspends: one machine's file must not
+ * delete a project's setting as a side effect of an unrelated change.
  */
 export function nextDisabledChecks<T extends string>(
   disabled: readonly T[],
-  change: { id: T; enforce: boolean },
-  pinned: readonly string[]
+  change: { id: T; enforce: boolean }
 ): T[] {
-  const next = change.enforce
+  return change.enforce
     ? disabled.filter((id) => id !== change.id)
     : [...new Set([...disabled, change.id])]
-  return effectiveDisabledChecks(next, pinned)
 }

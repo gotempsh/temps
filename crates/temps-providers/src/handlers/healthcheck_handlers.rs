@@ -103,6 +103,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         ),
         E::ServiceNotFound { .. } => (not_found(), "Service Not Found"),
         E::Engine { .. }
+        | E::SettingsRefused(_)
         | E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
         | E::ServiceContainerRestoreConflict { .. }

@@ -707,7 +707,11 @@ impl WorkloadImporter for DockerImporter {
         };
 
         let project = project_service
-            .create_imported_project(create_project_request, context.start_application)
+            .create_imported_project(
+                create_project_request,
+                context.start_application,
+                context.user_id,
+            )
             .await
             .map_err(|e| {
                 temps_import_types::ImportError::ExecutionFailed(format!(

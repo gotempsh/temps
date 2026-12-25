@@ -61,9 +61,12 @@ use super::{EnvVarService, EnvVarWithEnvironments};
 use crate::handlers::{UpdateDeploymentConfigRequest, UpdateServiceTemplateRuntimeRequest};
 use temps_core::docker_socket_grant::DeployCaller;
 
+mod build_change;
 mod create;
+mod creation_clearance;
 mod deletion;
 mod delivery;
+mod git_connection_access;
 mod git_settings;
 mod guards;
 mod hosting;
@@ -74,13 +77,16 @@ mod presets;
 mod production_branch;
 mod project_settings;
 mod queries;
+mod source_check;
 mod source_directory;
 mod templates;
 mod variables;
 mod webhooks;
 
-use super::{compose_security, data_purge, types};
+use super::{data_purge, types};
+pub use build_change::{shown_setting, BuildChange, BuildPatch, ChangedBuildSetting};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
+pub use git_connection_access::{GitSourceGrant, RequestedGitSource};
 use git_settings::would_desync_git_url;
 pub use live_status::EnvironmentLiveStatus;
 use naming::{slugify, validate_project_name};
@@ -90,12 +96,14 @@ use presets::{
     resolve_preset_selection, validate_preset_config,
 };
 pub use presets::{fold_top_level_build_settings, TopLevelBuildSettings};
+pub use source_check::{
+    build_state, deploy_state, project_state, settings_state, CheckedSource, SourceCheck,
+};
 use source_directory::{
     normalize_project_directory, normalized_stored_directory, pull_only_root_directory_value,
     SourceDirectoryTarget,
 };
 pub use templates::{TemplateGithubResponse, TemplateResponse};
-use webhooks::repository_target_changed;
 
 // Placeholder functions - these should be implemented properly or imported from other services
 
@@ -184,14 +192,12 @@ pub struct ProjectService {
     /// tests exercise the claim rule against an explicit grant without
     /// mutating process-global environment state.
     docker_socket_grant: temps_core::docker_socket_grant::DockerSocketGrant,
-    /// This control plane's own host policy file (ADR-135), loaded once at
-    /// startup. Unrestricted until [`Self::with_host_policy`] is called, which
-    /// the plugin always does.
-    host_policy: temps_host_policy::LocalHostPolicy,
     /// ADR 068 D5: the reachability warning on the project response
     /// (late-bound, optional: empty without the ingress plugin).
     environment_addresses:
         std::sync::OnceLock<Arc<temps_core::environment_address::EnvironmentAddressSlot>>,
+    /// Keeps overlapping changes of one project's webhooks apart.
+    webhook_turns: webhooks::WebhookTurns,
 }
 
 impl ProjectService {
@@ -207,6 +213,7 @@ impl ProjectService {
         let env_var_service = Arc::new(EnvVarService::new(db.clone(), encryption_service.clone()));
 
         ProjectService {
+            webhook_turns: webhooks::WebhookTurns::for_pool(&db),
             db: db.clone(),
             queue_service,
             config_service: config_service.clone(),
@@ -216,7 +223,6 @@ impl ProjectService {
             environment_service,
             encryption_service,
             docker_socket_grant: temps_core::docker_socket_grant::process_grant().clone(),
-            host_policy: temps_host_policy::LocalHostPolicy::unrestricted(),
             environment_addresses: std::sync::OnceLock::new(),
         }
     }
@@ -270,6 +276,20 @@ impl ProjectService {
             }
         }
     }
+}
+
+/// A service over `db`, for the handler tests, on a server that grants the
+/// host's Docker socket to the project slugs in `granted`.
+#[cfg(test)]
+pub(crate) async fn test_service(
+    db: Arc<temps_database::DbConnection>,
+    granted: Option<&str>,
+) -> ProjectService {
+    tests::create_test_services(db, Arc::new(tests::MockJobQueue::new()))
+        .await
+        .with_docker_socket_grant(temps_core::docker_socket_grant::DockerSocketGrant::parse(
+            granted,
+        ))
 }
 
 #[cfg(test)]

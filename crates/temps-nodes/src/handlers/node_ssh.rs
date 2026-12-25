@@ -334,6 +334,34 @@ impl FromRef<Arc<NodeAdminState>> for NodeSshState {
     }
 }
 
+/// The routes for adding a server over SSH, for any state the handlers' own
+/// can be read from.
+pub fn configure_ssh_routes<S>() -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    NodeSshState: FromRef<S>,
+{
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/nodes/ssh/host-key", post(node_ssh_host_key))
+        .route(
+            "/nodes/ssh/enrollments",
+            get(list_node_ssh_enrollments)
+                .post(create_node_ssh_enrollment)
+                // Starting an enrollment creates a pairing, its audit record,
+                // the enrollment and its record, then starts the work. A
+                // console that disconnects part-way must not leave a pairing
+                // without its record or an enrollment nothing drives.
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
+        )
+        .route(
+            "/nodes/ssh/enrollments/{enrollment_id}",
+            get(get_node_ssh_enrollment),
+        )
+}
+
 fn bad_request(title: &str, detail: impl Into<String>) -> Problem {
     problemdetails::new(StatusCode::BAD_REQUEST)
         .with_title(title)
@@ -900,7 +928,6 @@ mod tests {
     use crate::handlers::node_pairings::problem;
     use axum::body::Body;
     use axum::http::Request;
-    use axum::routing::{get, post};
     use axum::Router;
     use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase, MockExecResult, Value};
     use std::collections::BTreeMap;
@@ -1197,16 +1224,7 @@ mod tests {
                 audit_service: self.audits,
                 sensitive_action_authorizer: Arc::new(Authorizer(self.decision)),
             };
-            let router = Router::new()
-                .route("/nodes/ssh/host-key", post(node_ssh_host_key))
-                .route(
-                    "/nodes/ssh/enrollments",
-                    get(list_node_ssh_enrollments).post(create_node_ssh_enrollment),
-                )
-                .route(
-                    "/nodes/ssh/enrollments/{enrollment_id}",
-                    get(get_node_ssh_enrollment),
-                )
+            let router = configure_ssh_routes()
                 .layer(axum::middleware::from_fn(
                     move |mut request: axum::extract::Request, next: axum::middleware::Next| {
                         let auth = auth.clone();
@@ -1227,6 +1245,8 @@ mod tests {
     fn empty_db() -> MockDatabase {
         MockDatabase::new(DatabaseBackend::Postgres)
     }
+
+    mod disconnects;
 
     fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
         Request::post(uri)

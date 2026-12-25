@@ -3,7 +3,7 @@
 
 //! Promotion of a deployment's build into another environment.
 
-use super::reuse::{clean_up_failed_completion, deployment_asset_origin};
+use super::reuse::deployment_asset_origin;
 use super::*;
 use temps_config::deployment_config::DeploymentConfigExt;
 
@@ -22,18 +22,22 @@ impl DeploymentService {
             source_deployment_id,
             target_environment_id,
             temps_core::docker_socket_grant::DeployCaller::default(),
+            &NOBODY_ASKED,
         )
         .await
     }
 
     /// [`Self::promote_deployment`] for a caller whose authority is known
-    /// (ADR 045).
+    /// (ADR 045), with what the approval gate answered (ADR-136). An
+    /// approval is compared again with the deployment and the project read
+    /// here, which decide what runs.
     pub async fn promote_deployment_as(
         &self,
         project_id: i32,
         source_deployment_id: i32,
         target_environment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
+        clearance: &temps_core::Clearance,
     ) -> Result<Deployment, DeploymentError> {
         use temps_entities::deployments::DeploymentMetadata;
 
@@ -91,6 +95,7 @@ impl DeploymentService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DeploymentError::NotFound("Project not found".to_string()))?;
+        clearance.ensure_current(|| rebuild_state(&source, &project))?;
 
         info!(
             "Promoting deployment {} to environment '{}' (project {}, image: {})",
@@ -127,7 +132,17 @@ impl DeploymentService {
             .allocate_deployment_slug(project_id, &project.slug)
             .await?;
 
+        // The image that was asked for and where it came from, as a rollback
+        // keeps them: it is shown beside the digest, and a later redeploy or
+        // move of the promoted deployment starts from it.
+        let source_image = source.metadata.clone().unwrap_or_default();
         let promote_metadata = DeploymentMetadata {
+            external_image_ref: source_image.external_image_ref,
+            external_image_id: source_image.external_image_id,
+            deployment_source_type: source_image.deployment_source_type,
+            image_uploaded_locally: source_image.image_uploaded_locally,
+            uploaded_image_id: source_image.uploaded_image_id,
+            pulled_image_id: source_image.pulled_image_id,
             runtime_overrides: source
                 .metadata
                 .as_ref()
@@ -199,6 +214,7 @@ impl DeploymentService {
             // Re-checked by this deployment's own deploy job.
             runs_as_root: Set(false),
             image_user: Set(None),
+            resolved_image: Set(source.resolved_image.clone()),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -207,12 +223,11 @@ impl DeploymentService {
             self.db.as_ref(),
             project_id,
             target_environment_id,
+            clearance,
             new_deployment,
         )
         .await
-        .map_err(|e| {
-            DeploymentError::Other(format!("Failed to create promoted deployment: {}", e))
-        })?;
+        .map_err(|error| DeploymentError::not_inserted("promoted", error))?;
 
         let promoted_id = promoted_deployment.id;
         info!(
@@ -371,6 +386,8 @@ impl DeploymentService {
                     // The project's container security opt-in, as it is now:
                     // a rollback or promotion starts containers too.
                     .allowed_capabilities(project.container_capabilities())
+                    .read_only_root(project.read_only_root())
+                    .refuse_root_images(project.refuse_root_images)
                     // ADR 045: the same audit sink an ordinary deploy uses, so a
                     // rollback/promotion that mounts the socket is recorded rather
                     // than only logged.
@@ -434,20 +451,26 @@ impl DeploymentService {
                     .resolve(&project, &target_env, &promoted_deployment)
                     .await?;
                 crate::services::env_resolver::apply_deployment_owned_variables(
-                    &mut resolved,
+                    &mut resolved.values,
                     project.preset,
                     &promotion_asset_origin.slug,
                     (project.preset != temps_entities::preset::Preset::DockerCompose)
                         .then_some(exposed_port),
                 );
-                resolved
+                crate::services::credential_delivery::RuntimeVariables {
+                    secret_names: resolved.secrets.names_in(&resolved.values),
+                    values: resolved.values,
+                }
             } else {
                 tracing::warn!(
                     "Promotion: env resolver not wired — promoted container starts with no resolved env vars"
                 );
-                std::collections::HashMap::new()
+                Default::default()
             };
-            deploy_builder = deploy_builder.environment_variables(resolved_env.clone());
+            let deploy_job_model = self
+                .record_reuse_variables(deploy_job_model, &resolved_env.values)
+                .await?;
+            deploy_builder = deploy_builder.environment_variables(resolved_env.values.clone());
 
             deploy_builder = self
                 .configure_reuse_deploy_builder(
@@ -457,7 +480,7 @@ impl DeploymentService {
                     &image_name,
                     &resolved_env,
                 )
-                .await;
+                .await?;
 
             let provenance = self
                 .reuse_image_provenance(
@@ -481,7 +504,12 @@ impl DeploymentService {
                     .map_err(|e| {
                         DeploymentError::Other(format!("Failed to create deploy job: {}", e))
                     })?
-                    .with_external_image_tag(image_name.clone()),
+                    .with_external_image_tag(
+                        source
+                            .resolved_image
+                            .clone()
+                            .unwrap_or_else(|| image_name.clone()),
+                    ),
             );
 
             // Create workflow context for the promoted deployment
@@ -508,8 +536,6 @@ impl DeploymentService {
                     promote_context = job_result.context;
 
                     let mut active_job: deployment_jobs::ActiveModel = deploy_job_model.into();
-                    active_job.job_config =
-                        Set(self.sealed_reuse_variables(promoted_id, &resolved_env));
                     active_job.status = Set(temps_entities::types::JobStatus::Success);
                     active_job.finished_at = Set(Some(chrono::Utc::now()));
                     let _ = active_job.update(self.db.as_ref()).await;
@@ -535,12 +561,20 @@ impl DeploymentService {
                     active_complete.error_message = Set(Some("Deploy job failed".to_string()));
                     let _ = active_complete.update(self.db.as_ref()).await;
 
-                    let mut active_dep: deployments::ActiveModel =
-                        promoted_deployment.clone().into();
-                    active_dep.state = Set("failed".to_string());
-                    active_dep.finished_at = Set(Some(chrono::Utc::now()));
-                    active_dep.cancelled_reason = Set(Some(failure_message.clone()));
-                    let _ = active_dep.update(self.db.as_ref()).await;
+                    // Only while it is unfinished: a deployment cancelled during
+                    // the deploy step stays cancelled and publishes no failure.
+                    // The caller's fail_reuse_deployment then finds the state
+                    // recorded, or records it when this write failed.
+                    if let Err(error) = self
+                        .record_reuse_failure(promoted_id, &failure_message)
+                        .await
+                    {
+                        warn!(
+                            deployment_id = promoted_id,
+                            error = %error,
+                            "Could not record the failed promotion deploy step yet"
+                        );
+                    }
 
                     return Err(DeploymentError::Other(format!(
                         "Failed to deploy image during promotion: {failure_message}"
@@ -606,13 +640,13 @@ impl DeploymentService {
                     // deployment that already reached completed/deployed
                     // alone, so a late failure never tears down a serving
                     // deployment.
-                    let failure_message = clean_up_failed_completion(
-                        &mark_complete_job,
-                        &cleanup_context,
-                        &e,
-                        "promotion",
-                    )
-                    .await;
+                    //
+                    // A job that rejected the deployment already marked it
+                    // failed: its failure is published here, since the
+                    // outer handler then finds nothing left to mark.
+                    let failure_message = self
+                        .end_failed_completion(&mark_complete_job, &cleanup_context, &e, "promotion")
+                        .await;
 
                     let mut active_job: deployment_jobs::ActiveModel = complete_job_model.into();
                     active_job.status = Set(temps_entities::types::JobStatus::Failure);

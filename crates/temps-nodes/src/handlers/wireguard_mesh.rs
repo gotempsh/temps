@@ -496,14 +496,21 @@ pub mod admin_test_support {
 
     /// A config service whose settings are `settings`.
     pub fn config_service(settings: temps_config::AppSettings) -> Arc<temps_config::ConfigService> {
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![temps_entities::settings::Model {
-                id: 1,
-                data: settings.to_json(),
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            }]])
-            .into_connection();
+        config_service_on(
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results(vec![vec![
+                temps_entities::settings::Model {
+                    id: 1,
+                    data: settings.to_json(),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                },
+            ]]),
+        )
+    }
+
+    /// A config service over `db`: what it reads is whatever `db` answers.
+    pub fn config_service_on(db: MockDatabase) -> Arc<temps_config::ConfigService> {
+        let db = db.into_connection();
         let server_config = Arc::new(temps_config::ServerConfig {
             address: "127.0.0.1:3000".to_string(),
             database_url: "postgres://test".to_string(),

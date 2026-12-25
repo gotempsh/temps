@@ -21,8 +21,36 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 /// Operations withheld from the assistant, grouped by the reason they are.
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
+        "sign-in identity controls (SSO links, role confirmations, sessions, MFA enrolment) decide who can sign in and as whom; a person performs them, and an assistant acting for one must not hold or revoke another's access",
+        &[
+            "allow_own_sso_link",
+            "confirm_sso_role_elevation",
+            "dismiss_sso_role_elevation",
+            "get_own_sso_link",
+            "list_own_sessions",
+            "list_sso_role_elevations",
+            "reset_user_sso_link",
+            "revoke_other_own_sessions",
+            "revoke_own_session",
+            "revoke_user_sessions",
+            "start_sso_mfa_enrollment",
+        ],
+    ),
+    (
+        "registry logins decide which account pulls every private image; an administrator types the password and changes them directly",
+        &[
+            "check_registry_login",
+            "create_registry_login",
+            "delete_registry_login",
+            "update_registry_login",
+        ],
+    ),
+    (
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
-        &["get_project_postgres_login", "set_project_postgres_login"],
+        &[
+            "get_project_postgres_login", "preview_project_postgres_login",
+            "set_project_postgres_login",
+        ],
     ),
     (
         "vault configuration is managed by instance administrators; general sessions have a separate human confirmation path",
@@ -34,6 +62,14 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "create_access_session", "create_access_vault", "get_access_session", "get_access_vault",
             "list_access_bundles", "list_access_sessions", "list_access_vaults", "revoke_access_session", "update_access_bundle", "update_access_vault",
             "list_vault_access_events",
+        ],
+    ),
+    (
+        "agent keys for vaults are issued and revoked by instance administrators with a step-up check, and issuing returns the key once; their sessions accept only the agent key itself, and the agent proxy listener is instance network configuration (ADR-132)",
+        &[
+            "issue_agent_key", "list_agent_keys", "revoke_agent_key",
+            "start_agent_session", "renew_agent_session", "end_agent_session",
+            "get_agent_proxy", "update_agent_proxy",
         ],
     ),
     (
@@ -99,6 +135,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["sign_out_of_apps"],
     ),
     (
+        "sharing a git connection lets every teammate act with its owner's credential; the owner decides it in the console, where the warning is shown",
+        &["update_connection"],
+    ),
+    (
         "irreversible data loss or an availability risk; the console shows the user the plan first",
         &[
             "ExternalServiceEnablePgStatStatements",
@@ -130,6 +170,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_delivery_profile",
             "delete_dns_provider",
             "delete_domain",
+            "delete_domain_by_id",
             "delete_email_domain",
             "delete_email_provider",
             // Receiving email: setup creates a bucket, topic and receipt rule
@@ -224,6 +265,14 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["delete_private_ingress", "put_private_ingress"],
     ),
     (
+        "decides which addresses this server may contact on its own; the operator chooses it in the console or CLI",
+        &["update_private_server"],
+    ),
+    (
+        "hides a warning that a restriction is not enforced; an administrator does that after reading it",
+        &["dismiss_unenforced_rule"],
+    ),
+    (
         "the first-run record is the operator's own progress through the welcome flow, which the console writes",
         &["update_onboarding"],
     ),
@@ -284,6 +333,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "ack_node_state",
             "attach_application_workspace_terminal",
             "attach_global_workspace_terminal",
+            "container_terminal",
             "get_dns_changes",
             "list_primary_endpoints",
             "mesh_enroll",
@@ -295,6 +345,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "register_node",
             "stream_container_metrics",
         ],
+    ),
+    (
+        "runs a command inside a deployed container, with the application's data, its secrets and, on some projects, the host's Docker socket in reach; a person holding containers:exec does it, never a prompt",
+        &["exec_command"],
     ),
     (
         "configures the assistant's own model provider; it must not reconfigure itself",
@@ -356,6 +410,8 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_user",
             "disable_mfa",
             "get_admin_gate",
+            // How long a new key or token may live on this server.
+            "get_credential_limits",
             "list_log_ingest_keys",
             "list_users",
             "get_user",
@@ -475,6 +531,14 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["set_egress_recording", "set_environment_egress_recording"],
     ),
     (
+        "an image source deploys whatever its registry serves from then on, with no person confirming each deployment; what an environment follows is a standing decision an operator makes in the console or CLI, so a prompt injection cannot point an environment at an image of its choosing",
+        &["put_image_source", "delete_image_source", "sync_image_source"],
+    ),
+    (
+        "decides whether an environment's credentials are container environment variables or files only; a prompt injection must not be able to move them back into the environment",
+        &["set_environment_credential_delivery"],
+    ),
+    (
         "answers whether an email or name belongs to an account; an exact-match lookup for a person sharing a project, which a prompt injection could turn into account enumeration",
         &["lookup_project_user"],
     ),
@@ -506,6 +570,9 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "sandbox_set_public_port_rule",
             "set_egress_policy",
             "set_profile",
+            // Decides what every new environment may reach; widening it is
+            // an operator decision, not something a prompt may make.
+            "update_network_policy_settings",
             "update_compose_security",
             "update_direct_access",
             "update_ingress_settings",
@@ -592,6 +659,15 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "the temps_watch tool binds watch access to the current chat; the assistant cannot select a different conversation through the API",
         &["list_chat_plugin_watches", "change_chat_plugin_watch"],
+    ),
+    (
+        "second-person approvals (ADR-136): a decision must be a person's, made in a browser session with a second factor, and the assistant acts as the signed-in user, so letting it approve, reject, withdraw a request or change the approval settings would let one person act as two",
+        &[
+            "approve_approval_request",
+            "reject_approval_request",
+            "cancel_approval_request",
+            "update_approval_settings",
+        ],
     ),
     (
         "the assistant's own chat machinery; it must not drive or approve itself",
@@ -690,6 +766,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "kv_set",
             "kv_ttl",
         ],
+    ),
+    (
+        "turning security notifications off silences the alerts that tell administrators about changes to who administers the instance; an assistant acting in an administrator's session must not be able to do it, so it stays an operator action in the console and CLI",
+        &["update_security_notifications"],
     ),
     (
         "untyped config: a credential inside it is invisible to the secret-slot layer and would be typed into the chat; the assistant uses the typed create_*_provider / update_*_provider operations, whose credentials are SecretString",
@@ -858,6 +938,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "get_challenge_token",
             "get_container_environment_variable",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_or_create_dsn",
             "get_provider_key",
             "get_resolved_environment_variable_value",
@@ -1286,6 +1367,8 @@ mod tests {
         const HANDLERS: &str = concat!(
             include_str!("../../../../../temps-ai-chat/src/handlers/permissions.rs"),
             include_str!("../../../../../temps-ai-chat/src/handlers/pending_actions.rs"),
+            // The second person of ADR-136 is a person.
+            include_str!("../../../../../temps-auth/src/approvals/handlers/mod.rs"),
         );
         const HUMAN_ONLY: &[&str] = &[
             "confirm_pending_action",
@@ -1296,6 +1379,9 @@ mod tests {
             "update_user_permission_mode",
             "resolve_permission",
             "resolve_user_permission",
+            "approve_approval_request",
+            "reject_approval_request",
+            "update_approval_settings",
         ];
         const SECRET_HANDLERS: &str =
             include_str!("../../../../../temps-ai-chat/src/secret_slot_handlers.rs");

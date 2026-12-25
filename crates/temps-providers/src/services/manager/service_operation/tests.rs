@@ -21,6 +21,9 @@ enum Handling {
     Whole,
     /// [`Handling::Whole`], but a psql connection string is refused.
     DatabaseName,
+    /// [`Handling::Whole`], and also written into a fixed SQL statement as
+    /// one string literal.
+    Literal,
     /// Quoted in the settings file a shell sources; see
     /// `walg_settings_survive_the_shell_that_reads_them`.
     Quoted,
@@ -157,6 +160,30 @@ fn operations() -> Vec<(Value, BTreeMap<&'static str, Handling>)> {
             ]),
         ),
         (
+            json!({
+                "name": "preview_project_login_server", "databases": ["benign-database"],
+                "admin_user": "benign-user", "admin_password": "benign-password", "port": 5432
+            }),
+            table(&[
+                ("databases.0", Literal),
+                ("admin_user", Whole),
+                ("admin_password", Whole),
+                ("port", Typed),
+            ]),
+        ),
+        (
+            json!({
+                "name": "preview_project_login_database", "database": "benign-database",
+                "admin_user": "benign-user", "admin_password": "benign-password", "port": 5432
+            }),
+            table(&[
+                ("database", DatabaseName),
+                ("admin_user", Literal),
+                ("admin_password", Whole),
+                ("port", Typed),
+            ]),
+        ),
+        (
             json!({"name": "fence_primary", "token": token}),
             table(&token_fields),
         ),
@@ -182,13 +209,15 @@ fn operations() -> Vec<(Value, BTreeMap<&'static str, Handling>)> {
 
 /// Text that would do something if a shell, psql, libpq or `docker exec`
 /// interpreted any of it.
-const PAYLOADS: [&str; 14] = [
+const PAYLOADS: [&str; 15] = [
     "$(touch pwned)",
     "`touch pwned`",
     "x'; touch pwned; '",
     "x\"; touch pwned; \"",
     "x' || pg_read_file('/etc/passwd') || '",
     "\\! touch pwned",
+    // Ends an `E''` literal that escapes only one of the two.
+    "x\\'; SELECT 1 --",
     "-c",
     "--command=SELECT 1",
     "x\ntouch pwned",
@@ -257,6 +286,25 @@ fn with_value(
     (replaced, count)
 }
 
+/// [`with_value`], and the same for `from` as an SQL string literal, which
+/// must hold `to` escaped.
+fn with_literal(
+    command: &ServiceOperationCommand,
+    from: &str,
+    to: &str,
+) -> (ServiceOperationCommand, usize) {
+    let (mut replaced, whole) = with_value(command, from, to);
+    let from = format!("E'{from}'");
+    let to = format!("E'{}'", to.replace('\\', "\\\\").replace('\'', "\\'"));
+    let mut count = 0;
+    for argument in &mut replaced.command {
+        count += argument.matches(&from).count();
+        *argument = argument.replace(&from, &to);
+    }
+    // Zero unless it is a literal somewhere: that is what the row claims.
+    (replaced, if count > 0 { whole + count } else { 0 })
+}
+
 #[test]
 fn every_parameter_is_covered() {
     let operations = operations();
@@ -315,12 +363,16 @@ fn no_parameter_can_change_the_command_it_is_part_of() {
                         continue;
                     }
                     Handling::Refused | Handling::Quoted => false,
-                    Handling::Whole => !payload.contains('\0'),
+                    Handling::Whole | Handling::Literal => !payload.contains('\0'),
                     Handling::DatabaseName => !payload.contains('\0') && !connection_string,
                 };
                 if whole {
-                    let (expected, places) =
-                        with_value(&benign, original.as_str().unwrap(), payload);
+                    let replace = if handling == Handling::Literal {
+                        with_literal
+                    } else {
+                        with_value
+                    };
+                    let (expected, places) = replace(&benign, original.as_str().unwrap(), payload);
                     assert!(places > 0, "{context}: not passed on whole");
                     assert_eq!(built.as_ref(), Ok(&expected), "{context}");
                 } else {
@@ -422,6 +474,19 @@ fn values_outside_a_parameters_rule_are_refused_by_name() {
         ),
         ("read_postgres_identity", "port", json!(0)),
         ("install_project_login_access", "port", json!(0)),
+        ("preview_project_login_server", "port", json!(0)),
+        // Each fits; together they would not fit one argument.
+        (
+            "preview_project_login_server",
+            "databases",
+            json!(["x".repeat(MAX_TEXT_BYTES), "y"]),
+        ),
+        ("preview_project_login_database", "port", json!(0)),
+        (
+            "preview_project_login_database",
+            "database",
+            json!("dbname=x"),
+        ),
         (
             "install_project_login_access",
             "databases",
@@ -543,6 +608,28 @@ fn operations_build_the_commands_services_depend_on() {
             built(operation),
             plain(&["sh", "-c", &script], Some("postgres"))
         );
+    }
+}
+
+/// The previews only read: PostgreSQL itself refuses a write in them.
+#[test]
+fn login_previews_run_read_only() {
+    for name in [
+        "preview_project_login_server",
+        "preview_project_login_database",
+    ] {
+        let (wire, _) = operations()
+            .into_iter()
+            .find(|(wire, _)| wire["name"] == name)
+            .unwrap();
+        let built = build(wire).unwrap();
+        assert_eq!(built.user, Some("postgres"));
+        let options = built
+            .environment
+            .iter()
+            .find(|(key, _)| key == "PGOPTIONS")
+            .expect("PGOPTIONS");
+        assert!(options.1.contains("default_transaction_read_only=on"));
     }
 }
 

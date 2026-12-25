@@ -187,6 +187,10 @@ pub fn build_router(
             post(handlers::deploy_container_v2),
         )
         .route(
+            "/agent/v3/containers/deploy",
+            post(handlers::deploy_container_v3),
+        )
+        .route(
             "/agent/containers/{id}/stop",
             post(handlers::stop_container),
         )
@@ -667,6 +671,10 @@ struct HeartbeatAck {
     /// Why the labels sent are not kept for approval either.
     #[serde(default)]
     labels_refused: Option<String>,
+    /// The control plane's private server setting. Absent from servers that
+    /// predate it, which have nothing to stop.
+    #[serde(default)]
+    private_server: bool,
 }
 
 /// Put the overlay addresses just listed into heartbeat `body`, with the
@@ -874,8 +882,10 @@ fn spawn_heartbeat_loop(
             // last accepted beat.
             let instance_reports = match &node_runtime {
                 Some(runtime) => {
-                    capacity["node_capabilities"] =
-                        serde_json::json!([crate::node_runtime::STATE_STREAM_CAPABILITY]);
+                    capacity["node_capabilities"] = serde_json::json!([
+                        crate::node_runtime::STATE_STREAM_CAPABILITY,
+                        temps_workload::stream::READ_ONLY_ROOT_CAPABILITY,
+                    ]);
                     runtime.pending_reports().await
                 }
                 None => Vec::new(),
@@ -1205,6 +1215,7 @@ fn spawn_heartbeat_loop(
                                     beats_since_addresses_sent = 0;
                                 }
                                 if let Some(ack) = &ack {
+                                    temps_core::outbound::set_private_server(ack.private_server);
                                     if let Some(reason) = &ack.labels_refused {
                                         tracing::warn!(node_id, %reason, "the control plane refuses these labels");
                                     }
@@ -2104,6 +2115,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_node_is_private_only_when_the_server_says_so() {
+        let private = |body: &[u8]| heartbeat_ack(body).map(|ack| ack.private_server);
+        assert_eq!(private(br#"{"private_server":true}"#), Some(true));
+        // A server that predates the setting.
+        assert_eq!(private(br#"{"status":"ok"}"#), Some(false));
+        // Unreadable: the caller keeps what it last heard.
+        assert_eq!(private(b"<html>bad gateway</html>"), None);
+    }
+
+    #[test]
     fn instance_reports_count_as_sent_only_when_the_server_recorded_them() {
         let instance_reports_acknowledged =
             |body: &[u8]| heartbeat_ack(body).is_some_and(|ack| ack.instances_accepted);
@@ -2835,6 +2856,7 @@ pub(crate) mod tests {
                 project_slug: None,
                 control_plane_grants_socket: false,
                 allowed_capabilities: Vec::new(),
+                read_only_root: None,
                 cluster_dns_hosts: Vec::new(),
             })
             .await
@@ -2847,6 +2869,104 @@ pub(crate) mod tests {
         assert_eq!(handed_over.secrets["API_KEY"], "a-secret");
         assert_eq!(handed_over.environment_vars["PUBLIC_NAME"], "a-variable");
         assert_eq!(handed_over.image_name, "registry.example/app:v1");
+    }
+
+    /// The control plane decides how a job run gets its credentials from the
+    /// container's own label (ADR-137). Read end to end: this agent, the
+    /// Docker runtime behind it, and the client the control plane uses. The
+    /// container's variables must not travel with the label.
+    #[tokio::test]
+    async fn a_container_reports_its_credential_delivery_label_and_no_variables() {
+        use temps_deployer::ContainerDeployer;
+
+        let docker = temps_docker_capture::FakeDocker::start().await.unwrap();
+        for (id, labels) in [
+            (
+                "under-file",
+                serde_json::json!({
+                    "sh.temps.managed": "true",
+                    "sh.temps.credential_delivery": "file",
+                }),
+            ),
+            (
+                "under-env",
+                serde_json::json!({ "sh.temps.managed": "true" }),
+            ),
+        ] {
+            docker.respond(
+                temps_docker_capture::Method::GET,
+                &format!("/containers/{id}/json"),
+                200,
+                serde_json::json!({
+                    "Id": id,
+                    "Name": format!("/{id}"),
+                    "Created": "2026-01-01T00:00:00Z",
+                    "State": { "Status": "running" },
+                    "Config": {
+                        "Image": "registry.example/app:v1",
+                        "Env": ["DATABASE_PASSWORD=a-worker-secret"],
+                        "Labels": labels,
+                    },
+                }),
+            );
+        }
+        let secrets = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(
+            temps_deployer::docker::DockerRuntime::new(
+                Arc::new(docker.docker()),
+                false,
+                temps_core::NETWORK_NAME.to_string(),
+            )
+            .with_secrets_root(secrets.path()),
+        );
+        let config = test_agent_config(false);
+        let agent = build_router(
+            runtime.clone(),
+            runtime,
+            None,
+            &config,
+            SharedNetwork {
+                overlay_bridge_address: Default::default(),
+                overlay_peers: Default::default(),
+                host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
+                dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
+            },
+            Default::default(),
+            AgentEngines {
+                service_runtime: crate::test_engines::service_runtime(),
+                plugin_builder: crate::test_engines::plugin_builder(),
+            },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
+        let control_plane = temps_deployer::remote::RemoteNodeDeployer::new(
+            agent_url,
+            config.token.clone(),
+            "worker-1".into(),
+        )
+        .unwrap();
+
+        let under_file = control_plane
+            .get_container_info("under-file")
+            .await
+            .unwrap();
+        assert_eq!(
+            under_file
+                .labels
+                .get("sh.temps.credential_delivery")
+                .map(String::as_str),
+            Some("file")
+        );
+        let under_env = control_plane.get_container_info("under-env").await.unwrap();
+        assert!(!under_env
+            .labels
+            .contains_key("sh.temps.credential_delivery"));
+        for info in [under_file, under_env] {
+            assert!(info.environment_vars.is_empty(), "{}", info.container_id);
+        }
     }
 
     #[tokio::test]

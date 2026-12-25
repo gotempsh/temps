@@ -9,7 +9,9 @@ mod read;
 
 use crate::{
     authority::AuthorizedBinding,
-    tokenless::{BindingTarget, PreparationError, PrepareSession, PreparedBinding},
+    tokenless::{
+        BindingConsumer, BindingTarget, PreparationError, PrepareSession, PreparedBinding,
+    },
     types::SandboxAccessPolicy,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -123,6 +125,7 @@ pub struct PolicyPlanner {
     github: Arc<dyn crate::github::GithubCredentialResolver>,
     // Optional by the ProjectAccessChecker contract; OSS may have no checker.
     checker: Arc<ProjectAccessBinding>,
+    foundation_copy: crate::foundation_copy::FoundationCopy,
 }
 impl PolicyPlanner {
     pub fn new(
@@ -136,6 +139,7 @@ impl PolicyPlanner {
             encryption,
             checker: Arc::new(ProjectAccessBinding(OnceLock::from(checker))),
             github,
+            foundation_copy: Default::default(),
         }
     }
 
@@ -299,7 +303,7 @@ impl PolicyPlanner {
                 requests.push(PrepareSession {
                     target: BindingTarget {
                         project_id: runtime.project_id,
-                        sandbox_id: runtime.sandbox_id,
+                        consumer: BindingConsumer::Sandbox(runtime.sandbox_id),
                         incarnation_id: runtime.id,
                         node_id: authority.sdk_node_id,
                     },

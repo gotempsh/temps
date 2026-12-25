@@ -767,7 +767,7 @@ test('compact vault header has one ancestor and only the name and edit icon', ()
     expect(ui.queryByRole('link', { name: 'All vaults' })).toBeNull()
     expect(ui.queryByRole('link', { name: /Audit logs/ })).toBeNull()
     expect(ui.queryByRole('region', { name: 'Link a consumer' })).toBeNull()
-    for (const name of ['Linked to', 'Audit logs']) {
+    for (const name of ['Agent keys', 'Linked to', 'Audit logs']) {
       expect(ui.getByRole('tab', { name }).querySelector('svg')).toBeTruthy()
     }
   } finally {
@@ -858,6 +858,7 @@ test('non-admin vault readers do not see management or audit tabs', () => {
   const client = mount('services', false)
   try {
     const ui = within(document.body)
+    expect(ui.queryByRole('tab', { name: 'Agent keys' })).toBeNull()
     expect(ui.queryByRole('tab', { name: 'Linked to' })).toBeNull()
     expect(ui.queryByRole('tab', { name: 'Audit logs' })).toBeNull()
   } finally {

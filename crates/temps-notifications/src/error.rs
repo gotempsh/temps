@@ -8,6 +8,7 @@
 //! webhook URLs appear in their scheme-and-host form, and a stored config that
 //! fails to parse is described without quoting its values.
 
+use crate::delivery::DeliveryTimeout;
 use crate::routing::NotificationRouteError;
 use crate::services::{
     CloudNotificationError, EmailDeliveryError, NotificationProviderConfigError,
@@ -18,8 +19,59 @@ use thiserror::Error;
 
 pub type Result<T, E = NotificationError> = std::result::Result<T, E>;
 
+/// How far an HTTP request to a destination got before it failed. Kept as a
+/// value on the error, so that what to do next never depends on the wording
+/// of a message: only a request that was not sent is safe to send again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFailure {
+    /// No connection was made, so nothing was sent.
+    NotSent,
+    /// The request's own time limit passed. The destination may have received
+    /// it and be working on it.
+    TimedOut,
+    /// The connection broke after the request may have left.
+    Interrupted,
+    /// The destination answered with this status, and perhaps how long to
+    /// wait before asking again (`Retry-After`).
+    Answered {
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+    },
+}
+
+impl RequestFailure {
+    /// Read from the transport error itself. A connection that could not be
+    /// made in time is still one that was never made.
+    pub(crate) fn of(error: &reqwest::Error) -> Self {
+        if error.is_connect() {
+            Self::NotSent
+        } else if error.is_timeout() {
+            Self::TimedOut
+        } else {
+            Self::Interrupted
+        }
+    }
+}
+
+/// The wait a `Retry-After` header asks for, when it gives seconds. A date is
+/// not read: the destination's clock is not this server's.
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(std::time::Duration::from_secs)
+}
+
 #[derive(Debug, Error)]
 pub enum NotificationError {
+    /// A mail server needs a second person by now (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error("Notification provider with ID {provider_id} not found")]
     ProviderNotFound { provider_id: i32 },
 
@@ -43,6 +95,16 @@ pub enum NotificationError {
          them, first"
     )]
     ProviderInUse { provider_id: i32, routes: String },
+
+    /// A route the provider change acts on forwards a project the caller's
+    /// access was not checked for: it was added after the check. Nothing was
+    /// written, and the message does not name the route or the project, which
+    /// the caller may not be allowed to see.
+    #[error(
+        "The routes of notification provider {provider_id} forward other projects than when this \
+         request was authorized; reload the provider and try again"
+    )]
+    ProviderProjectsChanged { provider_id: i32 },
 
     #[error("Notification provider {provider_id} has unsupported type '{provider_type}'")]
     UnsupportedProviderType {
@@ -157,13 +219,19 @@ pub enum NotificationError {
     CloudflareNoRecipients,
 
     #[error("Cloudflare email send to {to} failed (request error): {reason}")]
-    CloudflareRequest { to: String, reason: String },
+    CloudflareRequest {
+        to: String,
+        reason: String,
+        failure: RequestFailure,
+    },
 
     #[error("Cloudflare email send to {to} failed with status {status}: {body}")]
     CloudflareRejected {
         to: String,
         status: u16,
         body: String,
+        /// How long it asked to wait (`Retry-After`), when it did.
+        retry_after: Option<std::time::Duration>,
     },
 
     #[error("Failed to build the HTTP client for the {provider} provider: {reason}")]
@@ -179,10 +247,21 @@ pub enum NotificationError {
     InvalidWebhookMethod { method: String },
 
     #[error("Webhook request failed with status {status}: {body}")]
-    WebhookRejected { status: u16, body: String },
+    WebhookRejected {
+        status: u16,
+        body: String,
+        /// The wait its `Retry-After` header asked for.
+        retry_after: Option<std::time::Duration>,
+    },
+
+    /// A provider did not answer in time. A failed delivery like any other,
+    /// except that the message may have arrived: see
+    /// [`DeliveryTimeout::may_have_been_delivered`].
+    #[error(transparent)]
+    DeliveryTimeout(#[from] DeliveryTimeout),
 
     #[error(transparent)]
-    Webhook(#[from] WebhookDeliveryError),
+    Webhook(WebhookDeliveryError),
 
     #[error(transparent)]
     Cloud(#[from] CloudNotificationError),
@@ -190,7 +269,7 @@ pub enum NotificationError {
     /// Telegram Bot API delivery failures. Never contain the bot token: it is
     /// part of the request URL, which is stripped from every transport error.
     #[error(transparent)]
-    Telegram(#[from] TelegramError),
+    Telegram(TelegramError),
 
     #[error("Email provider not initialized")]
     EmailProviderNotInitialized,
@@ -237,7 +316,48 @@ pub enum NotificationError {
     },
 }
 
+/// Timeouts surface as [`NotificationError::DeliveryTimeout`] whichever
+/// provider they come from.
+impl From<WebhookDeliveryError> for NotificationError {
+    fn from(error: WebhookDeliveryError) -> Self {
+        match error {
+            WebhookDeliveryError::TimedOut(timeout) => Self::DeliveryTimeout(timeout),
+            other => Self::Webhook(other),
+        }
+    }
+}
+
+impl From<TelegramError> for NotificationError {
+    fn from(error: TelegramError) -> Self {
+        match error {
+            TelegramError::TimedOut(timeout) => Self::DeliveryTimeout(timeout),
+            other => Self::Telegram(other),
+        }
+    }
+}
+
 impl NotificationError {
+    /// Name the provider in a timeout. The providers do not know their id:
+    /// whoever loaded them from their row does.
+    pub(crate) fn for_provider(mut self, provider_id: i32) -> Self {
+        if let Self::DeliveryTimeout(timeout) = &mut self {
+            timeout.provider_id = Some(provider_id);
+        }
+        self
+    }
+
+    /// Which failure to report for a message sent to several recipients: this
+    /// one, unless an earlier recipient may have received the message. That
+    /// must not be hidden behind a later "the message was not sent".
+    pub(crate) fn unless_unconfirmed(self, earlier: Option<Self>) -> Self {
+        match earlier {
+            Some(Self::DeliveryTimeout(timeout)) if timeout.may_have_been_delivered => {
+                Self::DeliveryTimeout(timeout)
+            }
+            _ => self,
+        }
+    }
+
     /// Build the `map_err` argument for a query with no single provider to name.
     pub(crate) fn database(operation: &'static str) -> impl FnOnce(sea_orm::DbErr) -> Self {
         move |source| Self::Database { operation, source }

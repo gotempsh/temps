@@ -13,6 +13,7 @@ import {
   EnvironmentResponse,
   ProjectResponse,
   type LoadBalancingConfig,
+  type SecurityConfig,
 } from '@/api/client'
 import {
   updateEnvironmentSettingsMutation,
@@ -33,6 +34,14 @@ import {
   targetNodesToPayload,
 } from '@/lib/environment-placement'
 import { ComposePlacementPanel } from './ComposePlacementPanel'
+import { FeatureSwitchControl } from '../FeatureSwitchControl'
+import { rebaseDraft, supersedes } from '@/lib/server-draft'
+import {
+  securityToForm,
+  securityToPayload,
+  type RateLimitState,
+  type SecurityFormValues,
+} from '@/lib/security-features'
 import { projectHasGitRepo } from '@/lib/project-git'
 import {
   environmentShieldModeToPayload,
@@ -86,24 +95,8 @@ import { toast } from 'sonner'
 interface EnvironmentConfigurationCardProps {
   project: ProjectResponse
   environment: EnvironmentResponse
-  onUpdate: () => void
-}
-
-interface SecurityConfig {
-  enabled?: boolean
-  headers?: {
-    preset?: string
-    contentSecurityPolicy?: string
-    xFrameOptions?: string
-    strictTransportSecurity?: string
-    referrerPolicy?: string
-  }
-  rateLimiting?: {
-    maxRequestsPerMinute?: number
-    maxRequestsPerHour?: number
-    whitelistIps?: string[]
-    blacklistIps?: string[]
-  }
+  /** Called with what the server saved. */
+  onUpdate: (updated: EnvironmentResponse) => void
 }
 
 /** Select value for the tri-state environment HTTP→HTTPS redirect override. */
@@ -203,86 +196,31 @@ export function EnvironmentConfigurationCard({
   const activeNodes: NodeInfoResponse[] =
     nodesQuery.data?.nodes?.filter((n) => n.status === 'active') ?? []
 
-  // CPU is stored as microcores in the API/DB (1_000_000 = 1 core).
-  // Convert to cores for display so users can type "1", "0.5", "2".
-  const microToCores = (u?: number | null): string =>
-    u != null ? (u / 1_000_000).toString() : ''
-
-  const [formData, setFormData] = useState({
+  const serviceSecurity = project.deployment_config?.security
+  const [formData, setFormData] = useState(() => ({
     loadBalancing: (environment.deployment_config?.loadBalancing ??
       null) as LoadBalancingConfig | null,
-    preferredNodeIds:
-      environment.deployment_config?.loadBalancing?.preferredNodeIds?.join(
-        ', '
-      ) ?? '',
-    branch: environment.branch ?? '',
-    cpu_request: microToCores(environment.deployment_config?.cpuRequest),
-    cpu_limit: microToCores(environment.deployment_config?.cpuLimit),
-    memory_request:
-      environment.deployment_config?.memoryRequest?.toString() ?? '',
-    memory_limit: environment.deployment_config?.memoryLimit?.toString() ?? '',
-    replicas: environment.deployment_config?.replicas?.toString() ?? '1',
-    // Shield mode: 'inherit' (null → the project's mode) or a mode of its
-    // own. The API still writes the legacy attack_mode column to match.
-    shield_mode: environmentShieldModeToSelect(environment.shield_mode),
-    shield_exempt_paths: exemptPathsToText(environment.shield_exempt_paths),
-    force_https: forceHttpsToSelect(environment.force_https),
-    protected: environment.protected ?? false,
-    anti_affinity: environment.deployment_config?.antiAffinity ?? true,
-    build_location: buildLocationToSelect(
-      environment.deployment_config?.buildLocation
-    ),
-    target_nodes: (environment.deployment_config?.targetNodes ??
-      []) as number[],
-    target_labels: (environment.deployment_config?.targetLabels ??
-      {}) as Record<string, string>,
-    automatic_deploy: environment.deployment_config?.automaticDeploy ?? true,
-    on_demand: environment.deployment_config?.onDemand ?? false,
-    idle_timeout_seconds:
-      environment.deployment_config?.idleTimeoutSeconds?.toString() ?? '300',
-    wake_timeout_seconds:
-      environment.deployment_config?.wakeTimeoutSeconds?.toString() ?? '30',
-    request_timeout_seconds:
-      environment.deployment_config?.requestTimeoutSeconds?.toString() ?? '',
-    stop_timeout_seconds:
-      environment.deployment_config?.stopTimeoutSeconds?.toString() ?? '',
-    sse_idle_timeout_seconds:
-      environment.deployment_config?.sseIdleTimeoutSeconds?.toString() ?? '',
-    websocket_idle_timeout_seconds:
-      environment.deployment_config?.websocketIdleTimeoutSeconds?.toString() ??
-      '',
-    max_concurrent_connections:
-      environment.deployment_config?.maxConcurrentConnections?.toString() ?? '',
-    password_enabled:
-      environment.deployment_config?.security?.passwordProtection?.enabled ??
-      false,
-    password: '',
-    security: {
-      enabled: environment.deployment_config?.security?.enabled ?? false,
-      headers: {
-        preset: environment.deployment_config?.security?.headers?.preset ?? '',
-        contentSecurityPolicy:
-          environment.deployment_config?.security?.headers
-            ?.contentSecurityPolicy ?? '',
-        xFrameOptions:
-          environment.deployment_config?.security?.headers?.xFrameOptions ?? '',
-        strictTransportSecurity:
-          environment.deployment_config?.security?.headers
-            ?.strictTransportSecurity ?? '',
-        referrerPolicy:
-          environment.deployment_config?.security?.headers?.referrerPolicy ??
-          '',
-      },
-      rateLimiting: {
-        maxRequestsPerMinute:
-          environment.deployment_config?.security?.rateLimiting
-            ?.maxRequestsPerMinute ?? undefined,
-        maxRequestsPerHour:
-          environment.deployment_config?.security?.rateLimiting
-            ?.maxRequestsPerHour ?? undefined,
-      },
-    } as SecurityConfig,
+    preferredNodeIds: preferredNodesText(environment),
+    ...environmentToDraft(environment, serviceSecurity),
+  }))
+  // The server's copy of the environment, the newest that arrived, and the
+  // draft it gives. A save builds on it, and a field the draft still has as
+  // it was there follows the next copy.
+  const server = useRef({
+    source: environment,
+    baseline: environmentToDraft(environment, serviceSecurity),
   })
+  const security = formData.security
+  const setRateLimiting = (
+    change: Partial<SecurityFormValues['rateLimiting']>
+  ) =>
+    setFormData((previous) => ({
+      ...previous,
+      security: {
+        ...previous.security,
+        rateLimiting: { ...previous.security.rateLimiting, ...change },
+      },
+    }))
 
   const routingDirty = useRef({ policy: false, nodes: false })
   const routingRevision = useRef({ policy: 0, nodes: 0 })
@@ -303,102 +241,51 @@ export function EnvironmentConfigurationCard({
   const [newLabelKey, setNewLabelKey] = useState('')
   const [newLabelValue, setNewLabelValue] = useState('')
 
-  // Sync form data when environment changes
+  // A new copy of this environment, or of its service's settings, replaces
+  // only what the draft left untouched. Another environment starts afresh.
+  const lastEnvironment = useRef(environment)
+  const serviceSecurityKey = JSON.stringify(serviceSecurity ?? null)
   useEffect(() => {
     const changedIdentity = environmentId.current !== environment.id
+    const arrived = environment !== lastEnvironment.current
+    lastEnvironment.current = environment
+    // A refetch that started before a save finished brings an older copy.
+    const accepted =
+      changedIdentity ||
+      (arrived && supersedes(environment, server.current.source))
+    const source = accepted ? environment : server.current.source
+    const fresh = environmentToDraft(
+      source,
+      JSON.parse(serviceSecurityKey) as typeof serviceSecurity
+    )
+    const reference = server.current.baseline
+    server.current = { source, baseline: fresh }
     if (changedIdentity) {
       environmentId.current = environment.id
       routingDirty.current = { policy: false, nodes: false }
     }
-    healthForm.reset(
-      healthDraftValues(environment.deployment_config?.loadBalancing),
-      {
-        keepDirtyValues: !changedIdentity,
-      }
-    )
+    if (accepted) {
+      healthForm.reset(
+        healthDraftValues(environment.deployment_config?.loadBalancing),
+        { keepDirtyValues: !changedIdentity }
+      )
+    }
     const dirty = { ...routingDirty.current }
-
     setFormData((previous) => ({
-      loadBalancing: dirty.policy
-        ? previous.loadBalancing
-        : ((environment.deployment_config?.loadBalancing ??
-            null) as LoadBalancingConfig | null),
-      preferredNodeIds: dirty.nodes
-        ? previous.preferredNodeIds
-        : (environment.deployment_config?.loadBalancing?.preferredNodeIds?.join(
-            ', '
-          ) ?? ''),
-      branch: environment.branch ?? '',
-      cpu_request: microToCores(environment.deployment_config?.cpuRequest),
-      cpu_limit: microToCores(environment.deployment_config?.cpuLimit),
-      memory_request:
-        environment.deployment_config?.memoryRequest?.toString() ?? '',
-      memory_limit:
-        environment.deployment_config?.memoryLimit?.toString() ?? '',
-      replicas: environment.deployment_config?.replicas?.toString() ?? '1',
-      shield_mode: environmentShieldModeToSelect(environment.shield_mode),
-      shield_exempt_paths: exemptPathsToText(environment.shield_exempt_paths),
-      force_https: forceHttpsToSelect(environment.force_https),
-      protected: environment.protected ?? false,
-      anti_affinity: environment.deployment_config?.antiAffinity ?? true,
-      build_location: buildLocationToSelect(
-        environment.deployment_config?.buildLocation
-      ),
-      target_nodes: (environment.deployment_config?.targetNodes ??
-        []) as number[],
-      target_labels: (environment.deployment_config?.targetLabels ??
-        {}) as Record<string, string>,
-      automatic_deploy: environment.deployment_config?.automaticDeploy ?? true,
-      on_demand: environment.deployment_config?.onDemand ?? false,
-      idle_timeout_seconds:
-        environment.deployment_config?.idleTimeoutSeconds?.toString() ?? '300',
-      wake_timeout_seconds:
-        environment.deployment_config?.wakeTimeoutSeconds?.toString() ?? '30',
-      request_timeout_seconds:
-        environment.deployment_config?.requestTimeoutSeconds?.toString() ?? '',
-      stop_timeout_seconds:
-        environment.deployment_config?.stopTimeoutSeconds?.toString() ?? '',
-      sse_idle_timeout_seconds:
-        environment.deployment_config?.sseIdleTimeoutSeconds?.toString() ?? '',
-      websocket_idle_timeout_seconds:
-        environment.deployment_config?.websocketIdleTimeoutSeconds?.toString() ??
-        '',
-      max_concurrent_connections:
-        environment.deployment_config?.maxConcurrentConnections?.toString() ??
-        '',
-      password_enabled:
-        environment.deployment_config?.security?.passwordProtection?.enabled ??
-        false,
-      password: '',
-      security: {
-        enabled: environment.deployment_config?.security?.enabled ?? false,
-        headers: {
-          preset:
-            environment.deployment_config?.security?.headers?.preset ?? '',
-          contentSecurityPolicy:
-            environment.deployment_config?.security?.headers
-              ?.contentSecurityPolicy ?? '',
-          xFrameOptions:
-            environment.deployment_config?.security?.headers?.xFrameOptions ??
-            '',
-          strictTransportSecurity:
-            environment.deployment_config?.security?.headers
-              ?.strictTransportSecurity ?? '',
-          referrerPolicy:
-            environment.deployment_config?.security?.headers?.referrerPolicy ??
-            '',
-        },
-        rateLimiting: {
-          maxRequestsPerMinute:
-            environment.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerMinute ?? undefined,
-          maxRequestsPerHour:
-            environment.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerHour ?? undefined,
-        },
-      } as SecurityConfig,
+      loadBalancing:
+        dirty.policy || !accepted
+          ? previous.loadBalancing
+          : ((source.deployment_config?.loadBalancing ??
+              null) as LoadBalancingConfig | null),
+      preferredNodeIds:
+        dirty.nodes || !accepted
+          ? previous.preferredNodeIds
+          : preferredNodesText(source),
+      ...(changedIdentity
+        ? fresh
+        : rebaseDraft(draftOf(previous), reference, fresh)),
     }))
-  }, [environment, healthForm])
+  }, [environment, serviceSecurityKey, healthForm])
 
   const updateEnvironmentSettings = useMutation({
     ...updateEnvironmentSettingsMutation(),
@@ -409,6 +296,7 @@ export function EnvironmentConfigurationCard({
       environmentId: environmentId.current,
       revision: { ...routingRevision.current },
       healthDrafts: healthForm.getValues(),
+      draft: draftOf(formData),
     }),
     onSuccess: (updated, _variables, submitted) => {
       if (submitted?.environmentId === environmentId.current) {
@@ -428,12 +316,24 @@ export function EnvironmentConfigurationCard({
             healthForm.setValue(field, current[field], { shouldDirty: true })
           }
         }
+        // What was sent is saved: a field still as sent takes the answer,
+        // and one edited while the save was on its way keeps that edit. A
+        // copy newer than the answer, read meanwhile, already holds it.
+        const source = supersedes(updated, server.current.source)
+          ? updated
+          : server.current.source
+        const fresh = environmentToDraft(source, serviceSecurity)
+        server.current = { source, baseline: fresh }
+        setFormData((previous) => ({
+          ...previous,
+          ...rebaseDraft(draftOf(previous), submitted.draft, fresh),
+        }))
       }
       toast.success('Environment configuration updated successfully')
       if (updated.placement_warning) {
         toast.warning(updated.placement_warning)
       }
-      onUpdate()
+      onUpdate(updated)
     },
   })
 
@@ -442,6 +342,7 @@ export function EnvironmentConfigurationCard({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    const storedSecurity = server.current.source.deployment_config?.security
 
     let routing = loadBalancing
     if (routing) {
@@ -562,12 +463,21 @@ export function EnvironmentConfigurationCard({
         max_concurrent_connections: formData.max_concurrent_connections
           ? parseInt(formData.max_concurrent_connections)
           : null,
-        security: formData.security,
+        // Left out unless the form changed it, so saving anything else leaves
+        // both features as they are. The password has its own field below; the
+        // server keeps the stored one when it is absent here.
+        security: securityToPayload(
+          storedSecurity
+            ? { ...storedSecurity, passwordProtection: undefined }
+            : undefined,
+          server.current.baseline.security,
+          security,
+          'environment'
+        ),
         password: formData.password_enabled
           ? formData.password || null
           : formData.password_enabled === false &&
-              environment.deployment_config?.security?.passwordProtection
-                ?.enabled
+              storedSecurity?.passwordProtection?.enabled
             ? ''
             : null,
       },
@@ -1497,67 +1407,25 @@ export function EnvironmentConfigurationCard({
               </Select>
             </div>
 
-            <div className="flex items-start sm:items-center gap-3 p-3 border rounded-lg">
-              <div className="flex-1 min-w-0">
-                <Label
-                  htmlFor="env-security-headers"
-                  className="text-sm font-medium"
+            {/* The proxy adds the service's headers to every environment,
+                so there is no switch here that would look like it works. */}
+            <div className="space-y-1 p-3 border rounded-lg">
+              <p className="text-sm font-medium">Security headers</p>
+              <p className="text-sm text-muted-foreground">
+                Every environment gets the service&apos;s headers.{' '}
+                <Link
+                  to={`/projects/${project.slug}/settings/security#security-headers`}
+                  className="font-medium text-foreground underline underline-offset-4"
                 >
-                  Security headers
-                </Label>
+                  Service headers
+                </Link>
+              </p>
+              {security.headers.state !== 'inherit' && (
                 <p className="text-xs text-muted-foreground">
-                  Enable security headers
+                  {storedHeadersNote(security.headers)}
                 </p>
-              </div>
-              <Switch
-                id="env-security-headers"
-                checked={formData.security?.enabled ?? false}
-                onCheckedChange={(checked) =>
-                  setFormData((prev) => ({
-                    ...prev,
-                    security: {
-                      ...prev.security,
-                      enabled: checked,
-                    },
-                  }))
-                }
-              />
+              )}
             </div>
-
-            {formData.security?.enabled && (
-              <div className="space-y-4 p-4 border rounded-lg bg-muted/30">
-                <div>
-                  <Label>Header preset</Label>
-                  <Select
-                    value={formData.security?.headers?.preset ?? ''}
-                    onValueChange={(value) =>
-                      setFormData((prev) => ({
-                        ...prev,
-                        security: {
-                          ...prev.security,
-                          headers: {
-                            ...prev.security?.headers,
-                            preset: value,
-                          },
-                        },
-                      }))
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select preset" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="strict">Strict</SelectItem>
-                      <SelectItem value="moderate">Moderate</SelectItem>
-                      <SelectItem value="permissive">Permissive</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    Choose a preset or customize headers manually
-                  </p>
-                </div>
-              </div>
-            )}
 
             {/* Password Protection */}
             <div className="flex items-start sm:items-center gap-3 p-3 border rounded-lg">
@@ -1616,60 +1484,57 @@ export function EnvironmentConfigurationCard({
               </div>
             )}
 
-            <div className="space-y-4 p-4 border rounded-lg">
-              <h4 className="text-sm font-medium">Rate limiting</h4>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="p-3 border rounded-lg">
+              <FeatureSwitchControl
+                label="Rate limiting"
+                description={rateLimitDescription(security.rateLimiting.state)}
+                value={security.rateLimiting.state}
+                onChange={(state) => setRateLimiting({ state })}
+                inheritLabel="Inherit from service"
+              />
+            </div>
+
+            {(security.rateLimiting.state === 'on' ||
+              security.rateLimiting.state === 'custom') && (
+              <div className="grid grid-cols-1 gap-4 p-4 border rounded-lg bg-muted/30 md:grid-cols-2">
                 <div>
-                  <Label>Max requests per minute</Label>
+                  <Label htmlFor="env-max-requests-per-minute">
+                    Max requests per minute
+                  </Label>
                   <Input
+                    id="env-max-requests-per-minute"
                     type="number"
-                    value={
-                      formData.security?.rateLimiting?.maxRequestsPerMinute ??
-                      ''
-                    }
+                    value={security.rateLimiting.maxRequestsPerMinute ?? ''}
                     onChange={(e) =>
-                      setFormData((prev) => ({
-                        ...prev,
-                        security: {
-                          ...prev.security,
-                          rateLimiting: {
-                            ...prev.security?.rateLimiting,
-                            maxRequestsPerMinute: e.target.value
-                              ? parseInt(e.target.value)
-                              : undefined,
-                          },
-                        },
-                      }))
+                      setRateLimiting({
+                        maxRequestsPerMinute: e.target.value
+                          ? parseInt(e.target.value)
+                          : undefined,
+                      })
                     }
-                    placeholder="e.g., 600"
+                    placeholder="Inherit"
                   />
                 </div>
                 <div>
-                  <Label>Max requests per hour</Label>
+                  <Label htmlFor="env-max-requests-per-hour">
+                    Max requests per hour
+                  </Label>
                   <Input
+                    id="env-max-requests-per-hour"
                     type="number"
-                    value={
-                      formData.security?.rateLimiting?.maxRequestsPerHour ?? ''
-                    }
+                    value={security.rateLimiting.maxRequestsPerHour ?? ''}
                     onChange={(e) =>
-                      setFormData((prev) => ({
-                        ...prev,
-                        security: {
-                          ...prev.security,
-                          rateLimiting: {
-                            ...prev.security?.rateLimiting,
-                            maxRequestsPerHour: e.target.value
-                              ? parseInt(e.target.value)
-                              : undefined,
-                          },
-                        },
-                      }))
+                      setRateLimiting({
+                        maxRequestsPerHour: e.target.value
+                          ? parseInt(e.target.value)
+                          : undefined,
+                      })
                     }
-                    placeholder="e.g., 10000"
+                    placeholder="Inherit"
                   />
                 </div>
               </div>
-            </div>
+            )}
           </div>
         </SettingsSection>
 
@@ -1687,6 +1552,105 @@ export function EnvironmentConfigurationCard({
       </div>
     </form>
   )
+}
+
+// CPU is stored as microcores in the API/DB (1_000_000 = 1 core).
+// Convert to cores for display so users can type "1", "0.5", "2".
+function microToCores(u?: number | null): string {
+  return u != null ? (u / 1_000_000).toString() : ''
+}
+
+function preferredNodesText(environment: EnvironmentResponse): string {
+  return (
+    environment.deployment_config?.loadBalancing?.preferredNodeIds?.join(
+      ', '
+    ) ?? ''
+  )
+}
+
+/**
+ * The form's fields for an environment, but its routing, which tracks its
+ * own edits. `serviceSecurity` is the service's, which rate limiting reads.
+ */
+function environmentToDraft(
+  environment: EnvironmentResponse,
+  serviceSecurity: SecurityConfig | null | undefined
+) {
+  const config = environment.deployment_config
+  return {
+    branch: environment.branch ?? '',
+    cpu_request: microToCores(config?.cpuRequest),
+    cpu_limit: microToCores(config?.cpuLimit),
+    memory_request: config?.memoryRequest?.toString() ?? '',
+    memory_limit: config?.memoryLimit?.toString() ?? '',
+    replicas: config?.replicas?.toString() ?? '1',
+    // Shield mode: 'inherit' (null → the project's mode) or a mode of its
+    // own. The API still writes the legacy attack_mode column to match.
+    shield_mode: environmentShieldModeToSelect(environment.shield_mode),
+    shield_exempt_paths: exemptPathsToText(environment.shield_exempt_paths),
+    force_https: forceHttpsToSelect(environment.force_https),
+    protected: environment.protected ?? false,
+    anti_affinity: config?.antiAffinity ?? true,
+    build_location: buildLocationToSelect(config?.buildLocation),
+    target_nodes: (config?.targetNodes ?? []) as number[],
+    target_labels: (config?.targetLabels ?? {}) as Record<string, string>,
+    automatic_deploy: config?.automaticDeploy ?? true,
+    on_demand: config?.onDemand ?? false,
+    idle_timeout_seconds: config?.idleTimeoutSeconds?.toString() ?? '300',
+    wake_timeout_seconds: config?.wakeTimeoutSeconds?.toString() ?? '30',
+    request_timeout_seconds: config?.requestTimeoutSeconds?.toString() ?? '',
+    stop_timeout_seconds: config?.stopTimeoutSeconds?.toString() ?? '',
+    sse_idle_timeout_seconds: config?.sseIdleTimeoutSeconds?.toString() ?? '',
+    websocket_idle_timeout_seconds:
+      config?.websocketIdleTimeoutSeconds?.toString() ?? '',
+    max_concurrent_connections:
+      config?.maxConcurrentConnections?.toString() ?? '',
+    password_enabled: config?.security?.passwordProtection?.enabled ?? false,
+    password: '',
+    security: securityToForm(config?.security, 'environment', serviceSecurity),
+  }
+}
+
+type EnvironmentDraft = ReturnType<typeof environmentToDraft>
+
+/** The draft in the form's state: everything but the routing. */
+function draftOf({
+  loadBalancing: _loadBalancing,
+  preferredNodeIds: _preferredNodeIds,
+  ...draft
+}: EnvironmentDraft & {
+  loadBalancing: unknown
+  preferredNodeIds: unknown
+}): EnvironmentDraft {
+  return draft
+}
+
+/**
+ * What an environment's own stored header setting is, which the proxy does
+ * not apply: it uses the service's.
+ */
+function storedHeadersNote({
+  state,
+  preset,
+}: SecurityFormValues['headers']): string {
+  const setting =
+    state === 'off'
+      ? 'Off'
+      : preset
+        ? `On, ${preset === 'custom' ? 'custom headers' : `${preset} preset`}`
+        : 'On'
+  return `A setting saved for this environment (${setting}) is not applied.`
+}
+
+function rateLimitDescription(state: RateLimitState): string {
+  switch (state) {
+    case 'instance':
+      return "The service's limits are not applied here, only the global ones"
+    case 'custom':
+      return "The limits below replace the service's while it limits requests. Choose Inherit to clear them."
+    default:
+      return 'Limit requests per IP address'
+  }
 }
 
 const defaultLoadBalancing: LoadBalancingConfig = {

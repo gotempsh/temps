@@ -52,7 +52,7 @@ use futures::{FutureExt, StreamExt};
 use temps_netpol_probe::{RecordingConfig, ServeConfig};
 use temps_workload::{labels, WorkloadKind, WorkloadRef};
 use temps_workload_netpol::enforcer::{EnforcerError, ObservedContainer};
-use temps_workload_netpol::executor::HELPER_IMAGE;
+use temps_workload_netpol::executor::helper_image;
 use temps_workload_netpol::{
     choose_executor, choose_port_resolver, Action, DnsPolicy, DockerInstanceSource, EgressPolicy,
     EgressRule, EgressTable, EgressTarget, HostPattern, InstanceSource, L4Protocol, NodeEnforcer,
@@ -148,7 +148,7 @@ impl Scale {
             println!("Docker not available, skipping");
             return None;
         }
-        for image in [IMAGE, HELPER_IMAGE] {
+        for image in [IMAGE, &helper_image()] {
             if docker.inspect_image(image).await.is_err() {
                 println!("{image} not present, skipping");
                 return None;

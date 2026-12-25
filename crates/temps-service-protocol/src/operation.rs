@@ -133,6 +133,22 @@ pub enum ServiceOperation {
         /// system identifier.
         server_identity: String,
     },
+    /// Read what a project-login switch needs to know about the server: its
+    /// version, its `pg_hba.conf` layout and who owns `databases`. Read-only.
+    PreviewProjectLoginServer {
+        databases: Vec<String>,
+        admin_user: String,
+        admin_password: String,
+        port: u16,
+    },
+    /// Read what a project-login switch would change in one database.
+    /// Read-only.
+    PreviewProjectLoginDatabase {
+        database: String,
+        admin_user: String,
+        admin_password: String,
+        port: u16,
+    },
     /// Make the primary read-only for a switchover.
     FencePrimary { token: SwitchoverToken },
     /// Undo [`Self::FencePrimary`].
@@ -152,7 +168,7 @@ pub enum ServiceOperation {
 
 impl ServiceOperation {
     /// Every operation's wire name.
-    pub const NAMES: [&'static str; 21] = [
+    pub const NAMES: [&'static str; 23] = [
         "check_backup_tools",
         "check_s3_reach",
         "list_postgres_databases",
@@ -168,6 +184,8 @@ impl ServiceOperation {
         "read_postgres_identity",
         "install_project_login_guard",
         "install_project_login_access",
+        "preview_project_login_server",
+        "preview_project_login_database",
         "fence_primary",
         "lift_primary_fence",
         "restore_fenced_primary",
@@ -195,6 +213,8 @@ impl ServiceOperation {
             Self::ReadPostgresIdentity { .. } => "read_postgres_identity",
             Self::InstallProjectLoginGuard {} => "install_project_login_guard",
             Self::InstallProjectLoginAccess { .. } => "install_project_login_access",
+            Self::PreviewProjectLoginServer { .. } => "preview_project_login_server",
+            Self::PreviewProjectLoginDatabase { .. } => "preview_project_login_database",
             Self::FencePrimary { .. } => "fence_primary",
             Self::LiftPrimaryFence { .. } => "lift_primary_fence",
             Self::RestoreFencedPrimary { .. } => "restore_fenced_primary",
@@ -362,6 +382,18 @@ mod tests {
                 admin_password: secret(),
                 port: 5432,
                 server_identity: "1".into(),
+            },
+            ServiceOperation::PreviewProjectLoginServer {
+                databases: vec![text()],
+                admin_user: text(),
+                admin_password: secret(),
+                port: 5432,
+            },
+            ServiceOperation::PreviewProjectLoginDatabase {
+                database: text(),
+                admin_user: text(),
+                admin_password: secret(),
+                port: 5432,
             },
             ServiceOperation::FencePrimary { token: token() },
             ServiceOperation::LiftPrimaryFence { token: token() },

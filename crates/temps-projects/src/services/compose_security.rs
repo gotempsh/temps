@@ -6,7 +6,9 @@ use sea_orm::{
     sea_query::OnConflict, ActiveValue::Set, EntityTrait, QuerySelect, TransactionTrait,
 };
 use temps_core::problemdetails::Problem;
+use temps_core::{Clearance, ClearanceRefused};
 use temps_entities::{
+    approval_settings::{self, ConfirmError},
     compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy},
     compose_security_legacy_migrations, compose_security_policies, compose_security_policy_changes,
     projects,
@@ -22,6 +24,9 @@ pub enum ComposeSecurityError {
     NotCompose { project_id: i32 },
     #[error("Explicit risk acknowledgement is required to disable Compose security checks for project {project_id}")]
     AcknowledgementRequired { project_id: i32 },
+    /// What let the change past its approval gate no longer holds (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] ClearanceRefused),
     /// The control plane's own host policy file pins a check the request
     /// asked to disable (ADR-135). Nothing is stored.
     #[error("Compose security settings for project {project_id} were not saved: {source}")]
@@ -47,6 +52,7 @@ impl From<ComposeSecurityError> for Problem {
             other => other,
         };
         let status = match &error {
+            ComposeSecurityError::Clearance(refused) => return Problem::from(refused.clone()),
             ComposeSecurityError::Conflict { .. } => StatusCode::CONFLICT,
             ComposeSecurityError::NotFound { .. } => StatusCode::NOT_FOUND,
             ComposeSecurityError::NotCompose { .. }
@@ -106,20 +112,36 @@ pub async fn read(
         .unwrap_or_default())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one guarded write: the editor's snapshot, the requested policy and each acknowledgement are separate inputs a caller must not be able to confuse"
-)]
+/// A new policy, and what the person sending it saw and acknowledged.
+#[derive(Debug, Clone)]
+pub struct PolicyChange {
+    pub policy: ComposeSecurityPolicy,
+    /// The risk of the checks it turns off was acknowledged.
+    pub acknowledged: bool,
+    /// The policy it replaces, as it was read; refused when another save
+    /// landed since.
+    pub expected_policy: ComposeSecurityPolicy,
+    pub acknowledge_legacy_migration: bool,
+}
+
+/// Replace a project's policy. `clearance` is what the approval gate
+/// answered, confirmed here once the project row is locked: an approved
+/// policy names the one it replaces, and one nobody was asked about is
+/// refused once approvals are on.
 pub async fn update(
     db: &temps_database::DbConnection,
     project_id: i32,
     actor: i32,
-    policy: ComposeSecurityPolicy,
-    acknowledged: bool,
-    expected_policy: ComposeSecurityPolicy,
-    acknowledge_legacy_migration: bool,
+    change: PolicyChange,
     host_policy: &temps_host_policy::LocalHostPolicy,
+    clearance: &Clearance,
 ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+    let PolicyChange {
+        policy,
+        acknowledged,
+        expected_policy,
+        acknowledge_legacy_migration,
+    } = change;
     let tx = db
         .begin()
         .await
@@ -142,12 +164,13 @@ pub async fn update(
         .map_err(|e| db_error(project_id, "read previous", e))?
         .map(|row| row.policy)
         .unwrap_or_default();
-    // ADR-135: an exception this server's own host policy file pins is never
-    // stored, whoever asks and whatever was stored before. Removing other
-    // exceptions stays possible: the request only has to leave the pinned
-    // ones out.
+    // ADR-135: no new exception is stored for a check this server's own host
+    // policy file pins, whoever asks. One stored before the pin may stay: it
+    // applies nowhere while the pin lasts, and only a request that leaves it
+    // out removes it. Compared with the row under this transaction's lock,
+    // not with what the editor says was stored.
     host_policy
-        .ensure_exceptions_storable(&policy)
+        .ensure_exceptions_storable(&policy, &previous)
         .map_err(|source| ComposeSecurityError::PinnedByHostPolicy { project_id, source })?;
     if previous != expected_policy {
         return Err(ComposeSecurityError::Conflict { project_id });
@@ -161,6 +184,12 @@ pub async fn update(
     {
         return Err(ComposeSecurityError::AcknowledgementRequired { project_id });
     }
+    approval_settings::confirm::<_, ConfirmError>(clearance, &tx, String::new)
+        .await
+        .map_err(|error| match error {
+            ConfirmError::Refused(refused) => ComposeSecurityError::Clearance(refused),
+            ConfirmError::Database(source) => db_error(project_id, "read approvals for", source),
+        })?;
     compose_security_policies::Entity::insert(compose_security_policies::ActiveModel {
         project_id: Set(project_id),
         policy: Set(policy.clone()),
@@ -255,6 +284,71 @@ pub async fn legacy_migration_pending(
     )
 }
 
+/// A project's Compose security policy, for the routes that read and change
+/// it. It holds only what those routes need, so they do not depend on the
+/// whole project service.
+pub struct ComposeSecurityService {
+    db: std::sync::Arc<temps_database::DbConnection>,
+    /// The control plane's own host policy file (ADR-135). Required, so a
+    /// wiring mistake cannot read as "no restrictions".
+    host_policy: temps_host_policy::LocalHostPolicy,
+}
+
+impl ComposeSecurityService {
+    pub fn new(
+        db: std::sync::Arc<temps_database::DbConnection>,
+        host_policy: temps_host_policy::LocalHostPolicy,
+    ) -> Self {
+        Self { db, host_policy }
+    }
+
+    /// What this server's host policy does to `stored`: the checks it pins
+    /// and the stored exceptions that stopped applying.
+    pub fn host_policy_report(
+        &self,
+        stored: &ComposeSecurityPolicy,
+        catalog: impl IntoIterator<Item = ComposeSecurityCheck>,
+    ) -> ComposeHostPolicyReport {
+        host_policy_report(&self.host_policy, stored, catalog)
+    }
+
+    /// The policy in force for `project_id`: the default when none was saved.
+    pub async fn policy(
+        &self,
+        project_id: i32,
+    ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+        read(self.db.as_ref(), project_id).await
+    }
+
+    /// Whether the project still has grants from before per-check policies
+    /// that nobody has reviewed.
+    pub async fn legacy_migration_pending(
+        &self,
+        project_id: i32,
+    ) -> Result<bool, ComposeSecurityError> {
+        legacy_migration_pending(self.db.as_ref(), project_id).await
+    }
+
+    /// Saves the policy (see [`update`]) and returns the one it replaced.
+    pub async fn update(
+        &self,
+        project_id: i32,
+        actor: i32,
+        change: PolicyChange,
+        clearance: &Clearance,
+    ) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+        update(
+            self.db.as_ref(),
+            project_id,
+            actor,
+            change,
+            &self.host_policy,
+            clearance,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +381,20 @@ mod tests {
             policy,
             accepted_by: 1,
             updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn change(
+        policy: ComposeSecurityPolicy,
+        acknowledged: bool,
+        expected_policy: ComposeSecurityPolicy,
+        acknowledge_legacy_migration: bool,
+    ) -> PolicyChange {
+        PolicyChange {
+            policy,
+            acknowledged,
+            expected_policy,
+            acknowledge_legacy_migration,
         }
     }
 
@@ -356,11 +464,9 @@ mod tests {
                 &db,
                 7,
                 1,
-                granted(),
-                false,
-                ComposeSecurityPolicy::default(),
-                false,
-                &no_file()
+                change(granted(), false, ComposeSecurityPolicy::default(), false),
+                &no_file(),
+                &Clearance::Settled
             )
             .await,
             Err(ComposeSecurityError::AcknowledgementRequired { project_id: 7 })
@@ -391,11 +497,9 @@ mod tests {
                 &db,
                 7,
                 1,
-                granted(),
-                true,
-                ComposeSecurityPolicy::default(),
-                false,
-                &no_file()
+                change(granted(), true, ComposeSecurityPolicy::default(), false),
+                &no_file(),
+                &Clearance::Settled
             )
             .await
             .unwrap(),
@@ -423,11 +527,9 @@ mod tests {
                 &db,
                 7,
                 1,
-                granted(),
-                true,
-                ComposeSecurityPolicy::default(),
-                false,
-                &no_file()
+                change(granted(), true, ComposeSecurityPolicy::default(), false),
+                &no_file(),
+                &Clearance::Settled
             )
             .await,
             Err(ComposeSecurityError::Database {
@@ -461,11 +563,9 @@ mod tests {
                 &db,
                 7,
                 1,
-                ComposeSecurityPolicy::default(),
-                false,
-                granted(),
-                false,
-                &no_file()
+                change(ComposeSecurityPolicy::default(), false, granted(), false),
+                &no_file(),
+                &Clearance::Settled
             )
             .await
             .unwrap(),
@@ -486,9 +586,59 @@ mod tests {
             .disabled_checks
             .insert(ComposeSecurityCheck::Extends);
         assert!(matches!(
-            update(&db, 7, 1, proposed, true, stale, false, &no_file()).await,
+            update(
+                &db,
+                7,
+                1,
+                change(proposed, true, stale, false),
+                &no_file(),
+                &Clearance::Settled
+            )
+            .await,
             Err(ComposeSecurityError::Conflict { project_id: 7 })
         ));
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("ROLLBACK"));
+        assert!(!log.contains("INSERT"));
+    }
+    /// ADR-136: approvals were off when the gate looked, and are on by the
+    /// time the policy is written.
+    #[tokio::test]
+    async fn a_policy_nobody_was_asked_about_is_refused_once_approvals_are_on() {
+        let now = chrono::Utc::now();
+        let settings = temps_entities::approval_settings::Model {
+            id: temps_entities::approval_settings::SETTINGS_ROW_ID,
+            enabled: true,
+            approver_mfa_min_age_hours: 24,
+            request_ttl_hours: 24,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([Vec::<compose_security_policies::Model>::new()])
+            .append_query_results([[settings]])
+            .into_connection();
+        let error = update(
+            &db,
+            7,
+            1,
+            change(granted(), true, ComposeSecurityPolicy::default(), false),
+            &no_file(),
+            &Clearance::NotAsked {
+                action: "change_compose_security",
+            },
+        )
+        .await
+        .expect_err("it needs a second person by now");
+        assert!(
+            matches!(
+                error,
+                ComposeSecurityError::Clearance(temps_core::ClearanceRefused::NowRequired { .. })
+            ),
+            "{error:?}"
+        );
         let log = format!("{:?}", db.into_transaction_log());
         assert!(log.contains("ROLLBACK"));
         assert!(!log.contains("INSERT"));
@@ -510,11 +660,9 @@ mod tests {
             &db,
             7,
             1,
-            requested,
-            true,
-            ComposeSecurityPolicy::default(),
-            false,
+            change(requested, true, ComposeSecurityPolicy::default(), false),
             &pinning(&[ComposeSecurityCheck::Privileged]),
+            &Clearance::Settled,
         )
         .await
         .unwrap_err();
@@ -541,6 +689,38 @@ mod tests {
         assert!(!log.contains("INSERT"));
     }
 
+    /// The host's file may pin a check while the request waits: a second
+    /// person's approval (ADR-136) does not stand in for the host's (ADR-135).
+    #[tokio::test]
+    async fn an_approved_exception_is_still_refused_where_the_host_policy_pins_it() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([Vec::<compose_security_policies::Model>::new()])
+            .into_connection();
+        let requested = ComposeSecurityPolicy {
+            disabled_checks: [ComposeSecurityCheck::Privileged].into(),
+        };
+        let error = update(
+            &db,
+            7,
+            1,
+            change(requested, true, ComposeSecurityPolicy::default(), false),
+            &pinning(&[ComposeSecurityCheck::Privileged]),
+            &Clearance::Approved {
+                request_id: 41,
+                action: "change_compose_security".to_string(),
+                held_state: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ComposeSecurityError::PinnedByHostPolicy { project_id: 7, .. }
+        ));
+        assert!(!format!("{:?}", db.into_transaction_log()).contains("INSERT"));
+    }
+
     #[tokio::test]
     async fn the_same_request_is_stored_when_no_host_policy_pins_the_check() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -565,11 +745,9 @@ mod tests {
             &db,
             7,
             1,
-            requested,
-            true,
-            ComposeSecurityPolicy::default(),
-            false,
+            change(requested, true, ComposeSecurityPolicy::default(), false),
             &pinning(&[ComposeSecurityCheck::DockerSocket]),
+            &Clearance::Settled,
         )
         .await
         .unwrap();
@@ -600,15 +778,97 @@ mod tests {
             ])
             .into_connection();
         let host = pinning(&[ComposeSecurityCheck::Privileged]);
-        // Keeping the pinned exception is refused...
-        assert!(host.ensure_exceptions_storable(&stored).is_err());
-        // ...and leaving it out saves the rest.
+        // Leaving the pinned exception out removes it.
         assert_eq!(
-            update(&db, 7, 1, granted(), false, stored.clone(), false, &host)
-                .await
-                .unwrap(),
+            update(
+                &db,
+                7,
+                1,
+                change(granted(), false, stored.clone(), false),
+                &host,
+                &Clearance::Settled
+            )
+            .await
+            .unwrap(),
             stored
         );
+    }
+
+    /// An unrelated change must not cost the project an exception a host only
+    /// suspended: the request carries it along and it is stored again.
+    #[tokio::test]
+    async fn an_unrelated_save_keeps_the_stored_exception_a_pin_suspended() {
+        let stored = ComposeSecurityPolicy {
+            disabled_checks: [
+                ComposeSecurityCheck::Privileged,
+                ComposeSecurityCheck::Extends,
+            ]
+            .into(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([[row(stored.clone())]])
+            .append_exec_results([
+                MockExecResult {
+                    last_insert_id: 7,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                },
+            ])
+            .into_connection();
+        let requested = ComposeSecurityPolicy {
+            disabled_checks: [ComposeSecurityCheck::Privileged].into(),
+        };
+        update(
+            &db,
+            7,
+            1,
+            change(requested, false, stored, false),
+            &pinning(&[ComposeSecurityCheck::Privileged]),
+            &Clearance::Settled,
+        )
+        .await
+        .unwrap();
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("COMMIT"));
+        let saved = log
+            .split("INSERT INTO")
+            .skip(1)
+            .find(|statement| statement.contains("compose_security_policies"))
+            .expect("the policy is saved");
+        assert!(saved.contains("privileged"), "{saved}");
+        assert!(!saved.contains("extends"), "{saved}");
+    }
+
+    /// The editor's claim of what was stored does not let a pinned exception
+    /// in: only the stored row counts.
+    #[tokio::test]
+    async fn a_pinned_exception_is_refused_even_if_the_editor_claims_it_was_stored() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[project("docker-compose")]])
+            .append_query_results([Vec::<compose_security_policies::Model>::new()])
+            .into_connection();
+        let claimed = ComposeSecurityPolicy {
+            disabled_checks: [ComposeSecurityCheck::Privileged].into(),
+        };
+        let error = update(
+            &db,
+            7,
+            1,
+            change(claimed.clone(), true, claimed, false),
+            &pinning(&[ComposeSecurityCheck::Privileged]),
+            &Clearance::Settled,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ComposeSecurityError::PinnedByHostPolicy { project_id: 7, .. }
+        ));
+        assert!(!format!("{:?}", db.into_transaction_log()).contains("INSERT"));
     }
 
     #[test]

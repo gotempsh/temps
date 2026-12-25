@@ -8,8 +8,42 @@ use axum::http::StatusCode;
 use temps_core::problemdetails::{new as problem_new, Problem};
 use tracing::error;
 
-use super::mfa_locked_problem;
 use crate::user_service::UserServiceError;
+
+/// Response for a second-factor attempt refused because the account is in a
+/// lockout window. Deliberately says nothing about whether the code was
+/// right: it was not evaluated.
+pub(super) fn mfa_locked_problem(retry_after_seconds: i64) -> Problem {
+    temps_core::error_builder::ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
+        .type_("https://temps.sh/probs/mfa-locked")
+        .title("Too Many Verification Attempts")
+        .detail(format!(
+            "Too many incorrect verification codes. Try again in {} seconds.",
+            retry_after_seconds
+        ))
+        .value("error_code", "MFA_LOCKED")
+        .value("retry_after_seconds", retry_after_seconds)
+        .build()
+}
+
+/// Response for a sign-in challenge that can no longer be completed: it is
+/// missing, expired, or was discarded after too many wrong codes. Unlike
+/// [`invalid_mfa_problem`] it is not retryable with another code, so the
+/// `MFA_CHALLENGE_ENDED` code tells the client to restart sign-in.
+pub(crate) fn mfa_challenge_ended_problem(title: &str, detail: &str) -> Problem {
+    temps_core::error_builder::ErrorBuilder::new(StatusCode::UNAUTHORIZED)
+        .type_("https://temps.sh/probs/mfa-challenge-ended")
+        .title(title)
+        .detail(detail)
+        .value("error_code", "MFA_CHALLENGE_ENDED")
+        .build()
+}
+
+pub(super) fn invalid_mfa_problem() -> Problem {
+    problem_new(StatusCode::UNAUTHORIZED)
+        .with_title("MFA Verification Failed")
+        .with_detail("The verification code is incorrect or has expired. Please try again with a new code from your authenticator app.")
+}
 
 impl From<UserServiceError> for Problem {
     fn from(err: UserServiceError) -> Self {
@@ -78,6 +112,7 @@ impl From<UserServiceError> for Problem {
             UserServiceError::Validation(msg) => problem_new(StatusCode::BAD_REQUEST)
                 .with_title("Validation error")
                 .with_detail(msg),
+            UserServiceError::Clearance(refused) => refused.into(),
             UserServiceError::EmailTaken { .. } => problem_new(StatusCode::CONFLICT)
                 .with_title("Email already in use")
                 .with_detail(err.to_string()),
@@ -155,6 +190,25 @@ impl From<UserServiceError> for Problem {
                     "User {} has no multi-factor authentication enrolled, so there is nothing to reset.",
                     user_id
                 )),
+            UserServiceError::SessionNotFound { .. } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("Session Not Found")
+                .with_detail(err.to_string()),
+            UserServiceError::SsoChallengeEnded { .. } => problem_new(StatusCode::UNAUTHORIZED)
+                .with_title("Sign-in Challenge Ended")
+                .with_detail(err.to_string()),
+            UserServiceError::PasswordMfaSetupForbidden { .. } => {
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_title("Enrolment Not Available")
+                    .with_detail(err.to_string())
+            }
+            UserServiceError::MfaNeededToSignIn { .. }
+            | UserServiceError::LastAdministratorWithMfa { .. } => {
+                problem_new(StatusCode::CONFLICT)
+                    .with_title("Second Factor Required")
+                    .with_detail(format!(
+                        "{err}. Turn one of the two rules off in Settings → Security first."
+                    ))
+            }
         }
     }
 }

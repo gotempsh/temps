@@ -8,6 +8,20 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 
 /**
+ * Whether a key change that failed was saved all the same: the agent proxy
+ * did not confirm that an agent key's ended sessions are cut in time (503
+ * with `change_saved`). The page refreshes and treats the change as made;
+ * the failure toast carries the server's reason.
+ */
+export function keyChangeWasSaved(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { change_saved?: unknown }).change_saved === true
+  )
+}
+
+/**
  * Refresh every cached view derived from the caller's API keys after one is
  * created, activated, deactivated, edited or deleted: the key list and the AI
  * harness status. The harness status stops polling once it is `missing` or

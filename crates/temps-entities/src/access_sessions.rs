@@ -17,13 +17,22 @@ pub struct Model {
     pub bundle_version: i32,
     pub consumer_kind: String,
     pub consumer_id: String,
-    pub sandbox_id: i32,
+    /// The sandbox consumer; `None` for a session of an API-key consumer.
+    pub sandbox_id: Option<i32>,
     pub created_by: Option<i32>,
     pub consent: Json,
     pub grant_ids: Vec<String>,
     pub created_at: temps_core::DBDateTime,
     pub expires_at: temps_core::DBDateTime,
     pub revoked_at: Option<temps_core::DBDateTime>,
+    /// The consumer the session was approved for (`access_consumers`).
+    /// `consumer_id` above is the sandbox's public ID, kept for the previous
+    /// binary. Null only on rows older than the reference that the backfill
+    /// has not reached yet; their consumer is the sandbox's.
+    pub access_consumer_id: Option<String>,
+    /// SHA-256 (hex) of an agent session's token. Only agent sessions have
+    /// one; the token itself is never stored.
+    pub agent_token_hash: Option<String>,
 }
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {

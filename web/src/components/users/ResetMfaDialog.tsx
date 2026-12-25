@@ -15,6 +15,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { isApprovalRequired } from '@/lib/approvals'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Loader2, ShieldOff } from 'lucide-react'
 import { useState } from 'react'
@@ -72,6 +73,10 @@ export function ResetMfaDialog({ user, onClose }: ResetMfaDialogProps) {
       finish()
     },
     onError: (err, variables) => {
+      if (isApprovalRequired(err)) {
+        finish()
+        return
+      }
       if (handleSensitiveActionError(err, () => resetMfa.mutate(variables)))
         return
       const problem = err as { detail?: string; message?: string }
@@ -127,9 +132,9 @@ export function ResetMfaDialog({ user, onClose }: ResetMfaDialogProps) {
                     require_mfa_for_admins
                   </code>
                   ), so {displayName} cannot sign in with a password until they
-                  enroll again. They can sign in through SSO, or you can turn
-                  the setting off through the settings API until they have
-                  enrolled.
+                  enroll again. They can sign in through SSO, which asks them to
+                  enroll before it signs them in, or you can turn the setting
+                  off under Settings → Security until they have enrolled.
                 </AlertDescription>
               </Alert>
               <DialogFooter>

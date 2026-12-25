@@ -54,6 +54,10 @@ pub struct VaultAccessEventResponse {
     /// The sandbox's public ID, when it still exists.
     pub sandbox_id: Option<String>,
     pub sandbox_name: Option<String>,
+    /// For an agent key's events: the key's name, kept after it is deleted.
+    pub api_key_name: Option<String>,
+    /// For an agent key's events: who issued the key.
+    pub api_key_issuer_name: Option<String>,
     /// The Temps access session the request was granted by.
     pub session_id: Option<String>,
     pub grant_id: Option<String>,
@@ -80,6 +84,29 @@ pub struct VaultAccessEventList {
     pub page: u64,
     pub page_size: u64,
     pub total: u64,
+    /// Whether the log records what this filter asks about, so an empty
+    /// list can be told apart from requests that are not recorded.
+    pub coverage: AccessLogCoverage,
+}
+
+/// What the access log records for a filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AccessLogCoverage {
+    /// `false` when the filter names a sandbox whose requests are not
+    /// recorded (it runs on a worker node).
+    pub recorded: bool,
+    /// Why the requests are not recorded, when they are not.
+    pub reason: Option<String>,
+}
+
+/// Why a worker-hosted sandbox has no access log rows.
+pub const WORKER_SANDBOX_NOT_RECORDED: &str = "This sandbox runs on a worker node. Requests \
+    from sandboxes on worker nodes reach vault services but are not recorded in the access log \
+    yet; only sandboxes on the control plane are.";
+
+#[derive(FromQueryResult)]
+struct SandboxNode {
+    node_id: Option<i32>,
 }
 
 #[derive(FromQueryResult)]
@@ -92,6 +119,8 @@ struct Row {
     project_id: Option<i32>,
     sandbox_public_id: Option<String>,
     sandbox_name: Option<String>,
+    api_key_name: Option<String>,
+    api_key_issuer_name: Option<String>,
     session_id: Option<String>,
     grant_id: Option<String>,
     service_id: Option<String>,
@@ -130,6 +159,8 @@ impl From<Row> for VaultAccessEventResponse {
             project_id: row.project_id,
             sandbox_id: row.sandbox_public_id,
             sandbox_name: row.sandbox_name,
+            api_key_name: row.api_key_name,
+            api_key_issuer_name: row.api_key_issuer_name,
             session_id: row.session_id,
             grant_id: row.grant_id,
             service_id: row.service_id,
@@ -192,11 +223,14 @@ impl AccessLogService {
             DatabaseBackend::Postgres,
             format!(
                 "SELECT e.event_id, e.at, e.action, e.outcome, e.consumer_id, e.project_id, \
-                 sb.public_id AS sandbox_public_id, sb.name AS sandbox_name, e.session_id, \
+                 sb.public_id AS sandbox_public_id, sb.name AS sandbox_name, \
+                 ca.name AS api_key_name, iu.name AS api_key_issuer_name, e.session_id, \
                  e.grant_id, e.service_id, svc.name AS service_name, e.vault_id, \
                  v.name AS vault_name, e.method, e.host, e.path, e.status, e.duration_ms, e.detail \
                  FROM {events} \
                  LEFT JOIN sandboxes sb ON sb.id = e.sandbox_id \
+                 LEFT JOIN access_consumer_attributions ca ON ca.consumer_id = e.consumer_id \
+                 LEFT JOIN users iu ON iu.id = ca.issued_by \
                  LEFT JOIN sandbox_access_services svc ON svc.id = e.service_id \
                  LEFT JOIN access_vaults v ON v.id = e.vault_id \
                  ORDER BY e.at DESC, e.event_id DESC LIMIT ${limit} OFFSET ${}",
@@ -210,11 +244,45 @@ impl AccessLogService {
         .into_iter()
         .map(VaultAccessEventResponse::from)
         .collect();
+        let coverage = match query.sandbox_id.as_deref() {
+            Some(public_id) => self.sandbox_coverage(public_id).await?,
+            None => AccessLogCoverage {
+                recorded: true,
+                reason: None,
+            },
+        };
         Ok(VaultAccessEventList {
             items,
             page,
             page_size,
             total,
+            coverage,
+        })
+    }
+
+    /// Requests of a sandbox on a worker node are not recorded yet (its
+    /// credential proxy runs there, and nothing ships its events here).
+    async fn sandbox_coverage(&self, public_id: &str) -> Result<AccessLogCoverage, AccessLogError> {
+        let node = SandboxNode::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT node_id FROM sandboxes WHERE public_id = $1",
+            [public_id.into()],
+        ))
+        .one(self.db.as_ref())
+        .await
+        .map_err(|source| AccessLogError::List {
+            filter: format!("sandbox {public_id} placement"),
+            source,
+        })?;
+        Ok(match node.and_then(|row| row.node_id) {
+            Some(_) => AccessLogCoverage {
+                recorded: false,
+                reason: Some(WORKER_SANDBOX_NOT_RECORDED.to_owned()),
+            },
+            None => AccessLogCoverage {
+                recorded: true,
+                reason: None,
+            },
         })
     }
 }

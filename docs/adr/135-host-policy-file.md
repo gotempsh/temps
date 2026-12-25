@@ -93,19 +93,28 @@ is wired.
 |---|---|
 | Default path, file absent | No restrictions. Identical to today. |
 | `--host-policy` given, file absent | Refuse to start, naming the path. |
+| The file, or a directory above it, is a symbolic link to something that does not exist | Refuse to start, naming the link. The policy may be on a disk that is not mounted yet, so this is not an absent file. |
 | File unreadable or not valid TOML | Refuse to start, naming the path and the parse error. |
 | Unknown key, unknown capability name, unknown Compose check | Refuse to start, naming the entry. A typo must never silently deny nothing. |
-| `version` missing, or not a whole number | Refuse to start. An empty or truncated file must not read as "deny nothing". |
+| `version` missing, or not a whole number | Refuse to start. An empty file must not read as "deny nothing". |
+| `[deny]`, `deny.capabilities` or `deny.compose_exceptions` missing | Refuse to start, naming the key. A file cut off after a complete line is still valid TOML, so a missing list is an error and only an empty one denies nothing. |
 | `version` newer than this binary understands | Refuse to start. A downgrade must not drop restrictions. |
 | A capability from the catalog that this binary does not check yet | Refuse to start, naming it. Accepting a line and not enforcing it would report a door shut while it stays open. |
 | File writable by group or others | Refuse to start, naming the mode. |
+| The file, or any directory or symbolic link on the way to it, belongs to someone other than root or the user the process runs as | Refuse to start, naming it and its owner. |
+| Any directory on the way to the file is writable by group or others, without the sticky bit | Refuse to start, naming the directory. Whoever can write it can put another file in its place. |
 | Not a regular file, or larger than 64 KiB | Refuse to start. |
+
+An absent default file is the one case that is not refused, so removing the
+file also removes the restrictions at the next start. A machine that must never
+run without them passes `--host-policy`, which makes the file required.
 
 The file is read once. A change takes effect at the next restart of that
 process. Temps never writes the file, and no API or remote CLI command edits
 it. A local `temps host-policy check [--host-policy <path>]` validates a file
 and prints the effective policy, so an operator can test a change before
-restarting.
+restarting. Who may own the file depends on the user a process runs as, so the
+check is run as the service's user and its output names the user it checked for.
 
 ### 3. Format
 
@@ -136,7 +145,39 @@ compose_exceptions = [
 ]
 ```
 
-An empty or missing list denies nothing in that group.
+Both lists are required. An empty one (`[]`) denies nothing in that group.
+
+A pin holds every other way a stack can write the same thing, because the
+catalog has a check per Compose field and several fields can mean one thing:
+
+| A pin on | Also holds |
+|---|---|
+| `bind_mounts`, `volume_host_paths`, `config_paths`, `secret_paths` | each other, `volume_options`, `volume_drivers`, `volumes_from`, `env_files`, `label_files`, `build_context`, `dockerfile`, `build_additional_contexts`, `build_cache_from`, `build_cache_to`: every field that takes a path of the machine |
+| `devices`, `device_rules`, `gpu` | each other, `runtime` (a vendor's runtime adds its GPUs), `volume_options` (a named volume of type `ext4` mounts a disk), `privileged` |
+| `privileged` | `build_privileged`, `build_entitlements`, `provider` (a program Compose runs on the machine), and `privileged` inside `post_start` and `pre_stop` hooks |
+| `build_privileged`, `build_entitlements` | each other |
+| `capabilities`, `security_options` | `privileged` |
+| `drop_capabilities` | `capabilities` |
+| `no_new_privileges` | `security_options` |
+| `docker_socket` | `volumes_from`, `volume_options`, `volume_drivers` |
+| `host_network` | `container_namespace`, `build_network`, `build_entitlements`, and an external network named `host` |
+| `host_pid`, `host_ipc`, `host_uts`, `host_cgroup` | `container_namespace` |
+| `published_ports` | `host_network` |
+| `external_networks`, `network_names`, `network_mode` | each other, `container_namespace`, `build_network` |
+| `external_links` | `external_networks` |
+| `external_volumes`, `volume_names` | each other, `volumes_from` |
+| `volume_network_filesystems` | `volume_options`, `volume_drivers` |
+| `tmpfs` | `volume_options` |
+| `build_context`, `remote_build` | `build_additional_contexts` |
+| `build_image`, `build_tags` | each other |
+
+What a check holds brings what that one holds in turn.
+
+`temps host-policy check`, the startup log, the heartbeat and the console list
+the checks in effect, these included. A pin does not hold a check that means
+something else and grants as much: a machine that pins only `privileged` still
+lets a project have the Docker socket, which is root by another road. Pin the
+eight checks of the example together, or `"all"`.
 
 ### 4. Deny only
 
@@ -174,15 +215,31 @@ project's `disabled_checks` minus every check its own host pins. On a worker
 that is the agent, at the point where it applies the policy today, so a
 control plane cannot make a worker honour an exception the worker's operator
 has pinned. On the control plane, `PUT /projects/{id}/compose-security`
-refuses to store an exception for a check the control plane's own file pins,
+refuses to add an exception for a check the control plane's own file pins,
 with a `400` naming the check (`code` `host_policy_compose_check_pinned`, and
-the refused `checks`). The refusal covers the whole requested policy, so a
-request that keeps an already-stored exception for a pinned check is refused
-too; leaving the pinned exception out saves the rest.
+the refused `checks`). The refusal covers the whole requested policy. An
+exception already stored when the check was pinned may stay in the request: it
+applies nowhere while the pin lasts, and refusing it would make every
+unrelated save delete a project's setting because of one machine's file. It is
+removed only by a request that leaves it out, which the console sends only for
+its own "Remove exception" action. What was stored is read under the write's
+lock, not taken from the caller.
 
 The control plane also removes the exceptions its own file pins from the
 policy it sends a worker. The worker then removes what its file pins on top,
 so the effective policy on a worker is the project's exceptions minus both.
+
+Two things a pin refuses are values, not whole checks: a lifecycle hook with
+`privileged: true` (`privileged`), and the machine's own network called `host`
+(`host_network`). Each machine refuses them as it reads the files, but the list
+it sends a worker cannot say so. A control plane without Docker does not read
+what `include`, `extends` and merge tags bring in, because the worker merges
+those. For such a stack it also keeps back the exceptions that could carry the value
+(`lifecycle_hooks`; `external_networks` and `network_names`), so any worker
+refuses it. The cost is that the worker then refuses an ordinary hook or
+external network in that stack too; the deployment log and "Run compose check"
+say why and how to avoid it. A project override on its own changes nothing: the
+control plane reads both documents.
 
 An exec session or terminal in a workload on a worker is opened by the control
 plane, which relays it to the worker's agent. Both processes check
@@ -191,6 +248,36 @@ it would open, on any node, and a worker whose file denies it refuses at its
 agent's exec and terminal endpoints. The agent answers with the capability and
 its node name, and the control plane returns that as the same typed `403`, so
 the caller learns which machine refused.
+
+A terminal is a WebSocket, and an answer given after the upgrade is no longer
+an HTTP status. The control plane therefore opens the terminal on the worker
+first, within a deadline, and accepts the caller's WebSocket only once the
+worker has accepted its own. A worker that refuses is the typed `403`; a `403`
+whose reason this control plane cannot read (a capability only a newer worker
+knows) is still a `403` naming the worker; a worker that cannot be reached, or
+answers anything else, is a `502`, and one that does not answer in time a
+`504`, neither carrying the worker's address. If the caller leaves before its
+upgrade completes, the connection to the worker is closed with it.
+
+Because these answers now reach the caller, no failed operation on a worker
+(a terminal, a command, a log stream) says where the worker is dialled: the
+address a cause quotes is replaced before it is returned and kept in the
+control plane's log, and the answer names the worker by name and id. That
+covers a worker registered under an address that is not an `http://` or
+`https://` URL, which cannot be dialled for a terminal at all.
+
+An environment keeps its "Container exec" setting on a control plane that
+denies `container_exec`: the file refuses, it does not rewrite what people
+configured, and the setting applies again when the denial is lifted. A setting
+that says "allowed" while every session is refused would mislead, so
+`GET /projects/{project_id}/environments/{environment_id}/container-exec`
+tells anyone who can read the environment whether this control plane's file
+denies the capability, and why. It answers that and nothing else: which
+machine denies what stays behind `GET /host-policy` and `settings:read`. The
+console's setting and `temps environments container-exec` show it next to the
+saved value, when it is read and when it is changed, and neither stops anyone
+turning the setting off. A worker's own denial is not part of the answer: it
+is reported by the request that reaches that worker.
 
 The worker refuses every agent route that runs a command it is sent, not only
 the two a person opens: the deployment probe route runs whatever command
@@ -251,6 +338,60 @@ not what a credential holder can ask of the server inside one. The agent's
 backup, restore and upgrade routes were already typed requests that run the
 worker's own engines, and are not governed by this capability.
 
+A container the control plane describes to a worker mounts Docker volumes by
+name and joins the networks Temps manages on that machine. The worker accepts
+nothing else, with or without a file, because no caller asks for more: managed
+services, cluster members and database plans mount `<container>_data` on the
+Temps network, and deployment instances mount named volumes. One check
+(`AttachmentGuard` in `temps-workload`) runs before any Docker call for
+`POST /agent/services`, `POST /agent/services/workload` and the instances of
+the workload state stream. The host paths a worker does bind, a container's
+secret files and an ADR-079 socket grant, are its own and not part of a
+request. That holds when an environment delivers its credentials as files
+(ADR-137): they reach the worker as names and values beside the environment,
+never as an attachment, the worker writes them under its own secrets
+directory, named after the container, and mounts that directory read-only at
+`/run/secrets`. The check has nothing of theirs to refuse, and no request
+chooses what is mounted there: the deploy routes carry no mount at all, and
+on the routes that do, a path of the machine at `/run/secrets` is refused like
+anywhere else.
+
+The control plane names the app network as it calls its own, and a worker
+installed another way calls its own differently: a Compose install's is
+`temps-docker-workloads`, a local `temps start` server's `temps-local`, a
+standalone worker's `temps-app-network`. Before
+this check the worker handed that name to Docker and created only a network
+of its own name, so such a create worked only where a bridge of the control
+plane's name happened to exist on the worker, and failed with Docker's
+"network not found" everywhere else. The check reads a request for the app network
+under any name Temps ships for it (`APP_NETWORK_NAMES`) as a request for this
+machine's own app network, and joins that one. The requested name is never
+what is joined, and a name that is neither one of this machine's networks nor
+one Temps ships is refused, whoever sent it; tests fail when a Compose file,
+the local installer or `.env.example` ships a name the list does not have. No message changed, so a worker and a
+control plane of different versions keep working together. An operator who
+gives the app network a name of their own (`TEMPS_NETWORK_NAME`) sets the same
+name on every machine: a custom name that differs between the two is refused
+by name where it used to fail in Docker, or to join whatever bridge carried
+that name.
+
+#### Agent routes no entry in the file covers
+
+The file narrows what a worker does to its own machine. It is not a permission
+model for its control plane, which runs the workloads there. These routes
+answer whatever the file says:
+
+| Agent routes | |
+|---|---|
+| `/agent/services/operation` | Managed-service maintenance from a closed set of commands this worker builds. While `container_exec` is denied, only in a container this machine shows as a managed service. |
+| `/agent/containers/deploy`, `/agent/v2/containers/deploy`, `/agent/v3/containers/deploy`, `/agent/services`, `/agent/services/workload`, the state stream | Creating containers, with the attachments above. |
+| `/agent/containers/{id}` with its `start`, `stop`, `logs`, `stats` and `info` | Container lifecycle and logs. |
+| `/agent/services/{name}` and its sub-routes, and the backup, restore, archiving and credential routes under `/agent/services` | Managed-service lifecycle and data. |
+| `/agent/images/*`, `/agent/plugins/build` | Building and moving images. |
+| `/agent/sandboxes/*` | `sandboxes` is in the catalog and not enforced yet. |
+
+`/agent/compose/*` applies the pinned Compose checks and nothing else.
+
 ### 6. Per host, and placement only ever narrows
 
 A worker advertises its effective denials in its heartbeat `capacity`, the
@@ -301,9 +442,20 @@ Each process logs its effective policy at `info!` on every start. The
 control plane also compares the policy with the one it last recorded for each
 machine and, when they differ, writes an audit event carrying the
 capabilities and Compose pins added and removed. For itself, the last record
-is its latest `control_plane_host_policy_changed` event, read at startup; for
-a worker, it is the advertisement in the previous heartbeat, and the event is
-`node_host_policy_changed`. A worker that has never advertised (older than the
+is its latest `CONTROL_PLANE_HOST_POLICY_CHANGED` event, read at startup; for
+a worker, it is the policy in its latest `NODE_HOST_POLICY_CHANGED` event,
+which the control plane keeps next to the node's advertised one and updates
+only after that event is stored. An event that could not be written is
+therefore written on the next start or heartbeat. The two writes are not one
+transaction, so a failure between them can record a change twice. For a
+worker it could also hide one: the event stored, the record not updated, and
+the worker back at the recorded policy by its next heartbeat. The control
+plane therefore stores the policy as being recorded before it writes the
+event, and removes that when the record catches up; a worker back at the
+recorded policy while it is there is recorded as a change from it. What can
+still go unrecorded is a policy a worker held only between two heartbeats, or
+only while neither write could be made.
+A worker that has never advertised (older than the
 file) is reported as unknown, not as unrestricted. A first record, the control
 plane's or a worker's, is compared with "denies nothing", like an install
 without a file: one that denies or pins something writes the event, one that
@@ -328,9 +480,9 @@ Version 1 covers only capabilities with one clear execution site:
 | `self_update` | Replacing the binary from the console | `BinarySelfUpdater`; equivalent to `--disable-self-update`, which stays |
 
 Candidates for later versions, each needing its execution site identified
-first: outbound email, outbound webhooks, imports from other platforms,
-password sign-in, the AI gateway. Adding one is a new name in the catalog and
-its two checks; the file format does not change.
+first: outbound email, outbound webhooks, imports from other platforms, the AI
+gateway. Adding one is a new name in the catalog and its two checks; the file
+format does not change.
 
 ### 11. Edition
 

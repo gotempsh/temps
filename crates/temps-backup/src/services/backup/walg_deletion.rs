@@ -429,10 +429,12 @@ impl BackupService {
                 entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
                 cmd: Some(vec!["sleep 360".to_string()]),
                 user: Some("65534:65534".to_string()),
-                labels: Some(std::collections::HashMap::from([(
-                    "temps.backup_cleanup_id".to_string(),
-                    backup.backup_id.clone(),
-                )])),
+                labels: Some(temps_workload::labels::pinned(
+                    std::collections::HashMap::from([(
+                        "temps.backup_cleanup_id".to_string(),
+                        backup.backup_id.clone(),
+                    )]),
+                )),
                 host_config: Some(bollard::models::HostConfig {
                     auto_remove: Some(true),
                     readonly_rootfs: Some(true),

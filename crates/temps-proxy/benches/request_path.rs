@@ -201,6 +201,8 @@ fn project(id: i32) -> projects::Model {
         log_ingest_lines_per_sec: None,
         log_ingest_kib_per_sec: None,
         allowed_capabilities: Vec::new(),
+        read_only_root_paths: None,
+        refuse_root_images: false,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }
@@ -234,6 +236,7 @@ fn environment(id: i32, project_id: i32) -> environments::Model {
         last_activity_at: None,
         ingress_mode: Default::default(),
         egress_recording: false,
+        credential_delivery: Default::default(),
         workload_mode: Default::default(),
     }
 }
@@ -270,6 +273,7 @@ fn deployment(id: i32, project_id: i32, environment_id: i32) -> deployments::Mod
         docker_socket_mounted: false,
         runs_as_root: false,
         image_user: None,
+        resolved_image: None,
     }
 }
 
@@ -360,6 +364,7 @@ fn load_balancer() -> LoadBalancer {
             env.deployment_config = security(SecurityConfig {
                 enabled: Some(true),
                 rate_limiting: Some(RateLimitConfig {
+                    enabled: None,
                     max_requests_per_minute: Some(1),
                     max_requests_per_hour: Some(1),
                     whitelist_ips: Vec::new(),

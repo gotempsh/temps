@@ -67,6 +67,37 @@ fn first_unavailable_member<'a>(
         .find(|member| !reachable_ids.contains(&member.id))
 }
 
+fn unavailable_member_reason(service_id: i32, member: &ServiceMemberInfo) -> String {
+    format!(
+        "PostgreSQL cluster {service_id} cannot refresh login protection on unavailable member '{}'. Bring this member online before deploying with a project login",
+        member.container_name
+    )
+}
+
+/// Why a deployment could not give a cluster's members the login rules now:
+/// it needs every data member, the writer among them.
+fn cluster_login_blocker(
+    service_id: i32,
+    members: &[ServiceMemberInfo],
+    lost: &HashMap<i32, super::node_loss::LostNode>,
+) -> Option<String> {
+    let data_members: Vec<_> = members
+        .iter()
+        .filter(|member| member.is_data_member())
+        .collect();
+    if data_members.is_empty() {
+        return Some(format!(
+            "PostgreSQL cluster {service_id} has no data members for project login provisioning"
+        ));
+    }
+    let reachable_ids = super::env_vars::reachable_data_members(members, lost)
+        .into_iter()
+        .map(|member| member.id)
+        .collect();
+    first_unavailable_member(&data_members, &reachable_ids)
+        .map(|member| unavailable_member_reason(service_id, member))
+}
+
 fn bind_member_container(
     member: &ServiceMemberInfo,
     guards: &BTreeMap<i32, member_guards::Model>,
@@ -164,10 +195,7 @@ impl ExternalServiceManager {
         // A standby may become primary as soon as it rejoins. Require all
         // members to load the rules before publishing the new credential.
         if let Some(member) = first_unavailable_member(&data_members, &reachable_ids) {
-            return Err(failed(format!(
-                "PostgreSQL cluster {} cannot refresh login protection on unavailable member '{}'. Bring this member online before deploying with a project login",
-                service.id, member.container_name
-            )));
+            return Err(failed(unavailable_member_reason(service.id, member)));
         }
         let writer = self
             .get_cluster_primary_member(service.id)
@@ -385,6 +413,24 @@ impl ExternalServiceManager {
                 .await?
                 .is_some_and(|settings| settings.enabled),
         )
+    }
+
+    /// Why this cluster cannot take project logins now, read as the
+    /// deployment reads it.
+    pub(super) async fn postgres_cluster_login_blocker(
+        &self,
+        service_id: i32,
+    ) -> Result<Option<String>, ExternalServiceError> {
+        let members = self.get_service_members(service_id).await?;
+        let lost = self
+            .lost_nodes(
+                members
+                    .iter()
+                    .filter(|member| member.is_data_member())
+                    .filter_map(|member| member.node_id),
+            )
+            .await?;
+        Ok(cluster_login_blocker(service_id, &members, &lost))
     }
 
     pub(super) async fn enabled_postgres_login_settings(
@@ -605,6 +651,32 @@ mod tests {
         assert!(
             first_unavailable_member(&members, &BTreeSet::from([primary.id, standby.id])).is_none()
         );
+    }
+
+    #[test]
+    fn a_cluster_takes_project_logins_only_with_every_data_member() {
+        let primary = service_member_info(1, "primary", "primary", "running");
+        let running = service_member_info(2, "standby", "replica", "running");
+        let stopped = service_member_info(2, "standby", "replica", "stopped");
+        let mut elsewhere = service_member_info(3, "far-standby", "replica", "running");
+        elsewhere.node_id = Some(9);
+        let lost = HashMap::from([(
+            9,
+            crate::services::manager::node_loss::LostNode {
+                node_id: 9,
+                node_name: "worker-9".into(),
+            },
+        )]);
+        let none = HashMap::new();
+
+        assert_eq!(
+            cluster_login_blocker(4, &[primary.clone(), running, elsewhere.clone()], &none),
+            None
+        );
+        let reason = cluster_login_blocker(4, &[primary.clone(), stopped], &none).unwrap();
+        assert!(reason.contains("unavailable member"), "{reason}");
+        assert!(cluster_login_blocker(4, &[primary, elsewhere], &lost).is_some());
+        assert!(cluster_login_blocker(4, &[], &none).is_some());
     }
 
     #[tokio::test]

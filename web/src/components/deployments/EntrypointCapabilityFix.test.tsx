@@ -44,6 +44,10 @@ function security(
     can_edit: true,
     edit_requirement:
       'An instance administrator with projects:write on this project can change container security.',
+    read_only_root_paths: null,
+    always_writable: ['/tmp'],
+    can_edit_read_only_root: false,
+    refuse_root_images: false,
     ...overrides,
   }
 }

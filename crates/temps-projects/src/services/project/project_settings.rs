@@ -30,66 +30,30 @@ pub(crate) fn refuse_storage_aliases_on_update(
     })
 }
 
+/// The connection a project stores for a requested `connection_id`, which must
+/// exist and be active. Zero or less detaches the project from its connection.
+/// A save holding a row lock reads it on its own transaction, so it never
+/// waits for a second pooled connection.
+async fn attachable_connection<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    connection_id: i32,
+) -> Result<Option<i32>, ProjectError> {
+    if connection_id <= 0 {
+        return Ok(None);
+    }
+    let connection = temps_entities::git_provider_connections::Entity::find_by_id(connection_id)
+        .one(conn)
+        .await?
+        .ok_or(ProjectError::GitProviderConnectionNotFound { connection_id })?;
+    if !connection.is_active {
+        return Err(ProjectError::Other(format!(
+            "Git provider connection {connection_id} is not active"
+        )));
+    }
+    Ok(Some(connection_id))
+}
+
 impl ProjectService {
-    pub async fn compose_security_policy(
-        &self,
-        project_id: i32,
-    ) -> Result<
-        temps_entities::compose_security::ComposeSecurityPolicy,
-        super::compose_security::ComposeSecurityError,
-    > {
-        super::compose_security::read(self.db.as_ref(), project_id).await
-    }
-
-    pub async fn compose_security_legacy_migration_pending(
-        &self,
-        project_id: i32,
-    ) -> Result<bool, super::compose_security::ComposeSecurityError> {
-        super::compose_security::legacy_migration_pending(self.db.as_ref(), project_id).await
-    }
-
-    pub async fn update_compose_security_policy(
-        &self,
-        project_id: i32,
-        actor: i32,
-        policy: temps_entities::compose_security::ComposeSecurityPolicy,
-        acknowledged: bool,
-        expected_policy: temps_entities::compose_security::ComposeSecurityPolicy,
-        acknowledge_legacy_migration: bool,
-    ) -> Result<
-        temps_entities::compose_security::ComposeSecurityPolicy,
-        super::compose_security::ComposeSecurityError,
-    > {
-        super::compose_security::update(
-            self.db.as_ref(),
-            project_id,
-            actor,
-            policy,
-            acknowledged,
-            expected_policy,
-            acknowledge_legacy_migration,
-            &self.host_policy,
-        )
-        .await
-    }
-
-    /// Apply this control plane's host policy file (ADR-135). Called once,
-    /// when the service is built.
-    pub fn with_host_policy(mut self, host_policy: temps_host_policy::LocalHostPolicy) -> Self {
-        self.host_policy = host_policy;
-        self
-    }
-
-    /// What this server's host policy does to `stored`: the checks it pins
-    /// and the stored exceptions that stopped applying.
-    pub fn compose_security_host_report(
-        &self,
-        stored: &temps_entities::compose_security::ComposeSecurityPolicy,
-        catalog: impl IntoIterator<Item = temps_entities::compose_security::ComposeSecurityCheck>,
-    ) -> super::compose_security::ComposeHostPolicyReport {
-        super::compose_security::host_policy_report(&self.host_policy, stored, catalog)
-    }
-
     pub async fn update_project(
         &self,
         project_id: i32,
@@ -101,6 +65,7 @@ impl ProjectService {
             request,
             TopLevelBuildSettings::default(),
             caller,
+            GitSourceGrant::trusted(),
         )
         .await
     }
@@ -116,6 +81,29 @@ impl ProjectService {
         request: CreateProjectRequest,
         build_settings: TopLevelBuildSettings,
         caller: DeployCaller,
+        git_source: GitSourceGrant,
+    ) -> Result<Project, ProjectError> {
+        self.update_project_with_build_settings_checked(
+            project_id,
+            request,
+            build_settings,
+            caller,
+            git_source,
+            &super::SourceCheck::NotGated,
+        )
+        .await
+    }
+
+    /// [`Self::update_project_with_build_settings`], refused when the locked
+    /// project no longer has the source `checked_source` (ADR-136).
+    pub async fn update_project_with_build_settings_checked(
+        &self,
+        project_id: i32,
+        request: CreateProjectRequest,
+        build_settings: TopLevelBuildSettings,
+        caller: DeployCaller,
+        git_source: GitSourceGrant,
+        checked_source: &super::SourceCheck,
     ) -> Result<Project, ProjectError> {
         refuse_storage_aliases_on_update(project_id, &request.storage_service_env_aliases)?;
         // Find the existing project
@@ -209,7 +197,13 @@ impl ProjectService {
         apply_resolved_preset(&mut active_project, resolved)?;
         active_project.updated_at = Set(chrono::Utc::now());
 
-        let project_found = self.persist_named_project(active_project, false).await?;
+        let project_found = self
+            .persist_named_project(
+                active_project,
+                super::naming::NamedWrite::Update(checked_source),
+                git_source,
+            )
+            .await?;
 
         // Emit ProjectUpdated before reading anything else. Everything after
         // the commit is a fresh await point, and a cancelled request (client
@@ -240,8 +234,13 @@ impl ProjectService {
         project_id: i32,
         params: UpdateProjectSettingsParams,
     ) -> Result<ProjectSettingsUpdate, ProjectError> {
-        self.update_project_settings_as(project_id, params, &SlugClaimCaller::project_writer())
-            .await
+        self.update_project_settings_as(
+            project_id,
+            params,
+            &SlugClaimCaller::project_writer(),
+            GitSourceGrant::trusted(),
+        )
+        .await
     }
 
     /// [`Self::update_project_settings`] for a caller whose authority is known.
@@ -254,6 +253,7 @@ impl ProjectService {
         project_id: i32,
         params: UpdateProjectSettingsParams,
         caller: &SlugClaimCaller<'_>,
+        git_source: GitSourceGrant,
     ) -> Result<ProjectSettingsUpdate, ProjectError> {
         let UpdateProjectSettingsParams {
             name: new_name,
@@ -281,6 +281,7 @@ impl ProjectService {
             image_retention_hours,
             log_ingest_lines_per_sec,
             log_ingest_kib_per_sec,
+            checked_source,
         } = params;
 
         // Validate preview env on-demand timeouts before touching the DB.
@@ -334,6 +335,20 @@ impl ProjectService {
                 "Project {} not found",
                 project_id
             )))?;
+        // ADR-136: a save checked against another project is refused before
+        // any of its several writes; each step that writes the source compares
+        // it again under that step's row lock.
+        super::source_check::ensure_source_unchanged(
+            &checked_source,
+            &project,
+            super::source_check::SourceParts::All,
+        )?;
+        // A connection this request names must exist and be active before any
+        // of its independent writes commits; the source step checks it again
+        // on its own transaction.
+        if let Some(connection_id) = git_provider_connection_id {
+            attachable_connection(self.db.as_ref(), connection_id).await?;
+        }
         if project.project_type == ProjectType::Service
             && (git_provider_connection_id.is_some()
                 || main_branch.is_some()
@@ -595,9 +610,27 @@ impl ProjectService {
             }
         }
 
-        // Update git_provider_connection_id if provided
-        if let Some(connection_id) = git_provider_connection_id {
+        // Whether git-related fields or the preset change. They are written
+        // together below, with the connection when the request changes that
+        // too: a refusal must not leave the project on the new connection
+        // with its old repository (ADR-136: a write refused for a stale
+        // source leaves none of its source parts saved).
+        let needs_git_update = main_branch.is_some()
+            || repo_owner.is_some()
+            || repo_name.is_some()
+            || preset.is_some()
+            || preset_config.is_some()
+            || directory.is_some();
+        // The preview toggle decides what code a branch push runs, so it is
+        // saved with the source when this request writes the source: a source
+        // write refused as stale then leaves it unsaved too (ADR-136).
+        let writes_source = needs_git_update || git_provider_connection_id.is_some();
+
+        // Update git_provider_connection_id if provided and nothing else of
+        // the source is.
+        if let Some(requested) = git_provider_connection_id.filter(|_| !needs_git_update) {
             let txn = self.db.begin().await?;
+            super::source_check::order_with_protection(&txn, &checked_source, project_id).await?;
             let project = self
                 .lock_project_for_source_write(
                     &txn,
@@ -606,32 +639,30 @@ impl ProjectService {
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )
                 .await?;
+            super::source_check::ensure_source_unchanged(
+                &checked_source,
+                &project,
+                super::source_check::SourceParts::SourceOnly,
+            )?;
 
-            // Verify connection exists and is active if non-zero
-            if connection_id > 0 {
-                use temps_entities::git_provider_connections;
-                let connection = git_provider_connections::Entity::find_by_id(connection_id)
-                    .one(self.db.as_ref())
-                    .await?
-                    .ok_or(ProjectError::GitProviderConnectionNotFound { connection_id })?;
-
-                if !connection.is_active {
-                    return Err(ProjectError::Other(format!(
-                        "Git provider connection {} is not active",
-                        connection_id
-                    )));
-                }
-
-                // Update the project with the new connection ID
-                let mut active_project: projects::ActiveModel = project.into();
-                active_project.git_provider_connection_id = Set(Some(connection_id));
-                active_project.update(&txn).await?;
-            } else {
-                // Setting to 0 or negative means remove the connection
-                let mut active_project: projects::ActiveModel = project.into();
-                active_project.git_provider_connection_id = Set(None);
-                active_project.update(&txn).await?;
+            git_source
+                .check(
+                    &txn,
+                    &project,
+                    Some(requested),
+                    &project.repo_owner,
+                    &project.repo_name,
+                )
+                .await?;
+            let connection = attachable_connection(&txn, requested).await?;
+            let mut active_project: projects::ActiveModel = project.clone().into();
+            active_project.git_provider_connection_id = Set(connection);
+            if let Some(enable_preview) = enable_preview_environments {
+                active_project.enable_preview_environments = Set(enable_preview);
             }
+            let updated = active_project.update(&txn).await?;
+            super::source_check::ensure_nobody_to_ask(&txn, &checked_source, &project, &updated)
+                .await?;
             txn.commit().await?;
         }
 
@@ -732,7 +763,7 @@ impl ProjectService {
         }
 
         // Update preview environment settings and image retention if any are provided
-        let needs_project_row_update = enable_preview_environments.is_some()
+        let needs_project_row_update = (enable_preview_environments.is_some() && !writes_source)
             || preview_envs_on_demand.is_some()
             || preview_envs_idle_timeout_seconds.is_some()
             || preview_envs_wake_timeout_seconds.is_some()
@@ -751,17 +782,25 @@ impl ProjectService {
                     project_id
                 )))?;
 
-            if enable_preview_environments.is_some() {
+            // Saved here only when no source step of this request runs; it is
+            // then compared against the checked source under this row lock.
+            let preview_toggle = enable_preview_environments.filter(|_| !writes_source);
+            if preview_toggle.is_some() {
                 self.guard_granted_project_write(
                     &project.slug,
                     "preview environments",
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )?;
+                super::source_check::ensure_source_unchanged(
+                    &checked_source,
+                    &project,
+                    super::source_check::SourceParts::SourceOnly,
+                )?;
             }
 
             let mut active_project: projects::ActiveModel = project.into();
 
-            if let Some(enable_preview) = enable_preview_environments {
+            if let Some(enable_preview) = preview_toggle {
                 active_project.enable_preview_environments = Set(enable_preview);
             }
             if let Some(on_demand) = preview_envs_on_demand {
@@ -789,21 +828,29 @@ impl ProjectService {
 
         // Update git-related fields and preset configuration atomically so a
         // config submitted with a new preset is parsed against that new preset.
-        let needs_git_update = main_branch.is_some()
-            || repo_owner.is_some()
-            || repo_name.is_some()
-            || preset.is_some()
-            || preset_config.is_some()
-            || directory.is_some();
-
         if needs_git_update {
             let txn = self.db.begin().await?;
+            super::source_check::order_with_protection(&txn, &checked_source, project_id).await?;
             let project = self
                 .lock_project_for_source_write(
                     &txn,
                     project_id,
                     "the source repository, branch, directory or build preset",
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
+                )
+                .await?;
+            super::source_check::ensure_source_unchanged(
+                &checked_source,
+                &project,
+                super::source_check::SourceParts::SourceOnly,
+            )?;
+            git_source
+                .check(
+                    &txn,
+                    &project,
+                    git_provider_connection_id.or(project.git_provider_connection_id),
+                    repo_owner.as_deref().unwrap_or(&project.repo_owner),
+                    repo_name.as_deref().unwrap_or(&project.repo_name),
                 )
                 .await?;
             let initial_public_ports = compose_public_ports(project.preset_config.as_ref());
@@ -836,9 +883,15 @@ impl ProjectService {
             }
 
             let existing_preset_config = project.preset_config.clone();
-            let previous_branch = project.main_branch.clone();
-            let mut active_project: projects::ActiveModel = project.into();
+            let mut active_project: projects::ActiveModel = project.clone().into();
 
+            if let Some(requested) = git_provider_connection_id {
+                active_project.git_provider_connection_id =
+                    Set(attachable_connection(&txn, requested).await?);
+            }
+            if let Some(enable_preview) = enable_preview_environments {
+                active_project.enable_preview_environments = Set(enable_preview);
+            }
             if let Some(branch) = main_branch {
                 active_project.main_branch = Set(branch);
             }
@@ -908,10 +961,17 @@ impl ProjectService {
             }
 
             let updated_project = active_project.update(&txn).await?;
+            super::source_check::ensure_nobody_to_ask(
+                &txn,
+                &checked_source,
+                &project,
+                &updated_project,
+            )
+            .await?;
             production_branch::follow_project_branch(
                 &txn,
                 project_id,
-                &previous_branch,
+                &project.main_branch,
                 &updated_project.main_branch,
             )
             .await?;
@@ -919,7 +979,7 @@ impl ProjectService {
                 != compose_public_ports(updated_project.preset_config.as_ref());
             if ports_changed {
                 // Only this transaction rolls back. Earlier steps of this same
-                // request (slug, attack mode, AI toggles, preview envs) were
+                // request (slug, attack mode, AI toggles, preview timeouts) were
                 // committed independently and survive, so do not tell the
                 // operator the whole request was discarded.
                 self.publish_route_reload(
@@ -927,7 +987,7 @@ impl ProjectService {
                     project_id,
                     "The git settings, preset, directory and name portion of this update was \
                      rolled back; other settings sent in the same request (slug, attack mode, \
-                     AI toggles, preview environments) commit independently and may already be \
+                     AI toggles, preview timeouts) commit independently and may already be \
                      saved.",
                 )
                 .await?;

@@ -14,7 +14,11 @@
 
 use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
 use temps_providers_postgres::postgres::project_login::{
-    cluster_start_guard_installer, project_login_identity_command, ProjectLoginAccess,
+    cluster_start_guard_installer, project_login_identity_command, project_login_read_command,
+    ProjectLoginAccess,
+};
+use temps_providers_postgres::postgres::project_login_preview::{
+    database_preview_sql, server_preview_sql,
 };
 use temps_providers_postgres::postgres_cluster_tls::{
     served_certificate_command, server_tls_apply_command, ClusterServerCertificate,
@@ -453,6 +457,55 @@ pub fn service_operation_command(
             environment.insert(
                 "TEMPS_PROJECT_POSTGRES_IDENTITY".into(),
                 server_identity.clone(),
+            );
+            command(argv, environment, Some("postgres"))
+        }
+        ServiceOperation::PreviewProjectLoginServer {
+            databases,
+            admin_user,
+            admin_password,
+            port,
+        } => {
+            check.text("admin_user", admin_user)?;
+            check.text("admin_password", admin_password)?;
+            check.port("port", *port)?;
+            // Any name a server can hold, so not the stricter rule of a
+            // database Temps creates. `server_preview_sql` writes each as one
+            // string literal, twice, and all of them into one argument.
+            for name in databases {
+                check.text("databases", name)?;
+            }
+            check.rule(
+                databases.iter().map(String::len).sum::<usize>() <= MAX_TEXT_BYTES,
+                "databases",
+                format!("must not exceed {MAX_TEXT_BYTES} bytes in total"),
+            )?;
+            let names: Vec<&str> = databases.iter().map(String::as_str).collect();
+            let (argv, environment) = project_login_read_command(
+                admin_user,
+                admin_password,
+                *port,
+                "postgres",
+                &server_preview_sql(&names),
+            );
+            command(argv, environment, Some("postgres"))
+        }
+        ServiceOperation::PreviewProjectLoginDatabase {
+            database,
+            admin_user,
+            admin_password,
+            port,
+        } => {
+            check.psql_database("database", database)?;
+            check.text("admin_user", admin_user)?;
+            check.text("admin_password", admin_password)?;
+            check.port("port", *port)?;
+            let (argv, environment) = project_login_read_command(
+                admin_user,
+                admin_password,
+                *port,
+                database,
+                &database_preview_sql(admin_user),
             );
             command(argv, environment, Some("postgres"))
         }

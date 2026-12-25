@@ -9,6 +9,7 @@ import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { parseEnvFile } from '../../lib/env-file.js'
+import { resolveEnvVarValues, resolveEnvVarValuesOneByOne } from './values.js'
 import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
   getEnvironments,
@@ -19,11 +20,11 @@ import {
   deleteEnvironmentVariable,
   updateEnvironmentVariable,
   updateEnvironmentSettings,
-  getEnvironmentVariableValue,
   getEnvironmentCrons,
   getCronById,
   getCronExecutions,
   adminExplainEnvironmentPlacement,
+  getContainerExecAvailability,
 } from '../../api/sdk.gen.js'
 import type { EnvironmentResponse, EnvironmentVariableResponse, CronInfo, CronExecutionInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -32,7 +33,9 @@ import { promptText, promptPassword, promptConfirm, promptSelect, promptCheckbox
 import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput, failure, cancelled } from '../../ui/output.js'
 import { formatMicrocores, parseMillicores } from '../../lib/cpu.js'
 import { registerEnvironmentWorkloadCommands } from './workload.js'
+import { registerEnvironmentCredentialDeliveryCommands } from './credential-delivery.js'
 import { registerEnvironmentRecordingCommands } from './recording.js'
+import { registerEnvironmentImageSourceCommands } from './image-source.js'
 import { addValueSourceOptions, resolveValueSource, valueSourceInput, type ValueSourceIO } from '../../lib/value-source.js'
 
 const SET_VAR_EXAMPLES = `
@@ -229,6 +232,8 @@ export function registerEnvironmentsCommands(program: Command): void {
   // Placement, isolation, volumes and ingress login (ADR-055)
   registerEnvironmentWorkloadCommands(environments)
   registerEnvironmentRecordingCommands(environments)
+  registerEnvironmentImageSourceCommands(environments)
+  registerEnvironmentCredentialDeliveryCommands(environments)
 
   // Cron jobs subcommand
   const crons = environments
@@ -438,8 +443,7 @@ async function listEnvVars(
   }
 
   // The list masks every regular value as `***`, so --show-values reveals
-  // each one through the audited per-key endpoint, as `vars get` and
-  // `export` do. Without the flag nothing is revealed (and nothing audited).
+  // them through the audited reveal, as `vars get` and `export` do. Without the flag nothing is revealed (and nothing audited).
   const revealed = new Map<number, string>()
   const unreadable: string[] = []
   if (options.showValues) {
@@ -582,10 +586,11 @@ async function getEnvVar(
 
   // The list endpoint masks every value to "***" regardless of is_secret --
   // resolve real plaintext for the non-secret rows we're about to print
-  // through the same audited per-key endpoint `vars export` uses, rather
-  // than echoing the masked placeholder for a command whose whole point is
-  // showing this one variable's value.
-  const { resolved: resolvedValues } = await resolveEnvVarValues(
+  // through the audited per-key endpoint, rather than echoing the masked
+  // placeholder for a command whose whole point is showing this one
+  // variable's value. Per key, not the bulk reveal: only this key's value is
+  // revealed and audited.
+  const { resolved: resolvedValues } = await resolveEnvVarValuesOneByOne(
     projectId,
     matchingVars.filter(v => !v.is_secret),
   )
@@ -1103,44 +1108,6 @@ async function importEnvVars(
   if (skipped > 0 && !options.overwrite) {
     info(`Use ${colors.bold('--overwrite')} to update existing variables`)
   }
-}
-
-/**
- * Resolve real plaintext values for a set of variables.
- *
- * The list endpoint deliberately masks every value as `***` so a bulk read can
- * never become a credential dump — plaintext is only available one key at a
- * time through the audited reveal endpoint. Anything that writes a .env file
- * has to go through here, or it writes `KEY=***` over the user's real config.
- *
- * Secrets are skipped by the caller (they have no readable value at all).
- * A failed reveal is reported, never silently substituted.
- */
-async function resolveEnvVarValues(
-  projectId: number,
-  vars: EnvironmentVariableResponse[],
-  environmentId?: number
-): Promise<{ resolved: Map<number, string>; failed: string[] }> {
-  // Keyed by row id, not key: the same name can exist as separate rows in
-  // separate environments, and keying by name would print one row's value
-  // under the other's line.
-  const resolved = new Map<number, string>()
-  const failed: string[] = []
-
-  for (const v of vars) {
-    const result = await getEnvironmentVariableValue({
-      client,
-      path: { project_id: projectId, key: v.key },
-      query: { environment_id: environmentId, var_id: v.id },
-    })
-    if (result.error || !result.data) {
-      failed.push(v.key)
-      continue
-    }
-    resolved.set(v.id, result.data.value)
-  }
-
-  return { resolved, failed }
 }
 
 async function exportEnvVars(
@@ -1744,10 +1711,66 @@ interface ContainerExecOptions {
   json?: boolean
 }
 
-export function describeContainerExec(enabled: boolean | null | undefined): string {
+/**
+ * Whether this server's host policy refuses container exec whatever the
+ * environment's setting says: `true`, `false`, or `null` when the server did
+ * not say (an older server, or a read it refused).
+ */
+export interface ContainerExecHostPolicy {
+  denied: boolean | null
+  reason: string | null
+}
+
+const HOST_POLICY_UNKNOWN: ContainerExecHostPolicy = { denied: null, reason: null }
+
+export function describeContainerExec(enabled: boolean | null | undefined, deniedByHostPolicy = false): string {
+  if (deniedByHostPolicy) {
+    return enabled === true
+      ? colors.warning('allowed here, but refused by this server\'s host policy (no session opens)')
+      : colors.muted('refused (and this server\'s host policy refuses it too)')
+  }
   return enabled === true
     ? colors.warning('allowed (exec and terminal sessions open a shell in the containers)')
     : colors.muted('refused')
+}
+
+/** What `--json` prints: the saved setting, and whether this server refuses exec anyway. */
+export function containerExecJson(
+  environment: string,
+  enabled: boolean,
+  hostPolicy: ContainerExecHostPolicy
+): Record<string, unknown> {
+  return {
+    environment,
+    container_exec_enabled: enabled,
+    denied_by_host_policy: hostPolicy.denied,
+    host_policy_reason: hostPolicy.reason,
+  }
+}
+
+/**
+ * Ask the server whether its host policy refuses container exec. Never fails
+ * the command: the setting can be read and changed without the answer, and
+ * turning it off must not depend on it.
+ */
+async function readContainerExecHostPolicy(projectId: number, environmentId: number): Promise<ContainerExecHostPolicy> {
+  try {
+    const { data, error } = await getContainerExecAvailability({
+      client,
+      path: { project_id: projectId, environment_id: environmentId },
+    })
+    if (error || !data) return HOST_POLICY_UNKNOWN
+    return { denied: data.denied_by_host_policy, reason: data.reason ?? null }
+  } catch {
+    return HOST_POLICY_UNKNOWN
+  }
+}
+
+function printContainerExecHostPolicy(hostPolicy: ContainerExecHostPolicy): void {
+  if (hostPolicy.denied !== true) return
+  newline()
+  warning('This server\'s host policy refuses container exec: the setting is kept, and has no effect until the denial is lifted')
+  if (hostPolicy.reason) info(hostPolicy.reason)
 }
 
 async function containerExecCmd(environment: string, options: ContainerExecOptions): Promise<void> {
@@ -1783,14 +1806,16 @@ async function containerExecCmd(environment: string, options: ContainerExecOptio
 
   if (!options.enable && !options.disable) {
     const enabled = targetEnv.deployment_config?.containerExecEnabled ?? false
+    const hostPolicy = await readContainerExecHostPolicy(projectId, targetEnv.id)
     if (options.json) {
-      json({ environment: targetEnv.slug, container_exec_enabled: enabled })
+      json(containerExecJson(targetEnv.slug, enabled, hostPolicy))
       return
     }
     newline()
     header(`${icons.folder} Container exec for ${resolved.slug}/${targetEnv.slug}`)
     newline()
-    keyValue('Exec and terminal', describeContainerExec(enabled))
+    keyValue('Exec and terminal', describeContainerExec(enabled, hostPolicy.denied === true))
+    printContainerExecHostPolicy(hostPolicy)
     newline()
     info('Set it with --enable or --disable')
     newline()
@@ -1808,19 +1833,30 @@ async function containerExecCmd(environment: string, options: ContainerExecOptio
     return data
   })
   const enabled = updatedEnv?.deployment_config?.containerExecEnabled ?? nextValue
+  // After the write, so the setting is saved whatever this read does.
+  const hostPolicy = await readContainerExecHostPolicy(projectId, targetEnv.id)
+  const refusedHere = hostPolicy.denied === true
 
   if (options.json) {
-    json({ environment: updatedEnv?.slug ?? targetEnv.slug, container_exec_enabled: enabled })
+    json(containerExecJson(updatedEnv?.slug ?? targetEnv.slug, enabled, hostPolicy))
     return
   }
 
   newline()
-  success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  if (enabled && refusedHere) {
+    warning(`Container exec saved as allowed for ${resolved.slug}/${targetEnv.slug}, but this server refuses it`)
+  } else {
+    success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  }
   newline()
-  keyValue('Exec and terminal', describeContainerExec(enabled))
-  if (enabled) {
+  keyValue('Exec and terminal', describeContainerExec(enabled, refusedHere))
+  printContainerExecHostPolicy(hostPolicy)
+  if (enabled && !refusedHere) {
     newline()
-    info(`Containers of this environment now accept ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket`)
+    // Only the setting is known: the answer covers this server, not the
+    // worker a container runs on, and it may not have come at all.
+    info(`This allows ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket, unless the host policy of the machine a container runs on refuses them`)
+    if (hostPolicy.denied === null) info('Could not check this server\'s own host policy')
   }
   newline()
 }

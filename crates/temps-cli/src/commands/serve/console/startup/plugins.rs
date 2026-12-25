@@ -266,6 +266,9 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
     plugin_manager.register_table(&[
         // Project management (depends on providers, config, queue, templates).
         || Box::new(ProjectsPlugin::new()),
+        // Logins to container registries (depends on config; before
+        // DeploymentsPlugin, which pulls private images with them).
+        || Box::new(RegistryLoginsPlugin::new()),
         // Container deployment (depends on Docker).
         || Box::new(DeployerPlugin::new()),
         // Screenshot capture services (depends on config).
@@ -314,6 +317,14 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         // Deployment orchestration (depends on deployer, screenshots, and
         // vulnerability scanner).
         || Box::new(DeploymentsPlugin::new()),
+        // Environments that follow an image in a registry (ADR-140). Depends
+        // on config, registry logins, queue and audit, and follows
+        // DeploymentsPlugin because the jobs it queues are the ones that
+        // plugin consumes.
+        //
+        // Registered in EVERY profile: it reads registries and queues
+        // deployments, and touches no container on this host.
+        || Box::new(temps_image_automation::ImageAutomationPlugin::new()),
         // MCP server for AI tool integration (ADR-039). Depends on
         // ProjectsPlugin and DeploymentsPlugin (services registered above).
         // Routes are at root level (not under /api); assembled after plugin
@@ -548,6 +559,7 @@ mod tests {
         "ingress",
         "environments",
         "projects",
+        "registry-logins",
         "deployer",
         "screenshots",
         "error-tracking",
@@ -556,6 +568,7 @@ mod tests {
         "ai_gateway",
         "analytics",
         "deployments",
+        "image-automation",
         "mcp-server",
         "sandbox",
         "service-access",
@@ -727,6 +740,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }

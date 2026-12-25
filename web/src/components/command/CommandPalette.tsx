@@ -448,6 +448,19 @@ const settingsNavItems: NavigationItem[] = [
     ],
   },
   {
+    title: 'Security notifications',
+    url: '/settings/notifications?tab=security',
+    icon: Bell,
+    keywords: [
+      'security',
+      'alerts',
+      'audit',
+      'administrator',
+      'sign-in',
+      'new network',
+    ],
+  },
+  {
     title: 'Add notification provider',
     url: '/settings/notifications/new',
     icon: BellPlus,
@@ -511,6 +524,12 @@ const settingsNavItems: NavigationItem[] = [
     url: '/settings/keys/new',
     icon: Key,
     keywords: ['new', 'create', 'add', 'token', 'api', 'key'],
+  },
+  {
+    title: 'Issue agent key',
+    url: '/settings/keys/new?type=agent',
+    icon: KeyRound,
+    keywords: ['agent', 'vault', 'laptop', 'claude', 'tkv', 'vault run'],
   },
   // Infrastructure
   {
@@ -724,7 +743,7 @@ const settingsNavItems: NavigationItem[] = [
     title: 'Docker registry',
     url: '/settings/docker-registry',
     icon: Boxes,
-    keywords: ['docker', 'registry', 'container', 'image'],
+    keywords: ['docker', 'registry', 'container', 'image', 'login', 'ghcr'],
   },
   {
     title: 'Build limits',

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 /**
  * Route-mocked: the on-demand TLS settings page, the Certificates empty state
@@ -23,8 +24,9 @@ const settings = {
 
 async function mockApi(page: Page, onDemandEnabled: boolean) {
   await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname
-    let json: unknown = []
+    const url = new URL(route.request().url())
+    const path = url.pathname
+    let json: unknown = emptyShellBody(url) ?? []
     if (path === '/api/user/me')
       json = {
         id: 42,

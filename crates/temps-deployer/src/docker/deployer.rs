@@ -387,22 +387,36 @@ impl DockerRuntime {
         Ok(self.secrets_root.join(container_name))
     }
 
+    /// Remove the secret files of a container that was not created, unless
+    /// they are another container's of the same name.
+    async fn remove_uncreated_secrets(&self, container_name: &str) {
+        let (Ok(dir), Ok(docker)) = (self.secrets_host_dir(container_name), self.require_docker())
+        else {
+            return;
+        };
+        temps_workload_docker::DockerDriver::new(docker.as_ref().clone())
+            .remove_secrets_without_container(container_name, &dir)
+            .await;
+    }
+
     /// Resolves the numeric (uid, gid) that the container will run as,
     /// by inspecting the image's `Config.User`. Used to `chown` the
     /// bind-mounted secrets directory so the app can read its secret
     /// files even when the image runs as a non-root user (e.g. distroless
-    /// nonroot = 65532:65532).
+    /// nonroot = 65532:65532, or a named user such as `node`, resolved
+    /// from the image's own account files).
     ///
-    /// Falls back to `(0, 0)` — matching Docker's default when no USER is
-    /// set — on inspect failure or when the USER is a named user we can't
-    /// resolve without reading `/etc/passwd` from inside the image. Named
-    /// users are logged as a warning so it's obvious why secrets might be
-    /// unreadable for images like `node:alpine` (USER=node).
-    async fn resolve_image_user(&self, image_name: &str) -> (u32, u32) {
+    /// When the owner cannot be decided the container is refused with the
+    /// reason ([`temps_workload_docker::secrets::ImageOwnerError`]) rather
+    /// than given root-owned files its user cannot read.
+    async fn resolve_image_user(
+        &self,
+        image_name: &str,
+    ) -> Result<(u32, u32), temps_workload_docker::secrets::ImageOwnerError> {
         let Some(docker) = self.docker.cloned() else {
             // No local daemon — control-plane profile. Secret ownership
             // defaults to root; the actual deploy runs on a worker node.
-            return (0, 0);
+            return Ok((0, 0));
         };
         image_owner(&docker, image_name).await
     }
@@ -718,16 +732,24 @@ impl ContainerDeployer for DockerRuntime {
             // Resolve the image's USER so we can chown the secret files to
             // the uid that the container will actually run as — otherwise
             // mode-0400 root-owned files are unreadable by nonroot images.
-            let owner = self.resolve_image_user(&request.image_name).await;
-            write_secrets_to_host_dir(&host_dir, &request.secrets, Some(owner)).map_err(|e| {
-                DeployerError::SecretMountFailed {
+            let owner = self
+                .resolve_image_user(&request.image_name)
+                .await
+                .map_err(|e| DeployerError::SecretMountFailed {
+                    container_name: request.container_name.clone(),
+                    reason: e.to_string(),
+                })?;
+            if let Err(e) = write_secrets_to_host_dir(&host_dir, &request.secrets, Some(owner)) {
+                self.remove_uncreated_secrets(&request.container_name).await;
+                return Err(DeployerError::SecretMountFailed {
                     container_name: request.container_name.clone(),
                     reason: format!("write host dir {}: {}", host_dir.display(), e),
-                }
-            })?;
+                });
+            }
             // Docker bind-mount syntax: "<host_path>:<container_path>:<options>"
             Some(format!("{}:/run/secrets:ro", host_dir.display()))
         };
+        let wrote_secrets = secrets_bind.is_some();
 
         // ADR 045: this host's own grant decides, not the caller. The control
         // plane only says "this is project X"; the answer comes from the
@@ -813,6 +835,7 @@ impl ContainerDeployer for DockerRuntime {
             // The project's allow-listed opt-in, added after `cap_drop: ALL`.
             // Empty (the default) keeps the request unchanged.
             capabilities: request.allowed_capabilities.clone(),
+            read_only_root: request.read_only_root.clone(),
         };
         let attachments = temps_workload::Attachments {
             network: temps_workload::NetworkAttachment {
@@ -835,16 +858,26 @@ impl ContainerDeployer for DockerRuntime {
         // returned DockerUnavailable; this call is the guard for paths that
         // skip network creation (e.g. when it already exists).
         let docker = self.require_docker()?;
-        let container = temps_workload_docker::DockerDriver::new(docker.as_ref().clone())
+        let created = temps_workload_docker::DockerDriver::new(docker.as_ref().clone())
             .create_with_binds(&spec, &attachments, binds)
-            .await
-            .map_err(|e| {
+            .await;
+        let container = match created {
+            Ok(container) => container,
+            Err(e) => {
+                // No container will ever be removed to take these with it.
+                if wrote_secrets {
+                    self.remove_uncreated_secrets(&request.container_name).await;
+                }
                 let reason = match e {
                     temps_workload::DriverError::Runtime { reason, .. } => reason,
                     other => other.to_string(),
                 };
-                DeployerError::DeploymentFailed(format!("Failed to create container: {}", reason))
-            })?;
+                return Err(DeployerError::DeploymentFailed(format!(
+                    "Failed to create container: {}",
+                    reason
+                )));
+            }
+        };
 
         // Write the host-owned receipt before the candidate can be assigned a
         // runtime probe. Failure must not leave an untracked application.

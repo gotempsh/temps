@@ -23,6 +23,8 @@ import {
   everyMachineReported,
   hostPolicyIsEmpty,
 } from '@/lib/host-policy'
+import { NODE_LIST_REFRESH_MS } from '@/lib/node-list-refresh'
+import { refetchUnlessRefused } from '@/lib/query-retry'
 
 const EXAMPLE = `version = 1
 
@@ -34,9 +36,21 @@ compose_exceptions = ["privileged", "docker_socket"]`
  * What each machine's host policy file refuses (ADR-135). Read-only: the
  * file is edited on the machine and takes effect when Temps restarts there,
  * so a stolen administrator credential cannot lift it from here either.
+ *
+ * Read again as often as the node list above it: a worker that joins, or
+ * restarts with another file, changes what this card must say.
  */
-export function HostPolicyCard() {
-  const query = useQuery(getHostPolicyOptions())
+export function HostPolicyCard({
+  refreshMs = NODE_LIST_REFRESH_MS,
+}: {
+  /** How often to read the policy again; the node list's cadence. */
+  refreshMs?: number
+}) {
+  const query = useQuery({
+    ...getHostPolicyOptions(),
+    // A refused read (a role without settings:read) is not asked again.
+    refetchInterval: refetchUnlessRefused(refreshMs),
+  })
 
   return (
     <Card id="host-policy" className="scroll-mt-20">

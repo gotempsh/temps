@@ -90,6 +90,24 @@ pub enum DeploymentError {
     )]
     DockerSocketDeployRequiresAdmin { slug: String },
 
+    /// The environment was protected, or second-person approvals turned on,
+    /// after the request was checked (ADR-136), so nobody approved the
+    /// deployment. Mapped to 409: sent again, the request is held for approval.
+    #[error(
+        "Environment '{environment_name}' ({environment_id}) of project {project_id} is protected \
+         and second-person approvals are on, which was not so when this request was checked. \
+         Nothing was deployed; send the request again to have it held for approval"
+    )]
+    EnvironmentNeedsSecondPerson {
+        project_id: i32,
+        environment_id: i32,
+        environment_name: String,
+    },
+
+    /// What was approved is no longer what the deployment would run.
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     /// Bundle path (read from DB and joined to data_dir) resolved outside the
     /// data directory.  `path` is the offending resolved path; `reason`
     /// explains how the check failed.
@@ -189,6 +207,100 @@ pub enum DeploymentError {
         source: temps_host_policy::HostPolicyDenied,
     },
 
+    /// A worker answered `403` to a terminal the control plane relays, with a
+    /// reason this binary cannot read (a capability it does not know). On the
+    /// agent's terminal route a `403` comes only from the worker's host policy
+    /// gate (ADR-135); bad credentials are `401`.
+    #[error(
+        "Worker {node} refused to open a terminal in container {container_id}. If its host \
+         policy denies container_exec, Settings → Nodes → Host policy shows which machines do."
+    )]
+    WorkerTerminalRefused { container_id: String, node: String },
+
+    /// A worker could not open a terminal the control plane relays: it was
+    /// unreachable, or answered something other than an accepted terminal.
+    /// `reason` never carries the worker's address or its token.
+    #[error("Worker {node} could not open a terminal in container {container_id}: {reason}")]
+    WorkerTerminalUnavailable {
+        container_id: String,
+        node: String,
+        reason: String,
+    },
+
+    /// A worker did not answer a terminal request in time.
+    #[error(
+        "Worker {node} did not answer within {timeout_seconds} seconds when asked to open a \
+         terminal in container {container_id}"
+    )]
+    WorkerTerminalTimeout {
+        container_id: String,
+        node: String,
+        timeout_seconds: u64,
+    },
+
+    /// A container created outside a fresh plan (a job cron run, a
+    /// promotion, a rollback) in an environment that delivers credentials
+    /// as files (ADR-137) needs the environment's declared secrets, and they
+    /// could not be read. The container is refused rather than created with
+    /// a secret's value possibly left in its configured environment.
+    #[error(
+        "Cannot read the declared secrets for {what} (project {project_id}, environment \
+         {environment_id}), whose environment delivers credentials as files: {source}"
+    )]
+    DeclaredSecretsUnreadable {
+        project_id: i32,
+        environment_id: i32,
+        what: String,
+        #[source]
+        source: crate::services::credential_delivery::GatherSecretsError,
+    },
+
+    /// The same read, refused because the workflow planner that gathers
+    /// declared secrets was never wired into the deployment service: a
+    /// startup wiring fault, not something the request can fix.
+    #[error(
+        "Cannot read the declared secrets for {what} (project {project_id}, environment \
+         {environment_id}), whose environment delivers credentials as files: the workflow \
+         planner is not wired into the deployment service"
+    )]
+    DeclaredSecretsPlannerMissing {
+        project_id: i32,
+        environment_id: i32,
+        what: String,
+    },
+
+    /// The container a job run starts beside could not be inspected, so how
+    /// it got its credentials, and its variables, are unknown.
+    #[error(
+        "Cannot read container {container_id} (project {project_id}, environment \
+         {environment_id}) for the job run beside it: {source}"
+    )]
+    JobContainerUnreadable {
+        project_id: i32,
+        environment_id: i32,
+        container_id: String,
+        #[source]
+        source: temps_deployer::DeployerError,
+    },
+
+    /// The variables recomputed for a job run beside a container cannot be
+    /// delivered as files (ADR-137), e.g. a credential's name cannot be a file
+    /// name. The run is refused rather than started with the credential left
+    /// in its environment. `source` names the variable, never its value.
+    #[error(
+        "The variables of container {container_id} (deployment {deployment_id}, project \
+         {project_id}, environment {environment_id}) cannot be delivered as files to a job run: \
+         {source}"
+    )]
+    JobVariablesUndeliverable {
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+        container_id: String,
+        #[source]
+        source: temps_workload_env::EnvError,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -200,6 +312,27 @@ impl From<sea_orm::DbErr> for DeploymentError {
             _ => DeploymentError::DatabaseError {
                 reason: error.to_string(),
             },
+        }
+    }
+}
+
+impl DeploymentError {
+    /// Why the new `kind` of deployment ("promoted", "rollback") was not
+    /// created.
+    pub(super) fn not_inserted(kind: &'static str, error: DeploymentInsertError) -> Self {
+        match error {
+            DeploymentInsertError::NeedsSecondPerson {
+                project_id,
+                environment_id,
+                environment_name,
+            } => Self::EnvironmentNeedsSecondPerson {
+                project_id,
+                environment_id,
+                environment_name,
+            },
+            error @ DeploymentInsertError::Database { .. } => {
+                Self::Other(format!("Failed to create {kind} deployment: {error}"))
+            }
         }
     }
 }

@@ -24,10 +24,13 @@
 //! - `security_policy`: the deny-list applied to compose documents and overrides
 //! - `fs_confinement`: keeping every host path inside the project directory
 //! - `overrides`: generated env, network, security and label overrides
+//! - `database_server`: recognising services that run a database or a cache
+//! - `restart_default`: the restart policy of services that set none
 //! - `readiness`: waiting for services and verifying the started containers
 //! - `diagnostics`: redacting values and classifying `compose config` failures
 
 mod bind_sources;
+mod database_server;
 mod diagnostics;
 mod exec;
 mod files;
@@ -40,6 +43,7 @@ mod overrides;
 mod previous_stack;
 mod readiness;
 mod resolve;
+mod restart_default;
 mod secrets;
 mod security_policy;
 mod support;
@@ -53,7 +57,9 @@ pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
+pub use readiness::ReadinessExpectations;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
+pub(crate) use restart_default::DEFAULT_RESTART_POLICY;
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
 };
@@ -528,6 +534,10 @@ pub struct PreparedComposeDeploy {
     /// candidate has started successfully.
     pub secret_generation: String,
     pub has_materialized_secrets: bool,
+    /// Which services must keep running, and the restart policies written for
+    /// this candidate. Taken from the resolved files: the request may still hold
+    /// an unmerged override, `extends` or variables.
+    pub expectations: ReadinessExpectations,
 }
 
 /// The words that mark a rejection already explained by
@@ -654,6 +664,39 @@ impl ComposeExecutor {
         self.host_policy.pinned_exceptions(&self.requested_policy)
     }
 
+    /// The exceptions not to send to the worker that will merge `resolution`,
+    /// sorted: those through which the unread files could bring in something
+    /// this host's pins refuse. Empty when this host merged the files itself,
+    /// because it then checked all of them,
+    /// or when there was nothing it could not read.
+    pub fn exceptions_to_withhold(
+        &self,
+        resolution: &ResolvedComposeConfiguration,
+    ) -> Vec<PolicyCheck> {
+        if !resolution.unread_here() {
+            return Vec::new();
+        }
+        self.host_policy
+            .exceptions_to_withhold_unread(&self.requested_policy)
+    }
+
+    /// What [`Self::exceptions_to_withhold`] means for a deployment on `host`,
+    /// for the deployment log and the check report.
+    pub fn withheld_exceptions_message(withheld: &[PolicyCheck], host: &str) -> String {
+        let names = withheld
+            .iter()
+            .map(|check| format!("`{}`", check.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "This server has no Docker to merge the Compose files, so it cannot check the \
+             merged result against its host policy. A deployment on {host} therefore does not \
+             get the project's exception(s) for {names}. To have them applied, give this server \
+             Docker, or write the stack as one Compose file without include, extends or merge \
+             tags."
+        )
+    }
+
     /// Say why a check was enforced when the project has an exception for it.
     ///
     /// Without this, a project whose stored exception stopped applying fails
@@ -701,6 +744,23 @@ impl ComposeExecutor {
             "{reason}. This project has an exception for `{}`, but \
              {HOST_POLICY_EXPLANATION_MARKER} {} pins that check, so the exception \
              does not apply there. {}",
+            check.as_str(),
+            self.host_name,
+            temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),
+        )
+    }
+
+    /// Whether this machine's file pins `check`, whatever the project asked.
+    fn host_pins(&self, check: PolicyCheck) -> bool {
+        self.host_policy.compose_pins().pins(check)
+    }
+
+    /// The reason for refusing something `check` covers on this machine only
+    /// because its file pins `check`.
+    fn pinned_here(&self, check: PolicyCheck, what: &str) -> String {
+        format!(
+            "{what}, which `{}` refuses, and {HOST_POLICY_EXPLANATION_MARKER} {} pins that \
+             check. {}",
             check.as_str(),
             self.host_name,
             temps_host_policy::HOST_POLICY_CHANGE_INSTRUCTIONS.trim_end_matches('.'),

@@ -202,6 +202,31 @@ pub fn host_port_drift(
     }
 }
 
+/// Whether a container publishes every port in `desired` on the host port asked
+/// for, so it needs no replacement to answer there. An entry whose desired value
+/// is empty is skipped; when all are, nothing was asked for and this is `false`.
+/// Unlike the absence of [`host_port_drift`], this is also `false` for a binding
+/// that cannot be read.
+pub fn publishes_host_ports(
+    host_config: Option<&bollard::models::HostConfig>,
+    desired: &[(&str, &str)],
+) -> bool {
+    let bindings = host_config.and_then(|config| config.port_bindings.as_ref());
+    let mut asked = desired
+        .iter()
+        .filter(|(_, wanted)| !wanted.is_empty())
+        .peekable();
+    asked.peek().is_some()
+        && asked.all(|(container_port, wanted)| {
+            bindings
+                .and_then(|bindings| bindings.get(*container_port))
+                .and_then(|binding| binding.as_ref())
+                .and_then(|binding| binding.first())
+                .and_then(|binding| binding.host_port.as_deref())
+                == Some(*wanted)
+        })
+}
+
 /// Inspect `container_name` and report its [`host_port_drift`] against
 /// `desired`. `None` when the container cannot be inspected: an unknown state
 /// must not trigger a recreate.
@@ -291,6 +316,24 @@ mod tests {
         assert!(drift.contains("6460") && drift.contains("6390"), "{drift}");
     }
 
+    /// Only a binding read as the port asked for counts as published: no
+    /// binding, an unpublished port and an empty request do not.
+    #[test]
+    fn a_port_counts_as_published_only_when_its_binding_says_so() {
+        let host_config = bollard::models::HostConfig {
+            port_bindings: Some(crate::utils::local_port_binding("6379/tcp", "6460")),
+            ..Default::default()
+        };
+        let published =
+            |desired: &[(&str, &str)]| publishes_host_ports(Some(&host_config), desired);
+
+        assert!(published(&[("6379/tcp", "6460")]));
+        assert!(published(&[("6379/tcp", "6460"), ("9001/tcp", "")]));
+        assert!(!published(&[("6379/tcp", "6390")]));
+        assert!(!published(&[("6379/tcp", "6460"), ("9001/tcp", "9101")]));
+        assert!(!published(&[("6379/tcp", "")]));
+    }
+
     /// The port that is already applied is not drift: an unchanged service
     /// must not have its container replaced on every initialization.
     #[test]
@@ -339,6 +382,7 @@ mod tests {
     #[test]
     fn an_unreadable_binding_is_never_drift() {
         assert_eq!(host_port_drift(None, &[("6379/tcp", "6390")]), None);
+        assert!(!publishes_host_ports(None, &[("6379/tcp", "6390")]));
         assert_eq!(
             host_port_drift(
                 Some(&bollard::models::HostConfig::default()),

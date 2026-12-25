@@ -7,6 +7,7 @@ import { cleanup, render, screen } from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { capabilityStatusText, hostPolicyIsEmpty } from '@/lib/host-policy'
+import { NODE_LIST_REFRESH_MS } from '@/lib/node-list-refresh'
 import { HostPolicyCard } from './HostPolicyCard'
 
 installBrowserWindow()
@@ -39,17 +40,75 @@ const unrestricted = {
 }
 
 function renderCard(body: unknown, status = 200) {
-  mockApi({ 'GET /host-policy': () => jsonResponse(body, status) })
+  renderCardAnswering(() => jsonResponse(body, status))
+}
+
+/** The card, reading again every `refreshMs` when one is given. */
+function renderCardAnswering(answer: () => Response, refreshMs?: number) {
+  mockApi({ 'GET /host-policy': answer })
   render(
     <QueryClientProvider
       client={
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <HostPolicyCard />
+      <HostPolicyCard refreshMs={refreshMs} />
     </QueryClientProvider>
   )
 }
+
+const workerDenies = {
+  ...unrestricted,
+  nodes: [
+    {
+      node_id: 7,
+      node: 'worker-a',
+      reported: true,
+      denied_capabilities: ['container_exec'],
+      pinned_compose_checks: [],
+    },
+  ],
+  capabilities: [{ ...capability, nodes: ['worker-a'] }],
+}
+
+// Regression: the node list above the card polls, and the card read the
+// policy once. A worker that joined with a denial appeared in the list while
+// the card kept saying nothing was refused anywhere.
+test('a worker that joins with a denial changes the card without a reload', async () => {
+  let reads = 0
+  renderCardAnswering(() => {
+    reads += 1
+    return jsonResponse(reads === 1 ? unrestricted : workerDenies)
+  }, 20)
+  expect(
+    await screen.findByText(/No host policy refuses anything on any machine/)
+  ).toBeTruthy()
+  expect(reads).toBe(1)
+
+  // The same mounted card: nothing here remounts it or invalidates the query.
+  expect(await screen.findByText('Denied on worker-a')).toBeTruthy()
+  expect(
+    screen.queryByText(/No host policy refuses anything on any machine/)
+  ).toBeNull()
+})
+
+test('a refused read is not asked again on the timer', async () => {
+  let reads = 0
+  renderCardAnswering(() => {
+    reads += 1
+    return jsonResponse(
+      { title: 'Forbidden', detail: 'Requires settings:read' },
+      403
+    )
+  }, 20)
+  expect(await screen.findByText('Could not load the host policy')).toBeTruthy()
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(reads).toBe(1)
+})
+
+test('the card reads at the node list cadence unless told otherwise', () => {
+  expect(NODE_LIST_REFRESH_MS).toBe(30_000)
+})
 
 test('with no policy anywhere the card shows how to add one', async () => {
   renderCard(unrestricted)

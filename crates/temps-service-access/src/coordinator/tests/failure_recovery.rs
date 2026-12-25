@@ -32,6 +32,7 @@ async fn failed_delivery_cannot_retire_a_newer_approval() {
                     path_prefixes: vec!["/".into()],
                     methods: vec![AccessMethod::Get],
                     delivery: None,
+                    log_path: false,
                 },
                 max_ttl_seconds: 300,
                 enabled: true,

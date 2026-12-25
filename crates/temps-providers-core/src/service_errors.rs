@@ -427,6 +427,9 @@ pub enum ExternalServiceError {
         timeout_secs: u64,
     },
 
+    #[error(transparent)]
+    SettingsRefused(#[from] temps_core::settings_refusal::SettingsWriteRefusal),
+
     #[error("Failed to delete service {id}: {reason}")]
     DeletionFailed { id: i32, reason: String },
 
@@ -871,6 +874,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
+        | E::SettingsRefused(_)
         | E::Engine { .. } => None,
     }
 }

@@ -511,22 +511,12 @@ impl ImageBuilder for DockerRuntime {
                 )));
             }
         }
-        let (repo, image_tag) = split_repository_and_tag(tag);
-        docker
-            .tag_image(
-                reference,
-                Some(TagImageOptions {
-                    repo: Some(repo.into()),
-                    tag: Some(image_tag.into()),
-                }),
-            )
-            .await
-            .map_err(|error| {
-                BuilderError::Other(format!(
-                    "Cannot tag registry image '{reference}' as '{tag}': {error}"
-                ))
-            })?;
-        Ok(())
+        // The pull itself stored the image under `reference`. A digest cannot
+        // be used as a tag, so tagging it as itself would fail.
+        if tag == reference {
+            return Ok(());
+        }
+        self.tag_image(reference, tag).await
     }
 
     async fn build_image(&self, request: BuildRequest) -> Result<BuildResult, BuilderError> {
@@ -663,9 +653,12 @@ impl ImageBuilder for DockerRuntime {
             .map_err(BuilderError::IoError)?;
 
         let build_start = self.sample_build_start();
+        // The configured registry's credentials, so a `FROM` image in a
+        // private registry can be pulled: the daemon does not read the host's
+        // `docker login` for an API build.
         let mut build_stream = docker.build_image(
             build_options,
-            None,
+            request.registry_credentials.docker_credentials(),
             Some(bollard::body_try_stream(tar_body)),
         );
 
@@ -912,9 +905,12 @@ impl ImageBuilder for DockerRuntime {
         let history_cleanup = self
             .use_buildkit
             .then(|| SecretHistoryCleanup::new(&request, &output_secrets));
+        // The configured registry's credentials, so a `FROM` image in a
+        // private registry can be pulled: the daemon does not read the host's
+        // `docker login` for an API build.
         let mut build_stream = docker.build_image(
             build_options,
-            None,
+            request.registry_credentials.docker_credentials(),
             Some(bollard::body_try_stream(tar_body)),
         );
 
@@ -1085,6 +1081,22 @@ impl ImageBuilder for DockerRuntime {
                     })
                 }),
         ))
+    }
+
+    async fn tag_image(&self, source: &str, tag: &str) -> Result<(), BuilderError> {
+        let (repo, image_tag) = split_repository_and_tag(tag);
+        self.require_docker_for_build()?
+            .tag_image(
+                source,
+                Some(TagImageOptions {
+                    repo: Some(repo.into()),
+                    tag: Some(image_tag.into()),
+                }),
+            )
+            .await
+            .map_err(|error| {
+                BuilderError::Other(format!("Cannot tag image '{source}' as '{tag}': {error}"))
+            })
     }
 
     async fn save_image(&self, image_name: &str, output_path: &Path) -> Result<(), BuilderError> {
@@ -1421,6 +1433,7 @@ impl ImageBuilder for DockerRuntime {
             created,
             working_dir,
             config,
+            repo_digests: inspect.repo_digests.unwrap_or_default(),
         })
     }
 

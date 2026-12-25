@@ -23,13 +23,19 @@ import {
 import { deleteApiKey, activateApiKey, deactivateApiKey } from '@/api/client'
 import { useApiKeyPermissions } from '@/components/api-keys/useApiKeyPermissions'
 import {
+  AGENT_KEY_ROLE,
+  apiKeyCanActivate,
+  apiKeyCanDeactivate,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
   msUntilApiKeyExpiry,
 } from '@/components/api-keys/api-key-display'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { isVerifiedNotFound } from '@/lib/read-failure'
-import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
+import {
+  invalidateApiKeyQueries,
+  keyChangeWasSaved,
+} from '@/lib/api-key-queries'
 import {
   Button,
   Callout,
@@ -42,6 +48,7 @@ import {
 } from '@temps-sdk/ds'
 import { ArrowLeft, Check, Key, Shield, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { networksSummary } from './api-key-networks'
 
 /** Refetch a moment after the expiry so the server sees it as passed. */
 const EXPIRY_REFETCH_SLACK_MS = 1000
@@ -91,6 +98,7 @@ function apiKeyFacts(apiKey: {
   created_at: string
   last_used_at?: string | null
   expires_at?: string | null
+  allowed_cidrs?: string[] | null
 }): DetailFact[] {
   return [
     { label: 'ID', value: <span className="font-mono">{apiKey.id}</span> },
@@ -126,6 +134,14 @@ function apiKeyFacts(apiKey: {
         'Never'
       ),
     },
+    {
+      label: 'Allowed from',
+      value: (
+        <span className="[overflow-wrap:anywhere]">
+          {networksSummary(apiKey.allowed_cidrs)}
+        </span>
+      ),
+    },
   ]
 }
 
@@ -135,7 +151,7 @@ function ApiKeyDetailSkeleton({ backAction }: { backAction: React.ReactNode }) {
       embedded
       title={<Skeleton className="h-7 w-48" />}
       actions={backAction}
-      facts={[0, 1, 2, 3, 4].map(() => ({
+      facts={[0, 1, 2, 3, 4, 5].map(() => ({
         label: <Skeleton className="h-3 w-16" />,
         value: <Skeleton className="h-4 w-24" />,
       }))}
@@ -214,6 +230,13 @@ export default function ApiKeyDetail() {
       toast.success('API key deleted successfully')
       navigate('/settings/keys')
     },
+    // A deletion saved before the agent proxy confirmed the cut is gone all
+    // the same: leave its page.
+    onSettled: (_data, error) => {
+      if (!error) return
+      void invalidateApiKeyQueries(queryClient)
+      if (keyChangeWasSaved(error)) navigate('/settings/keys')
+    },
   })
 
   const activateMutation = useMutation({
@@ -239,6 +262,11 @@ export default function ApiKeyDetail() {
       queryClient.invalidateQueries({ queryKey: apiKeyKey })
       invalidateApiKeyQueries(queryClient)
       toast.success('API key deactivated')
+    },
+    onSettled: (_data, error) => {
+      if (!error) return
+      void queryClient.invalidateQueries({ queryKey: apiKeyKey })
+      void invalidateApiKeyQueries(queryClient)
     },
   })
 
@@ -294,7 +322,7 @@ export default function ApiKeyDetail() {
       actions={
         <>
           {backAction}
-          {apiKey.is_active ? (
+          {apiKeyCanDeactivate(apiKey) ? (
             <Button
               variant="outline"
               size="sm"
@@ -305,7 +333,7 @@ export default function ApiKeyDetail() {
               <X className="mr-2 h-4 w-4" />
               Deactivate
             </Button>
-          ) : (
+          ) : !apiKeyCanActivate(apiKey) ? null : (
             <Button
               variant="outline"
               size="sm"
@@ -348,10 +376,23 @@ export default function ApiKeyDetail() {
               retrying={apiKeyQuery.isFetching}
             />
           )}
-          {!apiKey.is_active && (
-            <Callout tone="warning" title="This API key is inactive">
-              It cannot be used for authentication until reactivated.
-            </Callout>
+          {apiKey.role_type === AGENT_KEY_ROLE ? (
+            !apiKey.is_active ? (
+              <Callout tone="warning" title="This agent key is revoked">
+                It cannot be reactivated. Issue a new one from its vault.
+              </Callout>
+            ) : (
+              <Callout title="Agent key">
+                Revoke it from its vault&apos;s Agent keys tab; revoking ends
+                its sessions for good.
+              </Callout>
+            )
+          ) : (
+            !apiKey.is_active && (
+              <Callout tone="warning" title="This API key is inactive">
+                It cannot be used for authentication until reactivated.
+              </Callout>
+            )
           )}
 
           <Card>

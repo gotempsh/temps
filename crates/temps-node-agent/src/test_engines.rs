@@ -24,6 +24,64 @@ pub(crate) enum Admission {
     Malformed,
     #[default]
     Refused,
+    /// Admits any plan, as a database that mounts `volume` and never starts.
+    Admitted {
+        volume: &'static str,
+    },
+}
+
+struct AdmittedStub {
+    volume: &'static str,
+    attached: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl AdmittedStub {
+    fn attach(&self, node: &temps_service_protocol::NodeAttachment) {
+        self.attached
+            .lock()
+            .expect("attached")
+            .push(node.network.clone());
+    }
+}
+
+#[async_trait]
+impl AdmittedWorkload for AdmittedStub {
+    fn container_name(&self) -> &str {
+        "temps-db"
+    }
+    fn engine(&self) -> String {
+        "postgres".to_string()
+    }
+    fn volumes(&self) -> Vec<String> {
+        vec![self.volume.to_string()]
+    }
+    fn image(&self) -> Option<&str> {
+        Some("stub/postgres:1")
+    }
+    fn host_port(&self) -> Option<u16> {
+        None
+    }
+    async fn create(
+        &self,
+        _docker: &Docker,
+        _secrets: &std::collections::BTreeMap<String, String>,
+        node: &temps_service_protocol::NodeAttachment,
+        _after_create: temps_service_protocol::AfterCreate<'_>,
+    ) -> Result<(), NodeServiceError> {
+        self.attach(node);
+        Err(not_available("create"))
+    }
+    async fn replace(
+        &self,
+        _docker: &Docker,
+        _service_name: &str,
+        _secrets: &std::collections::BTreeMap<String, String>,
+        node: &temps_service_protocol::NodeAttachment,
+        _after_create: temps_service_protocol::AfterCreate<'_>,
+    ) -> Result<(), NodeServiceError> {
+        self.attach(node);
+        Err(not_available("replace"))
+    }
 }
 
 /// Refuses every plan and fails every engine call.
@@ -32,6 +90,8 @@ pub(crate) struct StubRuntime {
     pub(crate) admission: Admission,
     /// The plans handed to admission.
     pub(crate) admitted: Mutex<Vec<serde_json::Value>>,
+    /// The network each admitted database was created or recreated on.
+    pub(crate) attached: Arc<Mutex<Vec<Option<String>>>>,
     /// The published address each runtime provisioning was given.
     pub(crate) provisioned_through: Mutex<Vec<Option<std::net::IpAddr>>>,
     /// The WAL-G base backups asked for, with the attachment a recreate
@@ -132,15 +192,19 @@ impl NodeServiceRuntime for StubRuntime {
         plan: serde_json::Value,
     ) -> Result<Box<dyn AdmittedWorkload>, NodeServiceError> {
         self.admitted.lock().expect("admitted").push(plan);
-        Err(match self.admission {
-            Admission::Malformed => NodeServiceError::MalformedPlan {
+        match self.admission {
+            Admission::Malformed => Err(NodeServiceError::MalformedPlan {
                 message: "Invalid database workload plan: missing field".to_string(),
-            },
-            Admission::Refused => NodeServiceError::Refused {
+            }),
+            Admission::Refused => Err(NodeServiceError::Refused {
                 container: "temps-db".to_string(),
                 message: "refused: privileged".to_string(),
-            },
-        })
+            }),
+            Admission::Admitted { volume } => Ok(Box::new(AdmittedStub {
+                volume,
+                attached: Arc::clone(&self.attached),
+            })),
+        }
     }
 
     async fn container_snapshot(

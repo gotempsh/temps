@@ -179,12 +179,10 @@ mod tests {
                 sea_orm::Value::String(Some(Box::new("worker-1".to_string()))),
             ),
             (
-                "capacity".to_string(),
+                "host_policy".to_string(),
                 sea_orm::Value::Json(Some(Box::new(serde_json::json!({
-                    "host_policy": {
-                        "denied_capabilities": ["container_exec"],
-                        "pinned_compose_checks": ["privileged"]
-                    }
+                    "denied_capabilities": ["container_exec"],
+                    "pinned_compose_checks": ["privileged"]
                 })))),
             ),
         ])
@@ -210,6 +208,38 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The nodes cannot be read: Problem Details, naming what failed, and
+    /// not a page that shows the control plane alone as if there were no
+    /// workers.
+    #[tokio::test]
+    async fn a_failed_node_read_is_a_500_problem() {
+        let db =
+            mock_db().append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())]);
+        let (status, headers, body) = send(
+            app(db, LocalHostPolicy::unrestricted()),
+            "GET",
+            "/host-policy",
+            None,
+            Some(settings_reader()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/problem+json")
+        );
+        assert_eq!(body["type"], "about:blank", "{body}");
+        assert_eq!(body["title"], "Host Policy Unavailable");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("read the nodes' advertised host policies"),
+            "{detail}"
+        );
+        assert!(body.get("control_plane").is_none(), "{body}");
     }
 
     #[tokio::test]

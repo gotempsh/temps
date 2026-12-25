@@ -28,6 +28,12 @@ pub enum SensitiveAction {
     RotateApiKey {
         api_key_id: i32,
     },
+    /// Widen or clear the networks an API key may be used from (ADR-137): a
+    /// copy of the key taken earlier starts working from more places.
+    /// Narrowing them is not sensitive and is never challenged.
+    WidenApiKeyNetworks {
+        api_key_id: i32,
+    },
     DeleteEnvironment {
         project_id: i32,
         environment_id: i32,
@@ -69,6 +75,11 @@ pub enum SensitiveAction {
     UpdateOidcProvider {
         provider_id: i32,
     },
+    /// Disable an identity provider and change nothing else about it. It only
+    /// takes access away, so it never waits for a second person (ADR-136).
+    DisableOidcProvider {
+        provider_id: i32,
+    },
     CreateOidcRoleMapping {
         provider_id: i32,
     },
@@ -88,6 +99,38 @@ pub enum SensitiveAction {
     ResetUserMfa {
         user_id: i32,
     },
+    /// Remove the identities another user signs in with through single
+    /// sign-on, revoking all of their sessions, so their next sign-in links
+    /// an identity again.
+    ResetUserSsoLink {
+        user_id: i32,
+    },
+    /// Let the caller's own next single sign-on link an identity to their
+    /// account, which a sign-in alone does not do for a privileged account
+    /// on a provider that confirms privileged access.
+    AllowOwnSsoLink,
+    /// Create an account with one or more roles.
+    CreateUser,
+    /// Bring a deleted account back, with the password, second factor and
+    /// roles it had.
+    RestoreUser {
+        user_id: i32,
+    },
+    /// Change another account's email address, which is where its password
+    /// reset links go and what an identity provider links it by.
+    ChangeUserEmail {
+        user_id: i32,
+    },
+    /// Let administrators of the linked Temps Cloud organization sign in to
+    /// this console as administrators.
+    EnableCloudConsoleAccess,
+    /// Create or change a mail server that delivers password reset links:
+    /// whoever runs it can read them.
+    ChangeAccountMailServer,
+    /// Change the address of this installation that password reset links
+    /// point at: whoever answers there receives the reset token.
+    ChangeExternalUrl,
+    /// Change the email address of the account that is signed in.
     UpdateAccountEmail,
     RotateClusterCa,
     RestoreExternalService {
@@ -183,6 +226,45 @@ pub enum SensitiveAction {
     AllowContainerCapabilities {
         project_id: i32,
     },
+    /// Replace a project's Compose security policy: which checks on a
+    /// Compose file (privileged containers, the Docker socket, host
+    /// namespaces) the project may skip.
+    UpdateComposeSecurityPolicy {
+        project_id: i32,
+    },
+    /// Create a project, from a request or from a template: new code starts
+    /// running on the installation's hosts.
+    CreateProject,
+    /// Change where a project's code comes from: its repository, the branch
+    /// it deploys, or the kind of source (Git, image, uploaded files).
+    ChangeProjectSource {
+        project_id: i32,
+    },
+    /// Change the second-person approval settings while approvals are on:
+    /// turning them off, or changing who can approve and for how long a
+    /// request stands (ADR-136).
+    ChangeApprovalSettings,
+    /// Start a deployment by hand (from a branch, an image or a bundle) in
+    /// an environment marked protected.
+    DeployToProtectedEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
+    /// Promote another environment's deployment into a protected one.
+    PromoteToProtectedEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
+    /// Roll a protected environment back to one of its earlier deployments.
+    RollbackProtectedEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
+    /// Turn an environment's protection off.
+    UnprotectEnvironment {
+        project_id: i32,
+        environment_id: i32,
+    },
 }
 
 impl SensitiveAction {
@@ -195,6 +277,7 @@ impl SensitiveAction {
             Self::ChangeExternalPluginGrants { .. } => "change_external_plugin_grants",
             Self::UninstallExternalPlugin { .. } => "uninstall_external_plugin",
             Self::RotateApiKey { .. } => "rotate_api_key",
+            Self::WidenApiKeyNetworks { .. } => "widen_api_key_networks",
             Self::DeleteEnvironment { .. } => "delete_environment",
             Self::DrainNode { .. } => "drain_node",
             Self::RemoveNode { .. } => "remove_node",
@@ -208,11 +291,20 @@ impl SensitiveAction {
             Self::EvictNodeSandboxes { .. } => "evict_node_sandboxes",
             Self::CreateOidcProvider => "create_oidc_provider",
             Self::UpdateOidcProvider { .. } => "update_oidc_provider",
+            Self::DisableOidcProvider { .. } => "disable_oidc_provider",
             Self::CreateOidcRoleMapping { .. } => "create_oidc_role_mapping",
             Self::DeleteOidcRoleMapping { .. } => "delete_oidc_role_mapping",
             Self::AssignRole { .. } => "assign_role",
             Self::ResetUserPassword { .. } => "reset_user_password",
             Self::ResetUserMfa { .. } => "reset_user_mfa",
+            Self::ResetUserSsoLink { .. } => "reset_user_sso_link",
+            Self::AllowOwnSsoLink => "allow_own_sso_link",
+            Self::CreateUser => "create_user",
+            Self::RestoreUser { .. } => "restore_user",
+            Self::ChangeUserEmail { .. } => "change_user_email",
+            Self::EnableCloudConsoleAccess => "enable_cloud_console_access",
+            Self::ChangeAccountMailServer => "change_account_mail_server",
+            Self::ChangeExternalUrl => "change_external_url",
             Self::UpdateAccountEmail => "update_account_email",
             Self::RotateClusterCa => "rotate_cluster_ca",
             Self::RestoreExternalService { .. } => "restore_external_service",
@@ -235,6 +327,28 @@ impl SensitiveAction {
             Self::ChangeTailnetPrincipals { .. } => "change_tailnet_principals",
             Self::PublishEnvironmentHosts { .. } => "publish_environment_hosts",
             Self::AllowContainerCapabilities { .. } => "allow_container_capabilities",
+            Self::UpdateComposeSecurityPolicy { .. } => "update_compose_security_policy",
+            Self::CreateProject => "create_project",
+            Self::ChangeProjectSource { .. } => "change_project_source",
+            Self::ChangeApprovalSettings => "change_approval_settings",
+            Self::DeployToProtectedEnvironment { .. } => "deploy_to_protected_environment",
+            Self::PromoteToProtectedEnvironment { .. } => "promote_to_protected_environment",
+            Self::RollbackProtectedEnvironment { .. } => "rollback_protected_environment",
+            Self::UnprotectEnvironment { .. } => "unprotect_environment",
+        }
+    }
+
+    /// The existing account this action changes who can use, when it names
+    /// one.
+    pub fn target_user_id(&self) -> Option<i32> {
+        match self {
+            Self::AssignRole { user_id }
+            | Self::ResetUserPassword { user_id }
+            | Self::ResetUserMfa { user_id }
+            | Self::ResetUserSsoLink { user_id }
+            | Self::RestoreUser { user_id }
+            | Self::ChangeUserEmail { user_id } => Some(*user_id),
+            _ => None,
         }
     }
 }
@@ -257,6 +371,16 @@ pub enum SensitiveActionPrincipal {
     DeploymentToken {
         token_id: i32,
     },
+    /// A caller no policy can challenge: a plugin acting inside a delegated
+    /// grant, or an in-process call with no stored browser session. It can
+    /// never verify a second factor, so an action that needs verification is
+    /// refused for it; it can ask for an approval like any machine credential.
+    Unattended {
+        user_id: Option<i32>,
+        /// The API key the plugin was called with, when there is one: whoever
+        /// issued it stands behind what the plugin asks for.
+        key_id: Option<i32>,
+    },
 }
 
 /// Result of evaluating an action against the active policy.
@@ -271,6 +395,11 @@ pub enum SensitiveActionDecision {
     Deny {
         reason: String,
     },
+    /// The action may not run on this principal's word alone: a second person
+    /// has to approve it (ADR-136). The caller records the request with its
+    /// parameters and stops; approval runs exactly what was recorded. A
+    /// caller that cannot record the request refuses the action.
+    RequireApproval,
 }
 
 /// Infrastructure failure while evaluating a sensitive action.
@@ -348,6 +477,10 @@ mod tests {
             "update_oidc_provider"
         );
         assert_eq!(
+            SensitiveAction::DisableOidcProvider { provider_id: 1 }.as_str(),
+            "disable_oidc_provider"
+        );
+        assert_eq!(
             SensitiveAction::CreateOidcRoleMapping { provider_id: 1 }.as_str(),
             "create_oidc_role_mapping"
         );
@@ -366,6 +499,14 @@ mod tests {
         assert_eq!(
             SensitiveAction::ResetUserMfa { user_id: 1 }.as_str(),
             "reset_user_mfa"
+        );
+        assert_eq!(
+            SensitiveAction::ResetUserSsoLink { user_id: 1 }.as_str(),
+            "reset_user_sso_link"
+        );
+        assert_eq!(
+            SensitiveAction::AllowOwnSsoLink.as_str(),
+            "allow_own_sso_link"
         );
         assert_eq!(
             SensitiveAction::UpdateAccountEmail.as_str(),
@@ -449,6 +590,51 @@ mod tests {
             .as_str(),
             "publish_environment_hosts"
         );
+        assert_eq!(
+            SensitiveAction::UpdateComposeSecurityPolicy { project_id: 1 }.as_str(),
+            "update_compose_security_policy"
+        );
+        assert_eq!(SensitiveAction::CreateProject.as_str(), "create_project");
+        assert_eq!(
+            SensitiveAction::ChangeProjectSource { project_id: 1 }.as_str(),
+            "change_project_source"
+        );
+        assert_eq!(
+            SensitiveAction::ChangeApprovalSettings.as_str(),
+            "change_approval_settings"
+        );
+        for (action, name) in [
+            (
+                SensitiveAction::DeployToProtectedEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "deploy_to_protected_environment",
+            ),
+            (
+                SensitiveAction::PromoteToProtectedEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "promote_to_protected_environment",
+            ),
+            (
+                SensitiveAction::RollbackProtectedEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "rollback_protected_environment",
+            ),
+            (
+                SensitiveAction::UnprotectEnvironment {
+                    project_id: 1,
+                    environment_id: 2,
+                },
+                "unprotect_environment",
+            ),
+        ] {
+            assert_eq!(action.as_str(), name);
+        }
     }
 
     /// The retention-retroactive-apply variant must round-trip through

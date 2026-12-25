@@ -339,6 +339,10 @@ impl From<ManagedNameError> for Problem {
                 .detail(error.to_string())
                 .value("service_name", service_name)
                 .build(),
+            ManagedNameError::SettingsWrite {
+                source: ConfigServiceError::ChangeRefused(refusal),
+                ..
+            } => refusal.to_problem(),
             ManagedNameError::SettingsRead { .. }
             | ManagedNameError::SettingsWrite { .. }
             | ManagedNameError::Database { .. } => error_builder::internal_server_error()
@@ -704,6 +708,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ClusterClaimUnconfirmed { .. }
         | ExternalServiceError::LockTimeout { .. }
         | ExternalServiceError::HealthcheckSettingsBusy { .. }
+        | ExternalServiceError::SettingsRefused(_)
         | ExternalServiceError::DeletionFailed { .. }
         | ExternalServiceError::ServiceHasLinkedProjects { .. }
         | ExternalServiceError::EnvironmentVariableNotFound { .. }

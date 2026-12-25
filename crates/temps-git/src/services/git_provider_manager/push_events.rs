@@ -320,6 +320,7 @@ impl GitProviderManager {
                 target_environment_id: None,
                 recovery_of_deployment_id: None,
                 commits: commits.clone(),
+                clearance: temps_core::QueuedClearance::Settled,
             };
 
             if let Err(e) = self
@@ -770,6 +771,8 @@ mod tests {
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
             allowed_capabilities: Vec::new(),
+            read_only_root_paths: None,
+            refuse_root_images: false,
             identical_build_mode: Default::default(),
             identical_build_scope: Default::default(),
         }

@@ -4,8 +4,8 @@
 //! `GET` and `PUT /projects/{id}/compose-security` on a server with a host
 //! policy file (ADR-135), driven through the router.
 
-use super::AppState;
-use crate::services::project::tests::{create_test_services, MockJobQueue};
+use super::compose_security::{configure_compose_security_routes, ComposeSecurityAppState};
+use crate::services::compose_security::ComposeSecurityService;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
@@ -38,85 +38,6 @@ impl AuditLogger for RecordingAudit {
     }
 }
 
-/// Stands in for the deployment plugin: these routes never reach it.
-struct NoDeployments;
-
-#[temps_core::async_trait::async_trait]
-impl temps_core::DeploymentCanceller for NoDeployments {
-    async fn cancel_all_project_deployments(
-        &self,
-        _project_id: i32,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(0)
-    }
-    async fn cancel_all_environment_deployments(
-        &self,
-        _environment_id: i32,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(0)
-    }
-}
-
-#[temps_core::async_trait::async_trait]
-impl temps_core::DeploymentContainerCleaner for NoDeployments {
-    async fn cleanup_project_containers(
-        &self,
-        _project_id: i32,
-    ) -> Result<u64, temps_core::ContainerCleanupError> {
-        Ok(0)
-    }
-    async fn cleanup_environment_containers(
-        &self,
-        _project_id: i32,
-        _environment_id: i32,
-    ) -> Result<u64, temps_core::ContainerCleanupError> {
-        Ok(0)
-    }
-}
-
-#[temps_core::async_trait::async_trait]
-impl temps_core::ProjectArchiveCleaner for NoDeployments {
-    async fn cleanup_project_archives(
-        &self,
-        _project_id: i32,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(0)
-    }
-}
-
-#[temps_core::async_trait::async_trait]
-impl temps_core::ProjectImageCleaner for NoDeployments {
-    async fn plan_project_image_cleanup(
-        &self,
-        project_id: i32,
-    ) -> Result<temps_core::ProjectImagePlan, temps_core::ProjectImageCleanupError> {
-        Ok(temps_core::ProjectImagePlan {
-            project_id,
-            ..Default::default()
-        })
-    }
-    async fn remove_project_images(
-        &self,
-        _plan: &temps_core::ProjectImagePlan,
-    ) -> temps_core::ProjectImageCleanupReport {
-        temps_core::ProjectImageCleanupReport::default()
-    }
-}
-
-struct AllowSensitiveActions;
-
-#[temps_core::async_trait::async_trait]
-impl temps_core::SensitiveActionAuthorizer for AllowSensitiveActions {
-    async fn authorize(
-        &self,
-        _action: &temps_core::SensitiveAction,
-        _principal: &temps_core::SensitiveActionPrincipal,
-    ) -> Result<temps_core::SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
-    {
-        Ok(temps_core::SensitiveActionDecision::Allow)
-    }
-}
-
 struct Harness {
     router: Router,
     audit: Arc<RecordingAudit>,
@@ -125,35 +46,15 @@ struct Harness {
 
 async fn harness(db: MockDatabase, host_policy: LocalHostPolicy) -> Harness {
     let db = Arc::new(db.into_connection());
-    let project_service = Arc::new(
-        create_test_services(db.clone(), Arc::new(MockJobQueue::new()))
-            .await
-            .with_host_policy(host_policy),
-    );
     let audit = Arc::new(RecordingAudit::default());
-    let deployments = Arc::new(NoDeployments);
-    let state = Arc::new(AppState {
-        external_service_manager: project_service.external_service_manager.clone(),
-        config_service: project_service.config_service.clone(),
-        project_service,
-        deployment_canceller: deployments.clone(),
-        deployment_container_cleaner: deployments.clone(),
-        custom_domain_service: Arc::new(crate::services::CustomDomainService::new(db.clone())),
+    let state = Arc::new(ComposeSecurityAppState {
+        compose_security_service: Arc::new(ComposeSecurityService::new(db.clone(), host_policy)),
         audit_service: audit.clone(),
-        template_service: Arc::new(
-            temps_presets::templates::TemplateService::new(None)
-                .expect("bundled templates must load"),
-        ),
-        public_hostname_resolver: Arc::new(temps_core::StandardHostnameResolver),
-        project_archive_cleaner: deployments.clone(),
-        project_image_cleaner: deployments,
-        telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+        approval_gate: super::compose_security::disconnect_tests::open_gate(),
         project_access_checker: None,
-        sensitive_action_authorizer: Arc::new(AllowSensitiveActions),
-        project_deletion_hooks: Arc::new(temps_core::ProjectDeletionHooks::new()),
     });
     Harness {
-        router: super::configure_routes().with_state(state),
+        router: configure_compose_security_routes().with_state(state),
         audit,
         db,
     }
@@ -308,6 +209,8 @@ async fn an_administrator_stores_an_exception_when_no_host_policy_pins_it() {
                 rows_affected: 1,
             },
         ])
+        // Approvals (ADR-136), read before the save: never turned on.
+        .append_query_results([Vec::<temps_entities::approval_settings::Model>::new()])
         // The legacy-migration notice read after the save.
         .append_query_results([Vec::<
             temps_entities::compose_security_legacy_migrations::Model,
@@ -386,8 +289,20 @@ async fn the_settings_report_pinned_checks_and_stored_exceptions_that_stopped_ap
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    assert_eq!(pinned.len(), 2, "{pinned:?}");
-    assert!(pinned.contains(&"privileged") && pinned.contains(&"docker_socket"));
+    // The two the file lists, and the other ways to write the same thing.
+    assert_eq!(
+        pinned,
+        [
+            "privileged",
+            "docker_socket",
+            "provider",
+            "volume_drivers",
+            "volume_options",
+            "volumes_from",
+            "build_privileged",
+            "build_entitlements",
+        ]
+    );
     assert_eq!(
         body["inactive_exceptions"],
         serde_json::json!(["privileged"])

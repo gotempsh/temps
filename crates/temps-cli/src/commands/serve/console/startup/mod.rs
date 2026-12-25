@@ -67,6 +67,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         retention_resolver_slot,
         project_ip_gate_slot,
         request_policy_gate_slot,
+        control_plane_process,
         overlay_dns_slot,
         dns_policy_slot,
         update_status,
@@ -135,6 +136,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             retention_resolver_slot,
             project_ip_gate_slot,
             request_policy_gate_slot: request_policy_gate_slot.clone(),
+            control_plane_process,
             overlay_dns_slot,
             dns_policy_slot,
             update_status,
@@ -208,6 +210,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             upgrade_probe,
             startup_state,
             release_listeners: handoff_gates.stop.clone(),
+            drain: handoff_gates.drain.clone(),
         },
     )
     .await

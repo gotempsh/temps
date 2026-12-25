@@ -34,7 +34,7 @@ const CONTAINER_RUNTIME_ALARMS = new Set([
   'container_oom_killed',
 ])
 
-/** Alarm types counted from the vault access log (ADR-130). */
+/** Alarm types counted from the vault access log (ADR-132). */
 const VAULT_ALARMS = new Set([
   'vault_access_denied',
   'vault_credential_rejected',

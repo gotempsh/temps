@@ -22,6 +22,7 @@ temps-plugin-protocol = { path = "../temps-plugin-protocol" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }
 temps-monitoring = { path = "../temps-monitoring" }
+temps-notifications = { path = "../temps-notifications" }
 temps-entities = { path = "../temps-entities" }
 temps-host-policy = { path = "../temps-host-policy" }
 temps-log-aggregator = { path = "../temps-log-aggregator" }
@@ -34,6 +35,7 @@ temps-metrics = { path = "../temps-metrics" }
 temps-dns = { path = "../temps-dns" }
 temps-queue = { path = "../temps-queue" }
 temps-providers = { path = "../temps-providers" }
+temps-registry-logins = { path = "../temps-registry-logins" }
 temps-presets = { path = "../temps-presets", features = ["openapi"] }
 temps-screenshots = { path = "../temps-screenshots" }
 temps-vulnerability-scanner = { path = "../temps-vulnerability-scanner" }
@@ -88,12 +90,15 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-nodes = { path = "../temps-nodes", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 # The recording capability a node reports, faked in the egress recording tests.
 temps-network-policy = { path = "../temps-network-policy" }
 sea-orm-migration = { workspace = true }
 temps-migrations = { path = "../temps-migrations" }
+temps-test-containers = { path = "../temps-test-containers" }
+testcontainers = { workspace = true }
 tokio-test = { workspace = true }
 mockall = { workspace = true }
 tower = { workspace = true }

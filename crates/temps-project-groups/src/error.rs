@@ -10,6 +10,10 @@ pub enum ProjectGroupError {
     #[error("Project group {group_id} not found")]
     NotFound { group_id: i32 },
 
+    /// Approvals were turned on after the request was checked (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error("Project group with slug '{slug}' not found")]
     SlugNotFound { slug: String },
 
@@ -81,6 +85,11 @@ pub enum ProjectGroupError {
 
     #[error("Git connection {connection_id} cannot be used: {reason}")]
     GitConnection { connection_id: i32, reason: String },
+
+    /// The caller may not use the git connection (someone else's and not
+    /// shared, or a missing permission).
+    #[error(transparent)]
+    ConnectionAccess(#[from] temps_git::ConnectionAccessError),
 
     #[error(
         "Repository {owner}/{name} is not available through git connection {connection_id}. Sync that connection's repositories, or pick a repository it can access"
@@ -257,6 +266,7 @@ impl ProjectGroupError {
 impl From<ProjectGroupError> for Problem {
     fn from(error: ProjectGroupError) -> Self {
         match error {
+            ProjectGroupError::Clearance(refused) => Problem::from(refused),
             ProjectGroupError::NotFound { .. }
             | ProjectGroupError::SlugNotFound { .. }
             | ProjectGroupError::ProjectNotFound { .. }
@@ -269,6 +279,8 @@ impl From<ProjectGroupError> for Problem {
             ProjectGroupError::Validation { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Validation Error")
                 .with_detail(error.to_string()),
+
+            ProjectGroupError::ConnectionAccess(error) => Problem::from(error),
 
             ProjectGroupError::GitConnection { .. }
             | ProjectGroupError::RepositoryUnavailable { .. }

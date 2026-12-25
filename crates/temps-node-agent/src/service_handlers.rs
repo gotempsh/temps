@@ -224,6 +224,8 @@ async fn ensure_service_network<'a>(
 
 mod absent_removal;
 use absent_removal::{container_already_absent, remove_absent_service_volumes};
+mod attachments;
+pub(crate) use attachments::managed_networks;
 pub mod operation;
 mod overlay_address;
 pub(crate) use overlay_address::attach_to_overlay_if_present;
@@ -281,6 +283,7 @@ fn mounted_volume_names(
     request_body = ServiceCreateRequest,
     responses(
         (status = 200, description = "Service created", body = AgentResponse<ServiceCreateResponse>),
+        (status = 400, description = "A volume that is not a named volume, or a network Temps does not manage on this node"),
         (status = 401, description = "Unauthorized"),
         (status = 409, description = "A create for this service name is still running on this node"),
         (status = 500, description = "Service creation failed")
@@ -324,7 +327,7 @@ pub async fn create_service(
 /// (see [`create_service`]).
 async fn run_service_create(
     state: Arc<AgentState>,
-    request: ServiceCreateRequest,
+    mut request: ServiceCreateRequest,
     mut caller: CallerWatch,
 ) -> axum::response::Response {
     tracing::info!(
@@ -333,6 +336,13 @@ async fn run_service_create(
         image = %request.image,
         "Creating external service container"
     );
+
+    // From here on the request names this node's own network: the control
+    // plane's name for the app network may differ from ours.
+    request.network = match attachments::ensure_create_allowed(&request) {
+        Ok(network) => network,
+        Err(refused) => return attachments::refused(&refused),
+    };
 
     let docker = match state.docker.as_ref() {
         Some(d) => d,
@@ -502,13 +512,17 @@ async fn run_service_create(
         }
     }
 
+    temps_workload_docker::limit_service_privileges(&request.image, &mut host_config);
+
     let container_config = bollard::models::ContainerCreateBody {
         image: Some(request.image.clone()),
         env: Some(env),
         exposed_ports: Some(exposed_ports),
         host_config: Some(host_config),
         cmd: request.command.clone(),
-        labels: Some(HashMap::from([
+        // The control plane knows a service by its container name; its image
+        // must not claim another identity.
+        labels: Some(temps_workload::labels::pinned(HashMap::from([
             ("sh.temps.managed".to_string(), "true".to_string()),
             ("sh.temps.service".to_string(), "true".to_string()),
             (
@@ -517,7 +531,7 @@ async fn run_service_create(
             ),
             ("sh.temps.service.name".to_string(), request.name.clone()),
             (CREATE_ATTEMPT_LABEL.to_string(), attempt.clone()),
-        ])),
+        ]))),
         ..Default::default()
     };
 
@@ -528,7 +542,7 @@ async fn run_service_create(
 
         // The pull is the long step; it stops as soon as the caller does.
         let pulled = tokio::select! {
-            pulled = temps_docker_util::pull_image(docker, temps_docker_util::PullSpec::new(image_ref)) => pulled,
+            pulled = temps_image_pins::pull(docker, image_ref, None) => pulled,
             () = caller.gone() => {
                 return abandon_create(docker, &container_name, None, &created_volumes).await;
             }
@@ -934,7 +948,7 @@ fn with_cleanup_note(message: String, left_behind: Option<String>) -> String {
 /// Pull `image` unless it is present. The same pull `create_service` does.
 async fn pull_service_image(docker: &bollard::Docker, image: &str) -> Result<(), String> {
     tracing::info!(image = %image, "Pulling image (if not present)...");
-    temps_docker_util::pull_image(docker, temps_docker_util::PullSpec::new(image))
+    temps_image_pins::pull(docker, image, None)
         .await
         .map_err(|e| format!("Failed to pull image '{}': {}", image, e.cause_text()))?;
     tracing::info!(image = %image, "Image ready");
@@ -974,7 +988,7 @@ pub(crate) fn node_attachment(state: &AgentState, network: Option<String>) -> No
 /// and its agents of the same release.
 pub async fn create_service_workload(
     State(state): State<Arc<AgentState>>,
-    Json(request): Json<WorkloadCreateBody>,
+    Json(mut request): Json<WorkloadCreateBody>,
 ) -> impl IntoResponse {
     let Some(docker) = state.docker.as_ref() else {
         return error_response(
@@ -1001,6 +1015,12 @@ pub async fn create_service_workload(
         }
     };
     let container_name = plan.container_name().to_string();
+    // As in `create_service`: this node's own network from here on.
+    request.network =
+        match attachments::ensure_plan_allowed(plan.as_ref(), request.network.as_deref()) {
+            Ok(network) => network,
+            Err(refused) => return attachments::refused(&refused),
+        };
     tracing::info!(
         service = %request.service_name,
         container = %container_name,
@@ -4013,6 +4033,8 @@ mod failed_create_cleanup_tests {
         events: std::sync::Mutex<Vec<String>>,
         /// Labels of the container under the requested name, once there is one.
         container_labels: std::sync::Mutex<Option<serde_json::Value>>,
+        /// The network mode each container create asked for.
+        joined: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     impl StubDaemon {
@@ -4027,6 +4049,7 @@ mod failed_create_cleanup_tests {
                 existing_volumes: Default::default(),
                 events: Default::default(),
                 container_labels: Default::default(),
+                joined: Default::default(),
             }
         }
 
@@ -4152,11 +4175,28 @@ mod failed_create_cleanup_tests {
                 daemon.record("list networks".to_string());
                 (StatusCode::OK, axum::Json(serde_json::json!([]))).into_response()
             }
+            (Method::POST, "networks/create") => {
+                let name = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|body| body.get("Name")?.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                daemon.record(format!("create network {name}"));
+                (
+                    StatusCode::CREATED,
+                    axum::Json(serde_json::json!({ "Id": "stub-network", "Warning": "" })),
+                )
+                    .into_response()
+            }
             (Method::POST, "containers/create") => {
                 daemon.record("create container".to_string());
-                let labels = serde_json::from_slice::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|body| body.get("Labels").cloned());
+                let request = serde_json::from_slice::<serde_json::Value>(&body).ok();
+                daemon.joined.lock().expect("joined").push(
+                    request
+                        .as_ref()
+                        .and_then(|body| body.pointer("/HostConfig/NetworkMode")?.as_str())
+                        .map(str::to_string),
+                );
+                let labels = request.and_then(|body| body.get("Labels").cloned());
                 match daemon.container_create {
                     ContainerCreate::Created => {
                         *daemon.container_labels.lock().expect("labels") = labels;
@@ -4417,6 +4457,200 @@ mod failed_create_cleanup_tests {
             "/var/lib/postgresql/backup".to_string(),
         );
         request
+    }
+
+    /// The network modes and mount sources that hand a container this
+    /// machine. Refused with no policy file on it (ADR-135).
+    const HOST_NETWORKS: [&str; 4] = [
+        "host",
+        "container:x",
+        "someone-elses-network",
+        "temps-overlay-of-another-install",
+    ];
+    const HOST_SOURCES: [&str; 4] = ["/", "/etc", "/var/run/docker.sock", ".."];
+
+    /// The refusal's status and text, having reached no Docker endpoint.
+    async fn assert_refused_before_docker(
+        daemon: &StubDaemon,
+        response: axum::response::Response,
+        names: &str,
+    ) {
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{names}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("response body");
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert!(body.contains(names), "{names}: {body}");
+        assert_eq!(daemon.events(), Vec::<String>::new(), "{names}");
+    }
+
+    #[tokio::test]
+    async fn a_service_create_never_reaches_docker_with_a_host_path_or_network() {
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        for source in HOST_SOURCES {
+            let request = create_request(&unique("svc-host-path"), source);
+            let response = start_create(state.clone(), request).await.expect("answers");
+            assert_refused_before_docker(&daemon, response, source).await;
+        }
+        for network in HOST_NETWORKS {
+            let mut request = create_request(&unique("svc-host-net"), "orders_data");
+            request.network = Some(network.to_string());
+            let response = start_create(state.clone(), request).await.expect("answers");
+            assert_refused_before_docker(&daemon, response, network).await;
+        }
+        server.abort();
+    }
+
+    /// The name Temps ships for the app network that this agent does not
+    /// use: what a control plane installed the other way sends.
+    fn the_control_planes_app_network() -> &'static str {
+        let own = temps_core::NETWORK_NAME.as_str();
+        temps_workload::APP_NETWORK_NAMES
+            .into_iter()
+            .find(|name| *name != own)
+            .expect("Temps ships more than one name for the app network")
+    }
+
+    /// A binary started without `TEMPS_NETWORK_NAME` sends its default.
+    #[test]
+    fn the_binarys_default_app_network_name_is_one_every_worker_knows() {
+        assert!(temps_workload::APP_NETWORK_NAMES.contains(&temps_core::DEFAULT_APP_NETWORK_NAME));
+    }
+
+    /// Regression: a control plane and a worker installed differently call
+    /// the app network differently, and the control plane sends its own
+    /// name. The service joins this worker's app network, which is the one
+    /// created, never a network of the control plane's name.
+    #[tokio::test]
+    async fn a_service_create_naming_the_control_planes_app_network_joins_this_workers() {
+        let own = temps_core::NETWORK_NAME.as_str();
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        let mut request = create_request(&unique("svc-other-name"), "orders_data");
+        request.network = Some(the_control_planes_app_network().to_string());
+        let response = start_create(state, request).await.expect("answers");
+
+        assert_ne!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            daemon.joined.lock().expect("joined").as_slice(),
+            [Some(own.to_string())]
+        );
+        assert_eq!(daemon.count(&format!("create network {own}")), 1);
+        assert_eq!(daemon.count("create network"), 1, "{:?}", daemon.events());
+        server.abort();
+    }
+
+    /// The same for a database that is recreated: the engine is handed this
+    /// worker's app network.
+    #[tokio::test]
+    async fn a_database_recreate_naming_the_control_planes_app_network_joins_this_workers() {
+        use axum::response::IntoResponse;
+        let own = temps_core::NETWORK_NAME.as_str();
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        let runtime = std::sync::Arc::new(crate::test_engines::StubRuntime {
+            admission: crate::test_engines::Admission::Admitted {
+                volume: "orders_data",
+            },
+            ..Default::default()
+        });
+        let state = crate::test_engines::agent_state_with_docker(
+            runtime.clone(),
+            crate::test_engines::plugin_builder(),
+            state.docker.clone().expect("the stub daemon's client"),
+        );
+        for replace_existing in [true, false] {
+            let body = temps_service_protocol::WorkloadCreateBody {
+                service_name: "orders".to_string(),
+                plan: serde_json::json!({}),
+                secrets: Default::default(),
+                network: Some(the_control_planes_app_network().to_string()),
+                replace_existing,
+                overlay: None,
+            };
+            let response = super::create_service_workload(
+                axum::extract::State(state.clone()),
+                axum::Json(body),
+            )
+            .await
+            .into_response();
+            assert_ne!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+
+        assert_eq!(
+            runtime.attached.lock().expect("attached").as_slice(),
+            [Some(own.to_string()), Some(own.to_string())]
+        );
+        assert_eq!(daemon.count(&format!("create network {own}")), 2);
+        assert_eq!(daemon.count("create network"), 2, "{:?}", daemon.events());
+        server.abort();
+    }
+
+    /// The database route, whose plan is admitted but whose network is not
+    /// part of the plan.
+    #[tokio::test]
+    async fn a_database_create_never_reaches_docker_with_a_host_path_or_network() {
+        use axum::response::IntoResponse;
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        let docker = state.docker.clone().expect("the stub daemon's client");
+        let create = |volume: &'static str, network: Option<&str>| {
+            let state = crate::test_engines::agent_state_with_docker(
+                std::sync::Arc::new(crate::test_engines::StubRuntime {
+                    admission: crate::test_engines::Admission::Admitted { volume },
+                    ..Default::default()
+                }),
+                crate::test_engines::plugin_builder(),
+                docker.clone(),
+            );
+            let body = temps_service_protocol::WorkloadCreateBody {
+                service_name: "orders".to_string(),
+                plan: serde_json::json!({}),
+                secrets: Default::default(),
+                network: network.map(str::to_string),
+                replace_existing: false,
+                overlay: None,
+            };
+            async move {
+                super::create_service_workload(axum::extract::State(state), axum::Json(body))
+                    .await
+                    .into_response()
+            }
+        };
+        for source in HOST_SOURCES {
+            let response = create(source, None).await;
+            assert_refused_before_docker(&daemon, response, source).await;
+        }
+        for network in HOST_NETWORKS {
+            let response = create("orders_data", Some(network)).await;
+            assert_refused_before_docker(&daemon, response, network).await;
+        }
+        // The network and volume a real database asks for get past the check.
+        let response = create("orders_data", Some(temps_core::NETWORK_NAME.as_str())).await;
+        assert_ne!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(!daemon.events().is_empty());
+        server.abort();
     }
 
     /// Each failure before or during the start answers with its own error and

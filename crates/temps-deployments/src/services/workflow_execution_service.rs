@@ -25,6 +25,7 @@ use temps_entities::{deployment_jobs, deployments, environments, projects};
 use temps_error_tracking::services::SourceMapService;
 use temps_git::GitProviderManagerTrait;
 use temps_presets::templates::TemplateProvenanceTelemetry;
+use temps_registry_logins::RegistryCredentialSource;
 use tokio::sync::OnceCell;
 use tracing::{debug, error, info, warn};
 
@@ -41,6 +42,7 @@ use crate::services::failure_classifier::{
 
 mod abandoned_cleanup;
 mod job_registry;
+mod recorded_failure;
 mod superseded_cleanup;
 
 pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
@@ -535,6 +537,8 @@ pub struct WorkflowExecutionService {
     /// through it: a stored exception for a check this file pins is not
     /// applied here and is not sent to a worker.
     host_policy: temps_host_policy::LocalHostPolicy,
+    /// The logins that pull private images, on this host and on workers.
+    registry_logins: Arc<dyn RegistryCredentialSource>,
     /// How long one container's stop and removal may take in a teardown. Always
     /// `CONTAINER_TEARDOWN_TIMEOUT_SECS` outside tests, which shorten it.
     container_teardown_timeout: std::time::Duration,
@@ -543,6 +547,8 @@ pub struct WorkflowExecutionService {
     /// This host's egress recorder, when it has one: a deployment of an
     /// environment that records starts its local replicas through it.
     pub(crate) egress_recorder: OnceCell<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on every image a deployment starts.
+    pub(crate) image_admission: OnceCell<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
     /// ADR-055 Phase 5: the unified scheduler's inputs, for `shadow` and
     /// `enforce` environments.
     workload_placement: OnceCell<Arc<crate::services::WorkloadPlacementService>>,
@@ -592,6 +598,7 @@ impl WorkflowExecutionService {
         docker_handle: Arc<DockerHandle>,
         ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
         host_policy: temps_host_policy::LocalHostPolicy,
+        registry_logins: Arc<dyn RegistryCredentialSource>,
     ) -> Self {
         Self {
             db,
@@ -610,12 +617,14 @@ impl WorkflowExecutionService {
             docker_handle,
             ci_dispatch,
             host_policy,
+            registry_logins,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
             ),
             source_map_service: OnceCell::new(),
             node_scheduler: OnceCell::new(),
             egress_recorder: OnceCell::new(),
+            image_admission: OnceCell::new(),
             workload_placement: OnceCell::new(),
             workload_plane: OnceCell::new(),
             encryption_service: OnceCell::new(),
@@ -671,6 +680,14 @@ impl WorkflowExecutionService {
         recorder: Arc<temps_workload_egress::local::LocalEgressRecorder>,
     ) {
         let _ = self.egress_recorder.set(recorder);
+    }
+
+    /// Set the plugin asked before a container is created from an image.
+    pub fn set_image_admission(
+        &self,
+        admission: Arc<dyn temps_deployer::image_admission::ImageAdmission>,
+    ) {
+        let _ = self.image_admission.set(admission);
     }
 
     /// Set the placement service `shadow`/`enforce` deployments use.
@@ -815,6 +832,7 @@ impl WorkflowExecutionService {
         };
 
         info!("Built workflow with {} jobs", workflow.jobs.len());
+        let jobs = recorded_failure::tasks_of(&workflow);
 
         // Execute workflow
         let executor = WorkflowExecutor::new(Some(job_tracker));
@@ -963,40 +981,16 @@ impl WorkflowExecutionService {
                         "Workflow execution failed for deployment {}: {}",
                         deployment_id, e
                     );
-
-                    // Re-read the deployment state before writing "failed".
-                    // A concurrent rollback may have called
-                    // stop_environment_containers which atomically flips a
-                    // mid-flight deployment from "running" to "stopped" to
-                    // signal supersession. Overwriting "stopped" with "failed"
-                    // here would prevent promote/rollback from reusing this
-                    // deployment's image later. Skip the write when already
-                    // in a stable terminal state set by the control plane.
-                    let current_state = self
-                        .get_deployment(deployment_id)
-                        .await
-                        .map(|d| d.state)
-                        .unwrap_or_default();
-                    if matches!(
-                        current_state.as_str(),
-                        "cancelled" | "stopped" | "completed" | "failed"
-                    ) {
-                        info!(
-                            deployment_id,
-                            state = %current_state,
-                            "Workflow ended with an error after the deployment reached a terminal state; preserving that state"
-                        );
-                    } else {
-                        // Update deployment status to failed with reason
-                        self.update_deployment_status_with_reason(
-                            deployment_id,
-                            temps_entities::types::PipelineStatus::Failed,
-                            Some(error_message),
-                        )
+                    // Runs no statement for a failure a job recorded itself,
+                    // so nothing failing here can return before the
+                    // announcement below, the only one that failure gets.
+                    self.record_workflow_failure(&jobs, deployment_id, error_message)
                         .await?;
-                    }
                 }
 
+                // Skipped above as already ended: a failure a job recorded itself.
+                self.announce_job_recorded_failure(&jobs, deployment_id, &environment)
+                    .await;
                 Err(WorkflowExecutionError::WorkflowFailed(e))
             }
         }
@@ -1794,6 +1788,12 @@ impl WorkflowExecutionService {
     ) -> Result<(), WorkflowExecutionError> {
         use sea_orm::{ActiveModelTrait, Set};
 
+        if status == temps_entities::types::PipelineStatus::Failed {
+            return self
+                .record_deployment_failure(deployment_id, cancelled_reason)
+                .await;
+        }
+
         let deployment = self.get_deployment(deployment_id).await?;
         let mut active_deployment: deployments::ActiveModel = deployment.into();
 
@@ -1818,7 +1818,6 @@ impl WorkflowExecutionService {
                 active_deployment.started_at = Set(Some(chrono::Utc::now()));
             }
             temps_entities::types::PipelineStatus::Completed
-            | temps_entities::types::PipelineStatus::Failed
             | temps_entities::types::PipelineStatus::Cancelled => {
                 active_deployment.finished_at = Set(Some(chrono::Utc::now()));
             }
@@ -1908,14 +1907,6 @@ impl WorkflowExecutionService {
                 // emitting here as well would double-count if this arm ever
                 // gains a caller.
             }
-            temps_entities::types::PipelineStatus::Failed => {
-                self.announce_deployment_failed(
-                    &updated_deployment,
-                    environment.name.clone(),
-                    cancelled_reason.clone(),
-                )
-                .await;
-            }
             temps_entities::types::PipelineStatus::Cancelled => {
                 let event = Job::DeploymentCancelled(temps_core::DeploymentCancelledJob {
                     deployment_id: updated_deployment.id,
@@ -1972,6 +1963,46 @@ impl WorkflowExecutionService {
         environment_name: String,
         cancelled_reason: Option<String>,
     ) {
+        let event_message = cancelled_reason.clone();
+        self.publish_deployment_failure(
+            updated_deployment,
+            environment_name,
+            cancelled_reason,
+            event_message,
+        )
+        .await;
+    }
+
+    /// [`Self::announce_deployment_failed`] with the message the event
+    /// carries given apart from the stored reason, which still classifies
+    /// the telemetry.
+    async fn publish_deployment_failure(
+        &self,
+        updated_deployment: &deployments::Model,
+        environment_name: String,
+        cancelled_reason: Option<String>,
+        event_message: Option<String>,
+    ) {
+        // The event goes out before anything is read for telemetry: it is
+        // the only trigger of alarms and webhooks, the failure is already
+        // committed, and nothing sends it again if this future is dropped or
+        // that read waits on the pool.
+        let event = Job::DeploymentFailed(temps_core::DeploymentFailedJob {
+            deployment_id: updated_deployment.id,
+            project_id: updated_deployment.project_id,
+            environment_id: updated_deployment.environment_id,
+            environment_name,
+            error_message: event_message,
+        });
+        if let Err(e) = self.queue.send(event).await {
+            error!("Failed to send DeploymentFailed event: {}", e);
+        } else {
+            debug!(
+                "Sent DeploymentFailed event for deployment {}",
+                updated_deployment.id
+            );
+        }
+
         // Best-effort labels used only for failure telemetry. Only a failure
         // looks the project up, so other status transitions do not pay for
         // an unrelated query.
@@ -1990,22 +2021,6 @@ impl WorkflowExecutionService {
                 ),
                 _ => (None, None, None),
             };
-
-        let event = Job::DeploymentFailed(temps_core::DeploymentFailedJob {
-            deployment_id: updated_deployment.id,
-            project_id: updated_deployment.project_id,
-            environment_id: updated_deployment.environment_id,
-            environment_name,
-            error_message: cancelled_reason.clone(),
-        });
-        if let Err(e) = self.queue.send(event).await {
-            error!("Failed to send DeploymentFailed event: {}", e);
-        } else {
-            debug!(
-                "Sent DeploymentFailed event for deployment {}",
-                updated_deployment.id
-            );
-        }
 
         // Anonymous telemetry: terminal failure point. The raw
         // `cancelled_reason` may contain build logs / paths / repo
@@ -3072,6 +3087,8 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 pub(crate) mod tests {
     mod abandoned_cleanup;
     mod ci_build_output;
+    mod recorded_failure;
+    mod registry_logins;
 
     #[test]
     fn user_caused_failures_are_workload_outcomes() {
@@ -3557,6 +3574,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
@@ -4038,6 +4056,7 @@ pub(crate) mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
 
@@ -4373,6 +4392,7 @@ pub(crate) mod tests {
             docker,
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Service should be created successfully - compilation itself is the test
@@ -4409,6 +4429,7 @@ pub(crate) mod tests {
             docker_handle,
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         ))
     }
 
@@ -5318,6 +5339,7 @@ pub(crate) mod tests {
             docker,
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Should fail with NoJobsFound error
@@ -5399,6 +5421,7 @@ pub(crate) mod tests {
             docker,
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Capture telemetry so we can assert the deploy funnel events fire at
@@ -5481,6 +5504,7 @@ pub(crate) mod tests {
             ))),
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
         service.set_telemetry(telemetry.clone());
@@ -5518,6 +5542,177 @@ pub(crate) mod tests {
             .expect("deployment row must exist");
         assert_eq!(failed_deployment.state, "failed");
 
+        Ok(())
+    }
+
+    /// Every `DeploymentFailed` published until the queue stays quiet.
+    async fn failures_published(
+        events: &mut Box<dyn temps_core::JobReceiver>,
+    ) -> Vec<temps_core::DeploymentFailedJob> {
+        let mut failed = Vec::new();
+        while let Ok(Ok(job)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
+        {
+            if let temps_core::Job::DeploymentFailed(event) = job {
+                failed.push(event);
+            }
+        }
+        failed
+    }
+
+    /// The completion job of an ordinary deployment rejects it after the
+    /// route confirmation and records it failed itself. Both handlers of the
+    /// workflow's error then find a row that already ended; the workflow that
+    /// ran the job publishes `DeploymentFailed` for it, once.
+    #[tokio::test]
+    async fn a_deployment_its_completion_job_rejected_publishes_deployment_failed_once(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::ConnectionTrait;
+
+        if !temps_test_utils::docker_available().await {
+            println!("Docker not available, skipping");
+            return Ok(());
+        }
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (project, environment, deployment) = create_test_data(&db).await?;
+        deployment_jobs::ActiveModel {
+            deployment_id: Set(deployment.id),
+            job_id: Set("mark_deployment_complete".to_string()),
+            job_type: Set("MarkDeploymentCompleteJob".to_string()),
+            name: Set("Mark Deployment Complete".to_string()),
+            description: Set(None),
+            status: Set(JobStatus::Pending),
+            log_id: Set(format!(
+                "deployment-{}-job-mark_deployment_complete",
+                deployment.id
+            )),
+            job_config: Set(Some(serde_json::json!({ "deployment_id": deployment.id }))),
+            dependencies: Set(None),
+            execution_order: Set(Some(0)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        // No route generation to compare the workers with: the gate after
+        // the route confirmation fails at once, and the job rejects the
+        // deployment.
+        db.execute_unprepared("DELETE FROM route_generation WHERE id = 1")
+            .await?;
+
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+        let mut events = queue.subscribe();
+        // The proxy's part: confirm the route reload the job asks for.
+        let mut reload_requests = queue.subscribe();
+        let confirmations = queue.clone();
+        let proxy = tokio::spawn(async move {
+            while let Ok(job) = reload_requests.recv().await {
+                if let temps_core::Job::ForceRouteReload(request) = job {
+                    let _ = confirmations
+                        .send(temps_core::Job::RouteTableUpdated(
+                            temps_core::RouteTableUpdatedJob {
+                                environment_id: request.environment_id,
+                                deployment_id: request.deployment_id,
+                                route_count: 0,
+                                request_id: request.request_id,
+                            },
+                        ))
+                        .await;
+                }
+            }
+        });
+        let service = service_publishing_to(db.clone(), queue.clone()).await?;
+        service.set_encryption_service(Arc::new(temps_core::EncryptionService::new(
+            TEST_MASTER_KEY,
+        )?));
+        let service = Arc::new(service);
+
+        // As the job processor runs it: both error handlers are on the path.
+        crate::services::job_processor::JobProcessorService::gate_check_then_run(
+            &db,
+            &service,
+            &None,
+            project.id,
+            &environment.name,
+            deployment.id,
+        )
+        .await?;
+        proxy.abort();
+
+        let persisted = deployments::Entity::find_by_id(deployment.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("rejected deployment disappeared")?;
+        assert_eq!(persisted.state, "failed");
+        assert!(
+            persisted
+                .cancelled_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("propagation did not complete")),
+            "the completion job recorded the failure: {:?}",
+            persisted.cancelled_reason
+        );
+        let failed = failures_published(&mut events).await;
+        let [event] = failed.as_slice() else {
+            panic!("one DeploymentFailed: {failed:?}");
+        };
+        assert_eq!(event.deployment_id, deployment.id);
+        assert_eq!(event.project_id, project.id);
+        assert_eq!(event.environment_id, environment.id);
+        assert_eq!(event.environment_name, environment.name);
+        Ok(())
+    }
+
+    /// A deployment the operator cancelled while it was pending stays
+    /// cancelled when a failure decided from an earlier read (planning, job
+    /// creation) is recorded afterwards: the state and its reason are kept
+    /// and no `DeploymentFailed` raises an alarm for it.
+    #[tokio::test]
+    async fn a_failure_recorded_after_a_cancellation_keeps_it_cancelled_and_announces_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !temps_test_utils::docker_available().await {
+            println!("Docker not available, skipping");
+            return Ok(());
+        }
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (_project, _environment, deployment) = create_test_data(&db).await?;
+        let mut cancelled: deployments::ActiveModel = deployment.clone().into();
+        cancelled.state = Set("cancelled".to_string());
+        cancelled.cancelled_reason = Set(Some("Cancelled by user".to_string()));
+        let cancelled = cancelled.update(db.as_ref()).await?;
+
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+        let mut events = queue.subscribe();
+        let service = service_publishing_to(db.clone(), queue.clone()).await?;
+        let telemetry = Arc::new(CapturingTelemetryReporter::default());
+        service.set_telemetry(telemetry.clone());
+
+        service
+            .mark_deployment_failed(
+                deployment.id,
+                "Failed to create jobs: no node can run this deployment".to_string(),
+            )
+            .await?;
+
+        let persisted = deployments::Entity::find_by_id(deployment.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("cancelled deployment disappeared")?;
+        assert_eq!(persisted.state, "cancelled");
+        assert_eq!(
+            persisted.cancelled_reason.as_deref(),
+            Some("Cancelled by user")
+        );
+        assert_eq!(persisted.finished_at, cancelled.finished_at);
+        let failed = failures_published(&mut events).await;
+        assert!(failed.is_empty(), "no DeploymentFailed: {failed:?}");
+        assert!(
+            !telemetry.has_event("deploy_failed"),
+            "a cancelled deployment is not counted as a failed one"
+        );
         Ok(())
     }
 
@@ -5605,11 +5800,16 @@ pub(crate) mod tests {
             .await?
             .expect("the alarm row");
         assert_eq!(alarm.alarm_type, "deployment_failed");
+        // The alarm names the failed recovery and where its error is; the
+        // raw reason stays in the deployment's logs.
+        let recovery = format!("recovery deployment {} failed", deployment.id);
+        let logs = format!("/deployments/{}", deployment.id);
         assert!(
-            alarm
-                .message
-                .as_deref()
-                .is_some_and(|message| message.contains("no node can run this deployment")),
+            alarm.message.as_deref().is_some_and(|message| {
+                message.contains(&recovery)
+                    && message.contains(&logs)
+                    && !message.contains("no node can run this deployment")
+            }),
             "{:?}",
             alarm.message
         );
@@ -5933,6 +6133,7 @@ pub(crate) mod tests {
             ))),
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         let reread = |id: i32| {
@@ -6079,6 +6280,7 @@ pub(crate) mod tests {
             ))),
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         let pass = service.remove_superseded_containers(0).await;
@@ -6162,6 +6364,7 @@ pub(crate) mod tests {
             ))),
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Torn down with the newer deployment it read as serving.
@@ -6286,6 +6489,7 @@ pub(crate) mod tests {
             ))),
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         let removed = service
@@ -6406,6 +6610,7 @@ pub(crate) mod tests {
             docker,
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
 
@@ -6800,6 +7005,7 @@ pub(crate) mod tests {
             docker,
             test_ci_dispatch(&db),
             temps_host_policy::LocalHostPolicy::unrestricted(),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // The sweep waits for a pause holding the lifecycle lock, and what it
@@ -7065,6 +7271,7 @@ pub(crate) mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };

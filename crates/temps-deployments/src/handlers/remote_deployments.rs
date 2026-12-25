@@ -15,9 +15,11 @@ use super::audit::{
     StaticBundleUploadedAudit,
 };
 use super::image_upload::stage_image_tarball;
+use super::protected_environment::{self, Upload};
 use super::types::AppState;
 use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
 use crate::services::uploaded_source::rollback_uploaded_source;
+use crate::services::NOBODY_ASKED;
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -30,13 +32,12 @@ use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use temps_auth::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
-    AuthContext, RequireAuth,
+    AuthContext, HeldJson, RequireAuth,
 };
 use temps_core::problemdetails::{self, Problem};
-use temps_core::{AuditContext, DeploymentCreatedJob, Job, RequestMetadata, UtcDateTime};
+use temps_core::{ApprovedChange, AuditContext, RequestMetadata, UtcDateTime};
 use temps_entities::deployments::DeploymentMetadata;
 use temps_entities::source_type::SourceType;
-use temps_entities::types::PipelineStatus;
 use temps_entities::{deployments, environments, projects, source_bundles};
 use temps_plugin_protocol::VerifiedPluginApiCaller;
 use tokio::io::AsyncWriteExt;
@@ -185,7 +186,7 @@ async fn read_bounded_multipart_text(
 }
 
 /// A failed project or environment lookup for a deployment request.
-fn deployment_target_problem(error: RemoteDeploymentError) -> Problem {
+pub(super) fn deployment_target_problem(error: RemoteDeploymentError) -> Problem {
     match error {
         RemoteDeploymentError::ProjectNotFound(project_id) => {
             problemdetails::new(StatusCode::NOT_FOUND)
@@ -231,7 +232,7 @@ fn register_image_problem(error: RemoteDeploymentError) -> Problem {
     }
 }
 
-async fn load_deployment_project(
+pub(super) async fn load_deployment_project(
     state: &AppState,
     project_id: i32,
 ) -> Result<projects::Model, Problem> {
@@ -329,6 +330,7 @@ async fn load_deployment_environment(
         (status = 202, description = "Source deployment started, or the deployment an earlier request with the same upload_request_id started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid source archive or upload_request_id"),
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"),
         (status = 404, description = "Project or environment not found")
     ),
     security(("bearer_auth" = []))
@@ -405,6 +407,9 @@ pub async fn deploy_from_uploaded_source(
             return Ok((StatusCode::ACCEPTED, Json(replay)));
         }
     }
+    // ADR-136: an upload cannot be held for a second person.
+    protected_environment::refuse_upload(&state, &auth, &environment, Upload::Source).await?;
+
     // Taken only now: a replay above reads no archive, so a retry of a
     // committed upload is answered even while four other uploads stream.
     let upload_permit = ArchiveUploadPermit::acquire()?;
@@ -515,18 +520,22 @@ pub async fn deploy_from_uploaded_source(
             .with_title("Source Registration Failed")
             .with_detail(error.to_string())
     })?;
-    if let Err(error) = crate::services::lock_environment_for_deployment_generation(
+    // Asked before the archive was read, which took as long as the client
+    // liked: the environment may need a second person by now.
+    if let Err(error) = crate::services::lock_environment_to_deploy(
         &transaction,
         project_id,
         environment_id,
+        &NOBODY_ASKED,
     )
     .await
     {
         let _ = transaction.rollback().await;
         rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Creation Failed")
-            .with_detail(error.to_string()));
+        return Err(protected_environment::insert_problem(
+            error,
+            Some(Upload::Source),
+        ));
     }
     let now = Utc::now();
     let bundle = match (source_bundles::ActiveModel {
@@ -1367,9 +1376,9 @@ pub struct PaginatedStaticBundlesResponse {
         (status = 202, description = "Deployment started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 404, description = "Project or environment not found"),
-        (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of"),
+        (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1380,7 +1389,11 @@ pub async fn deploy_from_image(
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
     plugin_caller: Option<Extension<VerifiedPluginApiCaller>>,
-    Json(req): Json<DeployFromImageRequest>,
+    approved: Option<Extension<ApprovedChange>>,
+    HeldJson {
+        value: req,
+        request: held,
+    }: HeldJson<DeployFromImageRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1409,7 +1422,17 @@ pub async fn deploy_from_image(
     // configuration; catalog state and deployment history are never inferred.
     let environment = load_deployment_environment(&state, project_id, environment_id).await?;
 
+    // ADR-136: held for a second person when the environment is protected.
+    // A local claim is refused instead: only the plugin's own call may make it.
+    let claim = req.claim_local.then_some(Upload::LocalImageClaim);
+    if let Some(claim) = claim {
+        protected_environment::refuse_upload(&state, &auth, &environment, claim).await?;
+    }
     let saved_runtime = persisted_project_image_runtime(project.preset_config.as_ref());
+    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
+    let clearance = gate
+        .deploy_image(&environment, &req, saved_runtime.as_ref(), held)
+        .await?;
 
     let effective_command = match req.command.as_ref() {
         Some(command) if command.is_empty() => None,
@@ -1524,102 +1547,42 @@ pub async fn deploy_from_image(
         state.db.as_ref(),
         project_id,
         environment_id,
+        &clearance,
         new_deployment,
     )
     .await
-    .map_err(|e| {
-        error!("Failed to create deployment: {}", e);
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Creation Failed")
-            .with_detail(e.to_string())
-    })?;
+    .map_err(|error| protected_environment::insert_problem(error, claim))?;
 
     info!(
         "Created deployment {} for Docker image deployment",
         deployment.id
     );
 
-    // 6. Fire DeploymentCreated event
-    let deployment_created_event = Job::DeploymentCreated(DeploymentCreatedJob {
-        deployment_id: deployment.id,
-        project_id: project.id,
-        environment_id: environment.id,
-        environment_name: environment.name.clone(),
-        branch: None,
-        commit_sha: None,
-    });
-    if let Err(e) = state.queue_service.send(deployment_created_event).await {
-        error!("Failed to send DeploymentCreated event: {}", e);
-    }
-
-    // 7. Create jobs using WorkflowPlanner
-    let create_jobs_result = state
-        .workflow_planner
-        .create_deployment_jobs(deployment.id, super::docker_socket::deploy_caller(&auth))
-        .await;
-
-    match create_jobs_result {
-        Ok(created_jobs) => {
-            info!(
-                "Created {} jobs for deployment {}",
-                created_jobs.len(),
-                deployment.id
-            );
-
-            // Gate check (if a plugin registered one), then transition to
-            // Running and execute the workflow. Delegates to the same
-            // helper the job-queue dispatch loop uses so this manual-deploy
-            // path can't bypass a gate that the git-push / deploy-image job
-            // paths honor.
-            let workflow_executor = state.workflow_executor.clone();
-            let deployment_gate = state.deployment_gate.clone();
-            let deployment_id = deployment.id;
-            let db = state.db.clone();
-            let environment_name = environment.name.clone();
-            tokio::spawn(async move {
-                let _ = crate::services::job_processor::JobProcessorService::gate_check_then_run(
-                    &db,
-                    &workflow_executor,
-                    &deployment_gate,
-                    project_id,
-                    &environment_name,
-                    deployment_id,
-                )
-                .await;
-            });
-        }
-        Err(e) => {
-            error!("Failed to create jobs for deployment: {}", e);
-            // Mark deployment as failed
-            let _ = crate::services::job_processor::JobProcessorService::update_deployment_status_with_message(
-                &state.db,
-                deployment.id,
-                PipelineStatus::Failed,
-                Some(e.to_string()),
-            )
-            .await;
-
-            return Err(job_creation_problem(e.as_ref()));
-        }
-    }
-
-    // 8. Audit log
-    let audit = DeployFromImageAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
+    // The row is committed. Announcing it, planning it, then running it or
+    // settling it as failed, and the audit entry, must finish even if the
+    // client disconnects, which drops this handler's future.
+    let deployment = start_committed_deployment(
+        state.clone(),
+        CommittedDeployment {
+            environment_name: environment.name.clone(),
+            caller: super::docker_socket::deploy_caller(&auth),
+            deployed_project: None,
+            audit: Box::new(DeployFromImageAudit {
+                context: AuditContext {
+                    user_id: auth.user_id(),
+                    ip_address: Some(metadata.ip_address.clone()),
+                    user_agent: metadata.user_agent.clone(),
+                },
+                project_id,
+                environment_id,
+                image_ref: image_ref.clone(),
+                deployment_id: deployment.id,
+            }),
+            deployment,
         },
-        project_id,
-        environment_id,
-        image_ref: image_ref.clone(),
-        deployment_id: deployment.id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+    )
+    .await?;
 
-    // 9. Return deployment info
     Ok((
         StatusCode::ACCEPTED,
         Json(RemoteDeploymentResponse {
@@ -1646,9 +1609,9 @@ pub async fn deploy_from_image(
         (status = 202, description = "Deployment started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 404, description = "Project, environment, or bundle not found"),
-        (status = 409, description = "Deployment method unavailable in stateless mode"),
+        (status = 409, description = "Deployment method unavailable in stateless mode, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1658,7 +1621,11 @@ pub async fn deploy_from_static(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(req): Json<DeployFromStaticRequest>,
+    approved: Option<Extension<ApprovedChange>>,
+    HeldJson {
+        value: req,
+        request: held,
+    }: HeldJson<DeployFromStaticRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1701,6 +1668,16 @@ pub async fn deploy_from_static(
 
     // 2. Verify environment exists, belongs to project, and is not deleted
     let environment = load_deployment_environment(&state, project_id, environment_id).await?;
+
+    // ADR-136: held for a second person when the environment is protected.
+    let gate = protected_environment::call(&state, &auth, &metadata, approved.as_deref());
+    let bundle = req.static_bundle_id.to_string();
+    let health_check = protected_environment::shown_health_check(req.health_check_path.as_deref());
+    let details = vec![
+        temps_core::ApprovalDetail::new("Static bundle", bundle),
+        temps_core::ApprovalDetail::new("Health check", health_check),
+    ];
+    let clearance = gate.deploy(&environment, details, held).await?;
 
     // 3. Verify static bundle exists and belongs to project
     let bundle = state
@@ -1760,101 +1737,41 @@ pub async fn deploy_from_static(
         state.db.as_ref(),
         project_id,
         environment_id,
+        &clearance,
         new_deployment,
     )
     .await
-    .map_err(|e| {
-        error!("Failed to create deployment: {}", e);
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Creation Failed")
-            .with_detail(e.to_string())
-    })?;
+    .map_err(|error| protected_environment::insert_problem(error, None))?;
 
     info!(
         "Created deployment {} for static bundle deployment",
         deployment.id
     );
 
-    // 7. Fire DeploymentCreated event
-    let deployment_created_event = Job::DeploymentCreated(DeploymentCreatedJob {
-        deployment_id: deployment.id,
-        project_id: project.id,
-        environment_id: environment.id,
-        environment_name: environment.name.clone(),
-        branch: None,
-        commit_sha: None,
-    });
-    if let Err(e) = state.queue_service.send(deployment_created_event).await {
-        error!("Failed to send DeploymentCreated event: {}", e);
-    }
-
-    // 8. Create jobs using WorkflowPlanner
-    let create_jobs_result = state
-        .workflow_planner
-        .create_deployment_jobs(deployment.id, super::docker_socket::deploy_caller(&auth))
-        .await;
-
-    match create_jobs_result {
-        Ok(created_jobs) => {
-            info!(
-                "Created {} jobs for deployment {}",
-                created_jobs.len(),
-                deployment.id
-            );
-
-            // Gate check (if a plugin registered one), then transition to
-            // Running and execute the workflow. Delegates to the same
-            // helper the job-queue dispatch loop uses so this manual-deploy
-            // path can't bypass a gate that the git-push / deploy-image job
-            // paths honor.
-            let workflow_executor = state.workflow_executor.clone();
-            let deployment_gate = state.deployment_gate.clone();
-            let deployment_id = deployment.id;
-            let db = state.db.clone();
-            let environment_name = environment.name.clone();
-            tokio::spawn(async move {
-                let _ = crate::services::job_processor::JobProcessorService::gate_check_then_run(
-                    &db,
-                    &workflow_executor,
-                    &deployment_gate,
-                    project_id,
-                    &environment_name,
-                    deployment_id,
-                )
-                .await;
-            });
-        }
-        Err(e) => {
-            error!("Failed to create jobs for deployment: {}", e);
-            // Mark deployment as failed
-            let _ = crate::services::job_processor::JobProcessorService::update_deployment_status_with_message(
-                &state.db,
-                deployment.id,
-                PipelineStatus::Failed,
-                Some(e.to_string()),
-            )
-            .await;
-
-            return Err(job_creation_problem(e.as_ref()));
-        }
-    }
-
-    // 9. Audit log
-    let audit = DeployFromStaticAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
+    // The row is committed. Announcing it, planning it, then running it or
+    // settling it as failed, and the audit entry, must finish even if the
+    // client disconnects, which drops this handler's future.
+    let deployment = start_committed_deployment(
+        state.clone(),
+        CommittedDeployment {
+            environment_name: environment.name.clone(),
+            caller: super::docker_socket::deploy_caller(&auth),
+            deployed_project: None,
+            audit: Box::new(DeployFromStaticAudit {
+                context: AuditContext {
+                    user_id: auth.user_id(),
+                    ip_address: Some(metadata.ip_address.clone()),
+                    user_agent: metadata.user_agent.clone(),
+                },
+                project_id,
+                environment_id,
+                deployment_id: deployment.id,
+            }),
+            deployment,
         },
-        project_id,
-        environment_id,
-        deployment_id: deployment.id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+    )
+    .await?;
 
-    // 10. Return deployment info
     Ok((
         StatusCode::ACCEPTED,
         Json(RemoteDeploymentResponse {
@@ -1886,7 +1803,7 @@ pub async fn deploy_from_static(
         (status = 202, description = "Image imported and deployment started", body = RemoteDeploymentResponse),
         (status = 400, description = "Invalid request or unsupported format"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"),
         (status = 413, description = "Image tarball too large"),
@@ -1997,6 +1914,9 @@ pub async fn deploy_from_image_upload(
             ));
         }
     }
+
+    // ADR-136: an uploaded tarball cannot be held for a second person.
+    protected_environment::refuse_upload(&state, &auth, &environment, Upload::ImageTarball).await?;
 
     // 3. Stream the uploaded image tarball to disk
     let staged_image = stage_image_tarball(
@@ -2120,6 +2040,7 @@ pub async fn deploy_from_image_upload(
         state.db.as_ref(),
         project_id,
         environment_id,
+        &NOBODY_ASKED,
         new_deployment,
     )
     .await
@@ -2130,7 +2051,7 @@ pub async fn deploy_from_image_upload(
         // rejects this insert instead of creating a duplicate deployment.
         // Look up and return the winner's row rather than surfacing an
         // error for an upload that in fact succeeded.
-        Err(e) if query.upload_request_id.is_some() && crate::services::is_unique_violation(&e) => {
+        Err(e) if query.upload_request_id.is_some() && e.is_unique_violation() => {
             let upload_request_id = query.upload_request_id.as_deref().unwrap_or_default();
             let winner = state
                 .deployment_service
@@ -2174,11 +2095,13 @@ pub async fn deploy_from_image_upload(
                 }),
             ));
         }
-        Err(e) => {
-            error!("Failed to create deployment: {}", e);
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Deployment Creation Failed")
-                .with_detail(e.to_string()));
+        Err(error) => {
+            return Err(protected_environment::uploaded_image_insert_problem(
+                state.image_builder.as_ref(),
+                &image_tag,
+                error,
+            )
+            .await);
         }
     };
 
@@ -2187,107 +2110,30 @@ pub async fn deploy_from_image_upload(
         deployment.id
     );
 
-    // 12. Fire DeploymentCreated event
-    let deployment_created_event = Job::DeploymentCreated(DeploymentCreatedJob {
-        deployment_id: deployment.id,
-        project_id: project.id,
-        environment_id: environment.id,
-        environment_name: environment.name.clone(),
-        branch: None,
-        commit_sha: None,
-    });
-    if let Err(e) = state.queue_service.send(deployment_created_event).await {
-        error!("Failed to send DeploymentCreated event: {}", e);
-    }
-
-    // Update project's last_deployment timestamp
-    let mut active_project: projects::ActiveModel = project.into();
-    active_project.last_deployment = Set(Some(Utc::now()));
-    if let Err(e) = active_project.update(state.db.as_ref()).await {
-        error!(
-            "Failed to update last_deployment for project {}: {}",
-            project_id, e
-        );
-    } else {
-        debug!(
-            "Updated last_deployment timestamp for project {}",
-            project_id
-        );
-    }
-
-    // 13. Create jobs using WorkflowPlanner
-    let create_jobs_result = state
-        .workflow_planner
-        .create_deployment_jobs(deployment.id, super::docker_socket::deploy_caller(&auth))
-        .await;
-
-    match create_jobs_result {
-        Ok(created_jobs) => {
-            info!(
-                "Created {} jobs for deployment {}",
-                created_jobs.len(),
-                deployment.id
-            );
-
-            // Gate check (if a plugin registered one), then transition to
-            // Running and execute the workflow. Delegates to the same
-            // helper the job-queue dispatch loop uses so this manual-deploy
-            // path can't bypass a gate that the git-push / deploy-image job
-            // paths honor.
-            let workflow_executor = state.workflow_executor.clone();
-            let deployment_gate = state.deployment_gate.clone();
-            let deployment_id = deployment.id;
-            let db = state.db.clone();
-            let environment_name = environment.name.clone();
-            tokio::spawn(async move {
-                let _ = crate::services::job_processor::JobProcessorService::gate_check_then_run(
-                    &db,
-                    &workflow_executor,
-                    &deployment_gate,
-                    project_id,
-                    &environment_name,
-                    deployment_id,
-                )
-                .await;
-            });
-        }
-        Err(e) => {
-            error!(
-                "Failed to create jobs for deployment {}: {}",
-                deployment.id, e
-            );
-            // Update deployment status to Failed
-            if let Err(e) =
-                crate::services::job_processor::JobProcessorService::update_deployment_status(
-                    &state.db,
-                    deployment.id,
-                    PipelineStatus::Failed,
-                )
-                .await
-            {
-                error!("Failed to update deployment status: {}", e);
-            }
-
-            return Err(job_creation_problem(e.as_ref()));
-        }
-    }
-
-    // 14. Audit log
-    let audit = DeployFromImageUploadAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
+    // The row is committed. Announcing it, planning it, then running it or
+    // settling it as failed, and the audit entry, must finish even if the
+    // client disconnects, which drops this handler's future.
+    let deployment = start_committed_deployment(
+        state.clone(),
+        CommittedDeployment {
+            environment_name: environment.name.clone(),
+            caller: super::docker_socket::deploy_caller(&auth),
+            deployed_project: Some(project),
+            audit: Box::new(DeployFromImageUploadAudit {
+                context: AuditContext {
+                    user_id: auth.user_id(),
+                    ip_address: Some(metadata.ip_address.clone()),
+                    user_agent: metadata.user_agent.clone(),
+                },
+                project_id,
+                environment_id,
+                deployment_id: deployment.id,
+            }),
+            deployment,
         },
-        project_id,
-        environment_id,
-        deployment_id: deployment.id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+    )
+    .await?;
 
-    // 15. Return deployment info
     Ok((
         StatusCode::ACCEPTED,
         Json(RemoteDeploymentResponse {
@@ -3148,6 +2994,34 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
 /// The response for a deployment whose jobs could not be created: 409 when
 /// a linked service's node is lost (the operator has to bring the node back
 /// or replace the service; retrying changes nothing), 500 for anything else.
+/// The answer to a deploy request whose deployment was created and then
+/// could not be planned. The deployment is recorded as failed and its
+/// failure announced once, like a failure of its workflow would be:
+/// webhooks, pull-request comments and the failed-deployment alarm all wait
+/// for that event, and the row alone tells none of them.
+async fn refuse_unplanned_deployment(
+    state: &AppState,
+    deployment_id: i32,
+    planning_error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Problem {
+    error!(
+        deployment_id,
+        "Failed to create jobs for deployment: {planning_error}"
+    );
+    if let Err(error) = state
+        .workflow_executor
+        .mark_planning_failed(deployment_id, planning_error.to_string())
+        .await
+    {
+        error!(
+            deployment_id,
+            %error,
+            "Failed to record a deployment that could not be planned as failed"
+        );
+    }
+    job_creation_problem(planning_error)
+}
+
 fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Problem {
     use crate::services::workflow_planner::WorkflowPlanningError;
     match error.downcast_ref::<WorkflowPlanningError>() {
@@ -3162,11 +3036,15 @@ fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static))
     }
 }
 
+mod committed_deployment;
 mod committed_source_upload;
+use committed_deployment::{start_committed_deployment, CommittedDeployment};
 use committed_source_upload::{start_committed_source_upload, CommittedSourceUpload};
 
 #[cfg(test)]
 mod tests {
+    mod client_disconnect;
+    mod planning_failure;
     mod upload_request_access;
 
     /// CodeRabbit on #2287: a deploy refused because a linked service's node
@@ -3471,35 +3349,9 @@ mod tests {
 
     fn deployment_row(id: i32) -> deployments::Model {
         deployments::Model {
-            id,
-            project_id: 3,
-            environment_id: 5,
             slug: "app-abc".to_string(),
-            state: "pending".to_string(),
-            metadata: None,
-            deploying_at: None,
-            ready_at: None,
-            started_at: None,
-            finished_at: None,
-            context_vars: None,
-            branch_ref: None,
-            tag_ref: None,
-            commit_sha: None,
-            commit_message: None,
-            commit_author: None,
-            commit_json: None,
-            cancelled_reason: None,
-            static_dir_location: None,
-            screenshot_location: None,
-            image_name: None,
-            deployment_config: None,
-            promoted_from_deployment_id: None,
             upload_request_id: Some("attempt-1".to_string()),
-            docker_socket_mounted: false,
-            runs_as_root: false,
-            image_user: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            ..crate::test_utils::deployment_row(id, 3, 5)
         }
     }
 
@@ -3906,6 +3758,8 @@ mod tests {
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
             allowed_capabilities: Vec::new(),
+            read_only_root_paths: None,
+            refuse_root_images: false,
             identical_build_mode: Default::default(),
             identical_build_scope: Default::default(),
         }

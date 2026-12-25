@@ -211,13 +211,80 @@ fn interrupted_backfill_error<E: std::fmt::Display>(
     }
 }
 
+/// What an interrupted access data model backfill had done, for its error:
+/// `None` when it wrote nothing.
+fn access_backfill_progress(
+    summary: &temps_schema::AccessDataModelBackfillSummary,
+) -> Option<String> {
+    let mut done = Vec::new();
+    if summary.foundation.batches > 0 {
+        done.push(format!("{} rows copied", summary.foundation.rows));
+    }
+    if let Some(consumers) = summary.consumers.filter(|consumers| consumers.batches > 0) {
+        done.push(format!(
+            "{} sessions and {} grants linked to their consumers",
+            consumers.sessions, consumers.grants
+        ));
+    }
+    (!done.is_empty()).then(|| format!("{} so far", done.join(", ")))
+}
+
+/// Logs, and outside JSON mode prints, what the access data model backfill
+/// did, if anything.
+fn report_access_backfill(summary: &temps_schema::AccessDataModelBackfillSummary, use_json: bool) {
+    let foundation = summary.foundation;
+    if foundation.batches > 0 {
+        info!(
+            batches = foundation.batches,
+            rows = foundation.rows,
+            "Copied existing access consumers, revisions and vault members into the access data model"
+        );
+        if !use_json {
+            println!(
+                "  {} Copied {} existing access records into the access data model",
+                "✓".green(),
+                foundation.rows
+            );
+        }
+    }
+    if let Some(consumers) = summary
+        .consumers
+        .filter(|consumers| consumers.sessions > 0 || consumers.grants > 0)
+    {
+        info!(
+            batches = consumers.batches,
+            sessions = consumers.sessions,
+            grants = consumers.grants,
+            "Filled the consumer reference of existing access sessions and grants"
+        );
+        if !use_json {
+            println!(
+                "  {} Linked {} access sessions and {} grants to their consumers",
+                "✓".green(),
+                consumers.sessions,
+                consumers.grants
+            );
+        }
+    }
+}
+
+/// What `temps migrate` prints when Ctrl+C cancels a maintenance phase or
+/// the migrations. Nothing in JSON mode, whose stdout carries only NDJSON
+/// events; the command's error reports the stop.
+fn maintenance_interrupt_notice(use_json: bool, phase: &str) -> Option<String> {
+    (!use_json).then(|| format!("Interrupted — cancelling {phase}…"))
+}
+
 async fn interrupted_maintenance_error(
     database_url: &str,
     backend_pid: i32,
     phase: &str,
+    use_json: bool,
 ) -> anyhow::Error {
-    println!();
-    println!("{}", format!("Interrupted — cancelling {phase}…").yellow());
+    if let Some(notice) = maintenance_interrupt_notice(use_json, phase) {
+        println!();
+        println!("{}", notice.yellow());
+    }
     match temps_database::cancel_migration_backend(database_url, backend_pid).await {
         Ok(()) => anyhow::anyhow!(
             "{phase} was interrupted and PostgreSQL confirmed the statement on backend \
@@ -366,6 +433,7 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "post-migration index creation",
+                use_json,
             )
             .await)
         }
@@ -394,6 +462,7 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "post-migration backfill",
+                use_json,
             )
             .await)
         }
@@ -449,25 +518,28 @@ async fn run_post_migration_maintenance(
                 database_url,
                 current_pid(),
                 "vault audit attribution",
+                use_json,
             )
             .await)
         }
     }
 
     // The access data that predates the access data model foundation, copied
-    // into its tables in committed batches; an interrupted run resumes at
-    // startup. The backfill owns its batches, so Ctrl+C lets the batch under
-    // way finish rather than cancelling a backend that may belong to an
-    // earlier phase.
-    const FOUNDATION_BACKFILL: &str = "access data model backfill";
+    // into its tables in committed batches, then the consumer reference of
+    // older sessions and grants filled, then ADR-131 phase 2's references
+    // validated; each step starts only once the one before is complete, and
+    // an interrupted run resumes at startup. The backfill owns its batches,
+    // so Ctrl+C lets the batch under way finish rather than cancelling a
+    // backend that may belong to an earlier phase.
+    const ACCESS_BACKFILL: &str = "access data model backfill";
     let stop = std::sync::atomic::AtomicBool::new(false);
     let stopping = || stop.load(std::sync::atomic::Ordering::SeqCst);
     let (result, interrupted) = finish_batch_on_interrupt(
         &stop,
-        temps_schema::run_access_foundation_backfill_until(db, &stopping),
+        temps_schema::run_access_data_model_backfill_until(db, &stopping),
         async {
             let _ = tokio::signal::ctrl_c().await;
-            if let Some(notice) = backfill_interrupt_notice(use_json, FOUNDATION_BACKFILL) {
+            if let Some(notice) = backfill_interrupt_notice(use_json, ACCESS_BACKFILL) {
                 println!();
                 println!("{}", notice.yellow());
             }
@@ -475,21 +547,14 @@ async fn run_post_migration_maintenance(
     )
     .await;
     match (result, interrupted) {
-        // The copy finished before the interrupt reached it: nothing is left.
-        (Ok(summary), _) if !interrupted || summary.complete => {
-            if summary.batches > 0 {
-                info!(
-                    batches = summary.batches,
-                    rows = summary.rows,
-                    "Copied existing access consumers, revisions and vault members into the access data model"
-                );
-                if !use_json {
-                    println!(
-                        "  {} Copied {} existing access records into the access data model",
-                        "✓".green(),
-                        summary.rows
-                    );
-                }
+        // It finished before the interrupt reached it: nothing is left.
+        (Ok(summary), _) if !interrupted || summary.references_validated => {
+            report_access_backfill(&summary, use_json);
+            if !summary.references_validated {
+                // Only when a new copy began between its steps (a downgrade
+                // and upgrade meanwhile): the server finishes it.
+                outcome = MaintenanceOutcome::BackfillDeferred;
+                info!("Access data model backfill left to the server: its copy started again meanwhile");
             }
         }
         (Err(error), false) => {
@@ -498,7 +563,7 @@ async fn run_post_migration_maintenance(
             if use_json {
                 println!(
                     "{}",
-                    serde_json::to_string(&BackfillDeferredLine::new(FOUNDATION_BACKFILL, &error))?
+                    serde_json::to_string(&BackfillDeferredLine::new(ACCESS_BACKFILL, &error))?
                 );
             } else {
                 println!(
@@ -511,10 +576,8 @@ async fn run_post_migration_maintenance(
         }
         (result, _) => {
             return Err(interrupted_backfill_error(
-                FOUNDATION_BACKFILL,
-                result.map(|summary| {
-                    (summary.batches > 0).then(|| format!("{} rows copied so far", summary.rows))
-                }),
+                ACCESS_BACKFILL,
+                result.map(|summary| access_backfill_progress(&summary)),
             ))
         }
     }
@@ -637,7 +700,7 @@ impl MigrateCommand {
                         }
                         _ = tokio::signal::ctrl_c() => {
                             return Err(interrupted_maintenance_error(
-                                &database_url, backend_pid, "legacy vault-link backfill",
+                                &database_url, backend_pid, "legacy vault-link backfill", use_json,
                             ).await);
                         }
                     }
@@ -774,9 +837,7 @@ impl MigrateCommand {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         return Err(interrupted_maintenance_error(
-                            &database_url,
-                            backend_pid,
-                            "migration execution",
+                            &database_url, backend_pid, "migration execution", use_json,
                         ).await);
                     }
                 }
@@ -787,9 +848,7 @@ impl MigrateCommand {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         return Err(interrupted_maintenance_error(
-                            &database_url,
-                            backend_pid,
-                            "migration execution",
+                            &database_url, backend_pid, "migration execution", use_json,
                         ).await);
                     }
                 }
@@ -1684,6 +1743,18 @@ mod tests {
     }
 
     #[test]
+    fn the_maintenance_interrupt_notice_stays_out_of_json_output() {
+        assert_eq!(
+            super::maintenance_interrupt_notice(true, "vault audit attribution"),
+            None
+        );
+        assert_eq!(
+            super::maintenance_interrupt_notice(false, "vault audit attribution").as_deref(),
+            Some("Interrupted — cancelling vault audit attribution…")
+        );
+    }
+
+    #[test]
     fn the_backfill_interrupt_notice_stays_out_of_json_output() {
         assert_eq!(super::backfill_interrupt_notice(true, "a backfill"), None);
         assert!(super::backfill_interrupt_notice(false, "a backfill")
@@ -1724,6 +1795,29 @@ mod tests {
         assert!(
             before_any.contains("before it copied any rows"),
             "{before_any}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_access_backfill_reports_each_step_it_reached() {
+        let mut summary = temps_schema::AccessDataModelBackfillSummary::default();
+        assert_eq!(super::access_backfill_progress(&summary), None);
+        summary.foundation.batches = 2;
+        summary.foundation.rows = 12;
+        assert_eq!(
+            super::access_backfill_progress(&summary).as_deref(),
+            Some("12 rows copied so far")
+        );
+        summary.consumers = Some(temps_schema::AccessConsumerBackfillSummary {
+            batches: 1,
+            sessions: 3,
+            grants: 4,
+            stopped: true,
+            foundation_pending: false,
+        });
+        assert_eq!(
+            super::access_backfill_progress(&summary).as_deref(),
+            Some("12 rows copied, 3 sessions and 4 grants linked to their consumers so far")
         );
     }
 

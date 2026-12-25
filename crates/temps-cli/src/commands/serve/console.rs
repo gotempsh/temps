@@ -73,6 +73,7 @@ use temps_projects::ProjectsPlugin;
 use temps_providers::ProvidersPlugin;
 use temps_proxy::ProxyPlugin;
 use temps_queue::QueuePlugin;
+use temps_registry_logins::RegistryLoginsPlugin;
 use temps_revenue::RevenuePlugin;
 use temps_sandbox::plugin::SandboxPlugin;
 use temps_screenshots::ScreenshotsPlugin;
@@ -1263,8 +1264,11 @@ fn bootstrap_cloud_enrollment_from_env(
     // by the audit plugin, and a build without one must still be able to
     // enroll -- the missing trail is reported loudly inside the task.
     let audit_logger = service_context.get_service::<dyn temps_core::AuditLogger>();
+    let security_destination =
+        service_context.get_service::<dyn temps_core::security_events::CloudSecurityDestination>();
 
     Some(tokio::spawn(async move {
+        let link_audit_service = cloud_service.clone();
         let already_linked_service = cloud_service.clone();
         let apply_backend_url_service = cloud_service.clone();
         let enroll_service = cloud_service.clone();
@@ -1302,9 +1306,20 @@ fn bootstrap_cloud_enrollment_from_env(
             move || async move {
                 match &link_audit {
                     Some(audit_logger) => {
+                        // Usually `false`, on a first boot. An instance linked
+                        // again after a disconnect may have approved Cloud.
+                        let receives_security_events = match security_destination {
+                            Some(destination) => {
+                                temps_cloud::CloudSecurityRecipient::new(destination)
+                                    .receives(link_audit_service.feature_switches())
+                                    .await
+                            }
+                            None => false,
+                        };
                         temps_cloud::record_link_connected_audit(
                             audit_logger.as_ref(),
                             CloudEnrollmentActor::UnattendedBootstrap,
+                            receives_security_events,
                         )
                         .await;
                     }
@@ -2145,6 +2160,9 @@ pub struct ConsoleApiParams {
     /// further objects to the shared-slot pattern without their own review.
     pub project_ip_gate_slot: Arc<temps_core::ProjectIpGateSlot>,
     pub request_policy_gate_slot: Arc<temps_core::RequestPolicyGateSlot>,
+    /// What this process knows about where it runs, for the topology status
+    /// (ADR-134). Built by the caller, the only code that knows the role.
+    pub control_plane_process: Arc<temps_core::topology::ControlPlaneProcess>,
     /// Resolver address published by the proxy-owned DNS listener. The
     /// deployer reads this slot for each new container and never assumes that
     /// an enabled setting means a listener actually started.

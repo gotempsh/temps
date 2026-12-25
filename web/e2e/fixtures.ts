@@ -335,7 +335,8 @@ export function servicesListBody(
 /**
  * An empty, well-formed answer to what the console's shell asks on every
  * page: the sidebar's projects and groups, the health and icon it shows
- * beside the open service, and the header's operations.
+ * beside the open service, the header's operations, and the rules the
+ * banner above it warns about.
  *
  * A spec that stubs every request with one default body asks this first, so
  * the shell renders as it does on an install with nothing in it. A body of
@@ -359,5 +360,6 @@ export function emptyShellBody(url: URL): unknown {
     path === '/deployments/latest-media'
   )
     return { projects: {} }
+  if (path === '/settings/unenforced-rules') return { rules: [] }
   return undefined
 }

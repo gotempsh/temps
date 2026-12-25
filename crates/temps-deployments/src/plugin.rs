@@ -313,6 +313,8 @@ impl TempsPlugin for DeploymentsPlugin {
             // phase two.
             RequiredService::of::<temps_workload_egress::EgressRecordingService>(),
             RequiredService::of::<temps_workload_egress::local::LocalEgressRecorder>(),
+            // Registered by startup before any plugin.
+            RequiredService::of::<temps_core::CredentialLimitsSlot>(),
         ]
     }
 
@@ -358,6 +360,11 @@ impl TempsPlugin for DeploymentsPlugin {
                 .get_service::<dyn temps_core::telemetry::TelemetryReporter>()
                 .unwrap_or_else(|| Arc::new(temps_core::telemetry::NoopTelemetryReporter));
 
+            // The accounts that pull private images.
+            let registry_logins = context
+                .require_service::<temps_registry_logins::RegistryLoginService>()
+                as Arc<dyn temps_registry_logins::RegistryCredentialSource>;
+
             // Create DeploymentService
             let deployment_service = Arc::new(DeploymentService::new(
                 db.clone(),
@@ -370,6 +377,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 image_builder.clone(),
                 encryption_service.clone(),
                 host_policy.clone(),
+                registry_logins.clone(),
             ));
             // Wire telemetry for deploy-funnel events (rollback_triggered).
             deployment_service.set_telemetry(telemetry.clone());
@@ -471,10 +479,16 @@ impl TempsPlugin for DeploymentsPlugin {
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
 
             // Create DeploymentTokenService for cron secret retrieval
+            // This instance backs the token routes, so the tokens somebody
+            // makes through it follow the limits in the slot startup
+            // registered.
             let deployment_token_service = Arc::new(
                 crate::services::deployment_token_service::DeploymentTokenService::new(
                     db.clone(),
                     encryption_service.clone(),
+                )
+                .with_credential_limits(
+                    context.require_service::<temps_core::CredentialLimitsSlot>(),
                 ),
             );
             // Register so other plugins (e.g. workspace) can resolve it via the service registry.
@@ -747,6 +761,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 docker_handle,
                 context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
                 host_policy.clone(),
+                registry_logins.clone(),
             ));
 
             // Wire SourceMapService for auto-capture during deployments (optional)
@@ -1101,6 +1116,14 @@ impl TempsPlugin for DeploymentsPlugin {
                 context.require_service::<temps_monitoring::AlarmService>(),
             ))
             .spawn(context.require_service::<dyn temps_core::JobQueue>());
+            // Every other failed deployment notifies through the alarm
+            // service, as the notification preferences ask.
+            std::sync::Arc::new(crate::services::DeploymentFailureAlarms::new(
+                context.require_service::<sea_orm::DatabaseConnection>(),
+                context.require_service::<temps_monitoring::AlarmService>(),
+                context.require_service::<temps_notifications::NotificationPreferencesService>(),
+            ))
+            .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
             // Runs after every plugin has registered its services, so this
             // is the first point at which an optional DeploymentGate (e.g.
@@ -1111,6 +1134,24 @@ impl TempsPlugin for DeploymentsPlugin {
                     *slot.write().await = Some(gate);
                     tracing::debug!("Deployment gate wired into job processor");
                 }
+            }
+
+            // An optional last check on images (e.g. from a plugin verifying
+            // signatures). These start containers from a project's image: the
+            // workflow for ordinary deploys, DeploymentService for rollback
+            // and promotion, the cron scheduler for `job` runs.
+            if let Some(admission) =
+                context.get_service::<dyn temps_deployer::image_admission::ImageAdmission>()
+            {
+                context
+                    .require_service::<WorkflowExecutionService>()
+                    .set_image_admission(admission.clone());
+                let deployments = context.require_service::<DeploymentService>();
+                deployments.set_image_admission(admission);
+                context
+                    .require_service::<crate::services::DatabaseCronConfigService>()
+                    .set_image_check(deployments);
+                tracing::debug!("Image admission wired into deployments");
             }
 
             // Wire the optional EE-provided SecretsManagerResolver into the
@@ -1571,6 +1612,7 @@ impl TempsPlugin for DeploymentsPlugin {
             metrics_store,
             failure_report_service,
             sensitive_action_authorizer,
+            approval_gate: temps_auth::ApprovalGate::from_context(context),
         });
 
         // Traefik label discovery is an operator-level, host-scoped feature
@@ -1638,6 +1680,21 @@ impl TempsPlugin for DeploymentsPlugin {
                     .get_service::<dyn temps_core::ProjectAccessChecker>(),
             }));
 
+        // ADR-134: which roles run on which machines. The serve bootstrap
+        // registers the process facts; without them (an embedded or test
+        // context) the status reports each of them as unknown.
+        let topology_routes = handlers::topology::configure_routes().with_state(Arc::new(
+            handlers::topology::TopologyAppState {
+                topology_service: Arc::new(temps_nodes::services::topology::TopologyService::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    temps_core::policy_or_default(
+                        context.get_service::<temps_core::LocalWorkloadPolicy>(),
+                    ),
+                    context.get_service::<temps_core::topology::ControlPlaneProcess>(),
+                )),
+            },
+        ));
+
         let compose_placement_routes = handlers::compose_placement::configure_routes().with_state(
             Arc::new(handlers::compose_placement::ComposePlacementAppState {
                 placement_service: Arc::new(
@@ -1702,6 +1759,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 })),
             )
             .merge(compose_placement_routes)
+            .merge(topology_routes)
             // The environment's own URLs and authorization over the
             // recording service every workload kind shares.
             .merge(handlers::egress_recording::routes().with_state(Arc::new(
@@ -1710,6 +1768,19 @@ impl TempsPlugin for DeploymentsPlugin {
                         context.require_service::<sea_orm::DatabaseConnection>(),
                         context.require_service::<temps_workload_egress::EgressRecordingService>(),
                     )),
+                    audit_service: context.require_service::<dyn temps_core::AuditLogger>(),
+                    project_access_checker:
+                        context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+                },
+            )))
+            // How the environment's deployments receive credentials (ADR-137).
+            .merge(handlers::credential_delivery::routes().with_state(Arc::new(
+                handlers::credential_delivery::CredentialDeliveryAppState {
+                    service: Arc::new(
+                        crate::services::credential_delivery::EnvironmentCredentialDeliveryService::new(
+                            context.require_service::<sea_orm::DatabaseConnection>(),
+                        ),
+                    ),
                     audit_service: context.require_service::<dyn temps_core::AuditLogger>(),
                     project_access_checker:
                         context.get_service::<dyn temps_core::ProjectAccessChecker>(),
@@ -1774,7 +1845,10 @@ impl TempsPlugin for DeploymentsPlugin {
                 <handlers::workload_placement::WorkloadPlacementApiDoc as UtoimaOpenApi>::openapi(),
                 <handlers::workload_volumes::WorkloadVolumesApiDoc as UtoimaOpenApi>::openapi(),
                 compose_placement_schema,
+                <handlers::topology::TopologyApiDoc as UtoimaOpenApi>::openapi(),
                 <handlers::egress_recording::EnvironmentEgressApiDoc as UtoimaOpenApi>::openapi(),
+                <handlers::credential_delivery::CredentialDeliveryApiDoc as UtoimaOpenApi>::openapi(
+                ),
             ],
         ))
     }

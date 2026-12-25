@@ -152,17 +152,15 @@ A backup you have never restored is a hope, not a backup. Before you rely on it:
 ## Secure accounts {{ anchor: true, id: 'accounts' }}
 
 - **MFA.** Any account, `admin` or `user`, can enroll a TOTP authenticator from its **Account** page and receives eight single-use recovery codes. A recovery code works in place of an authenticator code, including at sign-in, so keep them somewhere other than the phone. Users with MFA must verify again for sensitive actions such as creating API keys, assigning roles, resetting passwords, deleting backups or restoring services. The API answers `428` with `STEP_UP_REQUIRED` until they do. A verification lasts five minutes.
-- **Lost authenticator and recovery codes.** An admin can remove another account's MFA from **Settings → Users**: open the user's menu and choose **Reset MFA** (`DELETE /api/users/{user_id}/mfa`). The user's authenticator and recovery codes stop working, every session they have is signed out, and they sign in with their password and enroll again. Their password, roles and API keys are unchanged, and the reset is recorded in the audit log as `ADMIN_MFA_RESET`. An admin cannot reset their own MFA this way. If you are the only admin, run `temps reset-admin-password --clear-mfa` on the server instead (see [Troubleshooting](/docs/troubleshooting)).
-- **Require MFA for admins.** Once every admin has enrolled, turn on `require_mfa_for_admins`. Password logins by Admin users without MFA are then rejected. The setting is not in the console yet. Set it through the settings API with an admin API key:
-
-  ```bash
-  curl -X PUT https://temps.example.com/api/settings \
-    -H "Authorization: Bearer $TEMPS_API_KEY" \
-    -H "Content-Type: application/json" \
-    -d '{"require_mfa_for_admins": true}'
-  ```
-
-  It applies to password logins only. SSO logins rely on your identity provider's MFA. While it is on, an admin whose MFA was reset cannot sign in with a password until they enroll again: they have to sign in through SSO, or you turn the setting off until they have enrolled. `temps reset-admin-password --clear-mfa` turns it off for you.
+- **Lost authenticator and recovery codes.** An admin can remove another account's MFA from **Settings → Users**: open the user's menu and choose **Reset MFA** (`DELETE /api/users/{user_id}/mfa`). The user's authenticator and recovery codes stop working, every session they have is signed out, and they sign in with their password and enroll again. Their password, roles and API keys are unchanged, and the reset is recorded in the audit log as `ADMIN_MFA_RESET`. An admin cannot reset their own MFA this way. While both rules below are on, the only admin who has MFA cannot be reset either: turn one of them off first. If you are the only admin, run `temps reset-admin-password --clear-mfa` on the server instead (see [Troubleshooting](/docs/troubleshooting)).
+- **Require MFA from everybody.** Turn on **Everybody** under **Settings → Security → Second factor**, or run `temps settings apply require_mfa_for_all_users=true`. It is off by default. Set up a second factor for your own account first: the server refuses to turn it on otherwise. The switch shows how many people have none yet. From then on:
+  - The sessions of whoever has no second factor stop working, and they set one up at the next sign-in, right after the password. The sessions are suspended, not deleted: if you turn the rule off before one expires, it works again. To end them for good, sign the person out from **Settings → Users**. The account cannot be used until the code is confirmed. The same applies to single sign-on, so people who already confirm a sign-in at your identity provider also set one up in Temps.
+  - People who have a second factor notice nothing.
+  - API keys, deployment tokens and existing CLI logins keep working. A new `temps login` in the browser needs a console session, so it needs the second factor too.
+  - An app that people reach through a Temps sign-in keeps the visits it already accepted, for up to 12 hours.
+- **Require MFA from admins before they sign in.** **Administrators, before they sign in** (`require_mfa_for_admins`) is stricter: a password sign-in by an admin without MFA is refused, not turned into a setup. Turn it on once every admin has enrolled. Admins who use single sign-on set up the second factor at the next sign-in. With both on, admins follow this rule and everybody else the one above. While it is on, an admin whose MFA was reset cannot sign in with a password until they enroll again: they sign in through SSO, or you turn the setting off until they have enrolled.
+- **Nobody can sign in.** `temps reset-admin-password --clear-mfa` on the server removes the admin's second factor and turns off `require_mfa_for_admins`. If everybody needs MFA, the admin sets up a new one at the next password sign-in.
+- **Second-person approvals.** With two or more administrators, turn on **Settings → Approvals** so that creating a project, changing where its code comes from, deploying by hand to a protected environment, and changes to accounts and sign-in wait for a second administrator. Look through the administrators, their API keys and your identity providers first: an account that exists before approvals are turned on counts as a second person. If only one administrator is left, see [Troubleshooting](/docs/troubleshooting).
 - **Single sign-on.** To manage access from an identity provider, add an OIDC provider under **Settings → Authentication**.
 - **Least privilege.** Accounts are either `admin` or `user`. Give admin only to the people who run the instance, use [Teams](/docs/teams) to limit which projects `user` accounts can change, and remove accounts when people leave. See [Manage team access](/docs/manage-team-access).
 - **Initial admin.** For unattended installs, supply the first admin password through `TEMPS_ADMIN_PASSWORD_FILE` rather than a command-line flag. It must be 8 to 128 characters and contain an uppercase letter, a lowercase letter, a digit and a special character.
@@ -174,7 +172,7 @@ A backup you have never restored is a hope, not a backup. Before you rely on it:
 
 - **One key per integration.** Keys are shown once at creation. Temps stores only a hash and the first characters (`tk_` prefix).
 - **Least privilege.** Use the `reader` or `api_reader` role for read-only integrations, or the `custom` role with only the permissions a pipeline needs. A key can never be granted permissions its creator does not have.
-- **Expiry.** Keys expire after 365 days unless you set another `expires_at`. Prefer shorter lifetimes for CI keys.
+- **Expiry.** Keys expire after 90 days unless you set another `expires_at`. Prefer shorter lifetimes for CI keys.
 - **Rotate and revoke.** Rotate a key with `POST /api/api-keys/{id}/rotate`, or deactivate it, from **Settings → API Keys**. Each key's page shows when it was last used, so you can find and remove unused ones.
 - **Deployment tokens.** Each project gets an automatically generated token, injected into its containers as `TEMPS_API_TOKEN`. It has full access to that project and does not expire. Treat it as a secret of the application, and rotate it from the project's deployment tokens if it leaks.
 
@@ -254,6 +252,24 @@ cosign verify "ghcr.io/gotempsh/temps@$digest" \
 ```
 
 Pin deployments to the verified digest to avoid a floating tag changing between verification and use. This does not retrofit signatures onto older releases, or cover the separately published sandbox, daemon and preview-gateway images.
+
+## Review or mirror the images Temps runs {{ anchor: true, id: 'platform-images' }}
+
+Each release carries a fixed list of the database and helper images it downloads, with the digest of each. List them before you install, or from a running server:
+
+```bash
+temps images                        # on the server: one reference per line, needs no database or Docker
+temps images --json                 # the same, with what each image is for
+bunx @temps-sdk/cli platform images # from your workstation
+```
+
+The console shows the same list under **Settings > Version**. To fill a registry you control, pull each reference and push it there, or use a tool that copies every architecture, such as `skopeo copy --all`.
+
+Filling a registry does not make Temps pull from it: Temps always asks for exactly the references on the list. To avoid a download while a service starts, pull the listed references on each server beforehand. To serve the images from your own registry, configure it as a mirror in the Docker daemon (`registry-mirrors`, which covers images from Docker Hub only).
+
+A new container of a managed service runs the digest on this list, even if the tag in its configuration has moved since. Upgrading Temps does not recreate existing services. If the host already holds a newer build of a database image under the same tag, Temps keeps using that build, because an older one may not be able to read data the newer one wrote. An image you chose yourself, by another tag or from another registry, is not on the list and is pulled as you wrote it.
+
+A worker uses the list of the Temps version it runs. While the control plane and a worker run different versions, their digests can differ, and a worker from before this list existed pulls by tag. Run `temps images` on the worker to see its own list, and upgrade the workers to make them agree.
 
 ## Resolve client IPs behind a reverse proxy
 

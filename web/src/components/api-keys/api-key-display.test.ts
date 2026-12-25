@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import {
   apiKeyExpiryTone,
+  apiKeyNotes,
+  apiKeyCanActivate,
+  apiKeyCanDeactivate,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
   msUntilApiKeyExpiry,
@@ -62,7 +65,62 @@ test('expired outranks expiring soon, and only flagged keys are highlighted', ()
 test('role and permission labels read as words', () => {
   expect(apiKeyRoleLabel('admin')).toBe('Admin')
   expect(apiKeyRoleLabel('platform_admin')).toBe('Platform admin')
+  expect(apiKeyRoleLabel('vault_launcher')).toBe('Agent vault access')
   expect(apiKeyRoleLabel('custom')).toBe('Custom')
   expect(permissionCountLabel(1)).toBe('1 permission')
   expect(permissionCountLabel(161)).toBe('161 permissions')
+})
+
+test('a revoked agent key is not offered for reactivation', () => {
+  expect(apiKeyCanActivate({ is_active: false, role_type: 'custom' })).toBe(
+    true
+  )
+  expect(
+    apiKeyCanActivate({ is_active: false, role_type: 'vault_launcher' })
+  ).toBe(false)
+  expect(apiKeyCanActivate({ is_active: true, role_type: 'custom' })).toBe(
+    false
+  )
+})
+
+test('an agent key is never offered a reversible deactivation', () => {
+  expect(apiKeyCanDeactivate({ is_active: true, role_type: 'custom' })).toBe(
+    true
+  )
+  expect(
+    apiKeyCanDeactivate({ is_active: true, role_type: 'vault_launcher' })
+  ).toBe(false)
+  expect(apiKeyCanDeactivate({ is_active: false, role_type: 'custom' })).toBe(
+    false
+  )
+})
+
+describe('apiKeyNotes', () => {
+  const key = { outside_limits: false, unused: false, expires_at: null }
+
+  test('says nothing about a key within the limits', () => {
+    expect(apiKeyNotes(key)).toEqual([])
+  })
+
+  test('says why a key is outside the limits', () => {
+    expect(apiKeyNotes({ ...key, outside_limits: true })).toEqual([
+      'Never expires',
+    ])
+    expect(
+      apiKeyNotes({
+        ...key,
+        outside_limits: true,
+        expires_at: '2030-01-01T00:00:00Z',
+      })
+    ).toEqual(['Lives longer than allowed now'])
+  })
+
+  test('says how long a key has gone unused', () => {
+    expect(apiKeyNotes({ ...key, unused: true }, 90)).toEqual([
+      'Not used for 90 days',
+    ])
+    expect(apiKeyNotes({ ...key, unused: true })).toEqual([
+      'Not used for a long time',
+    ])
+  })
 })
