@@ -1955,6 +1955,16 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         loaded
     }
 
+    /// The settings as last read, however long ago, without waiting: for a
+    /// caller that cannot. `None` before the first read and right after a
+    /// change, until something reads them again.
+    pub fn last_read_settings(&self) -> Option<Arc<AppSettings>> {
+        self.settings_snapshot
+            .load()
+            .as_ref()
+            .map(|cached| Arc::clone(&cached.settings))
+    }
+
     /// The cached snapshot, if it is younger than [`SETTINGS_CACHE_TTL`].
     fn fresh_settings(&self) -> Option<Arc<AppSettings>> {
         self.settings_snapshot

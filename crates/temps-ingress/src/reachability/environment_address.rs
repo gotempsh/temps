@@ -90,6 +90,9 @@ struct CachedAddress {
     /// When the addresses it was judged from were read. A judgment made
     /// from an older reading never replaces it.
     gathered_at: Instant,
+    /// The preview domain it was judged under. Another one renames every
+    /// environment, and the old name stops opening at once.
+    preview_domain: String,
     address: EnvironmentAddress,
 }
 
@@ -102,7 +105,7 @@ impl AddressCache {
     /// of an environment can overlap (a deployment going live during a
     /// monitor check) and the older one can finish last: what it says is
     /// returned to its caller, and never replaces the newer answer here.
-    fn remember(&self, address: &EnvironmentAddress, gathered_at: Instant) {
+    fn remember(&self, address: &EnvironmentAddress, preview_domain: &str, gathered_at: Instant) {
         let Ok(mut cache) = self.0.lock() else {
             return;
         };
@@ -131,17 +134,27 @@ impl AddressCache {
             CachedAddress {
                 at: Instant::now(),
                 gathered_at,
+                preview_domain: preview_domain.to_string(),
                 address: address.clone(),
             },
         );
     }
 
-    /// The address when it was judged within `ttl`.
-    fn within(&self, environment_id: i32, ttl: Duration) -> Option<EnvironmentAddress> {
+    /// The address when it was judged within `ttl` and, when the preview
+    /// domain is known, under that one.
+    fn within(
+        &self,
+        environment_id: i32,
+        ttl: Duration,
+        preview_domain: Option<&str>,
+    ) -> Option<EnvironmentAddress> {
         let cache = self.0.lock().ok()?;
         cache
             .get(&environment_id)
-            .filter(|cached| cached.at.elapsed() < ttl)
+            .filter(|cached| {
+                cached.at.elapsed() < ttl
+                    && preview_domain.is_none_or(|domain| domain == cached.preview_domain)
+            })
             .map(|cached| cached.address.clone())
     }
 }
@@ -439,7 +452,8 @@ impl EnvironmentAddressService {
         // A judgment the recorder dropped as older than the last one taken
         // is returned to its caller and kept nowhere.
         if taken {
-            self.cache.remember(&address, gathered_at);
+            self.cache
+                .remember(&address, &settings.preview_domain, gathered_at);
         }
         Ok(address)
     }
@@ -539,12 +553,21 @@ impl EnvironmentAddresses for EnvironmentAddressService {
         project_id: i32,
         environment_id: i32,
     ) -> Result<EnvironmentAddress, EnvironmentAddressError> {
-        if let Some(address) = self.cache.within(environment_id, ADDRESS_TTL) {
+        // Settings that cannot be read now do not make the address wrong.
+        let settings = self.reachability.deps.config.settings().await.ok();
+        let preview_domain = settings.as_ref().map(|s| s.preview_domain.as_str());
+        if let Some(address) = self
+            .cache
+            .within(environment_id, ADDRESS_TTL, preview_domain)
+        {
             return Ok(address);
         }
         let _turn = self.turns.of(environment_id).lock_owned().await;
         // Judged by another caller while this one waited for the turn.
-        if let Some(address) = self.cache.within(environment_id, ADDRESS_TTL) {
+        if let Some(address) = self
+            .cache
+            .within(environment_id, ADDRESS_TTL, preview_domain)
+        {
             return Ok(address);
         }
         self.judge_in_turn(project_id, environment_id)
@@ -553,7 +576,12 @@ impl EnvironmentAddresses for EnvironmentAddressService {
     }
 
     fn cached(&self, environment_id: i32) -> Option<EnvironmentAddress> {
-        self.cache.within(environment_id, LISTED_TTL)
+        let settings = self.reachability.deps.config.last_read_settings();
+        self.cache.within(
+            environment_id,
+            LISTED_TTL,
+            settings.as_ref().map(|s| s.preview_domain.as_str()),
+        )
     }
 
     async fn deployment_completed(
@@ -642,25 +670,36 @@ mod tests {
             warning: None,
             reach: None,
         };
+        const DOMAIN: &str = "localho.st";
         let cache = AddressCache::default();
         let older = Instant::now();
         let newer = older + Duration::from_millis(5);
         // The check that read the addresses last finishes first.
-        cache.remember(&address(None), newer);
+        cache.remember(&address(None), DOMAIN, newer);
         // The one that read them earlier finishes afterwards: not kept.
-        cache.remember(&address(Some("No DNS record exists yet.")), older);
-        let kept = cache.within(9, ADDRESS_TTL).expect("an address");
+        cache.remember(&address(Some("No DNS record exists yet.")), DOMAIN, older);
+        let kept = cache.within(9, ADDRESS_TTL, None).expect("an address");
         assert_eq!(kept.no_address_reason, None);
         // The next judgment replaces it, and so does one from the same
         // reading.
-        cache.remember(&address(Some("The tunnel is down.")), newer);
-        let kept = cache.within(9, LISTED_TTL).expect("an address");
+        cache.remember(&address(Some("The tunnel is down.")), DOMAIN, newer);
+        let kept = cache
+            .within(9, LISTED_TTL, Some(DOMAIN))
+            .expect("an address");
         assert_eq!(
             kept.no_address_reason.as_deref(),
             Some("The tunnel is down.")
         );
-        assert!(cache.within(9, Duration::ZERO).is_none(), "its age counts");
-        assert!(cache.within(10, ADDRESS_TTL).is_none());
+        assert!(
+            cache.within(9, Duration::ZERO, None).is_none(),
+            "its age counts"
+        );
+        assert!(cache.within(10, ADDRESS_TTL, None).is_none());
+        // Every environment is named for the preview domain: under another
+        // one, what was judged is about a name that no longer opens.
+        assert!(cache
+            .within(9, LISTED_TTL, Some("192-168-1-20.sslip.io"))
+            .is_none());
     }
 
     #[tokio::test]
