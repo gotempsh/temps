@@ -1284,6 +1284,54 @@ mod tests {
         );
     }
 
+    /// A refused read of the deployment, or of the list it is looked for in,
+    /// leaves the outcome unknown and gives the API's explanation. A 403 also
+    /// says what the token needs; a 401 is about the token itself.
+    #[tokio::test]
+    async fn a_refused_read_says_what_the_token_needs() {
+        use axum::http::StatusCode;
+
+        let client = reqwest::Client::new();
+        for status in [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED] {
+            let problem = serde_json::json!({
+                "title": "Refused",
+                "detail": "d".repeat(600),
+            });
+            let api = serve(
+                axum::Router::new().fallback(move || async move { (status, axum::Json(problem)) }),
+            )
+            .await;
+            let deployment = wait_for_deployment(&client, &api, "tk_test", 2, 7, 20).await;
+            let list = wait_for_triggered_deployment(&client, &api, "tk_test", 2, 3, 6, 20).await;
+            for (result, started, advice) in [
+                (
+                    deployment,
+                    "Deployment 7 was started, but its status could not be read",
+                    "An older Temps server also refuses it to an API key limited to one environment",
+                ),
+                (
+                    list,
+                    "The pipeline was triggered, but the deployments of project 2 could not be read",
+                    "an API key limited to one environment may not: use a key for the whole project",
+                ),
+            ] {
+                let error = result.expect_err("a refused read ends the wait");
+                assert!(error.is::<OutcomeUnknown>(), "{error}");
+                let message = error.to_string();
+                let answer = format!("{started}: the API answered {status}: {}", "d".repeat(400));
+                assert!(message.starts_with(&answer), "{message}");
+                assert!(!message.contains(&"d".repeat(401)), "{message}");
+                for part in ["needs the deployments:read permission", advice] {
+                    assert_eq!(
+                        message.contains(part),
+                        status == StatusCode::FORBIDDEN,
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A 401 whose body stalls is still a 401: the status ends the wait at
     /// once with the refusal, instead of the stalled body turning it into a
     /// retry that runs out the timeout and reports the deployment unreadable.
