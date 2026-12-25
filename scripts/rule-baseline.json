@@ -279,7 +279,7 @@
     },
     "temps-notifications": {
       "files_over_3000_lines": 1,
-      "reqwest_client_own_tls": 2
+      "reqwest_client_own_tls": 1
     },
     "temps-observability": {
       "lazy_error_variants": 1
