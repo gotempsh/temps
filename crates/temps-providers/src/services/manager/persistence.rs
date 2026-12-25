@@ -4,7 +4,7 @@
 //! Service row persistence, name and container reservation, and data-
 //! preservation guards.
 
-use crate::externalsvc::{ExternalService, ServiceConfig, ServiceType};
+use crate::externalsvc::{port_util, ExternalService, ServiceConfig, ServiceType};
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
@@ -13,6 +13,19 @@ use sea_orm::{
 };
 use std::collections::HashMap;
 use temps_entities::{external_services, service_members};
+use tracing::debug;
+
+/// The host ports a service is to have, against the ones its container is
+/// published on.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PublishedHostPorts {
+    /// The container is on every one of them.
+    Match,
+    /// It is not, so it has to be replaced to move there. Says which and how.
+    Differ(String),
+    /// There is no container to read them from, or its bindings are unclear.
+    Unknown,
+}
 
 impl ExternalServiceManager {
     /// A service's parameters as the encrypted JSON its `config` column
@@ -30,6 +43,75 @@ impl ExternalServiceManager {
             .map_err(|e| ExternalServiceError::InternalError {
                 reason: format!("Failed to encrypt config: {}", e),
             })
+    }
+
+    /// How the host ports in `parameters` compare with the ones `service`'s
+    /// existing local container is published on. Read-only.
+    pub(super) async fn published_host_ports(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> PublishedHostPorts {
+        // A worker's container is not on this daemon, and Temps never replaces
+        // an imported one.
+        if service.node_id.is_some()
+            || service.topology == "cluster"
+            || parameters.contains_key("container_name")
+        {
+            return PublishedHostPorts::Unknown;
+        }
+        let Ok(service_type) = ServiceType::from_str(&service.service_type) else {
+            return PublishedHostPorts::Unknown;
+        };
+        let (Ok(docker), Ok(instance)) = (
+            self.require_docker(),
+            self.create_service_instance_for_parameters(
+                service.name.clone(),
+                service_type,
+                parameters,
+            ),
+        ) else {
+            return PublishedHostPorts::Unknown;
+        };
+        let container = instance.get_docker_container_name();
+        let inspected = match docker
+            .inspect_container(
+                &container,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(inspected) => inspected,
+            Err(error) => {
+                debug!(
+                    service_id = service.id,
+                    container = %container,
+                    error = %error,
+                    "Could not read the host ports of the service's container"
+                );
+                return PublishedHostPorts::Unknown;
+            }
+        };
+        let port = |key: &str| {
+            parameters
+                .get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+        };
+        let api_port = format!("{}/tcp", instance.get_docker_internal_port());
+        // Only RustFS publishes a console, on the one port it can have.
+        let desired = [
+            (api_port.as_str(), port("port")),
+            ("9001/tcp", port("console_port")),
+        ];
+        let host_config = inspected.host_config.as_ref();
+        if let Some(drift) = port_util::host_port_drift(host_config, &desired) {
+            PublishedHostPorts::Differ(drift)
+        } else if port_util::publishes_host_ports(host_config, &desired) {
+            PublishedHostPorts::Match
+        } else {
+            PublishedHostPorts::Unknown
+        }
     }
 
     /// Refuse a change that recreates `service`'s local container with
