@@ -454,7 +454,8 @@ export class BlobClient {
     }
 
     // Remove /api/blob/ prefix if present
-    if (path.startsWith('/api/blob/')) {
+    const isBlobUrl = path.startsWith('/api/blob/');
+    if (isBlobUrl) {
       path = path.substring('/api/blob/'.length);
     }
 
@@ -466,7 +467,7 @@ export class BlobClient {
     // Remove project_id prefix if present (e.g., "10/example/file.txt" -> "example/file.txt")
     // The URL format from server is /api/blob/{project_id}/{pathname}
     const slashIndex = path.indexOf('/');
-    if (slashIndex > 0) {
+    if (isBlobUrl && slashIndex > 0) {
       const potentialProjectId = path.substring(0, slashIndex);
       // Check if it's a numeric project ID
       if (/^\d+$/.test(potentialProjectId)) {
