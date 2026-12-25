@@ -546,6 +546,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         "changes who can access the platform; a prompt injection could escalate privilege",
         &[
             "add_team_member",
+            "apply_egress_proposal",
             "approve_shield_proposal",
             "create_ip_access_control",
             "create_platform_shield_entry",

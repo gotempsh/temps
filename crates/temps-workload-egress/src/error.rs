@@ -86,6 +86,27 @@ pub enum EgressRecordingError {
         source: OtelError,
     },
 
+    #[error(
+        "No allow-list can be proposed for {noun} {id}: address rules do not decide what a \
+         {noun} reaches"
+    )]
+    NoAddressRules { noun: &'static str, id: String },
+
+    #[error("Invalid destination for {noun} {id}: {reason}")]
+    InvalidDestination {
+        noun: &'static str,
+        id: String,
+        reason: String,
+    },
+
+    #[error("network policy of {noun} {id}: {source}")]
+    Policy {
+        noun: &'static str,
+        id: String,
+        #[source]
+        source: temps_network_policy::NetworkPolicyError,
+    },
+
     #[error("database error while {operation}: {source}")]
     Database {
         operation: &'static str,

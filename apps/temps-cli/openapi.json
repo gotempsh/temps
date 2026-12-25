@@ -8396,6 +8396,47 @@
         ],
         "type": "object"
       },
+      "ApplyEgressProposalRequest": {
+        "additionalProperties": false,
+        "description": "The destinations to allow, picked from a proposal.",
+        "properties": {
+          "destinations": {
+            "description": "1 to 200.",
+            "items": {
+              "$ref": "#/components/schemas/DestinationToAllow"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "destinations"
+        ],
+        "type": "object"
+      },
+      "ApplyEgressProposalResponse": {
+        "properties": {
+          "already_allowed": {
+            "description": "How many of the destinations a rule already allowed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created": {
+            "description": "The rules this created.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkPolicyRuleResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "created",
+          "already_allowed"
+        ],
+        "type": "object"
+      },
       "ApplyHostnameModeRequest": {
         "description": "Request to apply a hostname mode (recompute + optional DNS sync).",
         "properties": {
@@ -29432,6 +29473,35 @@
         ],
         "type": "object"
       },
+      "DestinationToAllow": {
+        "additionalProperties": false,
+        "description": "A destination to allow, as the proposal listed it.",
+        "properties": {
+          "address": {
+            "example": "203.0.113.7",
+            "type": "string"
+          },
+          "host": {
+            "description": "Kept as the rule's description. Does not decide what is allowed.",
+            "example": "api.example.com",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "example": 443,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address",
+          "port"
+        ],
+        "type": "object"
+      },
       "DetectionConfig": {
         "description": "The typed detector definition stored (as jsonb) in\n`metric_alert_rules.detection_config`.\n\nToday only [`DetectionConfig::Static`] is evaluable; the other variants are\nschema-present (so the SDK/UI and storage are already future-shaped) but\nrejected by [`DetectionConfig::validate`] until their evaluator lands. Each is\nthen enabled code-only, with no schema migration.",
         "oneOf": [
@@ -34762,6 +34832,76 @@
           "failed"
         ],
         "type": "string"
+      },
+      "EgressProposal": {
+        "description": "What a workload was recorded connecting to, as an allow-list to review.",
+        "properties": {
+          "destinations": {
+            "description": "Most used first.",
+            "items": {
+              "$ref": "#/components/schemas/ProposedDestination"
+            },
+            "type": "array"
+          },
+          "egress_profile": {
+            "description": "The workload's egress profile now: `open`, `restricted` or `none`.\nAllow rules matter only once it is `restricted`.",
+            "example": "open",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recording": {
+            "description": "Recording is on now.",
+            "type": "boolean"
+          },
+          "recording_since": {
+            "description": "Since when, when known.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "subject_kind": {
+            "example": "deployment",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "More destinations were recorded than are listed.",
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/ProposalWarning"
+            },
+            "type": "array"
+          },
+          "window_start": {
+            "description": "Only connections after this are listed.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject_kind",
+          "subject_id",
+          "recording",
+          "window_start",
+          "egress_profile",
+          "destinations",
+          "truncated",
+          "warnings"
+        ],
+        "type": "object"
       },
       "EgressRecordingNode": {
         "description": "Whether one node the workload runs on can record.",
@@ -73757,6 +73897,84 @@
           "property",
           "bucket_size",
           "items"
+        ],
+        "type": "object"
+      },
+      "ProposalWarning": {
+        "description": "Something the operator must know before relying on a proposal.",
+        "properties": {
+          "code": {
+            "description": "`recording_off`, `recording_not_working`, `recording_short`,\n`recording_start_unknown`, `node_not_recording`, `storage_full`,\n`list_truncated`, `changing_addresses`, `denied_by_rules`,\n`not_enforced`, `https_only` or `recording_and_restricting`.",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ProposedDestination": {
+        "description": "One destination the workload connected to.",
+        "properties": {
+          "address": {
+            "description": "The address it connected to. Null when the record carries none: the\ndestination is listed, and cannot be applied.",
+            "example": "203.0.113.7",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "already_allowed": {
+            "description": "An allow rule of the workload already covers it.",
+            "type": "boolean"
+          },
+          "connections": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "host": {
+            "description": "The host it asked for. Null when it connected to an address directly.",
+            "example": "api.example.com",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host_addresses": {
+            "description": "How many addresses `host` was seen at in this window. More than one\nusually means the address will change again.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "port": {
+            "description": "The port. Null when the record carries none: the destination cannot\nbe applied.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "connections",
+          "first_seen",
+          "last_seen",
+          "already_allowed",
+          "host_addresses"
         ],
         "type": "object"
       },
@@ -160696,6 +160914,251 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Network Policy"
+        ]
+      }
+    },
+    "/network-policy/subjects/{subject_kind}/{subject_id}/egress-proposal": {
+      "get": {
+        "description": "The destinations a workload was recorded connecting to, most used first,\neach with whether a rule already allows it, and what the list may be\nmissing (`warnings`). Changes nothing. Only an environment\n(`deployment`) has one.",
+        "operationId": "get_egress_proposal",
+        "parameters": [
+          {
+            "description": "`deployment` (an environment)",
+            "in": "path",
+            "name": "subject_kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Environment id",
+            "in": "path",
+            "name": "subject_id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many days of recorded connections to look at. Default and\nmaximum 30.",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EgressProposal"
+                }
+              }
+            },
+            "description": "The proposed allow-list"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unknown workload kind"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Instance administrators only"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such workload"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Address rules do not decide what this kind reaches"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The recorded connections cannot be read, or this kind is not recorded"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Propose an allow-list from recorded connections",
+        "tags": [
+          "Network Policy"
+        ]
+      },
+      "post": {
+        "description": "Adds one egress allow rule per destination that no rule allows yet, all\nor none. The workload's profile is not changed: the rules restrict\nnothing until its egress is set to `restricted`.",
+        "operationId": "apply_egress_proposal",
+        "parameters": [
+          {
+            "description": "`deployment` (an environment)",
+            "in": "path",
+            "name": "subject_kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Environment id",
+            "in": "path",
+            "name": "subject_id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyEgressProposalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyEgressProposalResponse"
+                }
+              }
+            },
+            "description": "What was added"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid destination, or none or too many"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Instance administrators only"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such workload"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Address rules do not decide what this kind reaches"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Allow chosen destinations",
         "tags": [
           "Network Policy"
         ]
