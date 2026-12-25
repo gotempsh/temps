@@ -3,6 +3,7 @@
 
 use super::tests::{environment_with_deployment, setup_test_env};
 use super::*;
+use sea_orm::sea_query::OnConflict;
 use temps_entities::deployment_tokens::MANAGED_TELEMETRY;
 
 fn choose(
