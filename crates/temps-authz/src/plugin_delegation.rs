@@ -130,6 +130,7 @@ impl Permission {
             | Permission::SandboxesRead
             | Permission::SandboxesWrite
             | Permission::SandboxesExec
+            | Permission::SandboxesRuntimeEnvironment
             | Permission::WebSocketProxyConnect => {
                 PluginReadAccess::Never("Command execution, sandboxes and tunnels")
             }

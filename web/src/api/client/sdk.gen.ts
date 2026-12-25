@@ -19336,6 +19336,9 @@ export const resumeSandbox = <ThrowOnError extends boolean = false>(options: Opt
 /**
  * Issue the same scoped service variables used by a deployment runtime for
  * the project attached to this sandbox.
+ *
+ * Needs `sandboxes:runtime_environment` (or `secrets:read`) on top of running
+ * commands in the sandbox, and a role on its project that includes it.
  */
 export const sandboxIssueRuntimeEnvironment = <ThrowOnError extends boolean = false>(options: Options<SandboxIssueRuntimeEnvironmentData, ThrowOnError>): RequestResult<SandboxIssueRuntimeEnvironmentResponses, SandboxIssueRuntimeEnvironmentErrors, ThrowOnError> => (options.client ?? client).post<SandboxIssueRuntimeEnvironmentResponses, SandboxIssueRuntimeEnvironmentErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

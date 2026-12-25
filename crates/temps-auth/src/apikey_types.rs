@@ -86,6 +86,9 @@ impl PermissionInfo {
             Permission::ClusterCaRotate => {
                 "Rotate the cluster certificate authority and revoke outstanding worker enrollments (interactive Admin session with MFA required; machine credentials are rejected)"
             }
+            Permission::SandboxesRuntimeEnvironment => {
+                "Give a workspace the connection settings of its project's databases and storage"
+            }
             // Add descriptions for any new permissions
             _ => "Permission for this resource",
         }
