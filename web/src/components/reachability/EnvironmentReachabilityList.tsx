@@ -40,6 +40,7 @@ import {
   insideExtent,
   insideUrl,
   isInternalAddress,
+  isPrivateAudience,
 } from '@/lib/reachability'
 import {
   isEnvironmentSettled,
@@ -88,6 +89,9 @@ const isLocalOnly = (address: AddressReachability) =>
   (isLocalOnlyAddress(address.address) ||
     insideExtent(address) === 'this_computer')
 
+const failedInside = (address: AddressReachability) =>
+  address.state !== 'reachable' && address.internal?.state === 'not_reachable'
+
 /**
  * What an address's badges say. Reachable is said with how far it reaches,
  * and only after Temps opened it; that it was public and no longer is comes
@@ -104,6 +108,8 @@ function addressBadges(address: AddressReachability) {
   if (address.lost_internet_at)
     return opens ? [LOST_INTERNET_BADGE, opens] : [LOST_INTERNET_BADGE]
   if (opens) return [opens]
+  // Temps tried it on its own computer and it did not open there either.
+  if (failedInside(address)) return [STATE_BADGES.not_reachable]
   // Only for the computer Temps runs on, and nobody was given another way
   // in: not a failure, nothing was set up yet.
   if (isLocalOnly(address))
@@ -114,7 +120,7 @@ function addressBadges(address: AddressReachability) {
       },
     ]
   if (isInternalAddress(address)) return [INTERNAL_BADGE]
-  if (address.state === 'reachable' && address.audience === 'private')
+  if (address.state === 'reachable' && isPrivateAudience(address.audience))
     return [
       {
         label: addressExtentLabel(address) ?? STATE_BADGES.reachable.label,
@@ -481,6 +487,9 @@ function AddressRow({
   const inside = insideExtent(address)
   const internal =
     !address.lost_internet_at && (isInternalAddress(address) || !!inside)
+  // What stops it on this server (the listener, the certificate) comes
+  // before another way in, which would not fix it.
+  const fix = failedInside(address) ? address.internal?.action : undefined
   return (
     <li className="flex items-start gap-3 px-3 py-2.5 text-sm">
       <div className="min-w-0 flex-1 space-y-1">
@@ -488,6 +497,8 @@ function AddressRow({
           <AddressLink
             address={address.address}
             href={inside && insideUrl(address)}
+            // From another computer the name leads to that computer.
+            linked={isOnServerComputer() || !isLocalOnly(address)}
           />
           {addressBadges(address).map((badge) => (
             <Badge key={badge.label} variant={badge.variant}>
@@ -501,11 +512,14 @@ function AddressRow({
         {address.state !== 'reachable' && (
           <p className="text-muted-foreground">{address.reason}</p>
         )}
+        {fix && (
+          <AddressAction action={fix} makeReachableHref={makeReachableHref} />
+        )}
         {address.action && address.state !== 'reachable' && (
           <AddressAction
             action={address.action}
             makeReachableHref={makeReachableHref}
-            secondary={internal}
+            secondary={internal || !!fix}
           />
         )}
         {address.state === 'reachable' &&
