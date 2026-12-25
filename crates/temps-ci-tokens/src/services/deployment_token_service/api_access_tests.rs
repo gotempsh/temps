@@ -70,7 +70,80 @@ fn a_feature_is_stored_under_the_name_it_is_sent_with() {
     }
 }
 
-/// A project nobody touched behaves as before: full access.
+/// A new project's deployments get no API token until somebody chooses, and
+/// can still send telemetry. Choosing gives them one, and full access as the
+/// instance's default gives it to the projects created from then on.
+#[tokio::test]
+async fn a_new_project_starts_without_a_token_unless_the_default_says_otherwise() {
+    use temps_entities::{projects, settings};
+    let Some((db, service, before)) = setup_test_env().await else {
+        return;
+    };
+    let new_project = |slug: &'static str| {
+        let mut project: projects::ActiveModel = before.clone().into();
+        project.id = sea_orm::ActiveValue::NotSet;
+        project.slug = Set(slug.to_string());
+        project.insert(db.db.as_ref())
+    };
+    let project = new_project("closed-by-default").await.unwrap();
+    let environment = environment_with_deployment(&db, project.id, "production")
+        .await
+        .0
+        .id;
+    let access = service.deployment_api_access(project.id).await.unwrap();
+    assert_eq!(access.mode, DeploymentApiAccess::NoToken);
+    assert!(access.permissions.is_empty());
+    let deploy = || service.get_or_create_deployment_token(project.id, Some(environment), None);
+    assert!(matches!(
+        deploy().await.unwrap(),
+        DeploymentTokenForDeploy::TurnedOff
+    ));
+    assert!(
+        issued(
+            service
+                .get_or_create_telemetry_token(project.id, environment)
+                .await
+                .unwrap()
+        )
+        .can_write_telemetry
+    );
+
+    service
+        .set_deployment_api_access(
+            project.id,
+            choose(
+                DeploymentApiAccess::Features,
+                &[DeploymentApiFeature::Flags],
+            ),
+        )
+        .await
+        .unwrap();
+    let token = issued(deploy().await.unwrap());
+    assert_eq!(
+        permissions(&service, project.id, token.token_id).await,
+        ["flags:read", "events:write"]
+    );
+
+    settings::Entity::insert(settings::ActiveModel {
+        id: Set(1),
+        data: Set(serde_json::json!({ "default_deployment_api_access": "full" })),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::column(settings::Column::Id)
+            .update_column(settings::Column::Data)
+            .to_owned(),
+    )
+    .exec_without_returning(db.db.as_ref())
+    .await
+    .unwrap();
+    let opened = new_project("opened-on-purpose").await.unwrap();
+    let access = service.deployment_api_access(opened.id).await.unwrap();
+    assert_eq!(access.mode, DeploymentApiAccess::Full);
+}
+
+/// A project from before the choice behaves as before: full access.
 #[tokio::test]
 async fn a_project_that_never_chose_has_full_access() {
     let Some((db, service, project)) = setup_test_env().await else {

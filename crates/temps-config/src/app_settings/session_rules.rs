@@ -20,6 +20,12 @@ pub const SESSION_IDLE_MINUTES_MIN: u32 = 5;
 /// Longest configurable idle limit: 7 days.
 pub const SESSION_IDLE_MINUTES_MAX: u32 = 7 * 24 * 60;
 
+/// No token for the deployments of a new project: an administrator, or the
+/// project itself, says what they need.
+pub(super) fn default_deployment_api_access() -> DeploymentApiAccess {
+    DeploymentApiAccess::NoToken
+}
+
 pub(super) fn default_session_lifetime_hours() -> u32 {
     DEFAULT_SESSION_LIFETIME_HOURS
 }
@@ -54,13 +60,12 @@ pub(super) fn readable_sign_in_rules(settings: &serde_json::Value) -> AppSetting
             .unwrap_or_default()
     };
     AppSettings {
-        // Dropping this would let an unrelated save give every new project's
-        // deployments full access again. A name nobody knows is full access,
-        // as the trigger on `projects` reads it.
+        // A choice that is itself unreadable is the closed one, as the
+        // trigger on `projects` reads it.
         default_deployment_api_access: settings
             .get("default_deployment_api_access")
             .and_then(|access| DeploymentApiAccess::deserialize(access).ok())
-            .unwrap_or_default(),
+            .unwrap_or_else(default_deployment_api_access),
         session_lifetime_hours: match settings.get("session_lifetime_hours") {
             None | Some(serde_json::Value::Null) => default_session_lifetime_hours(),
             Some(hours) => hours

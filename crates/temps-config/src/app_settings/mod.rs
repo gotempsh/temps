@@ -43,7 +43,7 @@ pub use otel_backup::{
     MAX_BACKUP_EXECUTOR_MAX_CONCURRENT,
 };
 pub use security_headers::SecurityHeadersSettings;
-use session_rules::default_session_lifetime_hours;
+use session_rules::{default_deployment_api_access, default_session_lifetime_hours};
 pub use session_rules::{
     DEFAULT_SESSION_LIFETIME_HOURS, SESSION_IDLE_MINUTES_MAX, SESSION_IDLE_MINUTES_MIN,
     SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
@@ -387,11 +387,12 @@ pub struct AppSettings {
     pub require_mfa_for_all_users: bool,
 
     /// What the deployments of a project created from now on may do in the
-    /// Temps API, until the project chooses for itself. `full`, the default,
-    /// is what every project had before the choice existed. A trigger on
-    /// `projects` reads it from the stored settings row, by this name.
-    /// Projects that exist are not changed.
-    #[serde(default)]
+    /// Temps API, until the project chooses for itself. `none`, the default,
+    /// gives them no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from
+    /// the stored settings row, by this name, and takes a missing one as
+    /// `none` too. Projects that exist are not changed: one from before the
+    /// choice existed keeps full access.
+    #[serde(default = "default_deployment_api_access")]
     pub default_deployment_api_access: DeploymentApiAccess,
     /// How long a console session lasts after sign-in, in hours. Applies to
     /// sessions issued after a change; existing sessions keep the expiry
@@ -2738,7 +2739,7 @@ impl Default for AppSettings {
             setup_complete: false,
             require_mfa_for_admins: false,
             require_mfa_for_all_users: false,
-            default_deployment_api_access: DeploymentApiAccess::Full,
+            default_deployment_api_access: default_deployment_api_access(),
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             session_idle_minutes: None,
             require_mfa_for_sensitive_actions: false,

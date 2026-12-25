@@ -34,7 +34,7 @@ Temps supports several ways to deploy from CI:
 | **Static bundle** | You build static files in CI and upload a zip/tar.gz | `POST /projects/{id}/environments/{id}/deploy/static` |
 | **Git trigger** | You want Temps to build from source but triggered by your CI (not by a webhook) | `POST /projects/{id}/trigger-pipeline` |
 
-All endpoints require an API token. Generate one from **Settings > API Keys** in the dashboard, or use the per-project deployment token available in your environment variables as `TEMPS_API_TOKEN`.
+All endpoints require an API token. Generate one from **Settings > API Keys** in the dashboard.
 
 ---
 

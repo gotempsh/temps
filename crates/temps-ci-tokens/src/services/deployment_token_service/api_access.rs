@@ -5,8 +5,9 @@
 //! token their telemetry travels with.
 //!
 //! A project chooses between no API token, one limited to the features it
-//! uses, and full access. A project that never chose has full access. The
-//! choice applies to the token its running deployments already hold as well as
+//! uses, and full access. A new project starts with the instance's default,
+//! no token unless changed; one without a stored choice, from before there was
+//! any, has full access. The choice applies to the token its running deployments already hold as well as
 //! to the ones minted later. It changes what a token may do and never whether
 //! it is active, so a token its owner revoked stays revoked.
 
@@ -121,7 +122,9 @@ pub struct DeploymentApiFeatureInfo {
 pub struct DeploymentApiAccessResponse {
     pub project_id: i32,
     pub mode: DeploymentApiAccess,
-    /// `false` while nobody has chosen, which means full access.
+    /// `false` for a project without a stored choice, which has full access:
+    /// one from before the choice existed, or created while full access was
+    /// the default for new projects.
     pub chosen: bool,
     /// The features chosen. Empty unless `mode` is `features`.
     pub features: Vec<DeploymentApiFeature>,

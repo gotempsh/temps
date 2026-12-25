@@ -7,9 +7,9 @@
 //! `project_deployment_api_access` holds a project's choice. A project without
 //! a row has full access, as before, so nothing changes for the projects that
 //! exist when this runs. The insert trigger records the instance's default for
-//! projects created later, whichever code path creates them; with no default
-//! chosen, or one it does not know, it writes nothing and the new project has
-//! full access too.
+//! projects created later, whichever code path creates them: no token, unless
+//! an administrator chose another default. It writes no row only when that
+//! default is full access.
 //!
 //! `deployment_tokens.managed_purpose` marks a token Temps mints for one
 //! purpose: `telemetry` is the one the OTLP exporter of a deployment
@@ -53,11 +53,11 @@ impl MigrationTrait for Migration {
                 BEGIN
                     EXECUTE format(
                         'INSERT INTO %1$I.project_deployment_api_access (project_id, mode)
-                         SELECT $1, data::jsonb ->> ''default_deployment_api_access''
-                         FROM %1$I.settings
-                         WHERE id = 1
-                           AND data::jsonb ->> ''default_deployment_api_access''
-                               IN (''none'', ''features'')
+                         SELECT $1, CASE WHEN chosen.mode = ''features''
+                                         THEN ''features'' ELSE ''none'' END
+                         FROM (SELECT (SELECT data::jsonb ->> ''default_deployment_api_access''
+                                       FROM %1$I.settings WHERE id = 1) AS mode) AS chosen
+                         WHERE chosen.mode IS DISTINCT FROM ''full''
                          ON CONFLICT (project_id) DO NOTHING',
                         TG_TABLE_SCHEMA
                     ) USING NEW.id;
@@ -125,10 +125,11 @@ mod tests {
         .collect()
     }
 
-    /// Projects that exist keep full access, and so does a new one until the
-    /// instance's default says otherwise; an unknown default never stops a
-    /// project from being created. Applying it twice changes nothing, and
-    /// `down` takes the telemetry tokens with it and leaves the others.
+    /// Projects that exist keep full access. A new one gets no token until the
+    /// instance's default says otherwise, also with no settings stored, with
+    /// settings from before the default existed, and with a default this
+    /// release does not know. Applying it twice changes nothing, and `down`
+    /// takes the telemetry tokens with it and leaves the others.
     #[tokio::test]
     async fn only_new_projects_follow_the_default_and_down_keeps_other_tokens() {
         if !temps_test_utils::docker_available().await {
@@ -152,10 +153,12 @@ mod tests {
         db.execute_unprepared("INSERT INTO projects (id) VALUES (20)")
             .await
             .unwrap();
-        assert!(modes(db.as_ref()).await.is_empty());
+        assert_eq!(modes(db.as_ref()).await, [(20, "none".to_string())]);
 
         db.execute_unprepared(
-            r#"INSERT INTO settings VALUES (1, '{"default_deployment_api_access":"features"}');
+            r#"INSERT INTO settings VALUES (1, '{"preview_domain":"localho.st"}');
+               INSERT INTO projects (id) VALUES (25);
+               UPDATE settings SET data = '{"default_deployment_api_access":"features"}';
                INSERT INTO projects (id) VALUES (30);
                UPDATE settings SET data = '{"default_deployment_api_access":"none"}';
                INSERT INTO projects (id) VALUES (40);
@@ -166,7 +169,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let expected = vec![(30, "features".to_string()), (40, "none".to_string())];
+        let expected: Vec<(i32, String)> = [
+            (20, "none"),
+            (25, "none"),
+            (30, "features"),
+            (40, "none"),
+            (60, "none"),
+        ]
+        .map(|(id, mode)| (id, mode.to_string()))
+        .into();
         assert_eq!(modes(db.as_ref()).await, expected);
 
         db.execute_unprepared(

@@ -101,7 +101,7 @@ export function SecurityPage() {
       trusted_proxy_cidrs_text: '',
       block_unrouted_hosts: true,
       unrouted_allowed_hosts_text: '',
-      default_deployment_api_access: 'full',
+      default_deployment_api_access: 'none',
       session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
       require_mfa_for_all_users: false,
       require_mfa_for_admins: false,
@@ -190,7 +190,7 @@ export function SecurityPage() {
             settings.trusted_private_networks ?? []
           ).join('\n'),
           default_deployment_api_access:
-            settings.default_deployment_api_access ?? 'full',
+            settings.default_deployment_api_access ?? 'none',
           block_unrouted_hosts: settings.unrouted_hosts?.block ?? true,
           unrouted_allowed_hosts_text: (
             settings.unrouted_hosts?.allowed_hosts ?? []

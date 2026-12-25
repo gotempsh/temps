@@ -197,14 +197,16 @@ function AccessForm({
             {formState.errors.features.message}
           </p>
         )}
-        {formState.isDirty && cutOff.length > 0 && (
+        {cutOff.length > 0 && (
           <p
             role="status"
             className="text-sm text-amber-700 dark:text-amber-300"
           >
             This project uses{' '}
             {cutOff.map((feature) => API_FEATURES[feature].label).join(', ')},
-            which would stop working.
+            {formState.isDirty
+              ? ' which would stop working.'
+              : ' which its apps have no access to.'}
           </p>
         )}
         <div className="flex flex-wrap items-center gap-3">

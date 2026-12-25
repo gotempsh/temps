@@ -49,6 +49,11 @@ pub(crate) async fn setup_test_env(
         ..Default::default()
     };
     let project = project.insert(db.db.as_ref()).await.unwrap();
+    // As a project from before the choice of API access: full access.
+    temps_entities::project_deployment_api_access::Entity::delete_by_id(project.id)
+        .exec(db.db.as_ref())
+        .await
+        .unwrap();
 
     let encryption_service = Arc::new(EncryptionService::new(TEST_ENCRYPTION_KEY).unwrap());
 
