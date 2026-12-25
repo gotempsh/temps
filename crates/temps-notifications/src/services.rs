@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::delivery::{
-    BoundedProvider, Deadline, DeliveryTimeout, HttpLimits, CLOUD_DELIVERY_TIMEOUT,
-    CLOUD_PROVIDER_TYPE, DELIVERY_TIMEOUT, MAX_CONCURRENT_DELIVERIES, RECIPIENTS_TIMEOUT,
-    RESOLVE_TIMEOUT,
+    BoundedProvider, Deadline, DeliveryTimeout, HttpLimits, ADMIN_LOOKUP_TIMEOUT,
+    CLOUD_DELIVERY_TIMEOUT, CLOUD_PROVIDER_TYPE, DELIVERY_TIMEOUT, MAX_CONCURRENT_DELIVERIES,
+    RECIPIENTS_TIMEOUT, RESOLVE_TIMEOUT,
 };
 use crate::error::{
     config_parse_reason, retry_after, webhook_url_display, NotificationError, RequestFailure,
@@ -939,7 +939,7 @@ async fn pinned_webhook_http_client(
                 url: display.to_string(),
             }
         })?;
-        let addrs = resolve_webhook_host(domain, port, display, RESOLVE_TIMEOUT).await?;
+        let addrs = resolve_webhook_host(domain, port, display, limits.resolve()).await?;
         builder = builder.resolve_to_addrs(domain, &addrs);
     }
 
@@ -1787,7 +1787,7 @@ impl EmailProvider {
     async fn deliver(&self, notification: &Notification) -> Result<EmailDeliveryReport> {
         // Combine configured addresses and admin emails into a single list
         let mut all_recipients = self.to_addresses.clone();
-        all_recipients.extend(admin_addresses(&self.db).await);
+        all_recipients.extend(admin_addresses(&self.db, ADMIN_LOOKUP_TIMEOUT).await);
         self.deliver_to(notification, all_recipients).await
     }
 
@@ -1863,7 +1863,7 @@ impl EmailProvider {
                 Err(_) => report.invalid += 1,
             }
         }
-        session.finish().await;
+        session.finish();
 
         Ok(report)
     }
@@ -1981,10 +1981,11 @@ impl EmailProvider {
                 Ok(m) => m,
                 Err(e) => {
                     error!("Invalid transactional email recipient {}: {}", addr, e);
-                    last_err = Some(NotificationError::InvalidRecipient {
+                    let invalid = NotificationError::InvalidRecipient {
                         address: addr.clone(),
                         reason: e.to_string(),
-                    });
+                    };
+                    last_err = Some(invalid.unless_unconfirmed(last_err));
                     continue;
                 }
             };
@@ -2017,7 +2018,7 @@ impl EmailProvider {
                 }
             }
         }
-        session.finish().await;
+        session.finish();
 
         if delivered {
             Ok(())
@@ -2210,7 +2211,7 @@ impl EmailProvider {
         // is still a useful signal, so we report healthy without bouncing an
         // unaddressable email.
         let Some(recipient) = self.to_addresses.first() else {
-            session.finish().await;
+            session.finish();
             return Ok(true);
         };
         let to_mailbox = match recipient.parse::<Mailbox>() {
@@ -2221,7 +2222,7 @@ impl EmailProvider {
                     recipient, e
                 );
                 // The connection is fine; the misconfiguration is on the recipient list.
-                session.finish().await;
+                session.finish();
                 return Ok(true);
             }
         };
@@ -2293,7 +2294,7 @@ impl EmailProvider {
 
         match session.send(&message).await {
             Ok(()) => {
-                session.finish().await;
+                session.finish();
                 Ok(true)
             }
             Err(e) => {
@@ -2684,7 +2685,8 @@ impl NotificationProvider for WebhookProvider {
 }
 
 /// Send `notification` through every provider and count those that accepted it.
-/// `first_accepted` runs as soon as one has, while others may still be waiting.
+/// `first_accepted` runs as soon as one has, next to the sends still under way:
+/// their time runs on, so a slow database update must not stop their work.
 ///
 /// They run at the same time, so one that stalls until its timeout does not
 /// hold back the others, up to [`MAX_CONCURRENT_DELIVERIES`] of them.
@@ -2700,26 +2702,38 @@ async fn send_to_all(
     // Unordered, so that a finished send makes room at once. In order, it would
     // keep its place until every stalled one before it ended.
     let mut results = stream::iter(sends).buffer_unordered(MAX_CONCURRENT_DELIVERIES);
-    let mut first_accepted = Some(first_accepted);
+    let mut first_accepted = std::pin::pin!(first_accepted);
+    let mut update_runs = false;
+    let mut sending = true;
     let mut accepted = 0;
-    while let Some(result) = results.next().await {
-        match result {
-            Ok(()) => {
-                accepted += 1;
-                if let Some(first_accepted) = first_accepted.take() {
-                    first_accepted.await;
+    while sending || update_runs {
+        tokio::select! {
+            () = &mut first_accepted, if update_runs => update_runs = false,
+            result = results.next(), if sending => match result {
+                Some(Ok(())) => {
+                    accepted += 1;
+                    update_runs |= accepted == 1;
                 }
-            }
-            Err(e) => error!("Failed to send notification via provider: {}", e),
+                Some(Err(e)) => error!("Failed to send notification via provider: {}", e),
+                None => sending = false,
+            },
         }
     }
     accepted
 }
 
 /// The email addresses of the administrators, which every email provider
-/// also writes ordinary notifications to. Empty when they cannot be read.
-async fn admin_addresses(db: &DatabaseConnection) -> Vec<String> {
-    match admin_users(db).await {
+/// also writes ordinary notifications to. Empty when they cannot be read
+/// `within` the time allowed.
+async fn admin_addresses(db: &DatabaseConnection, within: std::time::Duration) -> Vec<String> {
+    let Ok(administrators) = tokio::time::timeout(within, admin_users(db)).await else {
+        error!(
+            "Reading the administrators' addresses took longer than {:?}; the notification goes to the configured recipients only",
+            within
+        );
+        return Vec::new();
+    };
+    match administrators {
         Ok(admin_users) => admin_users
             .into_iter()
             .map(|user| user.email)

@@ -293,6 +293,85 @@ async fn a_host_that_does_not_resolve_in_time_is_a_timeout() {
     assert!(!timeout.may_have_been_delivered);
 }
 
+/// The name is resolved before the request starts, so the limit on the request
+/// does not cover it.
+#[tokio::test]
+async fn a_provider_that_gives_up_soon_does_not_wait_longer_for_the_name() {
+    let limits = HttpLimits {
+        connect: StdDuration::ZERO,
+        request: LONG,
+    };
+    let url = "https://hooks.example.com";
+    let error = NotificationError::from(
+        pinned_webhook_http_client(url, url, limits)
+            .await
+            .unwrap_err(),
+    );
+    let timeout = timeout_of(&error);
+    assert_eq!(timeout.activity, "resolving the host of");
+    assert_eq!(timeout.limit, StdDuration::ZERO);
+    assert_eq!(HttpLimits::default().resolve(), RESOLVE_TIMEOUT);
+}
+
+/// A database that does not answer costs the administrators' copies, not the
+/// whole delivery, whose own limit would say the message may have arrived.
+#[tokio::test]
+async fn a_database_that_does_not_answer_leaves_the_administrators_out() {
+    let server = SilentServer::start().await;
+    let mut options = sea_orm::ConnectOptions::new(format!(
+        "postgres://temps@127.0.0.1:{}/temps?sslmode=disable",
+        server.port
+    ));
+    options.connect_lazy(true).acquire_timeout(LONG);
+    let db = sea_orm::Database::connect(options).await.unwrap();
+    let started = tokio::time::Instant::now();
+    assert!(admin_addresses(&db, SHORT).await.is_empty());
+    assert!(started.elapsed() < LONG / 2, "{:?}", started.elapsed());
+    assert_eq!(server.connections(), 1, "the database was asked");
+}
+
+/// The server confirmed the message. A caller whose time runs out while the
+/// server ignores the QUIT would count it as not confirmed and send it again.
+#[tokio::test]
+async fn a_confirmed_email_does_not_wait_for_the_goodbye() {
+    let stub = SmtpStub::start(&[Behaviour::StallOn("QUIT")]).await;
+    let provider = email_provider(
+        stub.port,
+        &["ops@example.com"],
+        SmtpLimits {
+            courtesy: LONG,
+            ..Default::default()
+        },
+    );
+    let alert = alert();
+    tokio::time::timeout(LONG / 2, provider.send(&alert))
+        .await
+        .expect("the goodbye is not waited for")
+        .expect("the server confirmed the message");
+    assert_eq!(stub.received(), ["ops@example.com"]);
+}
+
+/// A later address that cannot be written to says nothing about the earlier
+/// recipient, who may have the message.
+#[tokio::test]
+async fn an_invalid_address_does_not_hide_a_possible_delivery() {
+    let stub = SmtpStub::start(&[Behaviour::StallAfterMessage]).await;
+    let provider = email_provider(
+        stub.port,
+        &[],
+        SmtpLimits {
+            message: SHORT,
+            ..Default::default()
+        },
+    );
+    let recipients = ["a@example.com".to_string(), "not an address".to_string()];
+    let error = provider
+        .send_to(&recipients, "Reset your password", "Use this link", None)
+        .await
+        .unwrap_err();
+    assert!(timeout_of(&error).may_have_been_delivered);
+}
+
 #[test]
 fn a_webhook_timeout_outside_the_accepted_range_is_clamped() {
     for (stored, used) in [(0, 1), (30, 30), (999_999, MAX_WEBHOOK_TIMEOUT_SECS)] {
@@ -526,6 +605,28 @@ async fn an_acceptance_counts_while_another_provider_still_stalls() {
         .await
         .expect_err("one provider never answers");
     assert_eq!(accepted_first.load(Ordering::SeqCst), 1, "exactly once");
+}
+
+/// The update after the first acceptance writes to the database. The other sends
+/// go on while it does, and it is finished even when they end first.
+#[tokio::test(start_paused = true)]
+async fn the_update_after_an_acceptance_does_not_hold_up_the_other_sends() {
+    let server = CountingProvider::default();
+    let updated = AtomicUsize::new(0);
+    let providers: [&dyn NotificationProvider; 2] = [&server, &server];
+    let alert = alert();
+    let sending = send_to_all(&providers, &alert, async {
+        while server.now.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(SHORT).await;
+        }
+        tokio::time::sleep(SHORT).await;
+        updated.fetch_add(1, Ordering::SeqCst);
+    });
+    let accepted = tokio::time::timeout(LONG, sending)
+        .await
+        .expect("the second send goes on during the update");
+    assert_eq!(accepted, 2);
+    assert_eq!(updated.load(Ordering::SeqCst), 1);
 }
 
 /// Never answers.

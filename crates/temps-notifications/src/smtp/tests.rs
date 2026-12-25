@@ -86,7 +86,7 @@ async fn a_server_that_never_greets_times_out_once_for_all_recipients() {
     // The next recipient does not wait for the same silence again.
     let second = timed_out(within_test_limit(session.send(&message_to("b@example.com"))).await);
     assert_eq!(second, first);
-    session.finish().await;
+    session.finish();
     assert_eq!(stub.connections(), 1);
     stub.wait_for_closed(1).await;
 }
@@ -166,7 +166,7 @@ async fn silence_after_the_message_is_reported_as_possibly_delivered() {
     within_test_limit(session.send(&message_to("b@example.com")))
         .await
         .expect("the next recipient gets a new connection");
-    session.finish().await;
+    session.finish();
     assert_eq!(stub.received(), ["a@example.com", "b@example.com"]);
     assert_eq!(stub.connections(), 2);
 }
@@ -209,7 +209,7 @@ async fn an_accepted_message_does_not_wait_for_a_silent_goodbye() {
     within_test_limit(session.send(&message_to("a@example.com")))
         .await
         .expect("the server accepted the message");
-    within_test_limit(session.finish()).await;
+    session.finish();
     stub.wait_for_closed(1).await;
 }
 
@@ -223,7 +223,7 @@ async fn one_connection_serves_every_recipient_while_the_server_keeps_it() {
             .await
             .unwrap();
     }
-    session.finish().await;
+    session.finish();
     assert_eq!(stub.connections(), 1);
     assert_eq!(stub.received(), ["a@example.com", "b@example.com"]);
 
@@ -341,7 +341,7 @@ async fn messages_are_sent_over_an_encrypted_connection() {
                 .await
                 .unwrap_or_else(|error| panic!("{behaviour:?}: {error}"));
         }
-        within_test_limit(session.finish()).await;
+        session.finish();
         assert_eq!(stub.received(), ["a@example.com", "b@example.com"]);
         assert_eq!(stub.connections(), 1);
     }

@@ -31,13 +31,19 @@ use tracing::error;
 
 /// Longest a delivery through one provider may take, whatever its type. The
 /// limits below end a stalled delivery sooner; this one covers what they do
-/// not, such as the database query for the administrators' addresses.
+/// not.
 pub(crate) const DELIVERY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Longest a provider that sends one message per recipient spends on all of
 /// them. Shorter than [`DELIVERY_TIMEOUT`], so the recipients already served
 /// are counted before the whole delivery is given up.
 pub(crate) const RECIPIENTS_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Longest reading the administrators' addresses may take before an email goes
+/// to its other recipients only. Fits in [`DELIVERY_TIMEOUT`] together with
+/// [`RECIPIENTS_TIMEOUT`], so a stalled database is never reported as a message
+/// that may have been delivered.
+pub(crate) const ADMIN_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Longest a delivery through Temps Cloud may take. Its client makes up to
 /// three attempts of 10 seconds each, under one id Cloud accepts only once.
@@ -52,7 +58,8 @@ pub(crate) const CLOUD_PROVIDER_TYPE: &str = "Temps Cloud";
 /// soon as one of these ends, so they wait only when this many stall together.
 pub(crate) const MAX_CONCURRENT_DELIVERIES: usize = 16;
 
-/// Longest a destination's host name may take to resolve.
+/// Longest a destination's host name may take to resolve. A provider set to
+/// give up sooner does; see [`HttpLimits::resolve`].
 pub(crate) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Limits of one HTTP request to a provider.
@@ -73,6 +80,12 @@ impl HttpLimits {
             connect: (request / 2).min(Duration::from_secs(10)),
             request,
         }
+    }
+
+    /// How long the host name may take to resolve, which happens before the
+    /// request and is not covered by its limit.
+    pub fn resolve(&self) -> Duration {
+        self.connect.min(RESOLVE_TIMEOUT)
     }
 
     /// A client whose requests keep to these limits.

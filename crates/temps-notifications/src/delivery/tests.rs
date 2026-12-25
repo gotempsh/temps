@@ -109,8 +109,8 @@ fn provider_limits_fit_inside_the_limit_on_a_delivery() {
     let webhook = RESOLVE_TIMEOUT + Duration::from_secs(crate::services::MAX_WEBHOOK_TIMEOUT_SECS);
     assert!(webhook < DELIVERY_TIMEOUT);
     assert!(RESOLVE_TIMEOUT + http.request < DELIVERY_TIMEOUT);
-    assert!(smtp.delivery + smtp.courtesy < DELIVERY_TIMEOUT);
     assert!(RECIPIENTS_TIMEOUT < DELIVERY_TIMEOUT);
+    assert!(ADMIN_LOOKUP_TIMEOUT + smtp.delivery < DELIVERY_TIMEOUT);
     assert!(smtp.address < smtp.open);
     assert!(smtp.open + smtp.message < smtp.delivery);
 }

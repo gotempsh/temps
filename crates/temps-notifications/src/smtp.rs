@@ -222,11 +222,15 @@ impl SmtpSession<'_> {
         Ok(())
     }
 
-    /// Say goodbye to the server. What it answers no longer matters, so a
-    /// silent one only costs the short limit.
-    pub async fn finish(mut self) {
+    /// Say goodbye to the server, without waiting for it: what became of the
+    /// messages is known, and a caller whose own time runs out during the QUIT
+    /// would lose that. The task ends within the short limit.
+    pub fn finish(mut self) {
         if let Some(mut connection) = self.connection.take() {
-            let _ = tokio::time::timeout(self.mailer.limits.courtesy, connection.abort()).await;
+            let limit = self.mailer.limits.courtesy;
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(limit, connection.abort()).await;
+            });
         }
     }
 
