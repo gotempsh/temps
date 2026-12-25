@@ -269,15 +269,14 @@ async fn the_default_is_written_to_the_generated_override_only() {
                    restart: \"no\"\n  task:\n    image: example/web\n";
     let request = deploy_request(compose, "docker-compose.yml");
     let executor = disabled_executor(data.path().to_path_buf());
-    executor
+    let mut inputs = executor
         .write_compose_files(project.path(), &request, "generation")
         .await
         .unwrap();
 
-    let read = |name: &str| std::fs::read_to_string(project.path().join(name)).unwrap();
-    assert_eq!(read("docker-compose.yml"), compose);
+    assert_eq!(inputs.read("docker-compose.yml").unwrap(), compose);
     let generated: YamlValue =
-        yaml_serde::from_str(&read("docker-compose.temps-security.yml")).unwrap();
+        yaml_serde::from_str(&inputs.read("docker-compose.temps-security.yml").unwrap()).unwrap();
     let restart = |service: &str| generated["services"][service].get("restart").cloned();
     assert_eq!(
         restart("web"),
@@ -288,15 +287,11 @@ async fn the_default_is_written_to_the_generated_override_only() {
 
     // Written again once the images are known; the default must survive that.
     executor
-        .write_security_override(
-            project.path(),
-            &request,
-            &HashSet::from(["web".to_string()]),
-        )
+        .write_security_override(&mut inputs, &request, &HashSet::from(["web".to_string()]))
         .await
         .unwrap();
     let again: YamlValue =
-        yaml_serde::from_str(&read("docker-compose.temps-security.yml")).unwrap();
+        yaml_serde::from_str(&inputs.read("docker-compose.temps-security.yml").unwrap()).unwrap();
     assert_eq!(
         again["services"]["web"]["restart"].as_str(),
         Some(DEFAULT_RESTART_POLICY)

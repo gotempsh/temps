@@ -12,8 +12,9 @@ use temps_entities::compose_security::ComposeSecurityCheck as PolicyCheck;
 use tokio::io::AsyncReadExt;
 
 use super::diagnostics::sanitize_compose_diagnostic;
-use super::exec::isolated_docker_command;
+use super::inputs::ComposeInputs;
 use super::restart_default::RestartDefaults;
+use super::stop_hooks::ON_STOP_LABEL;
 use super::DEFAULT_RESTART_POLICY;
 use super::{
     ComposeError, ComposeExecutor, COMPOSE_CONFIG_TIMEOUT, COMPOSE_SERVICE_MEMORY_LIMIT,
@@ -34,20 +35,15 @@ fn compose_entry(key: &str, value: &str) -> Value {
 }
 
 impl ComposeExecutor {
-    pub(super) async fn detect_image_owned_init_services(
-        &self,
-        project_dir: &Path,
+    /// The model Compose makes of `inputs`, with every override applied.
+    pub(super) async fn resolved_model(
+        inputs: &ComposeInputs,
         project_name: &str,
-        compose_file: &str,
         redact_values: &[String],
-    ) -> Result<HashSet<String>, ComposeError> {
-        let mut cmd = isolated_docker_command();
-        cmd.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut cmd, project_dir, compose_file);
+    ) -> Result<YamlValue, ComposeError> {
+        let mut cmd = inputs.command(project_name);
         cmd.arg("config")
-            .current_dir(project_dir)
-            .env("PWD", project_dir.to_string_lossy().to_string());
-        cmd.kill_on_drop(true)
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(ComposeError::Io)?;
@@ -142,9 +138,18 @@ impl ComposeExecutor {
                 ),
             });
         }
+        Ok(resolved)
+    }
 
+    pub(super) async fn detect_image_owned_init_services(
+        &self,
+        resolved: &YamlValue,
+        project_name: &str,
+        redact_values: &[String],
+    ) -> Result<HashSet<String>, ComposeError> {
+        let services = resolved.get("services").and_then(YamlValue::as_mapping);
         let mut services_by_image = HashMap::<String, Vec<String>>::new();
-        for (name, definition) in services {
+        for (name, definition) in services.into_iter().flatten() {
             let (Some(service), Some(image)) = (
                 name.as_str(),
                 definition.get("image").and_then(YamlValue::as_str),
@@ -282,7 +287,7 @@ impl ComposeExecutor {
             let mut service_map = Mapping::new();
             service_map.insert(
                 Value::String("env_file".to_string()),
-                Value::Sequence(vec![Value::String(env_file.to_string())]),
+                Value::Sequence(vec![Value::String(env_file.replace('$', "$$"))]),
             );
 
             // Every value written here is escaped (`$` as `$$`): Compose
@@ -933,11 +938,12 @@ impl ComposeExecutor {
         &self,
         compose_content: &str,
         labels: &HashMap<String, String>,
+        on_stop: &HashMap<String, String>,
     ) -> String {
         // Reuse the same service parsing logic
         let services = self.parse_service_names_yaml(compose_content);
 
-        if services.is_empty() || labels.is_empty() {
+        if services.is_empty() {
             return String::new();
         }
 
@@ -950,6 +956,13 @@ impl ComposeExecutor {
             }
             // Per-service label: the compose service name
             override_yaml.push_str(&format!("      sh.temps.service: \"{}\"\n", service));
+            // Set even when it is empty, so the user's file cannot. A JSON
+            // string is a YAML one; Compose interpolates it.
+            let on_stop =
+                serde_json::Value::from(on_stop.get(service).cloned().unwrap_or_default())
+                    .to_string()
+                    .replace('$', "$$");
+            override_yaml.push_str(&format!("      {ON_STOP_LABEL}: {on_stop}\n"));
         }
 
         override_yaml

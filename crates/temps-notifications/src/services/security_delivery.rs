@@ -51,9 +51,9 @@ pub(super) const LAST_CLOUD_NOTICE_TIMEOUT: std::time::Duration =
 /// Exchange Online refuses a fourth.
 pub(super) const SECURITY_EMAIL_CONCURRENCY: usize = 3;
 
-/// How long a refused message waits before its second try. A connection that
-/// has just sent one goes back to its pool in the meantime, so the second try
-/// uses it instead of asking the server for another.
+/// How long a refused message waits before its second try. The server notices
+/// in the meantime that the connections of the finished messages are closed,
+/// and has room for another.
 const SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Longest wait a server may ask for and still get a second try after it. The
@@ -431,13 +431,9 @@ pub(super) async fn mail_each(
     within: std::time::Duration,
     notification: &Notification,
 ) -> SentToEach {
-    // Each sender has a connection pool of its own, so that one given up on
-    // takes its connection with it.
-    let open = || {
-        let mut sender = email.clone();
-        sender.initialize_mailer(email.db.clone())?;
-        Ok(sender)
-    };
+    // Every message is sent over a connection of its own, which is closed with
+    // it, also when it is given up on.
+    let open = || Ok(email.clone());
     send_to_each(mailboxes, within, open, |sender, mailbox| async move {
         sender.send_only_to(notification, vec![mailbox]).await
     })

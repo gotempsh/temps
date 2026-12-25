@@ -17,6 +17,8 @@
 //!   that outlives the deployment checkout
 //! - `secrets`: materialising per-service secret files and their override
 //! - `files`: writing the compose files and env files Temps generates
+//! - `inputs`: the files one preparation passes to `docker compose`
+//! - `stop_hooks`: what a stack wants run when it stops
 //! - `resolve`: resolving and checking the effective configuration, and
 //!   snapshotting the files it includes or references
 //! - `normalize`: the narrowing rewrites applied before the policy judges a
@@ -39,6 +41,7 @@ mod fs_confinement;
 #[cfg(test)]
 mod host_policy_tests;
 mod images;
+mod inputs;
 mod lifecycle;
 mod normalize;
 mod overrides;
@@ -48,6 +51,7 @@ mod resolve;
 mod restart_default;
 mod secrets;
 mod security_policy;
+mod stop_hooks;
 mod support;
 #[cfg(test)]
 mod test_support;
@@ -58,11 +62,13 @@ pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
 pub use images::{StackImage, StackImagesError};
+pub use inputs::ComposeInputs;
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
 pub use readiness::ReadinessExpectations;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
 pub(crate) use restart_default::DEFAULT_RESTART_POLICY;
+pub(crate) use stop_hooks::ON_STOP_LABEL;
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
 };
@@ -523,13 +529,11 @@ pub struct ComposePortBinding {
 /// pass an arbitrary directory to `deploy_prepared` — it must come from the
 /// same preparation step that wrote the files to disk.
 pub struct PreparedComposeDeploy {
-    /// Resolved working directory (repo checkout when available, otherwise the
-    /// Temps data-dir project directory).
-    pub effective_dir: PathBuf,
+    /// What `docker compose up` is run with: the files the same preparation
+    /// wrote and validated.
+    pub inputs: ComposeInputs,
     /// Compose project name (e.g., `"temps-{project_id}-{env_id}"`).
     pub project_name: String,
-    /// Compose file name relative to `effective_dir`.
-    pub compose_file: String,
     /// Values to strip from diagnostic messages (secrets, env values, etc.).
     pub redact_values: Vec<String>,
     /// Deployment-scoped directory containing only this candidate's secrets.

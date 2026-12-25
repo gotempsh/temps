@@ -32,6 +32,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::binding::node_removal_ruleset;
+use crate::conntrack::Forget;
 use crate::nft::{removal_ruleset, TableName};
 
 /// Where the kernel says whether bridged frames reach netfilter.
@@ -64,6 +65,8 @@ pub enum NftError {
     Docker { operation: String, reason: String },
     #[error("building the nft helper image {image} failed: {reason}")]
     HelperImage { image: String, reason: String },
+    #[error("the tracked connections of restricted workloads on {location} could not be forgotten: {reason}")]
+    Connections { location: String, reason: String },
     #[error("nft on {location} did not finish within {timeout_secs}s")]
     Timeout { location: String, timeout_secs: u64 },
 }
@@ -94,6 +97,17 @@ pub trait NftExecutor: Send + Sync {
     /// VM), so a node that never enforced pays nothing for the check.
     async fn clear_leftover_tables(&self, table: &TableName) -> Result<(), NftError> {
         self.apply(&node_removal_ruleset(table)).await
+    }
+
+    /// Forgets the tracked connections `request` covers, so the rules just
+    /// applied judge them (see [`crate::conntrack`]). Returns how many.
+    ///
+    /// Fails where only a ruleset can be delivered, such as a Docker VM.
+    async fn forget_connections(&self, _request: Forget) -> Result<usize, NftError> {
+        Err(NftError::Connections {
+            location: self.location(),
+            reason: "its connection table is not reachable from here".to_string(),
+        })
     }
 
     /// Where the rules land, for logs and errors.
@@ -235,6 +249,18 @@ impl NftExecutor for HostNft {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    async fn forget_connections(&self, request: Forget) -> Result<usize, NftError> {
+        let failed = |reason: String| NftError::Connections {
+            location: self.location(),
+            reason,
+        };
+        tokio::task::spawn_blocking(move || crate::conntrack::forget(&request))
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .map_err(|e| failed(e.to_string()))
+    }
+
     fn location(&self) -> String {
         "this host".to_string()
     }
@@ -271,6 +297,10 @@ pub fn helper_image() -> String {
     let short: String = digest.chars().take(12).collect();
     format!("{HELPER_IMAGE}-{short}")
 }
+
+/// Marks the helper containers, so their own events never wake the enforcer
+/// that started them.
+pub(crate) const HELPER_LABEL: &str = "sh.temps.netpol.helper";
 
 static HELPER_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -436,7 +466,7 @@ impl DockerVmNft {
         let body = ContainerCreateBody {
             image: Some(image.to_string()),
             cmd: Some(cmd.iter().map(|s| s.to_string()).collect()),
-            labels: Some([("sh.temps.netpol.helper".to_string(), "1".to_string())].into()),
+            labels: Some([(HELPER_LABEL.to_string(), "1".to_string())].into()),
             host_config: Some(host_config),
             ..Default::default()
         };
