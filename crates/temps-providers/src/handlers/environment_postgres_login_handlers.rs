@@ -20,10 +20,10 @@ use temps_auth::{
     deny_deployment_token, permission_guard, project_permission_guard, project_scope_guard,
     AuthContext, RequireAuth,
 };
+use temps_core::detached_write::run_to_completion;
 use temps_core::{
-    error_builder::{forbidden, internal_server_error},
-    problemdetails::Problem,
-    AuditContext, AuditOperation, RequestMetadata,
+    error_builder::forbidden, problemdetails::Problem, AuditContext, AuditOperation,
+    RequestMetadata,
 };
 use utoipa::{OpenApi, ToSchema};
 
@@ -191,16 +191,11 @@ async fn set_environment_postgres_login(
     };
     // On its own task: a client that disconnects cannot stop it between the
     // change and its audit entry.
-    let change = set_and_audit(state, project_id, environment_id, request.enabled, context);
-    let login = tokio::spawn(change).await.map_err(|error| {
-        tracing::error!(project_id, environment_id, %error, "Changing the environment PostgreSQL login did not complete");
-        internal_server_error()
-            .detail(format!(
-                "Changing the PostgreSQL login of environment {environment_id} did not complete. \
-                 Check the setting and retry."
-            ))
-            .build()
-    })??;
+    let login = run_to_completion(
+        format!("change the PostgreSQL login of environment {environment_id}"),
+        set_and_audit(state, project_id, environment_id, request.enabled, context),
+    )
+    .await?;
     Ok(Json(login.into()))
 }
 
@@ -449,14 +444,17 @@ mod tests {
                 temps_entities::environment_postgres_login_settings::Model,
             >::new()]);
         let audit = SlowAudit::default();
-        let request = tokio::spawn(set_environment_postgres_login(
+        let mut request = tokio::spawn(set_environment_postgres_login(
             State(state(database, audit.clone())),
             RequireAuth(auth(Role::Admin)),
             Path((10, 20)),
             Extension(metadata()),
             Json(UpdateEnvironmentPostgresLoginRequest { enabled: false }),
         ));
-        audit.entered.notified().await;
+        tokio::select! {
+            () = audit.entered.notified() => {}
+            early = &mut request => panic!("answered before the audit: {early:?}"),
+        }
         request.abort();
         assert!(request.await.expect_err("aborted").is_cancelled());
         audit.release.notify_one();
