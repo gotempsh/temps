@@ -13,7 +13,7 @@ use sea_orm::{
 };
 use std::collections::HashMap;
 use temps_entities::{external_services, service_members};
-use tracing::debug;
+use tracing::warn;
 
 /// The host ports a service is to have, against the ones its container is
 /// published on.
@@ -82,12 +82,17 @@ impl ExternalServiceManager {
             .await
         {
             Ok(inspected) => inspected,
+            // Nothing was created yet: there is nothing to replace.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => return PublishedHostPorts::Unknown,
             Err(error) => {
-                debug!(
+                warn!(
                     service_id = service.id,
                     container = %container,
                     error = %error,
-                    "Could not read the host ports of the service's container"
+                    "Could not read the host ports of the service's container; a port it never \
+                     took will not be noticed"
                 );
                 return PublishedHostPorts::Unknown;
             }
