@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The per-request access log of vault credential use by sandboxes, and the
-//! two alarms counted from it (ADR-130 §4 and §5).
+//! two alarms counted from it (ADR-132 §4 and §5).
 //!
 //! The data plane on this host emits one audit event per request through the
 //! credential proxy. [`AccessLogShipper`] takes each batch off its batcher
@@ -26,10 +26,12 @@ pub use alerts::{
     AlarmSink, VaultAlarm, ALERT_WINDOW_SECS, DENIED_THRESHOLD, MAX_ALERT_KEYS, REJECTED_THRESHOLD,
 };
 pub use error::AccessLogError;
-pub use event::{sandbox_consumer_id, AccessEvent, DETAIL_ALLOWLIST, DROPPED_ACTION};
+pub use event::{
+    api_key_consumer_id, sandbox_consumer_id, AccessEvent, DETAIL_ALLOWLIST, DROPPED_ACTION,
+};
 pub use query::{
-    AccessLogService, VaultAccessEventList, VaultAccessEventQuery, VaultAccessEventResponse,
-    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
+    AccessLogCoverage, AccessLogService, VaultAccessEventList, VaultAccessEventQuery,
+    VaultAccessEventResponse, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
 };
 pub use resolve::GRANT_CACHE_CAPACITY;
 pub use writer::{AccessLogRuntime, AccessLogShipper, DropCounter, CHANNEL_BATCHES};

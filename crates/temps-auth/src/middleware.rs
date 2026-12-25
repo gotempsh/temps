@@ -97,7 +97,9 @@ pub async fn auth_middleware(
     );
 
     if let Some(auth) = &auth_context {
-        if let Err(problem) = temps_authz::enforce_api_key_path(auth, req.uri().path()) {
+        if let Err(problem) =
+            temps_authz::enforce_api_key_request(auth, req.method(), req.uri().path())
+        {
             return Ok(axum::response::IntoResponse::into_response(problem));
         }
     }
@@ -153,8 +155,19 @@ pub async fn extract_auth_from_request(
                 let token = auth_str.trim_start_matches("Bearer ");
 
                 // Try API key first (they have a specific format: tk_...)
-                if token.starts_with("tk_") || token.starts_with("tkp_") {
-                    match api_key_service.validate_api_key_with_scope(token).await {
+                if token.starts_with("tk_")
+                    || token.starts_with("tkp_")
+                    || token.starts_with(crate::apikey_service::AGENT_KEY_PREFIX)
+                {
+                    let peer = req
+                        .extensions()
+                        .get::<ConnectInfo<SocketAddr>>()
+                        .map(|connect| connect.0);
+                    let source = temps_core::client_ip::resolve_client_ip_addr(req.headers(), peer);
+                    match api_key_service
+                        .validate_api_key_with_scope(token, source)
+                        .await
+                    {
                         Ok(validated) => return Ok(validated.into_auth_context()),
                         Err(e) => {
                             // Logged so operators can tell `tk_` rejections from
@@ -251,6 +264,9 @@ async fn validate_session_cookie(
             // session", or a transient DB blip silently logs every active
             // user out and bounces them to the login screen.
             Err(crate::auth_service::AuthError::NotFound(_)) => return Ok(None),
+            // Nor is a session its owner must replace by signing in again and
+            // setting up the second factor everybody now needs.
+            Err(crate::auth_service::AuthError::MfaEnrolmentRequired { .. }) => return Ok(None),
             Err(e) => return Err(e.into()),
         }
     }

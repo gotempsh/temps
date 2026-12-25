@@ -27,9 +27,9 @@
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Query, Request, State,
+        Extension, Query, Request, State,
     },
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -42,8 +42,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use crate::sealed_requests::{SealedOpener, SealedRequestState};
 use temps_agent_core::error::AgentError;
 use temps_agent_core::OnEventCallback;
+use temps_core::sealed_request::{byte_channel_seal_path, SEALED_INPUT_HEADER};
 use temps_sandbox_providers::docker::SANDBOX_CONTAINER_LABEL;
 use temps_sandbox_providers::remote::{
     is_sandbox_handle, is_valid_sandbox_label, RemoteAliveResponse, RemoteByteChannel,
@@ -2004,6 +2006,7 @@ fn byte_channel_handle(sandbox: &str) -> SandboxHandle {
         (status = 400, description = "Not a sandbox", body = RemoteErrorBody),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Sandbox container does not exist", body = RemoteErrorBody),
+        (status = 409, description = "Sealed input was asked for and this node has no key to open it", body = RemoteErrorBody),
         (status = 500, description = "Opening the channel failed", body = RemoteErrorBody),
         (status = 503, description = "No Docker daemon on this node", body = RemoteErrorBody),
         (status = 504, description = "The guest did not answer the attach in time", body = RemoteErrorBody)
@@ -2012,10 +2015,22 @@ fn byte_channel_handle(sandbox: &str) -> SandboxHandle {
 )]
 pub async fn open_sandbox_byte_channel(
     State(state): HostState,
+    Extension(sealed): Extension<Arc<SealedRequestState>>,
     Query(query): Query<RemoteByteChannelQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let host = host(&state)?;
+    let opener = if query.sealed_input {
+        Some(
+            sealed
+                .key
+                .opener(&sealed.node_name)
+                .await
+                .map_err(|refusal| err(refusal.status(), refusal.to_string()))?,
+        )
+    } else {
+        None
+    };
     let handle = require_handle(host, byte_channel_handle(&query.sandbox)).await?;
     let attachment = match query.channel {
         RemoteByteChannel::Terminal => host.provider.attach_pty(&handle).await,
@@ -2042,10 +2057,16 @@ pub async fn open_sandbox_byte_channel(
     );
     let work_root = state.work_root.clone();
     let sandbox = handle.sandbox_name;
-    Ok(ws
+    let mut response = ws
         .max_message_size(BYTE_CHANNEL_MAX_FRAME)
-        .on_upgrade(move |socket| pump_byte_channel(socket, attachment, work_root, sandbox))
-        .into_response())
+        .on_upgrade(move |socket| pump_byte_channel(socket, attachment, opener, work_root, sandbox))
+        .into_response();
+    if query.sealed_input {
+        response
+            .headers_mut()
+            .insert(SEALED_INPUT_HEADER, HeaderValue::from_static("1"));
+    }
+    Ok(response)
 }
 
 /// Largest frame either side of a byte channel accepts. Terminal and
@@ -2055,10 +2076,13 @@ const BYTE_CHANNEL_MAX_FRAME: usize = 1024 * 1024;
 
 /// Pump one byte channel until either side ends it. When the control plane
 /// closes the socket the guest's stdin is shut, which ends the in-sandbox
-/// relay; when the guest side ends the socket is closed.
+/// relay; when the guest side ends the socket is closed. With an `opener`
+/// every frame from the control plane is sealed to this node: one that does
+/// not open ends the channel, and nothing of it reaches the guest.
 async fn pump_byte_channel(
     socket: WebSocket,
     attachment: temps_sandbox_providers::PtyAttachment,
+    opener: Option<SealedOpener>,
     work_root: PathBuf,
     sandbox: String,
 ) {
@@ -2071,10 +2095,28 @@ async fn pump_byte_channel(
         mut input,
     } = attachment;
 
+    let seal_path = byte_channel_seal_path(&sandbox);
+    // Ends with why the channel was refused, when a sealed frame did not open.
     let to_guest = async {
+        let mut refused = None;
         while let Some(message) = from_cp.next().await {
             match message {
-                Ok(WsMessage::Binary(bytes)) => {
+                Ok(WsMessage::Binary(frame)) => {
+                    let bytes = match &opener {
+                        None => frame,
+                        Some(opener) => match opener.open(&seal_path, &frame) {
+                            Ok(opened) => opened.into(),
+                            Err(error) => {
+                                tracing::warn!(
+                                    sandbox = %sandbox,
+                                    %error,
+                                    "Closed a sandbox byte channel: a sealed frame did not open"
+                                );
+                                refused = Some(error.to_string());
+                                break;
+                            }
+                        },
+                    };
                     if input.write_all(&bytes).await.is_err() {
                         break;
                     }
@@ -2085,6 +2127,7 @@ async fn pump_byte_channel(
             }
         }
         let _ = input.shutdown().await;
+        refused
     };
 
     let from_guest = async {
@@ -2111,9 +2154,18 @@ async fn pump_byte_channel(
         let _ = to_cp.send(WsMessage::Close(None)).await;
     };
 
-    tokio::select! {
-        _ = to_guest => {}
-        _ = from_guest => {}
+    let refused = tokio::select! {
+        refused = to_guest => refused,
+        _ = from_guest => None,
+    };
+    // Said to the control plane, which reports it to whoever opened the
+    // terminal: a channel that just ended reads as a lost connection, and the
+    // cause (this node's key is not the one on record) has a remedy.
+    if let Some(error) = refused {
+        if let Ok(text) = serde_json::to_string(&RemoteByteChannelError { error }) {
+            let _ = to_cp.send(WsMessage::Text(text.into())).await;
+        }
+        let _ = to_cp.send(WsMessage::Close(None)).await;
     }
     tracing::debug!(sandbox = %sandbox, "Sandbox byte channel closed");
 }
@@ -2256,6 +2308,8 @@ mod tests {
         egress_calls: Mutex<Vec<(String, SandboxEgressPolicy)>>,
         /// Refuse restricted policies like a backend without allow-lists.
         egress_unsupported: bool,
+        /// Guest end of the terminal the next `attach_pty` opens.
+        terminal: Mutex<Option<tokio::io::DuplexStream>>,
     }
 
     impl FakeProvider {
@@ -2471,6 +2525,23 @@ mod tests {
                 .push((handle.sandbox_id.clone(), policy.clone()));
             Ok(())
         }
+        async fn attach_pty(
+            &self,
+            handle: &SandboxHandle,
+        ) -> Result<temps_sandbox_providers::PtyAttachment, AgentError> {
+            self.saw(handle);
+            let (host, guest) = tokio::io::duplex(1024 * 1024);
+            *self.terminal.lock().unwrap() = Some(guest);
+            let (output, input) = tokio::io::split(host);
+            use futures::StreamExt;
+            Ok(temps_sandbox_providers::PtyAttachment {
+                output: Box::pin(
+                    tokio_util::io::ReaderStream::new(output)
+                        .map(|chunk| chunk.map_err(AgentError::Io)),
+                ),
+                input: Box::pin(input),
+            })
+        }
         async fn stop(&self, handle: &SandboxHandle) -> Result<(), AgentError> {
             self.saw(handle);
             Ok(())
@@ -2591,6 +2662,188 @@ mod tests {
 
     fn node() -> Node {
         node_with(FakeProvider::default(), Vec::new())
+    }
+
+    /// Serve the real sandbox routes with `private_key`, behind a plain TCP
+    /// relay that records everything the control plane sent.
+    async fn serve_recorded(
+        node: &Node,
+        private_key: Option<String>,
+    ) -> (String, Arc<Mutex<Vec<u8>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = crate::server::sandbox_router(
+            node.state.clone(),
+            Arc::new(crate::auth::AgentAuth::new("secret")),
+            Arc::new(SealedRequestState {
+                key: crate::sealed_requests::NodeRequestKey::fixed(private_key),
+                node_name: "worker-2".to_string(),
+            }),
+        );
+        let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent_addr = agent.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(agent, app).await.unwrap() });
+
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", relay.local_addr().unwrap());
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let recorded = wire.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = relay.accept().await {
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let server = tokio::net::TcpStream::connect(agent_addr).await.unwrap();
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_server, mut to_server) = server.into_split();
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                    });
+                    let mut buf = vec![0u8; 16 * 1024];
+                    while let Ok(n) = from_client.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        // Client frames are masked: undo it below, per frame.
+                        recorded.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if to_server.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (url, wire)
+    }
+
+    /// The payloads of the WebSocket frames in a recorded client stream.
+    fn client_frames(wire: &[u8]) -> Vec<u8> {
+        let end = wire
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("an HTTP upgrade")
+            + 4;
+        let mut rest = &wire[end..];
+        let mut out = Vec::new();
+        while rest.len() >= 2 {
+            let (len, at) = match rest[1] & 0x7f {
+                126 => (u16::from_be_bytes([rest[2], rest[3]]) as usize, 4),
+                127 => (
+                    u64::from_be_bytes(rest[2..10].try_into().unwrap()) as usize,
+                    10,
+                ),
+                short => (short as usize, 2),
+            };
+            let mask: [u8; 4] = rest[at..at + 4].try_into().unwrap();
+            let body = &rest[at + 4..(at + 4 + len).min(rest.len())];
+            out.extend(body.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            rest = rest.get(at + 4 + len..).unwrap_or(&[]);
+        }
+        out
+    }
+
+    fn worker_client(
+        url: String,
+        sealing: temps_core::sealed_request::NodeSealing,
+    ) -> temps_sandbox_providers::remote::RemoteSandboxProvider {
+        temps_sandbox_providers::remote::RemoteSandboxProvider::new(
+            2,
+            "worker-2".into(),
+            url,
+            "secret".into(),
+            temps_core::http_client::client(),
+        )
+        .with_sealing(sealing)
+    }
+
+    #[tokio::test]
+    async fn a_terminals_credentials_reach_the_guest_and_never_cross_the_network_readable() {
+        use temps_core::sealed_request::NodeSealing;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SECRET: &[u8] = b"CLAUDE_CODE_OAUTH_TOKEN=value-only-the-node-may-read";
+        let contains = |hay: &[u8]| hay.windows(SECRET.len()).any(|w| w == SECRET);
+        let mut handle = sandbox_handle("temps-sandbox-abc", "ignored");
+        handle.node_id = Some(2);
+
+        for sealed in [true, false] {
+            let node = node();
+            let (private, public) = temps_core::worker_ingress::generate_ingress_key().unwrap();
+            let (url, wire) = serve_recorded(&node, Some(private)).await;
+            let provider = worker_client(url, NodeSealing::Key(public));
+            let attached = if sealed {
+                provider.attach_pty_sealed(&handle).await
+            } else {
+                provider.attach_pty(&handle).await
+            };
+            let mut attachment = attached.expect("attached");
+            attachment.input.write_all(SECRET).await.unwrap();
+            // Larger than one frame, so several are sealed and stay in order.
+            let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            attachment.input.write_all(&big).await.unwrap();
+            attachment.input.flush().await.unwrap();
+
+            let mut guest = node.provider.terminal.lock().unwrap().take().unwrap();
+            let mut got = vec![0u8; SECRET.len() + big.len()];
+            tokio::time::timeout(Duration::from_secs(20), guest.read_exact(&mut got))
+                .await
+                .expect("the guest gets the input in time")
+                .unwrap();
+            assert_eq!(&got[..SECRET.len()], SECRET);
+            assert_eq!(&got[SECRET.len()..], &big[..]);
+
+            let sent = client_frames(&wire.lock().unwrap());
+            assert!(!sent.is_empty());
+            // The unsealed run shows the recording would see the value.
+            assert_eq!(contains(&sent), !sealed, "sealed={sealed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sealed_input_is_refused_without_a_key_and_input_for_another_node_never_reaches_the_guest(
+    ) {
+        use temps_core::sealed_request::NodeSealing;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut handle = sandbox_handle("temps-sandbox-abc", "ignored");
+        handle.node_id = Some(2);
+        let (_, public) = temps_core::worker_ingress::generate_ingress_key().unwrap();
+
+        // No key on the node: refused, and no terminal was opened.
+        let keyless = node();
+        let (url, _) = serve_recorded(&keyless, None).await;
+        let provider = worker_client(url, NodeSealing::Key(public.clone()));
+        let Err(error) = provider.attach_pty_sealed(&handle).await else {
+            panic!("attached without a key");
+        };
+        assert!(error.to_string().contains("no key"), "{error}");
+        assert!(keyless.provider.terminal.lock().unwrap().is_none());
+
+        // Sealed to another node's key: nothing reaches the guest.
+        let other = node();
+        let (private, _) = temps_core::worker_ingress::generate_ingress_key().unwrap();
+        let (url, _) = serve_recorded(&other, Some(private)).await;
+        let provider = worker_client(url, NodeSealing::Key(public));
+        let mut attachment = provider.attach_pty_sealed(&handle).await.expect("attached");
+        attachment.input.write_all(b"secret").await.unwrap();
+        let mut guest = other.provider.terminal.lock().unwrap().take().unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), guest.read_to_end(&mut got))
+            .await
+            .expect("the channel ends")
+            .unwrap();
+        assert!(got.is_empty(), "the guest got {} bytes", got.len());
+
+        // And the caller is told why, not left with a channel that just ended.
+        use futures::StreamExt;
+        let ended = tokio::time::timeout(Duration::from_secs(20), attachment.output.next())
+            .await
+            .expect("the node answers");
+        let Some(Err(error)) = ended else {
+            panic!("the channel ended without saying why");
+        };
+        let said = error.to_string();
+        assert!(
+            said.contains("cannot be opened with this node's key"),
+            "{said}"
+        );
+        assert!(said.contains("temps join"), "{said}");
     }
 
     fn exec_req(handle: SandboxHandle) -> Json<RemoteExecRequest> {

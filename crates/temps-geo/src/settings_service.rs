@@ -23,6 +23,7 @@ use temps_config::GeoSettings;
 use temps_config::GEO_CHECK_STATUS_ERROR;
 use temps_config::GEO_CHECK_STATUS_OK;
 use temps_config::GEO_CHECK_STATUS_SKIPPED_NO_LICENSE_KEY;
+use temps_config::GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER;
 use temps_core::EncryptionService;
 
 use crate::refresh::DbSource;
@@ -124,11 +125,23 @@ impl GeoSettingsService {
     /// failure, and leaving an old download error behind would make the status
     /// page keep blaming a network problem that no longer applies.
     pub async fn record_check_skipped_no_license_key(&self) -> Result<(), GeoIpError> {
+        self.record_check_skipped(GEO_CHECK_STATUS_SKIPPED_NO_LICENSE_KEY)
+            .await
+    }
+
+    /// Record a scheduled check the private server setting stopped, with its
+    /// own reason so it does not read as a download that failed.
+    pub async fn record_check_skipped_private_server(&self) -> Result<(), GeoIpError> {
+        self.record_check_skipped(GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER)
+            .await
+    }
+
+    async fn record_check_skipped(&self, status: &'static str) -> Result<(), GeoIpError> {
         let now = Utc::now();
         self.config_service
             .update_geo_settings(move |geo| {
                 geo.last_check_at = Some(now);
-                geo.last_check_status = Some(GEO_CHECK_STATUS_SKIPPED_NO_LICENSE_KEY.to_string());
+                geo.last_check_status = Some(status.to_string());
                 geo.last_error = None;
             })
             .await?;

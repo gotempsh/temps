@@ -14,6 +14,7 @@ import { toast } from 'sonner'
 import {
   Button,
   DataTable,
+  HelpPopover,
   PageHeader,
   PageState,
   type DataTableColumn,
@@ -42,6 +43,7 @@ import {
   deleteNetworkPolicyRule,
   describePorts,
   describeSubject,
+  ENFORCEMENT_LIMITS,
   listNetworkPolicyRules,
   listNodeNetworkPolicyModes,
   networkPolicyKeys,
@@ -89,14 +91,18 @@ function NodeModesSummary() {
       aria-labelledby="np-where-it-applies"
       className="space-y-2 rounded-lg border bg-card p-4 text-card-foreground"
     >
-      <h2 id="np-where-it-applies" className="text-base font-semibold">
-        Where it applies
-      </h2>
+      <div className="flex items-center gap-1">
+        <h2 id="np-where-it-applies" className="text-base font-semibold">
+          Where it applies
+        </h2>
+        <HelpPopover label="What Enforce mode does not cover yet">
+          {ENFORCEMENT_LIMITS}
+        </HelpPopover>
+      </div>
       <p className="text-sm text-muted-foreground">
         Rules take effect only on nodes in Enforce mode. Shadow computes and
-        logs the policy without applying it. Only the control plane can run
-        either today: no enforcer runs on worker nodes yet. Change a node&apos;s
-        mode on its page.
+        logs the policy without applying it. Change a node&apos;s mode on its
+        page.
       </p>
       {query.isPending ? (
         <Skeleton className="h-6 w-2/3" />
@@ -397,7 +403,7 @@ export function NetworkPolicyPage() {
       size="compact"
       icon={Network}
       title="No network policy rules yet"
-      description="Without rules, deployments, services, functions and jobs reach anything, and sandboxes reach only what a link allows."
+      description="Without rules, each workload follows its profile: open reaches anything, restricted reaches only what a link allows, and none reaches nothing. Sandboxes start restricted."
       action={canEdit ? addRuleButton : undefined}
     />
   )

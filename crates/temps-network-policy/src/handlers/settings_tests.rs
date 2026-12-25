@@ -4,6 +4,7 @@
 //! The instance settings endpoints and the enforcement a subject reports,
 //! through the router: 401, 403, success bodies and Problem shapes.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use axum::body::{to_bytes, Body};
@@ -132,6 +133,19 @@ fn worker(id: i32, name: &str, mode: &str) -> node_network_policy_modes::Model {
     }
 }
 
+/// The revision environments' rules and profiles last changed at.
+fn changed_at(revision: i64) -> BTreeMap<&'static str, sea_orm::Value> {
+    BTreeMap::from([("revision", revision.into())])
+}
+
+/// Node 0's last pass put the current policy in force.
+async fn control_plane_applied(state: &NetworkPolicyAppState) {
+    let revision = state.service.revision().await.expect("revision");
+    state
+        .service
+        .record_applied(0, Some(revision), revision, Default::default());
+}
+
 async fn send(
     state: Arc<NetworkPolicyAppState>,
     auth_context: Option<AuthContext>,
@@ -198,13 +212,78 @@ async fn only_an_instance_admin_changes_the_settings() {
     }
 }
 
+/// The settings name the instance's nodes and their modes, so a role
+/// without `settings:read` is refused before anything is read.
+#[tokio::test]
+async fn reading_the_settings_needs_settings_read() {
+    for role in [Role::User, Role::Reader, Role::MetricsIngest] {
+        let (state, _) = mock_state(untouched());
+        let (status, problem) = send(
+            state,
+            Some(auth(role.clone())),
+            "GET",
+            "/network-policy/settings",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}: {problem}");
+        assert_eq!(problem["title"], "Insufficient Permissions", "{role:?}");
+        assert!(problem.get("enforcement").is_none(), "{role:?}: {problem}");
+    }
+}
+
+/// A node in `enforce` with a running enforcer that has not confirmed the
+/// latest change is not reported as enforcing; once it confirms that change
+/// (or a later one) it is.
+#[tokio::test]
+async fn a_node_counts_as_enforcing_only_once_it_confirmed_the_latest_policy() {
+    for (confirmed, configured) in [(None, false), (Some(4), false), (Some(5), true)] {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings_row("restricted", None)]])
+            .append_query_results([[changed_at(5)]])
+            .append_query_results([vec![control_plane("enforce")]])
+            .append_query_results([Vec::<node_network_policy_modes::Model>::new()]);
+        let (state, _) = mock_state(db);
+        state
+            .service
+            .record_applied(0, confirmed, 9, Default::default());
+        let (status, body) = send(
+            state,
+            Some(auth(Role::Admin)),
+            "GET",
+            "/network-policy/settings",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let enforcement = &body["enforcement"];
+        assert_eq!(enforcement["configured"], configured, "{confirmed:?}");
+        assert_eq!(enforcement["applying"], !configured, "{confirmed:?}");
+        let node = &enforcement["nodes"][0];
+        assert_eq!(node["enforcing"], configured, "{confirmed:?}");
+        assert_eq!(node["applying"], !configured, "{confirmed:?}");
+        assert_eq!(node["mode"], "enforce");
+        assert_eq!(
+            enforcement["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("control-plane has not confirmed applying")),
+            !configured,
+            "{enforcement}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn reading_the_settings_reports_the_default_and_whether_nodes_enforce() {
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![settings_row("restricted", Some(3))]])
+        .append_query_results([[changed_at(1)]])
         .append_query_results([vec![control_plane("enforce")]])
         .append_query_results([vec![worker(4, "worker-1", "off")]]);
     let (state, _) = mock_state(db);
+    state
+        .service
+        .record_applied(0, Some(1), 1, Default::default());
     let (status, body) = send(
         state,
         Some(auth(Role::Admin)),
@@ -242,9 +321,13 @@ async fn an_admin_changes_the_default_and_the_change_is_audited() {
         // The row as it is, then the row the update returns.
         .append_query_results([vec![settings_row("open", None)]])
         .append_query_results([vec![settings_row("restricted", Some(7))]])
+        .append_query_results([[changed_at(1)]])
         .append_query_results([vec![control_plane("enforce")]])
         .append_query_results([Vec::<node_network_policy_modes::Model>::new()]);
     let (state, audit) = mock_state(db);
+    state
+        .service
+        .record_applied(0, Some(1), 1, Default::default());
     let (status, body) = send(
         state,
         Some(auth(Role::Admin)),
@@ -438,11 +521,43 @@ async fn a_restricted_environment_on_a_node_that_is_not_enforcing_says_so() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // The mode alone is not protection: its enforcer has not said it put
+    // the restricted profile in force.
+    let (status, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy["enforced"], false);
+    assert_eq!(policy["enforcing_nodes"], serde_json::json!([]));
+    assert_eq!(policy["enforcement"]["applying"], true, "{policy}");
+    control_plane_applied(&state).await;
     let (status, policy) = send(state.clone(), admin(), "GET", &subject, None).await;
     assert_eq!(status, StatusCode::OK, "{policy}");
     assert_eq!(policy["enforced"], true);
+    assert_eq!(policy["enforcing_nodes"], serde_json::json!([0]));
     assert_eq!(policy["enforcement"]["configured"], true);
+    assert_eq!(policy["enforcement"]["applying"], false);
     assert_eq!(policy["enforcement"]["reason"], serde_json::Value::Null);
+    // The next profile change waits for the next confirmation.
+    let (status, set) = send(
+        state.clone(),
+        admin(),
+        "PUT",
+        &format!("{subject}/profile"),
+        Some(r#"{"egress":"none"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(set["enforcement"]["configured"], false, "{set}");
+    assert_eq!(set["enforcement"]["applying"], true, "{set}");
+    let (status, _) = send(
+        state.clone(),
+        admin(),
+        "PUT",
+        &format!("{subject}/profile"),
+        Some(r#"{"egress":"restricted"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    control_plane_applied(&state).await;
 
     // It is then placed on a worker that does not enforce: one node
     // enforcing somewhere no longer reads as "enforced" for it.
@@ -789,11 +904,38 @@ async fn a_project_member_reads_their_environments_policy_and_no_other() {
     assert_eq!(policy["profile"]["egress_source"], "override");
     assert_eq!(policy["enforced"], false);
     assert_eq!(policy["enforcement"]["configured"], false);
+    // Whether it is protected is theirs to know; which nodes the instance
+    // has, their names and modes, and the page that changes them are not.
+    assert_eq!(policy["enforcing_nodes"], serde_json::json!([]));
+    assert_eq!(policy["enforcement"]["nodes"], serde_json::json!([]));
+    assert_eq!(policy["enforcement"]["nodes_withheld"], true);
+    assert_eq!(policy["enforcement"]["setup_path"], serde_json::Value::Null);
+    let reason = policy["enforcement"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("not every node it can run on enforces"),
+        "{policy}"
+    );
+    assert!(!policy.to_string().contains("control-plane"), "{policy}");
+
+    // The same endpoint for someone who may read instance settings.
+    let (status, policy) = send(
+        state.clone(),
+        Some(auth(Role::Admin)),
+        "GET",
+        &format!("/projects/{shop}/environments/{shop_env}/network-policy"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy["enforcement"]["nodes_withheld"], false);
+    assert_eq!(
+        policy["enforcement"]["nodes"][0]["name"], "control-plane",
+        "{policy}"
+    );
     assert_eq!(
         policy["enforcement"]["setup_path"],
         "/settings/network-policy"
     );
-    assert!(policy["enforcement"]["reason"].is_string(), "{policy}");
 
     // The neighbour's environment under the member's own project id is not
     // found: the project in the path is what was authorized, so it must also

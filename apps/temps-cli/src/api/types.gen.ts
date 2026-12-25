@@ -59,6 +59,21 @@ export type AccessCapability = {
 
 export type AccessCapabilityState = 'available' | 'integration_unavailable';
 
+/**
+ * What the access log records for a filter.
+ */
+export type AccessLogCoverage = {
+    /**
+     * Why the requests are not recorded, when they are not.
+     */
+    reason?: string | null;
+    /**
+     * `false` when the filter names a sandbox whose requests are not
+     * recorded (it runs on a worker node).
+     */
+    recorded: boolean;
+};
+
 export type AccessMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export type AccessPermission = 'apps_edit' | 'organizations_read';
@@ -977,6 +992,11 @@ export type AdminGateResponse = {
      */
     editable: boolean;
     /**
+     * True when neither list restricts anything: anyone who reaches this
+     * server gets the console's sign-in page.
+     */
+    open: boolean;
+    /**
      * Where the active config came from.
      */
     source: AdminGateSource;
@@ -1094,6 +1114,97 @@ export type AgentConfigResponse = {
      * Usage: `POST {webhook_url}` with header `X-Webhook-Token: {webhook_token}`
      */
     webhook_url?: string | null;
+};
+
+export type AgentKeyList = {
+    items: Array<AgentKeyResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * An agent key as listed on its vault. The secret is never included.
+ */
+export type AgentKeyResponse = {
+    /**
+     * False once the key is revoked; it then cannot be used again.
+     */
+    active: boolean;
+    bundle_id: string;
+    bundle_name: string;
+    created_at: string;
+    expires_at?: string | null;
+    id: number;
+    /**
+     * The first characters of the key, to tell keys apart.
+     */
+    key_prefix: string;
+    last_used_at?: string | null;
+    /**
+     * Sessions this key holds that have not ended or expired.
+     */
+    live_sessions: number;
+    name: string;
+    vault_id: string;
+};
+
+export type AgentPlaceholder = {
+    name: string;
+    /**
+     * Not a secret: the proxy replaces it with the real credential.
+     */
+    value: string;
+};
+
+/**
+ * Where `temps vault run` relays the agent's connections.
+ */
+export type AgentProxyEndpoint = {
+    /**
+     * The listener's own certificate (PEM). Trust exactly this certificate.
+     */
+    certificate_pem: string;
+    host: string;
+    port: number;
+    /**
+     * The name the listener's certificate is issued for; connect with it as
+     * the TLS server name.
+     */
+    server_name: string;
+};
+
+/**
+ * The agent proxy listener: its settings and whether it runs.
+ */
+export type AgentProxyStatus = {
+    /**
+     * The local IP address the listener binds; `0.0.0.0` is every IPv4
+     * interface.
+     */
+    bind_address: string;
+    /**
+     * The host agents are told to connect to, when one is known.
+     */
+    effective_host?: string | null;
+    enabled: boolean;
+    /**
+     * Whether the listener is accepting connections now.
+     */
+    listening: boolean;
+    port: number;
+    /**
+     * The host name configured for agents; empty uses the external URL's.
+     */
+    public_host: string;
+    /**
+     * Why agents cannot connect yet, when they cannot.
+     */
+    reason?: string | null;
+    /**
+     * Where an administrator fixes it.
+     */
+    setup_path?: string | null;
 };
 
 export type AgentRunLogResponse = {
@@ -1347,6 +1458,40 @@ export type AgentSandboxSettingsMasked = {
      * Workspace sandboxes are never destroyed by this.
      */
     stopped_sandbox_retention_days?: number | null;
+};
+
+/**
+ * A started or renewed agent session. `token` is shown here once.
+ */
+export type AgentSessionResponse = {
+    bundle_id: string;
+    /**
+     * The bundle version this session is pinned to.
+     */
+    bundle_version: number;
+    /**
+     * The certificate authority the proxy signs intercepted connections
+     * with (PEM). The agent must trust it, on top of the system roots.
+     */
+    ca_certificate_pem: string;
+    expires_at: string;
+    placeholders: Array<AgentPlaceholder>;
+    proxy: AgentProxyEndpoint;
+    services: Array<AgentSessionService>;
+    session_id: string;
+    /**
+     * Sent as `Proxy-Authorization: Bearer <token>` on each connection to
+     * the proxy listener. Never give it to the agent process.
+     */
+    token: string;
+    vault_id: string;
+};
+
+export type AgentSessionService = {
+    id: string;
+    name: string;
+    origin: string;
+    provider?: AccessServiceProvider | null;
 };
 
 export type AggregateResponse = {
@@ -2052,6 +2197,26 @@ export type AllocEntry = {
     underlay_address: string;
 };
 
+/**
+ * Which provider may link an identity to the caller's account.
+ */
+export type AllowSsoLinkRequest = {
+    provider_id: number;
+};
+
+/**
+ * Returned when the caller allows their next sign-in through a provider to
+ * link an identity.
+ */
+export type AllowSsoLinkResponse = {
+    /**
+     * The sign-in must complete before this instant.
+     */
+    link_allowed_until: string;
+    provider_id: number;
+    provider_name: string;
+};
+
 export type AnalyticsCapability = {
     backend?: LineIndexBackend | null;
     /**
@@ -2277,9 +2442,9 @@ export type AnalyticsIdentitySettings = {
      */
     limitations: Array<string>;
     /**
-     * `persistent` (the default): ids stored in a cookie or `localStorage`,
-     * visitors recognised across days. `cookieless`: nothing stored on the
-     * device; a visitor is a new visitor every day.
+     * `persistent`: ids stored in a cookie or `localStorage`, visitors
+     * recognised across days. `cookieless` (the default for new projects):
+     * nothing stored on the device; a visitor is a new visitor every day.
      */
     mode: AnalyticsIdentityMode;
     project_id: number;
@@ -2747,6 +2912,11 @@ export type ApiKeyListResponse = {
 };
 
 export type ApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     created_at: string;
     /**
      * ID of the instance admin who issued this key for its owner, when applicable.
@@ -2767,6 +2937,11 @@ export type ApiKeyResponse = {
     key_prefix: string;
     last_used_at?: string | null;
     name: string;
+    /**
+     * It never expires although new keys have to, or has longer to live than
+     * one made now could. It keeps working. Set in the list of keys only.
+     */
+    outside_limits?: boolean;
     permissions?: Array<string> | null;
     /**
      * Immutable optional deployment resource scope.
@@ -2774,6 +2949,11 @@ export type ApiKeyResponse = {
     project_id?: number | null;
     role_type: string;
     status: ApiKeyStatus;
+    /**
+     * Active and not used for the `unused_warning_days` of
+     * `GET /api-keys/limits`. Set in the list of keys only.
+     */
+    unused?: boolean;
 };
 
 /**
@@ -3228,6 +3408,12 @@ export type AppSettings = {
      */
     preview_gateway?: PreviewGatewaySettings;
     /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
+    /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
      * `environment_hostname_template`.
@@ -3267,21 +3453,51 @@ export type AppSettings = {
     request_timeouts?: RequestTimeoutSettings;
     /**
      * When `true`, any user holding the `Admin` role must have MFA enrolled
-     * (`users.mfa_enabled = true`) to complete a **password** login. Users
-     * without MFA enrolled are rejected with a typed error instructing them
-     * to enroll before retrying. This only gates the password-login path
-     * (`AuthService::login`) -- SSO/OIDC logins are handled by a separate
-     * code path (`OidcService::resolve_user` + `oidc_handler`) and are
-     * intentionally unaffected, since federating identity to a
-     * properly-hardened IdP is itself an acceptable alternative to local
-     * TOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so
-     * an operator can flip it at runtime via the Settings API without
+     * (`users.mfa_enabled = true`) to sign in. A **password** login without
+     * it is refused (enrolment there would let a stolen password claim the
+     * second factor). An **SSO/OIDC** login without it does not get a
+     * session: the callback opens a pending challenge from which the
+     * administrator enrols (`POST /auth/mfa-enrollment`) and confirms with a
+     * code (`POST /auth/verify-mfa`) before the session is issued, so the
+     * sign-in can be used for nothing else until then. Defaults to off.
+     * Modeled as a settings row (not an env var) per CLAUDE.md so an
+     * operator can flip it at runtime via the Settings API without
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
+    /**
+     * When `true`, every person needs a second factor to sign in, whatever
+     * their role. One who has none sets it up while signing in, with a
+     * password or through single sign-on, before a session is issued. A
+     * session that began without a second factor stops working, and its
+     * owner signs in again. API keys, deployment tokens and existing CLI
+     * logins are not sign-ins and keep working; a new one approved in the
+     * browser needs the second factor too. Defaults to off.
+     *
+     * `require_mfa_for_admins` stays the stricter rule for administrators:
+     * with both on, an administrator without a second factor cannot set one
+     * up with a password alone.
+     */
+    require_mfa_for_all_users?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
+    /**
+     * Serve profile (`full` or `control-plane`) the console last started
+     * with. A standalone `temps proxy` reads it before it starts or stops a
+     * local container; `None` (never recorded) restricts nothing.
+     * Self-recorded like `console_version`: never in or through the API.
+     */
+    serve_profile?: string | null;
+    /**
+     * How long a console session lasts after sign-in, in hours. Applies to
+     * sessions issued after a change; existing sessions keep the expiry
+     * they were issued with. Defaults to 168 (7 days). Values outside
+     * [`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are
+     * refused by the settings API and clamped on read
+     * ([`AppSettings::effective_session_lifetime_hours`]).
+     */
+    session_lifetime_hours?: number;
     /**
      * Set to `true` by `temps setup` (all modes) once initial configuration
      * has been applied. The web onboarding wizard reads this from the server
@@ -3326,6 +3542,12 @@ export type AppSettings = {
      * answers: a 404, or the console for the hosts listed here.
      */
     unrouted_hosts?: UnroutedHostSettings;
+    /**
+     * The agent proxy listener (ADR-132). Owned by
+     * `PATCH /vault-agent/proxy-settings`; the generic settings update
+     * preserves the stored value.
+     */
+    vault_agent_proxy?: VaultAgentProxySettings;
 };
 
 /**
@@ -3506,9 +3728,17 @@ export type AppSettingsResponse = {
     request_timeouts: RequestTimeoutSettings;
     /**
      * When enabled, Admin-role accounts without MFA enrolled are rejected
-     * at password login (bherila/temps#32). SSO/OIDC logins are unaffected.
+     * at password login (bherila/temps#32), and must enrol before an
+     * SSO/OIDC sign-in issues them a session.
      */
     require_mfa_for_admins: boolean;
+    /**
+     * When enabled, everybody needs a second factor to sign in. Whoever has
+     * none sets it up while signing in, and sessions that began without one
+     * stop working. API keys and existing CLI logins are not affected; a new
+     * one approved in the browser needs one too.
+     */
+    require_mfa_for_all_users: boolean;
     /**
      * Revision of these settings. Send it back as `expected_revision` when
      * saving, so a save made by someone else since this read is not
@@ -3524,6 +3754,11 @@ export type AppSettingsResponse = {
      * `GET /settings/update` reports as the authoritative answer.
      */
     self_update: SelfUpdateSettings;
+    /**
+     * How long a console session lasts after sign-in, in hours (1 to 2160,
+     * default 168). Applies to sessions issued after a change.
+     */
+    session_lifetime_hours: number;
     /**
      * Whether `temps setup` has been run at least once. The web onboarding
      * wizard checks this field on load and skips itself when true.
@@ -8097,6 +8332,22 @@ export type ComposeSecurityPolicy = {
 export type ComposeSecurityResponse = {
     can_edit: boolean;
     checks: Array<ComposeSecurityCheckDefinition>;
+    /**
+     * Checks this server's host policy file pins. An exception for one of
+     * them cannot be saved, by anyone, through the API. Empty when the
+     * server has no host policy.
+     */
+    host_pinned_checks: Array<ComposeSecurityCheck>;
+    /**
+     * Why checks are pinned and how to change it. Absent when none are.
+     */
+    host_policy_notice?: string | null;
+    /**
+     * Saved exceptions that stopped applying because this server's host
+     * policy now pins their check. They are still stored; the next
+     * deployment that needs one is refused.
+     */
+    inactive_exceptions: Array<ComposeSecurityCheck>;
     legacy_migration_pending: boolean;
     policy: ComposeSecurityPolicy;
 };
@@ -8200,6 +8451,20 @@ export type ConnectedService = {
 };
 
 /**
+ * What the caller may do through a connection.
+ */
+export type ConnectionAccessResponse = {
+    /**
+     * May read repositories through it (copy, deploy, attach to a project).
+     */
+    read: boolean;
+    /**
+     * May change repositories through it (create, commit, open pull requests).
+     */
+    write: boolean;
+};
+
+/**
  * Per-upstream concurrent-connection limiting. Protects the proxy's own
  * connection/file-descriptor budget from a single slow or malicious
  * customer upstream — independent of the request/idle timeouts in
@@ -8233,6 +8498,12 @@ export type ConnectionListResponse = {
 };
 
 export type ConnectionResponse = {
+    /**
+     * What the caller of this request may do through the connection, worked
+     * out by the same check every use goes through. Show it; don't re-derive
+     * it.
+     */
+    access: ConnectionAccessResponse;
     account_name: string;
     account_type: string;
     consecutive_health_failures: number;
@@ -8262,7 +8533,23 @@ export type ConnectionResponse = {
     last_sync_error?: string | null;
     last_sync_error_at?: string | null;
     last_synced_at?: string | null;
+    /**
+     * The person who connected it, by name; null when nobody did (an
+     * installation created without a signed-in user) or the user is gone.
+     */
+    owner_name?: string | null;
     provider_id: number;
+    /**
+     * Who may use the connection: `personal` (only the person who
+     * connected it) or `team` (everyone on this Temps, within their
+     * permissions).
+     */
+    scope: GitConnectionScope;
+    /**
+     * The person who connected it, when it is shared with the team; null
+     * for a personal connection or one nobody connected.
+     */
+    shared_by?: string | null;
     /**
      * Running count of repositories persisted by the current (or most
      * recent) sync. Resets to 0 when a new sync begins; useful for showing
@@ -8502,6 +8789,41 @@ export type ContainerDetailResponse = {
 
 export type ContainerEnvironmentVariableValueResponse = {
     value: string;
+};
+
+/**
+ * Whether container exec can work on this server at all, for the people who
+ * see an environment's "Container exec" setting. Only that: which machines
+ * deny what is `GET /host-policy`, for `settings:read`.
+ */
+export type ContainerExecAvailabilityResponse = {
+    /**
+     * `true` when this server's host policy file denies `container_exec`:
+     * every exec and terminal request is refused, whatever the environment's
+     * setting says. The setting is kept and can still be changed.
+     */
+    denied_by_host_policy: boolean;
+    /**
+     * Why, and how an operator changes it. Absent when it is not denied.
+     */
+    reason?: string | null;
+};
+
+export type ContainerExecRequest = {
+    /**
+     * Command to execute (e.g. ["sh", "-c", "ls -la"])
+     */
+    command: Array<string>;
+    /**
+     * Timeout in seconds (default: 30, max: 300)
+     */
+    timeout_seconds?: number | null;
+};
+
+export type ContainerExecResponse = {
+    exit_code?: number | null;
+    stderr: string;
+    stdout: string;
 };
 
 /**
@@ -8917,11 +9239,20 @@ export type ContainerSecurityResponse = {
      */
     always_enforced: Array<string>;
     /**
-     * Whether the caller may change the setting.
+     * Folders a read-only root filesystem always leaves writable.
+     */
+    always_writable: Array<string>;
+    /**
+     * Whether the caller may change the allowed capabilities.
      */
     can_edit: boolean;
     /**
-     * Who may change it, for a caller who cannot.
+     * Whether the caller may change the read-only root filesystem and
+     * `refuse_root_images`.
+     */
+    can_edit_read_only_root: boolean;
+    /**
+     * Who may change them, for a caller who cannot.
      */
     edit_requirement: string;
     /**
@@ -8929,6 +9260,20 @@ export type ContainerSecurityResponse = {
      * be granted.
      */
     options: Array<ContainerCapabilityOption>;
+    /**
+     * `null` (the default): this project's containers can write to their
+     * root filesystem. A list: it is read-only, except for these folders,
+     * `always_writable` and the volumes of the project. Applies from the
+     * next deployment, and to `job` crons from their next run.
+     */
+    read_only_root_paths?: Array<string> | null;
+    /**
+     * `false` (the default): an image that runs as root is deployed with a
+     * warning. `true`: its deployment fails before a container starts from
+     * it, and so does that of an image whose user cannot be told. Applies
+     * from the next deployment, and not to Compose services.
+     */
+    refuse_root_images: boolean;
 };
 
 /**
@@ -9055,6 +9400,19 @@ export type ControlApplicationWorkspaceRequest = {
 };
 
 /**
+ * The control plane's machine.
+ */
+export type ControlPlaneMachine = {
+    database_address: DatabaseAddressKind;
+    key_material: KeyMaterialLocation;
+    public_proxy: PublicProxyPlacement;
+    /**
+     * What this machine does.
+     */
+    roles: Array<TopologyRole>;
+};
+
+/**
  * Which of the two checks found containers cannot reach Temps.
  */
 export type ControlPlaneReachCause = 'address' | 'connection';
@@ -9128,6 +9486,14 @@ export type ControlPlaneResourceSettings = {
      */
     system_reserved_memory_mb?: number | null;
 };
+
+/**
+ * Whether applications, builds and managed services are placed on the
+ * machine that holds the installation key and the database credentials.
+ *
+ * This is the placement policy, not a check of what runs there.
+ */
+export type ControlPlaneWorkloads = 'placed_here' | 'not_placed_existing_unchecked';
 
 /**
  * How much of the model's context the chat fills right now: the prompt size
@@ -9551,10 +9917,19 @@ export type CreateAnalyticsIngestKeyRequest = {
 };
 
 export type CreateApiKeyRequest = {
+    /**
+     * Source networks the key may be used from: IP addresses or IPv4/IPv6
+     * CIDRs, at most 32. A request presenting the key from any other
+     * address is refused with 401. Left out or empty, the key works from
+     * any address. When an API key with such a list creates the key, a list
+     * left out is that key's own, and one given must lie within it.
+     */
+    allowed_cidrs?: Array<string> | null;
     environment_id?: number | null;
     /**
-     * When the key stops working. Must be in the future. Defaults to one
-     * year after creation when left out: API keys always expire.
+     * When the key stops working. Must be in the future. Defaults to 90
+     * days after creation when left out: API keys always expire. An API key
+     * cannot create one that outlives it.
      */
     expires_at?: string | null;
     /**
@@ -9588,6 +9963,11 @@ export type CreateApiKeyRequest = {
 };
 
 export type CreateApiKeyResponse = {
+    /**
+     * The source networks a request presenting this key must come from, as
+     * canonical CIDRs. `null`: the key works from any address.
+     */
+    allowed_cidrs?: Array<string> | null;
     api_key: string;
     created_at: string;
     /**
@@ -9605,6 +9985,13 @@ export type CreateApiKeyResponse = {
      */
     project_id?: number | null;
     role_type: string;
+    /**
+     * Set only when rotating: the key took on the stricter networks or
+     * expiry of the API key that rotated it, or the agent proxy has not
+     * confirmed that an agent key's ended sessions are cut. The rotation
+     * stands (this response carries its new secret).
+     */
+    warning?: string | null;
 };
 
 export type CreateApplicationConversationRequest = {
@@ -10646,6 +11033,10 @@ export type CreateMonitorRequest = {
     check_interval_seconds?: number | null;
     check_path?: string | null;
     environment_id: number;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+     */
+    failure_threshold?: number | null;
     monitor_type: string;
     name: string;
 };
@@ -10733,15 +11124,37 @@ export type CreateNotificationRouteRequest = {
     min_severity: string;
     name: string;
     /**
+     * Forward only these projects, each optionally narrowed to one of its
+     * environments. Empty or absent: every project, and notifications that
+     * belong to no project.
+     */
+    projects?: Array<NotificationRouteProject>;
+    /**
      * Providers that receive the matching notifications; at least one.
      * Duplicates are ignored and the stored list is sorted.
      */
     provider_ids: Array<number>;
+    /**
+     * Forward only these kinds of notification: uptime, http_check,
+     * cron_monitor, error_tracking, metric_alert, deployment or platform.
+     * Empty or absent: every kind.
+     */
+    sources?: Array<string>;
 };
 
 export type CreateOidcProviderRequest = {
     client_id: string;
     client_secret: SecretString;
+    /**
+     * Defaults true. When on, a sign-in never gains privileged access by
+     * itself: a user whose claims resolve to a privileged role they do not
+     * already hold gets `default_role` (or `user`, if `default_role` is
+     * itself privileged) and the request waits for an administrator to
+     * confirm it; and a sign-in that matches, by email, an account holding
+     * a privileged role links to it only after the account's holder allows
+     * it or an administrator resets the account's link.
+     */
+    confirm_privileged_roles?: boolean;
     default_role?: string;
     enabled?: boolean;
     group_claim?: string;
@@ -11221,6 +11634,35 @@ export type CreateProviderRequest = {
     provider_type: string;
 };
 
+export type CreateRegistryLoginRequest = {
+    /**
+     * Defaults to true
+     */
+    enabled?: boolean | null;
+    /**
+     * When the password stops working, to be warned a week before
+     */
+    expires_at?: string | null;
+    /**
+     * Defaults to the registry host
+     */
+    name?: string | null;
+    /**
+     * Password or access token
+     */
+    password: SecretString;
+    /**
+     * The projects that may use it; leave it out for every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host with an optional port; `http://` in front for a registry
+     * without TLS
+     */
+    registry: string;
+    username: string;
+};
+
 /**
  * Request body for creating an empty repository through a git connection.
  */
@@ -11591,6 +12033,10 @@ export type CreateTargetMonitorRequest = {
      */
     check_interval_seconds?: number | null;
     /**
+     * Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+     */
+    failure_threshold?: number | null;
+    /**
      * Shown in the console and, unless renamed there, on status pages.
      */
     name: string;
@@ -11792,6 +12238,38 @@ export type CredentialDelivery = {
 };
 
 /**
+ * An environment's credential delivery, and whether `file` can be selected.
+ */
+export type CredentialDeliveryStatus = {
+    environment_id: number;
+    /**
+     * Whether `file` can be selected for this environment.
+     */
+    file_supported: boolean;
+    /**
+     * `env`: every variable is in the container's configured environment.
+     * `file`: variables that hold a credential are only files under
+     * `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
+    project_id: number;
+    /**
+     * Where the files are mounted in the container.
+     */
+    secrets_dir: string;
+    /**
+     * The same, as a sentence for the operator.
+     */
+    unsupported_reason?: string | null;
+    unsupported_reason_code?: CredentialDeliveryUnsupported | null;
+};
+
+/**
+ * Why `file` delivery cannot be selected for an environment.
+ */
+export type CredentialDeliveryUnsupported = 'compose_stack' | 'micro_vm';
+
+/**
  * The credential is one stored secret. Formats differ only in how it is sent.
  */
 export type CredentialFormat = {
@@ -11816,6 +12294,26 @@ export type CredentialHelp = {
      * HTTPS page where this service's key or token is created.
      */
     url?: string | null;
+};
+
+/**
+ * The limits in force for API keys and project tokens somebody made.
+ */
+export type CredentialLimits = {
+    /**
+     * The most days a credential may live, counted from its creation.
+     * `null` for no limit. Implies `require_expiry`.
+     */
+    max_lifetime_days?: number | null;
+    /**
+     * A credential that would never expire is refused.
+     */
+    require_expiry: boolean;
+    /**
+     * Credentials not used for this many days are pointed out. `null` to
+     * not point any out. It stops nothing.
+     */
+    unused_warning_days?: number | null;
 };
 
 export type CronExecutionInfo = {
@@ -12445,6 +12943,12 @@ export type DataImportSpec = {
      */
     source_url_example: string;
 };
+
+/**
+ * The kind of address the control plane reaches its database at. It does not
+ * say which machine PostgreSQL runs on.
+ */
+export type DatabaseAddressKind = 'local_address' | 'other_address' | 'unknown';
 
 export type DatabaseBackupListResponse = {
     backups: Array<DatabaseBackupResponse>;
@@ -13655,6 +14159,10 @@ export type DeploymentResponse = {
     finished_at?: string | null;
     id: number;
     /**
+     * The digest part of `resolved_image` (`sha256:…`).
+     */
+    image_digest?: string | null;
+    /**
      * The `USER` the image declares, as written (`nodejs`, `10001:10001`).
      * `null` when it declares none (it then runs as root) or the deployment
      * was not checked.
@@ -13664,6 +14172,14 @@ export type DeploymentResponse = {
     metadata?: DeploymentMetadata | null;
     project_id: number;
     reachability_warning?: ReachabilityWarning | null;
+    /**
+     * The registry image this deployment runs, by digest
+     * (`registry.example.com/team/app@sha256:…`). A tag it was deployed by
+     * was looked up once; restarts, replicas, other nodes, rollbacks and
+     * promotions all use this. `null` for an image built or uploaded here,
+     * until the image is pulled, and for deployments older than the field.
+     */
+    resolved_image?: string | null;
     /**
      * Whether this deployment's image runs its process as root (uid 0).
      * Resolved once by the deploy pipeline, before any replica started,
@@ -13712,6 +14228,22 @@ export type DeploymentTokenListResponse = {
 };
 
 export type DeploymentTokenResponse = {
+    /**
+     * Whether this is the token Temps minted and injects into this
+     * project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
+     * credential). Its state is respected on every deploy:
+     * narrowed permissions are kept, and while it is deactivated or expired
+     * Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
+     * itself is left as it is). An environment's own injected token is used
+     * before a project-wide one, so withholding or deleting the project-wide
+     * one does not affect an environment that has its own. When a deploy finds
+     * neither (the environment's was deleted and there is no project-wide
+     * one, or the project-wide one was deleted and the environment has none
+     * of its own), it mints a new full-access token for the environment. At
+     * most one token per project and environment (or project-wide) carries
+     * it.
+     */
+    auto_injected: boolean;
     created_at: string;
     created_by?: number | null;
     deployment_id?: number | null;
@@ -13724,6 +14256,13 @@ export type DeploymentTokenResponse = {
     permissions?: Array<string> | null;
     project_id: number;
     token_prefix: string;
+    /**
+     * Somebody made this token, it works, and it was not used for the
+     * `unused_warning_days` of `GET /api-keys/limits`. One never used
+     * counts from when its secret was made: its last rotation, else its
+     * creation. Set in the list of tokens only.
+     */
+    unused?: boolean;
 };
 
 /**
@@ -14748,7 +15287,7 @@ export type DnsRecordResponse = {
 };
 
 /**
- * Result of a single DNS record creation
+ * What setup did with a single DNS record
  */
 export type DnsRecordSetupResult = {
     /**
@@ -14768,7 +15307,9 @@ export type DnsRecordSetupResult = {
      */
     record_type: string;
     /**
-     * Whether the record was created successfully
+     * Whether the record is in place: created now, or already there. A record
+     * that is there without its effect (another value conflicts with it, or
+     * it is disabled or proxied) is not in place; `message` says why
      */
     success: boolean;
 };
@@ -15350,6 +15891,17 @@ export type DomainResponse = {
     dns_challenge_token?: string | null;
     dns_challenge_value?: string | null;
     domain: string;
+    /**
+     * Set when this domain duplicates another of the same name (they differ
+     * only in case, from before names were stored lowercase): the name it
+     * duplicates, the one that is used. A duplicate is never served,
+     * renewed or issued for; delete it by id. `None` for a domain in use.
+     */
+    duplicate_of?: string | null;
+    /**
+     * The id of the domain this one duplicates, while it exists.
+     */
+    duplicate_of_id?: number | null;
     expiration_time?: string | null;
     failure_cause?: CertFailureCause | null;
     id: number;
@@ -15363,7 +15915,16 @@ export type DomainResponse = {
      * `None` means no active backoff.
      */
     on_demand_backoff_until?: string | null;
+    /**
+     * The spelling this domain had before it was stored lowercase, when it
+     * had another.
+     */
+    original_domain?: string | null;
     status: string;
+    /**
+     * When this domain was set aside as a duplicate.
+     */
+    superseded_at?: string | null;
     updated_at: string;
     verification_method: string;
 };
@@ -15935,8 +16496,11 @@ export type EffectivePolicyResponse = {
      */
     enforcement: EnforcementResponse;
     /**
-     * Every node whose mode is `enforce`, wherever this workload runs.
-     * Use `enforcement` to know whether *this* workload is covered.
+     * Every node that enforces this kind of workload's policy, wherever
+     * this workload runs: its mode is `enforce`, its enforcer is running,
+     * and it confirmed the latest rules and profiles. The mode alone does
+     * not list a node here. Empty when `enforcement.nodes_withheld`. Use
+     * `enforcement` to know whether *this* workload is covered.
      */
     enforcing_nodes: Array<number>;
     /**
@@ -16523,8 +17087,18 @@ export type EndpointDto = {
  */
 export type EnforcementNodeResponse = {
     /**
-     * The mode is `enforce` and the node's enforcer is running. A node that
-     * is not enforcing filters nothing, whatever a profile says.
+     * The mode is `enforce` and the enforcer is running, but the node has
+     * not confirmed the latest rules and profiles. It normally does within
+     * about 30 seconds of a change; one that never does fails to apply the
+     * policy, or runs an agent older than this confirmation. Until then it
+     * may still filter by the policy it had before the change.
+     */
+    applying: boolean;
+    /**
+     * The mode is `enforce`, the node's enforcer is running, and the node
+     * confirmed putting the latest rules and profiles in force. A node that
+     * is neither enforcing nor `applying` filters nothing, whatever a
+     * profile says.
      */
     enforcing: boolean;
     /**
@@ -16542,15 +17116,37 @@ export type EnforcementNodeResponse = {
  * Whether network policy is in force where a workload runs. A profile and
  * its rules are stored whatever the answer; they filter traffic only on a
  * node that enforces.
+ *
+ * Two things are not filtered even then. On a node that filters with
+ * nftables, a new container is unfiltered until the node's next pass, up to
+ * about 15 seconds after it starts, and connections it opens before that
+ * stay open. And a port a workload publishes can be reached by others on the
+ * same Docker network past its ingress rules.
  */
 export type EnforcementResponse = {
     /**
-     * Every node in `nodes` enforces. When false, a `restricted` or `none`
-     * profile and every deny rule protect nothing on the nodes listed as
-     * not enforcing.
+     * Every node that does not enforce yet is only `applying` the latest
+     * change: nothing is misconfigured, and this normally becomes
+     * `configured` within about 30 seconds.
+     */
+    applying: boolean;
+    /**
+     * Every node in `nodes` enforces the latest rules and profiles. False
+     * means at least one does not, not that none does: `nodes` says which,
+     * and a `restricted` or `none` profile and every deny rule still apply
+     * on the ones listed as enforcing. Also false, with every node
+     * enforcing, when the workload runs a container on the host's network
+     * (`network_mode: host`), which no node can filter completely, or runs
+     * in a microVM, which nodes do not filter.
      */
     configured: boolean;
     nodes: Array<EnforcementNodeResponse>;
+    /**
+     * `nodes` is empty because the caller may not read instance settings
+     * (`settings:read`), not because there are none. `configured`,
+     * `applying` and `placed` are still about those nodes.
+     */
+    nodes_withheld: boolean;
     /**
      * True when `nodes` is where the workload runs; false when it runs
      * nowhere yet, a deployment in progress can start it on nodes that do
@@ -16559,12 +17155,13 @@ export type EnforcementResponse = {
      */
     placed: boolean;
     /**
-     * Why enforcement is not in force, naming the nodes; absent when
-     * `configured`.
+     * Why the policy is not enforced everywhere, naming the nodes (without
+     * their names when `nodes_withheld`); absent when `configured`.
      */
     reason?: string | null;
     /**
-     * The console path where node modes are set; absent when `configured`.
+     * The console path where node modes are set; absent when `configured`
+     * or `nodes_withheld`.
      */
     setup_path?: string | null;
 };
@@ -16875,6 +17472,8 @@ export type EnvironmentConfiguration = {
     subdomain: string;
 };
 
+export type EnvironmentCredentialDelivery = 'env' | 'file';
+
 export type EnvironmentDeliveryOverride = {
     environment_id: number;
     profile_id?: number | null;
@@ -17180,6 +17779,23 @@ export type EnvironmentVariableValueResponse = {
      * Marked secret manual variables never produce this response.
      */
     value: string;
+};
+
+/**
+ * Every regular variable of a project (or of one environment) with its
+ * plaintext, from one audited reveal.
+ */
+export type EnvironmentVariableValuesResponse = {
+    /**
+     * Keys of the marked secrets in the same scope. Secrets are write-only:
+     * they are named here so a copy or a comparison knows they exist, and
+     * their values are never returned.
+     */
+    omitted_secret_keys: Array<string>;
+    /**
+     * Regular variables, in the list's order (by key, then ID).
+     */
+    variables: Array<RevealedEnvironmentVariableResponse>;
 };
 
 export type EnvironmentVolumeListResponse = {
@@ -20254,8 +20870,9 @@ export type GeoDatabaseStatusResponse = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt; `null` when none
-     * has run yet
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -20429,7 +21046,9 @@ export type GeoSettingsMasked = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt.
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -20606,6 +21225,11 @@ export type GitChangedFile = {
      */
     staged: boolean;
 };
+
+/**
+ * Who may use a git connection.
+ */
+export type GitConnectionScope = 'personal' | 'team';
 
 /**
  * Git push event information that triggered the deployment
@@ -21916,6 +22540,11 @@ export type HeartbeatResponse = {
      */
     labels_refused?: string | null;
     message: string;
+    /**
+     * The private server setting: the node stops the calls Temps makes on
+     * its own. Absent from older servers, which have no such setting.
+     */
+    private_server: boolean;
     status: string;
 };
 
@@ -21996,6 +22625,43 @@ export type HistogramSummary = {
 };
 
 /**
+ * One capability of the catalog across every machine, in the shape of the
+ * other capability endpoints: whether it is denied, why, and where.
+ */
+export type HostCapabilityStatusResponse = {
+    /**
+     * Whether this control plane's own file denies it.
+     */
+    denied: boolean;
+    /**
+     * Whether this version of Temps enforces it. A file that denies a
+     * capability this version does not enforce stops the process from
+     * starting, so only these can be denied.
+     */
+    enforced: boolean;
+    /**
+     * A short label for the console.
+     */
+    label: string;
+    /**
+     * The name used in the policy file, e.g. `container_exec`.
+     */
+    name: string;
+    /**
+     * Every machine that denies it, the control plane first.
+     */
+    nodes: Array<string>;
+    /**
+     * Why it is unavailable or restricted, and how to change it.
+     */
+    reason?: string | null;
+    /**
+     * What a machine that denies it refuses.
+     */
+    refuses: string;
+};
+
+/**
  * The control plane's machine, as the welcome flow's first screen shows it.
  */
 export type HostFacts = {
@@ -22059,6 +22725,55 @@ export type HostImagePreparation = {
      * Why the status could not be read.
      */
     status_error?: string | null;
+};
+
+/**
+ * One machine's host policy.
+ */
+export type HostPolicyMachineResponse = {
+    /**
+     * Capabilities the machine refuses.
+     */
+    denied_capabilities: Array<string>;
+    /**
+     * `control-plane`, or the worker's name.
+     */
+    node: string;
+    /**
+     * The worker's node ID; absent for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * Compose checks no project can disable there, or `["all"]`.
+     */
+    pinned_compose_checks: Array<string>;
+    /**
+     * `false` when the worker's agent advertises no host policy (it is older
+     * than the file): what it refuses is unknown, not "nothing".
+     */
+    reported: boolean;
+};
+
+/**
+ * What each machine refuses whatever the API is asked.
+ */
+export type HostPolicyResponse = {
+    /**
+     * Each catalog capability across all machines.
+     */
+    capabilities: Array<HostCapabilityStatusResponse>;
+    /**
+     * How an operator changes a machine's policy: it cannot be done here.
+     */
+    change_instructions: string;
+    /**
+     * This control plane's policy, from the file it read at startup.
+     */
+    control_plane: HostPolicyMachineResponse;
+    /**
+     * Each worker's policy, as its agent advertises it.
+     */
+    nodes: Array<HostPolicyMachineResponse>;
 };
 
 /**
@@ -22537,6 +23252,12 @@ export type ImageInfo = {
      */
     platform: string;
     /**
+     * Registry digests of this image (`repository@sha256:...`). Empty for an
+     * image that never touched a registry, and when the agent that answered
+     * predates this field.
+     */
+    repo_digests?: Array<string>;
+    /**
      * Image size in bytes
      */
     size_bytes: number;
@@ -22637,6 +23358,85 @@ export type ImageRuntimeConfig = {
     command?: Array<string> | null;
     healthCheckPath?: string | null;
     imageRef: string;
+};
+
+/**
+ * An environment's image source and the state of its last scan.
+ */
+export type ImageSourceResponse = {
+    /**
+     * The user who last changed the configuration.
+     */
+    configured_by?: number | null;
+    consecutive_failures: number;
+    created_at: string;
+    environment_id: number;
+    id: number;
+    /**
+     * `registry_host/repository`.
+     */
+    image: string;
+    interval_seconds: number;
+    last_attempted_at?: string | null;
+    last_attempted_digest?: string | null;
+    /**
+     * The tag and digest a deployment was last queued for. A scan deploys
+     * only when the registry resolves to a different digest.
+     */
+    last_attempted_tag?: string | null;
+    last_scan_at?: string | null;
+    /**
+     * Why the last scan failed.
+     */
+    last_scan_error?: string | null;
+    /**
+     * `ok`, `no_match` (the registry was read and no tag qualifies) or
+     * `failed`. Absent before the first scan.
+     */
+    last_scan_status?: string | null;
+    last_seen_digest?: string | null;
+    /**
+     * The tag the policy selected in the last successful scan.
+     */
+    last_seen_tag?: string | null;
+    next_scan_at: string;
+    paused: boolean;
+    policy: PolicyKind;
+    project_id: number;
+    registry_host: string;
+    repository: string;
+    semver_range?: string | null;
+    tag?: string | null;
+    tag_pattern?: string | null;
+    updated_at: string;
+    /**
+     * Names this configuration of this source. It changes whenever the
+     * configuration is saved, and a source removed and created again never
+     * has an earlier one. Send it back with a change, a removal or a scan
+     * request so that it applies to what was read. Opaque: compare it, do
+     * not parse it.
+     */
+    version: string;
+};
+
+/**
+ * Whether the environment follows an image, and the source if it does.
+ * Always `200`: "not configured" is a state the console onboards from, not
+ * an error.
+ */
+export type ImageSourceStatusResponse = {
+    /**
+     * Whether a source can be saved for this environment.
+     */
+    available: boolean;
+    configured: boolean;
+    source?: ImageSourceResponse | null;
+    /**
+     * Why not, when `available` is false: the project does not deploy
+     * images, runs elsewhere, or holds host Docker access, or this is a
+     * preview environment.
+     */
+    unavailable_reason?: string | null;
 };
 
 export type ImpactComparison = {
@@ -24486,6 +25286,24 @@ export type IpAccessMode = 'disabled' | 'allow' | 'deny';
 export type IpAccessPolicyScope = 'project' | 'environment';
 
 /**
+ * Issue an agent key for one bundle of a vault.
+ */
+export type IssueAgentKeyRequest = {
+    /**
+     * The bundle of this vault the key may start sessions for.
+     */
+    bundle_id: string;
+    /**
+     * When the key stops working: required, at most 90 days ahead.
+     */
+    expires_at: string;
+    /**
+     * A name to recognise the key by, such as the machine or agent using it.
+     */
+    name: string;
+};
+
+/**
  * The issues of a group.
  */
 export type IssueLinkList = {
@@ -24524,6 +25342,22 @@ export type IssueLinkView = {
     state_checked_at?: string | null;
     title: string;
     url: string;
+};
+
+/**
+ * A newly issued agent key. `api_key` is shown here once and never again.
+ */
+export type IssuedAgentKeyResponse = {
+    /**
+     * The key itself. Store it where the agent runs; Temps keeps only a hash.
+     */
+    api_key: string;
+    /**
+     * The command that runs an agent with this key, once the key is in
+     * `TEMPS_API_KEY`. It does not contain the key.
+     */
+    command: string;
+    key: AgentKeyResponse;
 };
 
 /**
@@ -24622,7 +25456,7 @@ export type JournalEntry = {
     unwritten?: boolean;
 };
 
-export type JournalState = 'pending' | 'done' | 'absent' | 'conflict';
+export type JournalState = 'pending' | 'done' | 'absent' | 'conflict' | 'kept';
 
 /**
  * A single event in the visitor journey timeline
@@ -24765,6 +25599,11 @@ export type JourneySession = {
  * workspace that already has one.
  */
 export type KeepSandbox = 'workspace' | 'chat';
+
+/**
+ * Where the control plane read the installation key from.
+ */
+export type KeyMaterialLocation = 'data_directory' | 'injected_file' | 'environment' | 'unknown';
 
 /**
  * Request to get keys matching a pattern
@@ -27149,6 +27988,11 @@ export type MonitorConfig = {
      */
     schedule: MonitorSchedule;
     /**
+     * Severity of the alarm raised when the monitor fails: `info`, `warning`
+     * or `critical`. Defaults to `warning`.
+     */
+    severity?: MonitorSeverity;
+    /**
      * IANA time zone the crontab is read in, e.g. `UTC` or `Europe/Madrid`.
      * Defaults to `UTC`.
      */
@@ -27166,6 +28010,7 @@ export type MonitorConfigPatch = {
     max_runtime?: number | null;
     recovery_threshold?: number | null;
     schedule?: MonitorSchedule | null;
+    severity?: MonitorSeverity | null;
     timezone?: string | null;
 };
 
@@ -27218,6 +28063,10 @@ export type MonitorResponse = {
     check_path?: string | null;
     created_at: string;
     environment_id?: number | null;
+    /**
+     * Failed checks in a row that open an outage; 1, the default, opens it on the first failed check.
+     */
+    failure_threshold: number;
     id: number;
     is_active: boolean;
     /**
@@ -27252,6 +28101,12 @@ export type MonitorSchedule = {
     unit: string;
     value: number;
 };
+
+/**
+ * Severity of a failing cron monitor's alarm, which notification routes
+ * filter on.
+ */
+export type MonitorSeverity = 'info' | 'warning' | 'critical';
 
 export type MonitorStatus = {
     avg_response_time_ms?: number | null;
@@ -28672,17 +29527,44 @@ export type NotificationProviderResponse = {
     id: number;
     name: string;
     provider_type: string;
+    /**
+     * Set only when creating a provider did not give it a route for every
+     * notification: which projects its route forwards instead, or why it
+     * has no route yet.
+     */
+    route_notice?: string | null;
     updated_at: string;
 };
 
 export type NotificationRoute = {
     created_at: string;
     enabled: boolean;
+    /**
+     * The route also forwards projects the caller cannot access: some left
+     * out of `projects`, or every project (no project filter) while the
+     * caller's access is limited to some. The caller cannot save or delete
+     * the route: only someone who can access every project it forwards can.
+     */
+    has_hidden_projects: boolean;
     id: number;
     max_severity: string;
     min_severity: string;
     name: string;
+    /**
+     * Whether the route forwards only `projects`. Still true when every one
+     * of them was deleted: the route then forwards nothing.
+     */
+    project_filter: boolean;
+    /**
+     * Projects the route forwards. Empty with `project_filter` false: every
+     * project, and notifications that belong to no project.
+     */
+    projects: Array<NotificationRouteProject>;
     provider_ids: Array<number>;
+    /**
+     * Kinds of notification the route forwards; empty means every kind.
+     */
+    sources: Array<NotificationSource>;
     updated_at: string;
 };
 
@@ -28691,6 +29573,17 @@ export type NotificationRoutePage = {
     page: number;
     page_size: number;
     total: number;
+};
+
+/**
+ * A project a route forwards, optionally narrowed to one of its environments.
+ */
+export type NotificationRouteProject = {
+    /**
+     * `None` (or absent) forwards every environment of the project.
+     */
+    environment_id?: number | null;
+    project_id: number;
 };
 
 export type NotificationRouteTestResult = {
@@ -28706,6 +29599,14 @@ export type NotificationRouteTestResult = {
      */
     severity: string;
 };
+
+/**
+ * What raised a notification, for routes that forward only some kinds.
+ *
+ * A closed set: a new sender picks the closest existing kind, or adds one
+ * here and to the `notification_routes.sources` CHECK constraint.
+ */
+export type NotificationSource = 'uptime' | 'http_check' | 'cron_monitor' | 'error_tracking' | 'metric_alert' | 'deployment' | 'platform';
 
 export type NpsSummary = {
     /**
@@ -28891,6 +29792,14 @@ export type OidcProviderResponse = {
      * Always masked — the secret is never returned after creation.
      */
     client_secret: string;
+    /**
+     * When true, a sign-in never gains privileged access by itself: a
+     * privileged role resolved from its claims waits for an administrator's
+     * confirmation, and it does not link into an account that holds a
+     * privileged role until that account allows it. Always false on the
+     * Cloud-managed provider, which only admits admins.
+     */
+    confirm_privileged_roles: boolean;
     default_role: string;
     enabled: boolean;
     group_claim: string;
@@ -28937,8 +29846,8 @@ export type OidcProviderSummary = {
 };
 
 /**
- * One page of the users who sign in through an OIDC provider, newest
- * first.
+ * One page of the users linked to an identity at an OIDC provider,
+ * newest first.
  */
 export type OidcProviderUserList = {
     /**
@@ -28960,7 +29869,7 @@ export type OidcProviderUserList = {
 };
 
 /**
- * A user that has logged in via a given OIDC provider. Used by the
+ * A user linked to an identity at a given OIDC provider. Used by the
  * admin "Users for provider" panel — the `oidc_subject` is the
  * IdP-side identifier we matched on, useful when diagnosing why a
  * user can or can't log in.
@@ -29594,6 +30503,13 @@ export type OtelMetricAlertRuleResponse = {
     dynamic_alerts: boolean;
     enabled: boolean;
     /**
+     * The environment the rule watches and its alerts carry, which routes
+     * narrowed to an environment match on. `None` for a rule created through
+     * the API or console: its alerts carry no environment. A rule a
+     * deployment's config declares is scoped to that deployment's environment.
+     */
+    environment_id?: number | null;
+    /**
      * Currently-firing series for a dynamic rule, snapshotted from the evaluator's
      * in-memory firing map at read time. Empty for static/aggregate rules or when
      * nothing is firing.
@@ -29728,6 +30644,72 @@ export type OtelS3ArchiveSettingsMasked = {
      */
     secret_key_saved: boolean;
 };
+
+/**
+ * One declared destination and whether it can be contacted now.
+ */
+export type OutboundConnection = {
+    /**
+     * Hostnames contacted. A `*` stands for any one label.
+     */
+    hosts: Array<string>;
+    /**
+     * Stable name.
+     */
+    id: string;
+    /**
+     * Ports and protocol, e.g. `443/tcp`.
+     */
+    ports: Array<string>;
+    /**
+     * Why, and what is lost without it.
+     */
+    purpose: string;
+    /**
+     * The private server setting is on and stops this one.
+     */
+    stopped: boolean;
+    /**
+     * What stops it.
+     */
+    stopped_by: string;
+    /**
+     * Whether the private server setting stops it.
+     */
+    stopped_by_private_server: boolean;
+    /**
+     * What Temps does there.
+     */
+    title: string;
+    trigger: OutboundTrigger;
+    /**
+     * When it happens.
+     */
+    when: string;
+};
+
+/**
+ * Every address Temps contacts, and whether this server is private.
+ */
+export type OutboundConnectionsResponse = {
+    /**
+     * What Temps contacts, most automatic first.
+     */
+    destinations: Array<OutboundConnection>;
+    /**
+     * Temps stops the calls marked `stopped_by_private_server`.
+     */
+    private_server: boolean;
+    /**
+     * The address entered for this server, when one is.
+     */
+    public_address?: string | null;
+};
+
+/**
+ * What makes Temps contact an address.
+ */
+export type OutboundTrigger = 'automatic' | 'configured' | 'on_request';
 
 /**
  * Outlier detection algorithm.
@@ -30626,6 +31608,17 @@ export type PasswordProtectionConfig = {
      * The bcrypt-hashed password (never stored or returned in plaintext)
      */
     passwordHash: string;
+};
+
+export type PatchAgentProxySettings = {
+    /**
+     * An IP address of this server to listen on: `0.0.0.0` (every IPv4
+     * interface), `::` (every interface) or one interface's address.
+     */
+    bind_address?: string | null;
+    enabled?: boolean | null;
+    port?: number | null;
+    public_host?: string | null;
 };
 
 export type PatchSettingsRequest = {
@@ -31836,6 +32829,11 @@ export type PluginAiToolsResponse = {
 };
 
 /**
+ * How a source chooses its tag.
+ */
+export type PolicyKind = 'tag' | 'semver' | 'alphabetical' | 'numerical';
+
+/**
  * Which policy decided a test.
  */
 export type PolicySource = 'draft' | 'environment' | 'project' | 'none';
@@ -31871,6 +32869,34 @@ export type PortMapping = {
      */
     protocol: Protocol;
 };
+
+/**
+ * What the next deployment would do to one linked database.
+ */
+export type PostgresLoginDatabasePreview = {
+    /**
+     * Installed extensions that only the service administrator can update.
+     */
+    administrator_extensions: Array<string>;
+    database: string;
+    /**
+     * Absent when every environment of the project shares the database.
+     */
+    environment?: string | null;
+    /**
+     * Tables, functions and other objects whose owner would change.
+     */
+    objects: number;
+    outcome: PostgresLoginPreviewOutcome;
+    /**
+     * Why the database is blocked, unsupported or could not be read.
+     */
+    reasons: Array<string>;
+    service_id: number;
+    service_name: string;
+};
+
+export type PostgresLoginPreviewOutcome = 'new' | 'ready' | 'already_scoped' | 'unsupported' | 'blocked' | 'unknown';
 
 export type PostgresWalHealth = {
     /**
@@ -32449,6 +33475,24 @@ export type PrivateNetworkOption = {
      */
     problem?: string | null;
     tailscale: boolean;
+};
+
+/**
+ * Whether this server stops the calls it makes on its own, and the address
+ * it would otherwise have asked a third party for.
+ */
+export type PrivateServerSettings = {
+    /**
+     * Stop update checks, usage statistics, list downloads and address
+     * lookups. What an operator connected (a Git provider, certificates,
+     * container images) keeps working.
+     */
+    enabled?: boolean;
+    /**
+     * The address DNS records should point at. When it is set, no third
+     * party is asked for it, private or not.
+     */
+    public_address?: string | null;
 };
 
 /**
@@ -33215,6 +34259,17 @@ export type ProjectPersonTeam = {
     role?: TeamRole | null;
     team_id: number;
     team_name: string;
+};
+
+/**
+ * What using the project's PostgreSQL login would do, before switching.
+ */
+export type ProjectPostgresLoginPreview = {
+    databases: Array<PostgresLoginDatabasePreview>;
+    /**
+     * The project has more databases than one preview inspects.
+     */
+    truncated: boolean;
 };
 
 /**
@@ -34299,6 +35354,29 @@ export type ProxyLogsPaginatedResponse = {
 };
 
 /**
+ * A separate `temps proxy` process (split topology).
+ */
+export type ProxyMachine = {
+    /**
+     * A separate proxy reads the database and the installation key like the
+     * control plane does, so its machine holds them too.
+     */
+    holds_key_material: boolean;
+    /**
+     * The host name the process reported.
+     */
+    hostname: string;
+    /**
+     * Whether it reported the same host name as the control plane. `None`
+     * when the control plane's own host name is unknown. A host name is not
+     * a machine identity (two machines can share one, and containers on one
+     * machine report different ones), so this is never taken as proof that
+     * the proxy runs on the control plane's machine.
+     */
+    shares_control_plane_host_name?: boolean | null;
+};
+
+/**
  * A sandbox's public-access rules.
  */
 export type PublicAccessResponse = {
@@ -34776,6 +35854,11 @@ export type PublicPresetResponse = {
 };
 
 /**
+ * Which process takes public traffic on the control plane.
+ */
+export type PublicProxyPlacement = 'in_process' | 'separate_process' | 'not_reporting' | 'unknown';
+
+/**
  * Public repository information
  */
 export type PublicRepositoryInfo = {
@@ -35034,6 +36117,47 @@ export type PushedExternalImageResponse = {
     size?: number | null;
 };
 
+/**
+ * What an environment should follow.
+ */
+export type PutImageSourceRequest = {
+    /**
+     * Repository to follow, without a tag or digest.
+     */
+    image: string;
+    /**
+     * Seconds between scans, 60 to 86400. Defaults to 300.
+     */
+    interval_seconds?: number | null;
+    /**
+     * Keep the configuration but stop scanning.
+     */
+    paused?: boolean;
+    policy: PolicyKind;
+    /**
+     * Version requirement. Required for policy `semver`, refused otherwise.
+     */
+    semver_range?: string | null;
+    /**
+     * The tag to follow. Required for policy `tag`, refused otherwise.
+     */
+    tag?: string | null;
+    /**
+     * Regular expression a whole tag must match (policies `semver`,
+     * `alphabetical` and `numerical`). Its first capture group, if any, is
+     * the text that is compared.
+     */
+    tag_pattern?: string | null;
+    /**
+     * The `version` of the source this change was made from, or `none`
+     * when the environment followed nothing. When sent, the change is saved
+     * only if that is still so, and refused with `409` if somebody created,
+     * changed, replaced or removed the source meanwhile. Leave it out to
+     * replace whatever is there.
+     */
+    version?: string | null;
+};
+
 export type QueryDataRequest = {
     /**
      * JSON filters (backend-specific format)
@@ -35148,6 +36272,16 @@ export type RateLimitConfig = {
      * Blacklist specific IPs for this project/environment
      */
     blacklistIps?: Array<string>;
+    /**
+     * Whether these rate limits apply. `true` replaces the instance limits;
+     * a limit left unset comes from the project for an environment, and then
+     * from the instance. `false` lifts the instance limits too; the instance
+     * blacklist still applies while instance rate limiting is on. When absent,
+     * the older shared `security.enabled` decides if it is set: `true` applies
+     * these limits and `false` leaves only the instance's. Otherwise an
+     * environment inherits from its project and a project from the instance.
+     */
+    enabled?: boolean | null;
     /**
      * Override rate limit per hour
      */
@@ -35822,6 +36956,78 @@ export type RegisterWireguardMeshResponse = {
 };
 
 /**
+ * One page of registry logins, newest first.
+ */
+export type RegistryLoginList = {
+    /**
+     * The items on this page.
+     */
+    items: Array<RegistryLoginResponse>;
+    /**
+     * The page served, starting at 1.
+     */
+    page: number;
+    /**
+     * The page size served (at most 100).
+     */
+    page_size: number;
+    /**
+     * Items across all pages.
+     */
+    total: number;
+};
+
+/**
+ * A login to a container registry. The password is never returned.
+ */
+export type RegistryLoginResponse = {
+    checked_at?: string | null;
+    created_at: string;
+    enabled: boolean;
+    expires_at?: string | null;
+    /**
+     * This login was taken over from the Docker registry settings. This
+     * release keeps a copy there, not encrypted, so that the previous
+     * release still pulls private images after a downgrade
+     */
+    from_settings: boolean;
+    /**
+     * Always true: a login cannot be stored without a password
+     */
+    has_password: boolean;
+    id: number;
+    name: string;
+    /**
+     * The registry is reached over HTTP
+     */
+    plain_http: boolean;
+    /**
+     * The projects that may use it; absent when every project may
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host, compared with the one an image names
+     */
+    registry: string;
+    /**
+     * Send it back with a change to have a newer one refused
+     */
+    revision: number;
+    status: RegistryLoginStatus;
+    /**
+     * Why the last check did not succeed
+     */
+    status_detail?: string | null;
+    updated_at: string;
+    username: string;
+};
+
+/**
+ * Whether the registry accepts the login
+ */
+export type RegistryLoginStatus = 'unchecked' | 'working' | 'rejected' | 'unreachable' | 'blocked';
+
+/**
  * Response for `POST /projects/{project_id}/github/reinstall-webhook`
  */
 export type ReinstallGithubWebhookResponse = {
@@ -35983,6 +37189,41 @@ export type ReleaseHealthTracking = {
      */
     setup_path?: string | null;
 };
+
+/**
+ * One image this release downloads on its own account.
+ */
+export type ReleaseImage = {
+    /**
+     * The digest of the multi-architecture index.
+     */
+    digest: string;
+    /**
+     * What Temps runs it for.
+     */
+    purpose: string;
+    /**
+     * The full reference, ending in the digest Temps runs.
+     */
+    reference: string;
+    used_as: ReleaseImageUse;
+};
+
+/**
+ * The images pinned by the release this server runs.
+ */
+export type ReleaseImageList = {
+    images: Array<ReleaseImage>;
+    /**
+     * The release tag, as `GET /platform/version` reports it.
+     */
+    version: string;
+};
+
+/**
+ * What Temps runs an image for.
+ */
+export type ReleaseImageUse = 'service' | 'helper' | 'connector' | 'sandbox';
 
 export type ReleaseListResponse = {
     releases: Array<string>;
@@ -36412,7 +37653,8 @@ export type ResetUserMfaResponse = {
      * True when this instance requires MFA for admins
      * (`require_mfa_for_admins`) and the user is an admin: until they enroll
      * again they cannot sign in with a password, so they must sign in
-     * through SSO, or the setting must be turned off while they re-enroll.
+     * through SSO (which has them enrol before it issues a session), or the
+     * setting must be turned off while they re-enroll.
      */
     password_sign_in_blocked: boolean;
     /**
@@ -36432,6 +37674,36 @@ export type ResetUserPasswordResponse = {
      */
     must_change_password: boolean;
     temporary_password: string;
+};
+
+/**
+ * Returned when an administrator resets another user's single sign-on link
+ * at one provider.
+ */
+export type ResetUserSsoLinkResponse = {
+    /**
+     * How many identities were unlinked from the user: one, or none when
+     * they had no link at that provider.
+     */
+    identities_removed: number;
+    /**
+     * The user's next sign-in through the provider links an identity again
+     * if it completes before this instant (an hour after the reset). After it, a sign-in
+     * still links by email, except into an account with a privileged role
+     * through a provider that confirms admin access
+     * (`confirm_privileged_roles`, other than the Temps Cloud one): that one
+     * needs another reset, or the user allowing the link themselves.
+     */
+    link_allowed_until: string;
+    /**
+     * Whether a role the user was waiting to have confirmed was withdrawn.
+     * Their next sign-in asks for it again if the claims still name it.
+     */
+    role_request_withdrawn: boolean;
+    /**
+     * How many of the user's sessions were signed out by the reset.
+     */
+    sessions_revoked: number;
 };
 
 export type ResizeSandboxBody = {
@@ -37160,6 +38432,22 @@ export type RetryWorkflowRunRequest = {
 };
 
 /**
+ * A regular environment variable with its plaintext value.
+ */
+export type RevealedEnvironmentVariableResponse = {
+    created_at: string;
+    environments: Array<EnvironmentInfo>;
+    id: number;
+    /**
+     * Include this environment variable in preview environments
+     */
+    include_in_preview: boolean;
+    key: string;
+    updated_at: string;
+    value: string;
+};
+
+/**
  * Goal revenue in one currency, in the units the goal's revenue property
  * records (usually major units, e.g. `49.90`).
  */
@@ -37492,6 +38780,7 @@ export type RunResource = {
     type: 'address_audience';
 } | {
     domain: string;
+    domain_id?: number | null;
     type: 'certificate';
 } | {
     aud: string;
@@ -37845,6 +39134,13 @@ export type SafetyCheck = {
 export type SandboxAccessPolicy = {
     delivery?: CredentialDelivery | null;
     github_repository?: GithubRepositoryAccess | null;
+    /**
+     * Record the request paths this rule allows in the access log. Off by
+     * default: every path segment is stored as `*`. On, only this rule's
+     * own literal prefix segments are kept; whatever a request adds past
+     * them is still `*`. Turn it on only for prefixes that name no secret.
+     */
+    log_path?: boolean;
     methods: Array<AccessMethod>;
     /**
      * HTTPS origin only; no path, userinfo, query, fragment or non-443 port.
@@ -38788,22 +40084,57 @@ export type ScalewayCredentialsRequest = {
     project_id: string;
 };
 
+/**
+ * One page of a project's scans, newest first.
+ */
+export type ScanListResponse = {
+    data: Array<ScanResponse>;
+    page: number;
+    /**
+     * The page size that was served, after the limits were applied.
+     */
+    page_size: number;
+    /**
+     * Scans of the project, on every page.
+     */
+    total: number;
+};
+
 export type ScanResponse = {
     branch?: string | null;
     commit_hash?: string | null;
     completed_at?: string | null;
     created_at: string;
     critical_count: number;
+    /**
+     * Why a database of the scanner could not be refreshed, when the scan
+     * ran with the one it already had. Such a scan completes, but it misses
+     * what was added to that database since, so a scan with no findings is
+     * not a clean result. `stale_database` says which database it is. Absent
+     * when the databases were refreshed, or when that is not known.
+     */
+    database_refresh_error?: string | null;
+    /**
+     * When the vulnerability database the scan used was published. Absent
+     * when the scanner could not tell.
+     */
+    database_updated_at?: string | null;
     deployment_id?: number | null;
     environment_id?: number | null;
     error_message?: string | null;
     high_count: number;
     id: number;
+    /**
+     * When the index of Java libraries the scan used was published. Present
+     * when that index could not be refreshed and its date is known.
+     */
+    java_database_updated_at?: string | null;
     low_count: number;
     medium_count: number;
     project_id: number;
     scanner_type: string;
     scanner_version?: string | null;
+    stale_database?: StaleDatabase | null;
     started_at: string;
     status: string;
     total_count: number;
@@ -39247,8 +40578,14 @@ export type SecurityConfig = {
     attackMode?: string | null;
     challengeConfig?: ChallengeConfig | null;
     /**
-     * Enable/disable security features at this level
-     * If None, inherits from parent level
+     * Older switch shared by security headers and rate limiting, kept for
+     * configurations saved before each had its own. It is only read for a
+     * feature whose own `enabled` is not set. Its `false` then adds no
+     * security headers at all: not a preset's, not headers set here, and not
+     * the instance's that a missing `headers` would otherwise inherit. For
+     * rate limiting it withholds the limits stored here but not the
+     * instance's. Its `true` switches on a `rateLimiting` object stored here.
+     * Prefer `headers.enabled` and `rateLimiting.enabled`.
      */
     enabled?: boolean | null;
     geoRestrictions?: GeoRestrictionsConfig | null;
@@ -39262,23 +40599,44 @@ export type SecurityConfig = {
  */
 export type SecurityHeadersConfig = {
     /**
-     * Custom CSP (only used if preset is "custom")
+     * Content-Security-Policy. Setting it, or any other header here,
+     * replaces the preset's headers rather than overriding this one.
      */
     contentSecurityPolicy?: string | null;
     /**
-     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom"
+     * Whether a project's security headers are added. `true` with no preset
+     * and no header of its own uses the instance's headers; `false` adds
+     * none, even when the instance does, and so does the preset "disabled".
+     * When absent, the older shared `security.enabled: false` adds none, an
+     * empty `headers` object adds none whatever that switch says, a `headers`
+     * object with a preset or a header of its own adds those (none for a
+     * "custom" or unknown preset with no header set), and no `headers` at
+     * all inherits from the instance. An environment's headers
+     * are stored but not applied: the proxy uses the project's.
+     */
+    enabled?: boolean | null;
+    /**
+     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom".
+     * Its headers are sent only while none of the four headers below is
+     * set: setting any of them replaces the whole preset, so only the
+     * headers set here are sent. "disabled" sends none, even then.
+     * "custom", or a name not listed here, has no headers of its own: with
+     * none of the four set it sends none, not the instance's.
      */
     preset?: string | null;
     /**
-     * Referrer-Policy override
+     * Referrer-Policy. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     referrerPolicy?: string | null;
     /**
-     * HSTS override
+     * Strict-Transport-Security (HSTS). Setting it, or any other header
+     * here, replaces the preset's headers rather than overriding this one.
      */
     strictTransportSecurity?: string | null;
     /**
-     * X-Frame-Options override
+     * X-Frame-Options. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     xFrameOptions?: string | null;
 };
@@ -39293,6 +40651,115 @@ export type SecurityHeadersSettings = {
     x_content_type_options?: string;
     x_frame_options?: string;
     x_xss_protection?: string;
+};
+
+/**
+ * A place security notifications can be sent to: a notification provider, or
+ * Temps Cloud.
+ */
+export type SecurityNotificationDestinationResponse = {
+    /**
+     * Whether an administrator approved it to receive security
+     * notifications. They say who did what, with the email address and the
+     * IP address of the account.
+     */
+    approved: boolean;
+    /**
+     * The provider type; `cloud` for Temps Cloud.
+     */
+    destination_type: string;
+    /**
+     * Whether it delivers notifications at all.
+     */
+    enabled: boolean;
+    /**
+     * Stable identifier: `provider:<id>`, or `temps_cloud`.
+     */
+    key: string;
+    name: string;
+    /**
+     * The notification provider; absent for Temps Cloud.
+     */
+    provider_id?: number | null;
+};
+
+/**
+ * One security notification and whether it is sent.
+ */
+export type SecurityNotificationEventResponse = {
+    /**
+     * `false` for the notifications that report changes to these settings
+     * and to the providers that receive security notifications.
+     */
+    can_be_turned_off: boolean;
+    description: string;
+    enabled: boolean;
+    /**
+     * Stable identifier of the notification.
+     */
+    key: string;
+    label: string;
+    /**
+     * Severity it is sent at.
+     */
+    severity: string;
+    /**
+     * When an administrator last changed it; absent when never changed.
+     */
+    updated_at?: string | null;
+};
+
+/**
+ * The security notifications, who receives them, and what the
+ * notifier has had to give up on since the server started.
+ */
+export type SecurityNotificationsResponse = {
+    /**
+     * Whether an approved destination would receive them.
+     */
+    configured: boolean;
+    /**
+     * Every destination that can be approved. Security notifications go to
+     * the approved ones only; notification routes do not apply to them.
+     */
+    destinations: Array<SecurityNotificationDestinationResponse>;
+    /**
+     * Events not notified since the server started because the queue between
+     * the audit log and the notifier was full or the notifier had stopped.
+     */
+    dropped_events: number;
+    events: Array<SecurityNotificationEventResponse>;
+    /**
+     * Events since the server started whose notification failed with an
+     * error.
+     */
+    failed_events: number;
+    /**
+     * Notifications since the server started that some approved destinations
+     * accepted and others did not.
+     */
+    partly_delivered_events: number;
+    /**
+     * Events the queue holds before it drops new ones.
+     */
+    queue_capacity: number;
+    /**
+     * What is missing, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * Networks remembered per administrator for new-network sign-ins.
+     */
+    remembered_networks_per_account: number;
+    /**
+     * Console path that fixes it, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * Notifications since the server started that no destination accepted,
+     * or for which none was approved.
+     */
+    undelivered_events: number;
 };
 
 export type SelectOption = {
@@ -39374,7 +40841,7 @@ export type SelfUpdateAttempt = {
  * fundamental blocker wins, so the operator fixes the real problem first
  * rather than clearing one only to hit the next.
  */
-export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
+export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_host_policy' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
 
 /**
  * Why an update cannot hand its public listeners to a successor and has to
@@ -40775,6 +42242,20 @@ export type SessionSummary = {
 };
 
 /**
+ * What a revocation ended.
+ */
+export type SessionsRevokedResponse = {
+    /**
+     * App sign-ins (Temps-login ingress grants) ended with them.
+     */
+    ingress_grants_revoked: number;
+    /**
+     * Console sessions signed out.
+     */
+    sessions_revoked: number;
+};
+
+/**
  * Opt a project in or out of accepting deployments from a source other than
  * its configured `source_type`.
  *
@@ -40815,6 +42296,15 @@ export type SetChatWorkspaceRequest = {
 
 export type SetConnectorNodesRequest = {
     node_ids: Array<number>;
+};
+
+export type SetCredentialDeliveryBody = {
+    /**
+     * `env`: every variable is part of the container's configured
+     * environment. `file`: variables that hold a credential are delivered
+     * only as files under `/run/secrets`.
+     */
+    mode: EnvironmentCredentialDelivery;
 };
 
 /**
@@ -41227,7 +42717,7 @@ export type SetupDnsResponse = {
      */
     message: string;
     /**
-     * Number of records that were successfully created
+     * Number of records created now, without those already in place
      */
     records_created: number;
     /**
@@ -41235,7 +42725,7 @@ export type SetupDnsResponse = {
      */
     results: Array<DnsRecordSetupResult>;
     /**
-     * Overall success status
+     * Whether every record is in place
      */
     success: boolean;
     /**
@@ -42508,10 +43998,119 @@ export type SpoolStatus = {
     written_events: number;
 };
 
+/**
+ * The caller's single sign-on link.
+ */
+export type SsoLinkStatusResponse = {
+    /**
+     * The identities linked to the account, one per provider at most.
+     */
+    identities: Array<SsoLinkedIdentity>;
+    /**
+     * When the account holds a privileged role: the enabled providers that
+     * confirm admin access (`confirm_privileged_roles`) and have no identity
+     * linked to it. Signing in through one links an identity only after
+     * `POST /users/me/sso-link/allow` for that provider, or an
+     * administrator's reset of the link there.
+     */
+    withheld: Array<SsoWithheldLink>;
+};
+
+/**
+ * One identity the caller signs in with.
+ */
+export type SsoLinkedIdentity = {
+    /**
+     * When the identity was linked to the account.
+     */
+    linked_at: string;
+    provider_id: number;
+    provider_name: string;
+};
+
+export type SsoRoleElevationListResponse = {
+    items: Array<SsoRoleElevationResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * What confirming or dismissing a request did.
+ */
+export type SsoRoleElevationResolvedResponse = {
+    /**
+     * True when the role was granted, false when the request was dismissed.
+     */
+    granted: boolean;
+    requested_role: string;
+    user_id: number;
+};
+
+/**
+ * One privileged role waiting for an administrator.
+ */
+export type SsoRoleElevationResponse = {
+    /**
+     * The role the user holds until the request is confirmed.
+     */
+    granted_role: string;
+    /**
+     * The provider whose sign-in asked for the role, most recently.
+     */
+    provider_id: number;
+    provider_name: string;
+    /**
+     * Names this request when confirming or dismissing it. A later sign-in
+     * that asks for something else replaces the request under a new id, and
+     * a decision sent with the old one is refused with 409.
+     */
+    request_id: string;
+    requested_at: string;
+    /**
+     * The role the sign-in's claims resolved to.
+     */
+    requested_role: string;
+    user_email: string;
+    user_id: number;
+    user_name: string;
+};
+
+/**
+ * A provider whose sign-in does not link to the caller's account by itself.
+ */
+export type SsoWithheldLink = {
+    /**
+     * Set while the next sign-in through this provider may link an identity.
+     */
+    link_allowed_until?: string | null;
+    provider_id: number;
+    provider_name: string;
+};
+
+/**
+ * What a scanner could not refresh of the databases it keeps, each on its own
+ * schedule.
+ */
+export type StaleDatabase = 'vulnerability' | 'java' | 'both';
+
 export type StaleSlot = {
     active: boolean;
     retained_bytes: number;
     slot_name: string;
+};
+
+/**
+ * Start a session for the calling agent key's bundle.
+ */
+export type StartAgentSessionRequest = {
+    /**
+     * Environment variable names the agent reads its credentials from, such
+     * as `ANTHROPIC_API_KEY`. Each gets a placeholder value: the proxy
+     * replaces whatever the agent sends with the real credential. Names for
+     * the bundle's known providers are added without asking.
+     */
+    env?: Array<string>;
 };
 
 export type StartAnalysisRequest = {
@@ -43657,6 +45256,24 @@ export type SwitchoverStatus = {
     updated_at: string;
 };
 
+export type SyncImageSourceRequest = {
+    /**
+     * Also forget the digest that was last attempted, so the scan deploys
+     * what the registry serves even if it was deployed before. Use after a
+     * failed deployment, or to return to the registry's image after a
+     * rollback. Nothing is deployed when the environment already runs
+     * exactly that image and no other deployment is on its way there.
+     */
+    redeploy?: boolean;
+    /**
+     * The `version` the source had when it was read. The scan is asked for
+     * only if the source is still that one, so an image somebody else
+     * pointed the environment at meanwhile is not deployed on the strength
+     * of what was shown before.
+     */
+    version: string;
+};
+
 export type SyncedRepositoryListQuery = {
     direction?: string | null;
     git_provider_connection_id?: number | null;
@@ -44054,7 +45671,7 @@ export type TelemetryStatusResponse = {
 /**
  * What decided the current telemetry state.
  */
-export type TelemetryStatusSource = 'environment' | 'admin_setting' | 'default' | 'unavailable';
+export type TelemetryStatusSource = 'environment' | 'private_server' | 'admin_setting' | 'default' | 'unavailable';
 
 /**
  * Why an interval opened.
@@ -45022,6 +46639,42 @@ export type TopModelsQueryParams = {
     user_id?: number | null;
 };
 
+/**
+ * The shape of the installation, by where new workloads are placed.
+ */
+export type TopologyLayout = 'single_host' | 'workers_and_control_plane' | 'workers_only';
+
+/**
+ * Something a machine does.
+ */
+export type TopologyRole = 'console_api' | 'public_ingest' | 'public_proxy' | 'key_material' | 'workloads' | 'builds';
+
+/**
+ * Which roles this installation runs on which machines.
+ */
+export type TopologyStatus = {
+    control_plane: ControlPlaneMachine;
+    control_plane_workloads: ControlPlaneWorkloads;
+    /**
+     * Where the layouts and what each protects are documented.
+     */
+    docs_url: string;
+    layout: TopologyLayout;
+    /**
+     * The serve profile: `full` or `control-plane`.
+     */
+    profile: string;
+    /**
+     * Separate proxy processes that are reporting, at most 20.
+     */
+    proxies: Array<ProxyMachine>;
+    /**
+     * The layout in one or two plain sentences.
+     */
+    summary: string;
+    workers: WorkerRoles;
+};
+
 export type TraceProject = {
     id: number;
     name: string;
@@ -45592,11 +47245,22 @@ export type UnavailableSource = {
 };
 
 /**
- * What undoing one resource did.
+ * What undoing one resource did. Built only through [`UndoResult::done`],
+ * [`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a
+ * resource left in place on purpose always carries its reason in `kept`,
+ * so the run, the console and the audit never count it as removed.
  */
 export type UndoResult = {
     error?: string | null;
+    /**
+     * Set when undo left the resource in place on purpose, with why and
+     * what the user can do about it; it was not removed.
+     */
+    kept?: string | null;
     label: string;
+    /**
+     * The resource is settled: removed, put back, or kept on purpose.
+     */
     ok: boolean;
     resource: RunResource;
 };
@@ -45609,6 +47273,34 @@ export type UndrainNodeResponse = {
     message: string;
     name: string;
     status: string;
+};
+
+/**
+ * A rule whose plugin is not running. Nothing is refused because of it.
+ */
+export type UnenforcedRule = {
+    /**
+     * Stable name.
+     */
+    key: string;
+    /**
+     * What the rule is about.
+     */
+    label: string;
+    /**
+     * When the plugin noted it (ISO 8601).
+     */
+    since: string;
+};
+
+/**
+ * The rules that are set on this server and not enforced.
+ */
+export type UnenforcedRulesResponse = {
+    /**
+     * Empty when every rule is enforced, or none is set.
+     */
+    rules: Array<UnenforcedRule>;
 };
 
 /**
@@ -45930,6 +47622,14 @@ export type UpdateAnalyticsIngestKeyRequest = {
 
 export type UpdateApiKeyRequest = {
     /**
+     * Replaces the source networks the key may be used from (IP addresses
+     * or CIDRs, at most 32). An empty list removes the restriction; leave
+     * the field out to keep the stored one. An API key can only narrow the
+     * list; widening or clearing it takes a person signed in to the console,
+     * who may be asked to verify themselves (428).
+     */
+    allowed_cidrs?: Array<string> | null;
+    /**
      * A new expiry, which must be in the future. Leave it out, or send the
      * key's current expiry back unchanged (even one that has passed), to
      * keep it: an expired key can be renamed or deactivated without
@@ -46175,7 +47875,7 @@ export type UpdateCapabilityResponse = {
     /**
      * How the new binary is put into service: `socket_handoff` (the public
      * ports never close), `restart` (they close for the restart) or
-     * `install` (nothing changes until the operator restarts). ADR-130.
+     * `install` (nothing changes until the operator restarts). ADR-132.
      */
     update_path: SelfUpdatePath;
     /**
@@ -46245,6 +47945,14 @@ export type UpdateConfigBody = {
     config?: ProviderConfig | null;
 };
 
+/**
+ * Fields of a git connection that can be changed. Absent fields are left as
+ * they are.
+ */
+export type UpdateConnectionRequest = {
+    scope?: GitConnectionScope | null;
+};
+
 export type UpdateConnectorRequest = {
     /**
      * Publish every worker-served hostname under the domain (true), or only
@@ -46273,6 +47981,12 @@ export type UpdateContainerSecurityRequest = {
 export type UpdateCronMonitor = {
     config?: MonitorConfigPatch | null;
     enabled?: boolean | null;
+    /**
+     * Refuse the change with a 409 if the monitor already has a
+     * configuration. Set it when `config` was written for a monitor read as
+     * unconfigured, so it cannot replace what a check-in has configured since.
+     */
+    expect_unconfigured?: boolean;
 };
 
 /**
@@ -47156,6 +48870,10 @@ export type UpdateMonitorRequest = {
      */
     check_path?: string | null;
     /**
+     * Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+     */
+    failure_threshold?: number | null;
+    /**
      * Display name; 1 to 255 characters after trimming.
      */
     name?: string | null;
@@ -47180,6 +48898,13 @@ export type UpdateNotificationEmailProviderRequest = {
 export type UpdateNotificationRouteRequest = {
     enabled?: boolean | null;
     /**
+     * The route's `updated_at` as you read it. When given, the update is
+     * refused with 409 if the route was saved since, so a list built from an
+     * older read does not put back a project or a notification type someone
+     * else removed meanwhile. Reload the route and apply the change again.
+     */
+    expected_updated_at?: string | null;
+    /**
      * Highest severity the route matches, same values as `min_severity`.
      * Case-insensitive; stored lower-case.
      */
@@ -47191,15 +48916,27 @@ export type UpdateNotificationRouteRequest = {
     min_severity?: string | null;
     name?: string | null;
     /**
+     * Replacement project filter; an empty list forwards every project.
+     */
+    projects?: Array<NotificationRouteProject> | null;
+    /**
      * Replacement provider list; at least one when given. Duplicates are
      * ignored and the stored list is sorted.
      */
     provider_ids?: Array<number> | null;
+    /**
+     * Replacement source filter; an empty list forwards every kind.
+     */
+    sources?: Array<string> | null;
 };
 
 export type UpdateOidcProviderRequest = {
     client_id?: string | null;
     client_secret?: SecretString | null;
+    /**
+     * See `CreateOidcProviderRequest::confirm_privileged_roles`.
+     */
+    confirm_privileged_roles?: boolean | null;
     default_role?: string | null;
     enabled?: boolean | null;
     group_claim?: string | null;
@@ -47210,6 +48947,16 @@ export type UpdateOidcProviderRequest = {
     scopes?: string | null;
     template?: string | null;
     trust_idp_email?: boolean | null;
+    /**
+     * Accept that this change unlinks every user of the provider: they are
+     * signed out and link again at their next sign-in. Without it, a change
+     * that would do that while users are linked is refused (409) with their
+     * number in `linked_users`, and nothing is saved. `held_admins` of them
+     * are administrators of a provider that confirms admin access, who link
+     * again only once they or another administrator allow it. A change after
+     * which no administrator could sign in is refused in any case.
+     */
+    unlink_users?: boolean | null;
 };
 
 export type UpdatePerformanceThresholdsRequest = {
@@ -47266,6 +49013,22 @@ export type UpdatePreviewAccessBody = {
      * its network address. Empty = any client address.
      */
     allowed_cidrs: Array<string>;
+};
+
+/**
+ * What to change. A field left out stays as it is stored.
+ */
+export type UpdatePrivateServerRequest = {
+    /**
+     * Stop the calls Temps makes on its own.
+     */
+    enabled?: boolean | null;
+    /**
+     * The IPv4 or IPv6 address DNS records should point at. `null` forgets
+     * the stored one: a private server then has to be told it wherever it is
+     * needed.
+     */
+    public_address?: string | null;
 };
 
 /**
@@ -47560,6 +49323,53 @@ export type UpdatePublicIngressSettingsRequest = {
     public_address?: string | null;
 };
 
+export type UpdateReadOnlyRootRequest = {
+    /**
+     * The value the editor loaded; the save fails with 409 if it changed.
+     */
+    expected_writable_paths: Array<string> | null;
+    /**
+     * `null`: containers can write to their root filesystem. A list
+     * (possibly empty): it is read-only except for these folders, named
+     * with their full path, and `/tmp`. Each is an in-memory folder that
+     * starts empty and is gone when the container stops.
+     */
+    writable_paths: Array<string> | null;
+};
+
+export type UpdateRefuseRootImagesRequest = {
+    /**
+     * Whether a deployment of an image that runs as root fails.
+     */
+    refuse_root_images: boolean;
+};
+
+/**
+ * A field left out keeps its value
+ */
+export type UpdateRegistryLoginRequest = {
+    enabled?: boolean | null;
+    /**
+     * The revision this change is based on; a newer one is refused with 409
+     */
+    expected_revision?: number | null;
+    /**
+     * `null` removes the date
+     */
+    expires_at?: string | null;
+    name?: string | null;
+    password?: SecretString | null;
+    /**
+     * `null` gives it to every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Moving a login to another registry needs its password again
+     */
+    registry?: string | null;
+    username?: string | null;
+};
+
 export type UpdateRouteRequest = {
     enabled: boolean;
     host: string;
@@ -47651,6 +49461,34 @@ export type UpdateSecretBody = {
      * removed; an empty value is rejected.
      */
     signing_secret: SecretString;
+};
+
+export type UpdateSecurityNotificationDestination = {
+    /**
+     * Whether it receives security notifications.
+     */
+    approved: boolean;
+    /**
+     * Key of the destination, as listed by the GET endpoint.
+     */
+    key: string;
+};
+
+export type UpdateSecurityNotificationEvent = {
+    enabled: boolean;
+    /**
+     * Key of the notification, as listed by the GET endpoint.
+     */
+    key: string;
+};
+
+/**
+ * The notifications and destinations to change. Ones not listed keep their
+ * setting.
+ */
+export type UpdateSecurityNotificationsRequest = {
+    destinations?: Array<UpdateSecurityNotificationDestination>;
+    events?: Array<UpdateSecurityNotificationEvent>;
 };
 
 export type UpdateSelfRequest = {
@@ -47876,6 +49714,10 @@ export type UpdateSurveyRequest = {
 export type UpdateTargetMonitorRequest = {
     check?: CheckSpec | null;
     check_interval_seconds?: number | null;
+    /**
+     * Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+     */
+    failure_threshold?: number | null;
     /**
      * `false` pauses the monitor.
      */
@@ -48394,6 +50236,35 @@ export type UserResponse = {
     username: string;
 };
 
+export type UserSessionListResponse = {
+    items: Array<UserSessionResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One of the caller's sessions. The token is never returned.
+ */
+export type UserSessionResponse = {
+    /**
+     * When the session was issued; absent for sessions issued before this
+     * was recorded.
+     */
+    created_at?: string | null;
+    /**
+     * True for the session making this request.
+     */
+    current: boolean;
+    expires_at: string;
+    id: number;
+    /**
+     * The single sign-on provider the session was opened through, if any.
+     */
+    sso_provider_id?: number | null;
+    sso_provider_name?: string | null;
+};
+
 /**
  * Request body for validating an email address
  */
@@ -48614,6 +50485,11 @@ export type VariantWeight = {
 };
 
 export type VaultAccessEventList = {
+    /**
+     * Whether the log records what this filter asks about, so an empty
+     * list can be told apart from requests that are not recorded.
+     */
+    coverage: AccessLogCoverage;
     items: Array<VaultAccessEventResponse>;
     page: number;
     page_size: number;
@@ -48630,6 +50506,14 @@ export type VaultAccessEventResponse = {
      * `access_log.dropped` where events could not be recorded.
      */
     action: string;
+    /**
+     * For an agent key's events: who issued the key.
+     */
+    api_key_issuer_name?: string | null;
+    /**
+     * For an agent key's events: the key's name, kept after it is deleted.
+     */
+    api_key_name?: string | null;
     at: string;
     consumer_id?: string | null;
     /**
@@ -48673,6 +50557,38 @@ export type VaultAccessEventResponse = {
     status?: number | null;
     vault_id?: string | null;
     vault_name?: string | null;
+};
+
+/**
+ * The listener that lets an outside agent's `temps vault run` reach the
+ * credential proxy (ADR-132). Off until an administrator turns it on, since
+ * it is a public port.
+ *
+ * A row-stored setting, not an environment variable: it changes at runtime
+ * through `PATCH /vault-agent/proxy-settings`, which audits it and restarts
+ * the listener; the generic settings update preserves the stored value.
+ */
+export type VaultAgentProxySettings = {
+    /**
+     * The local IP address the listener binds: `0.0.0.0` (the default,
+     * every IPv4 interface), `::` (every interface), or one address of this
+     * server, such as a private or VPN interface's. A stored value that is
+     * not an IP address does not parse, so the section falls back to its
+     * default (off) rather than opening a port somewhere unintended.
+     */
+    bind_address?: string;
+    /**
+     * Whether the listener accepts connections.
+     */
+    enabled?: boolean;
+    /**
+     * TCP port the listener binds.
+     */
+    port?: number;
+    /**
+     * Host name agents connect to. Empty means the host of the external URL.
+     */
+    public_host?: string;
 };
 
 export type VaultLinkList = {
@@ -49152,6 +51068,52 @@ export type VulnerabilityResponse = {
 export type VxlanEntry = {
     port: number;
     vni: number;
+};
+
+/**
+ * Whether a database's WAL archiving alarms would notify anyone.
+ *
+ * Each enabled "WAL archiving failing" or "WAL backlog" rule of the service
+ * raises a metric alert at the severity that rule stores, for one of the
+ * projects the database is linked to, any of them, with no environment;
+ * linked to none, it carries no project. A route for another severity,
+ * filtered to other projects or to other kinds of notification does not
+ * deliver it, so the answer holds only when every alarm that can be raised
+ * has a destination, for every project it can be raised for.
+ */
+export type WalAlarmCoverageResponse = {
+    /**
+     * Whether the alarms reach a destination whichever rule raises them and
+     * whichever linked project they are raised for.
+     */
+    configured: boolean;
+    /**
+     * Whether the database is linked to a project. Linked to none, its
+     * alarms carry no project, and only a route without a project filter
+     * delivers them.
+     */
+    linked: boolean;
+    /**
+     * Whether a WAL archiving alarm is raised at all: false when neither
+     * alert rule of the service is on. No route delivers an alarm that is
+     * never raised, so `configured` is false too, and `setup_path` leads to
+     * the service's alert rules instead of the notification routes.
+     */
+    raised: boolean;
+    /**
+     * Why the alarms may not be delivered, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * Console path that fixes the gap, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * When `configured` is false: true when the alarms may still reach a
+     * destination (some of them have one, or not every case could be
+     * checked), false when they reach nobody.
+     */
+    uncertain: boolean;
 };
 
 /**
@@ -49687,6 +51649,52 @@ export type WorkerInstall = {
     kind: 'nightly';
 } | {
     kind: 'latest';
+};
+
+/**
+ * Worker nodes, counted by what they are for and by what they can take now.
+ * The node list names each one.
+ */
+export type WorkerRoles = {
+    /**
+     * Workers any deployment can be placed on now, by the scheduler's rules:
+     * active, a recent heartbeat, not dedicated, and nothing blocking
+     * placement.
+     */
+    accepting_applications: number;
+    /**
+     * Build-only nodes a build can be placed on now, by the same rules.
+     */
+    accepting_builds: number;
+    /**
+     * Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by
+     * the same rules, but only from environments that select them.
+     */
+    accepting_dedicated: number;
+    /**
+     * Workers whose status is `active`.
+     */
+    active: number;
+    /**
+     * Joined workers that are for applications, whatever their state.
+     */
+    applications: number;
+    /**
+     * Joined build-only nodes (`temps.sh/role=builder`), whatever their state.
+     */
+    builders: number;
+    /**
+     * Dedicated edges (`temps.sh/role=edge`): public traffic, no workloads.
+     */
+    edges: number;
+    /**
+     * Workers an administrator turned public ingress on for.
+     */
+    public_ingress: number;
+    /**
+     * Every joined worker, whatever its state.
+     */
+    total: number;
 };
 
 /**
@@ -50714,6 +52722,12 @@ export type AppSettingsWritable = {
      */
     preview_gateway?: PreviewGatewaySettings;
     /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
+    /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
      * `environment_hostname_template`.
@@ -50753,21 +52767,51 @@ export type AppSettingsWritable = {
     request_timeouts?: RequestTimeoutSettings;
     /**
      * When `true`, any user holding the `Admin` role must have MFA enrolled
-     * (`users.mfa_enabled = true`) to complete a **password** login. Users
-     * without MFA enrolled are rejected with a typed error instructing them
-     * to enroll before retrying. This only gates the password-login path
-     * (`AuthService::login`) -- SSO/OIDC logins are handled by a separate
-     * code path (`OidcService::resolve_user` + `oidc_handler`) and are
-     * intentionally unaffected, since federating identity to a
-     * properly-hardened IdP is itself an acceptable alternative to local
-     * TOTP MFA. Modeled as a settings row (not an env var) per CLAUDE.md so
-     * an operator can flip it at runtime via the Settings API without
+     * (`users.mfa_enabled = true`) to sign in. A **password** login without
+     * it is refused (enrolment there would let a stolen password claim the
+     * second factor). An **SSO/OIDC** login without it does not get a
+     * session: the callback opens a pending challenge from which the
+     * administrator enrols (`POST /auth/mfa-enrollment`) and confirms with a
+     * code (`POST /auth/verify-mfa`) before the session is issued, so the
+     * sign-in can be used for nothing else until then. Defaults to off.
+     * Modeled as a settings row (not an env var) per CLAUDE.md so an
+     * operator can flip it at runtime via the Settings API without
      * restarting the binary.
      */
     require_mfa_for_admins?: boolean;
+    /**
+     * When `true`, every person needs a second factor to sign in, whatever
+     * their role. One who has none sets it up while signing in, with a
+     * password or through single sign-on, before a session is issued. A
+     * session that began without a second factor stops working, and its
+     * owner signs in again. API keys, deployment tokens and existing CLI
+     * logins are not sign-ins and keep working; a new one approved in the
+     * browser needs the second factor too. Defaults to off.
+     *
+     * `require_mfa_for_admins` stays the stricter rule for administrators:
+     * with both on, an administrator without a second factor cannot set one
+     * up with a password alone.
+     */
+    require_mfa_for_all_users?: boolean;
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
+    /**
+     * Serve profile (`full` or `control-plane`) the console last started
+     * with. A standalone `temps proxy` reads it before it starts or stops a
+     * local container; `None` (never recorded) restricts nothing.
+     * Self-recorded like `console_version`: never in or through the API.
+     */
+    serve_profile?: string | null;
+    /**
+     * How long a console session lasts after sign-in, in hours. Applies to
+     * sessions issued after a change; existing sessions keep the expiry
+     * they were issued with. Defaults to 168 (7 days). Values outside
+     * [`SESSION_LIFETIME_HOURS_MIN`]..=[`SESSION_LIFETIME_HOURS_MAX`] are
+     * refused by the settings API and clamped on read
+     * ([`AppSettings::effective_session_lifetime_hours`]).
+     */
+    session_lifetime_hours?: number;
     /**
      * Set to `true` by `temps setup` (all modes) once initial configuration
      * has been applied. The web onboarding wizard reads this from the server
@@ -50812,6 +52856,12 @@ export type AppSettingsWritable = {
      * answers: a 404, or the console for the hosts listed here.
      */
     unrouted_hosts?: UnroutedHostSettings;
+    /**
+     * The agent proxy listener (ADR-132). Owned by
+     * `PATCH /vault-agent/proxy-settings`; the generic settings update
+     * preserves the stored value.
+     */
+    vault_agent_proxy?: VaultAgentProxySettings;
 };
 
 export type CiExecutorSettingsWritable = {
@@ -51757,6 +53807,10 @@ export type RecordSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type RecordSpeedMetricsError = RecordSpeedMetricsErrors[keyof RecordSpeedMetricsErrors];
@@ -51801,6 +53855,10 @@ export type UpdateSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type UpdateSpeedMetricsError = UpdateSpeedMetricsErrors[keyof UpdateSpeedMetricsErrors];
@@ -52319,6 +54377,143 @@ export type UpdateAccessVaultGeneralResponses = {
 
 export type UpdateAccessVaultGeneralResponse = UpdateAccessVaultGeneralResponses[keyof UpdateAccessVaultGeneralResponses];
 
+export type ListAgentKeysData = {
+    body?: never;
+    path: {
+        vault_id: string;
+    };
+    query?: {
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Keys per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/access-vaults/{vault_id}/agent-keys';
+};
+
+export type ListAgentKeysErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Vault not found
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListAgentKeysResponses = {
+    /**
+     * The vault's agent keys, newest first
+     */
+    200: AgentKeyList;
+};
+
+export type ListAgentKeysResponse = ListAgentKeysResponses[keyof ListAgentKeysResponses];
+
+export type IssueAgentKeyData = {
+    body: IssueAgentKeyRequest;
+    path: {
+        vault_id: string;
+    };
+    query?: never;
+    url: '/access-vaults/{vault_id}/agent-keys';
+};
+
+export type IssueAgentKeyErrors = {
+    /**
+     * Invalid name or expiry (required, at most 90 days)
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Vault or bundle not found
+     */
+    404: unknown;
+    /**
+     * A key with this name exists
+     */
+    409: unknown;
+    /**
+     * Recent MFA verification is required first
+     */
+    428: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type IssueAgentKeyResponses = {
+    /**
+     * Issued; the key is shown once
+     */
+    201: IssuedAgentKeyResponse;
+};
+
+export type IssueAgentKeyResponse = IssueAgentKeyResponses[keyof IssueAgentKeyResponses];
+
+export type RevokeAgentKeyData = {
+    body?: never;
+    path: {
+        vault_id: string;
+        key_id: number;
+    };
+    query?: never;
+    url: '/access-vaults/{vault_id}/agent-keys/{key_id}';
+};
+
+export type RevokeAgentKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * No such key on this vault
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * Revoked, but the agent proxy has not confirmed its sessions are cut: they stop within 30 seconds at the latest, and revoking again confirms
+     */
+    503: unknown;
+};
+
+export type RevokeAgentKeyResponses = {
+    /**
+     * Revoked, with its link and sessions
+     */
+    200: AgentKeyResponse;
+};
+
+export type RevokeAgentKeyResponse = RevokeAgentKeyResponses[keyof RevokeAgentKeyResponses];
+
 export type ListAccessBundlesGeneralData = {
     body?: never;
     path: {
@@ -52716,10 +54911,20 @@ export type CreateOidcProviderData = {
 
 export type CreateOidcProviderErrors = {
     /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write and users:manage required: a provider decides who can sign in and with what role
+     */
+    403: ProblemDetails;
+    /**
      * Another OIDC provider already uses that name
      */
     409: unknown;
 };
+
+export type CreateOidcProviderError = CreateOidcProviderErrors[keyof CreateOidcProviderErrors];
 
 export type CreateOidcProviderResponses = {
     /**
@@ -52799,6 +55004,27 @@ export type UpdateOidcProviderData = {
     url: '/admin/oidc/providers/{provider_id}';
 };
 
+export type UpdateOidcProviderErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write required, and users:manage for a change that decides who can sign in or with what role
+     */
+    403: ProblemDetails;
+    /**
+     * OIDC provider not found
+     */
+    404: ProblemDetails;
+    /**
+     * The change would unlink users and unlink_users is not set, or the provider or its new issuer is managed by Temps Cloud
+     */
+    409: ProblemDetails;
+};
+
+export type UpdateOidcProviderError = UpdateOidcProviderErrors[keyof UpdateOidcProviderErrors];
+
 export type UpdateOidcProviderResponses = {
     /**
      * OIDC provider updated
@@ -52834,6 +55060,19 @@ export type CreateOidcRoleMappingData = {
     query?: never;
     url: '/admin/oidc/providers/{provider_id}/role-mappings';
 };
+
+export type CreateOidcRoleMappingErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write and users:manage required
+     */
+    403: ProblemDetails;
+};
+
+export type CreateOidcRoleMappingError = CreateOidcRoleMappingErrors[keyof CreateOidcRoleMappingErrors];
 
 export type CreateOidcRoleMappingResponses = {
     /**
@@ -52900,7 +55139,7 @@ export type ListOidcProviderUsersErrors = {
 
 export type ListOidcProviderUsersResponses = {
     /**
-     * One page of the users who sign in through this OIDC provider, newest first
+     * One page of the users linked to an identity at this OIDC provider, newest first
      */
     200: OidcProviderUserList;
 };
@@ -52915,6 +55154,19 @@ export type DeleteOidcRoleMappingData = {
     query?: never;
     url: '/admin/oidc/role-mappings/{mapping_id}';
 };
+
+export type DeleteOidcRoleMappingErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * settings:write and users:manage required
+     */
+    403: ProblemDetails;
+};
+
+export type DeleteOidcRoleMappingError = DeleteOidcRoleMappingErrors[keyof DeleteOidcRoleMappingErrors];
 
 export type DeleteOidcRoleMappingResponses = {
     /**
@@ -60112,7 +62364,7 @@ export type CreateApiKeyData = {
 
 export type CreateApiKeyErrors = {
     /**
-     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner
+     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -60120,7 +62372,7 @@ export type CreateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner
+     * Forbidden: only instance admins can issue a key for another user, the permissions must be held by the caller and owner, and an API key cannot issue one with wider allowed networks or a later expiry than its own
      */
     403: unknown;
     /**
@@ -60181,6 +62433,37 @@ export type GetAiHarnessStatusResponses = {
 
 export type GetAiHarnessStatusResponse = GetAiHarnessStatusResponses[keyof GetAiHarnessStatusResponses];
 
+export type GetCredentialLimitsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api-keys/limits';
+};
+
+export type GetCredentialLimitsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The limits could not be read; no credential is issued until they can
+     */
+    500: unknown;
+};
+
+export type GetCredentialLimitsResponses = {
+    /**
+     * The limits in force
+     */
+    200: CredentialLimits;
+};
+
+export type GetCredentialLimitsResponse = GetCredentialLimitsResponses[keyof GetCredentialLimitsResponses];
+
 export type GetApiKeyPermissionsData = {
     body?: never;
     path?: never;
@@ -60237,6 +62520,10 @@ export type DeleteApiKeyErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest
+     */
+    503: unknown;
 };
 
 export type DeleteApiKeyResponses = {
@@ -60302,7 +62589,7 @@ export type UpdateApiKeyData = {
 
 export type UpdateApiKeyErrors = {
     /**
-     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)
+     * Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)
      */
     400: unknown;
     /**
@@ -60310,7 +62597,7 @@ export type UpdateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden: also when an API key widens or clears a list of allowed networks, or moves an expiry past its own
      */
     403: unknown;
     /**
@@ -60322,9 +62609,17 @@ export type UpdateApiKeyErrors = {
      */
     409: unknown;
     /**
+     * Recent MFA verification is required to widen or clear the allowed networks
+     */
+    428: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
+    /**
+     * The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest
+     */
+    503: unknown;
 };
 
 export type UpdateApiKeyResponses = {
@@ -60405,6 +62700,10 @@ export type DeactivateApiKeyErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest
+     */
+    503: unknown;
 };
 
 export type DeactivateApiKeyResponses = {
@@ -60434,7 +62733,7 @@ export type RotateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden: also when the key shares no allowed network with the API key rotating it
      */
     403: unknown;
     /**
@@ -60453,7 +62752,7 @@ export type RotateApiKeyErrors = {
 
 export type RotateApiKeyResponses = {
     /**
-     * API key rotated successfully; the response contains the new plaintext secret, shown only once
+     * API key rotated successfully; the response contains the new plaintext secret, shown only once. For an agent key whose ended sessions the agent proxy did not confirm are cut in time, `warning` says so
      */
     200: CreateApiKeyResponse;
 };
@@ -60817,6 +63116,41 @@ export type LoginResponses = {
 };
 
 export type LoginResponse = LoginResponses[keyof LoginResponses];
+
+export type StartSsoMfaEnrollmentData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/auth/mfa-enrollment';
+};
+
+export type StartSsoMfaEnrollmentErrors = {
+    /**
+     * No live pending sign-in challenge
+     */
+    401: unknown;
+    /**
+     * A password may not enrol this user, or the request came from another origin
+     */
+    403: unknown;
+    /**
+     * The user already has a second factor, or does not need one
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StartSsoMfaEnrollmentResponses = {
+    /**
+     * Enrolment material, shown once
+     */
+    200: MfaSetupResponse;
+};
+
+export type StartSsoMfaEnrollmentResponse = StartSsoMfaEnrollmentResponses[keyof StartSsoMfaEnrollmentResponses];
 
 export type OidcCallbackData = {
     body?: never;
@@ -64986,6 +67320,46 @@ export type GetOnDemandCertStatusResponses = {
 
 export type GetOnDemandCertStatusResponse = GetOnDemandCertStatusResponses[keyof GetOnDemandCertStatusResponses];
 
+export type DeleteDomainByIdData = {
+    body?: never;
+    path: {
+        /**
+         * Domain id
+         */
+        domain_id: number;
+    };
+    query?: never;
+    url: '/domains/by-id/{domain_id}';
+};
+
+export type DeleteDomainByIdErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Domain not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteDomainByIdResponses = {
+    /**
+     * Domain deleted successfully
+     */
+    204: void;
+};
+
+export type DeleteDomainByIdResponse = DeleteDomainByIdResponses[keyof DeleteDomainByIdResponses];
+
 export type ListOnDemandCertsData = {
     body?: never;
     path?: never;
@@ -65226,10 +67600,16 @@ export type CancelDomainOrderErrors = {
      */
     404: unknown;
     /**
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CancelDomainOrderError = CancelDomainOrderErrors[keyof CancelDomainOrderErrors];
 
 export type CancelDomainOrderResponses = {
     /**
@@ -65298,10 +67678,16 @@ export type CreateOrRecreateOrderErrors = {
      */
     404: unknown;
     /**
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate or order was stored for the domain while this order was being placed, and kept
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateOrRecreateOrderError = CreateOrRecreateOrderErrors[keyof CreateOrRecreateOrderErrors];
 
 export type CreateOrRecreateOrderResponses = {
     /**
@@ -65342,7 +67728,7 @@ export type FinalizeOrderErrors = {
      */
     404: unknown;
     /**
-     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action
+     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept, or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**
@@ -65398,7 +67784,7 @@ export type SetupDnsChallengeErrors = {
      */
     404: unknown;
     /**
-     * Ambiguous managed DNS zone
+     * Ambiguous managed DNS zone, the order can no longer be finalized, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**
@@ -65438,10 +67824,16 @@ export type DeleteDomainErrors = {
      */
     404: unknown;
     /**
+     * Duplicates share this name; nothing was deleted. The problem lists every row (`rows`: id, domain, status, live); delete the one you mean by id
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type DeleteDomainError = DeleteDomainErrors[keyof DeleteDomainErrors];
 
 export type DeleteDomainResponses = {
     /**
@@ -65630,10 +68022,16 @@ export type RenewDomainErrors = {
      */
     404: unknown;
     /**
+     * The renewal's order was invalidated, or replaced or cancelled by another request, or another certificate or order for the domain was stored meanwhile and kept
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type RenewDomainError = RenewDomainErrors[keyof RenewDomainErrors];
 
 export type RenewDomainResponses = {
     /**
@@ -70932,6 +73330,48 @@ export type UpgradeServiceResponses = {
 
 export type UpgradeServiceResponse = UpgradeServiceResponses[keyof UpgradeServiceResponses];
 
+export type GetWalAlarmCoverageData = {
+    body?: never;
+    path: {
+        /**
+         * External service ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/external-services/{id}/wal-archive/alarm-coverage';
+};
+
+export type GetWalAlarmCoverageErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Service not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetWalAlarmCoverageError = GetWalAlarmCoverageErrors[keyof GetWalAlarmCoverageErrors];
+
+export type GetWalAlarmCoverageResponses = {
+    /**
+     * Whether the service's WAL archiving alarms would notify anyone
+     */
+    200: WalAlarmCoverageResponse;
+};
+
+export type GetWalAlarmCoverageResponse = GetWalAlarmCoverageResponses[keyof GetWalAlarmCoverageResponses];
+
 export type TestWalArchiveTargetData = {
     body?: never;
     path: {
@@ -72492,6 +74932,50 @@ export type GetConnectionResponses = {
 
 export type GetConnectionResponse = GetConnectionResponses[keyof GetConnectionResponses];
 
+export type UpdateConnectionData = {
+    body: UpdateConnectionRequest;
+    path: {
+        /**
+         * Connection ID
+         */
+        connection_id: number;
+    };
+    query?: never;
+    url: '/git-connections/{connection_id}';
+};
+
+export type UpdateConnectionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not the connection's owner, or an administrator sharing someone else's connection
+     */
+    403: unknown;
+    /**
+     * Connection not found
+     */
+    404: unknown;
+    /**
+     * The connection has no owner and cannot be made personal
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateConnectionResponses = {
+    /**
+     * The connection after the change
+     */
+    200: ConnectionResponse;
+};
+
+export type UpdateConnectionResponse = UpdateConnectionResponses[keyof UpdateConnectionResponses];
+
 export type ActivateConnectionData = {
     body?: never;
     path: {
@@ -72743,7 +75227,7 @@ export type CreateRepositoryData = {
 
 export type CreateRepositoryErrors = {
     /**
-     * Invalid name, owner or description, or the connection is inactive
+     * Invalid name, owner or description, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -72751,15 +75235,15 @@ export type CreateRepositoryErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
     /**
-     * A repository with that name already exists
+     * A repository with that name already exists, or the connection is deactivated
      */
     409: unknown;
     /**
@@ -72799,7 +75283,7 @@ export type CommitRepositoryFilesData = {
 
 export type CommitRepositoryFilesErrors = {
     /**
-     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive
+     * Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -72807,15 +75291,15 @@ export type CommitRepositoryFilesErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
     /**
-     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)
+     * Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated
      */
     409: unknown;
     /**
@@ -72859,7 +75343,7 @@ export type OpenRepositoryPullRequestData = {
 
 export type OpenRepositoryPullRequestErrors = {
     /**
-     * Invalid title, branch or body, or the connection is inactive
+     * Invalid title, branch or body, or the connection is expired or its provider inactive
      */
     400: unknown;
     /**
@@ -72867,13 +75351,17 @@ export type OpenRepositoryPullRequestErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the connection is someone else's and not shared
      */
     403: unknown;
     /**
-     * Connection not found, or not owned by the caller
+     * Connection not found
      */
     404: unknown;
+    /**
+     * The connection is deactivated
+     */
+    409: unknown;
     /**
      * The git provider rejected or failed the request
      */
@@ -74194,6 +76682,37 @@ export type DetectPublicPresetsResponses = {
 
 export type DetectPublicPresetsResponse = DetectPublicPresetsResponses[keyof DetectPublicPresetsResponses];
 
+export type GetHostPolicyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/host-policy';
+};
+
+export type GetHostPolicyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The nodes could not be read
+     */
+    500: unknown;
+};
+
+export type GetHostPolicyResponses = {
+    /**
+     * Each machine's host policy and each capability's status
+     */
+    200: HostPolicyResponse;
+};
+
+export type GetHostPolicyResponse = GetHostPolicyResponses[keyof GetHostPolicyResponses];
+
 export type DiscoverWorkloadsData = {
     body: DiscoverRequest;
     path?: never;
@@ -74273,7 +76792,7 @@ export type CreatePlanErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the repository's git connection is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
 };
@@ -75852,6 +78371,10 @@ export type AdminSetEnvironmentWorkloadIsolationErrors = {
      * Environment not found
      */
     404: ProblemDetails;
+    /**
+     * The environment delivers its credentials as files, which a microVM cannot mount
+     */
+    409: ProblemDetails;
     /**
      * Storage failed
      */
@@ -79654,7 +82177,7 @@ export type NodeSshEnrollmentCreateErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)
      */
     403: unknown;
     /**
@@ -79737,7 +82260,7 @@ export type NodeSshHostKeyErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `node_ssh_enrollment` (`code`: `host_policy_denied`)
      */
     403: unknown;
     /**
@@ -80549,11 +83072,15 @@ export type UpdateCloudflareProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -80561,6 +83088,8 @@ export type UpdateCloudflareProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateCloudflareProviderError = UpdateCloudflareProviderErrors[keyof UpdateCloudflareProviderErrors];
 
 export type UpdateCloudflareProviderResponses = {
     /**
@@ -80616,11 +83145,15 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -80628,6 +83161,8 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateNotificationEmailProviderError = UpdateNotificationEmailProviderErrors[keyof UpdateNotificationEmailProviderErrors];
 
 export type UpdateNotificationEmailProviderResponses = {
     /**
@@ -80683,11 +83218,15 @@ export type UpdateSlackProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -80695,6 +83234,8 @@ export type UpdateSlackProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateSlackProviderError = UpdateSlackProviderErrors[keyof UpdateSlackProviderErrors];
 
 export type UpdateSlackProviderResponses = {
     /**
@@ -80762,15 +83303,15 @@ export type UpdateTelegramProviderErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Provider not found
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -80778,6 +83319,8 @@ export type UpdateTelegramProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateTelegramProviderError = UpdateTelegramProviderErrors[keyof UpdateTelegramProviderErrors];
 
 export type UpdateTelegramProviderResponses = {
     /**
@@ -80833,11 +83376,15 @@ export type UpdateWebhookProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -80845,6 +83392,8 @@ export type UpdateWebhookProviderErrors = {
      */
     500: unknown;
 };
+
+export type UpdateWebhookProviderError = UpdateWebhookProviderErrors[keyof UpdateWebhookProviderErrors];
 
 export type UpdateWebhookProviderResponses = {
     /**
@@ -80869,11 +83418,15 @@ export type DeleteNotificationProviderData = {
 
 export type DeleteNotificationProviderErrors = {
     /**
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
     /**
-     * A route lists only this provider; deleting it would leave the route with none
+     * A route lists only this provider and deleting it would leave the route with none, or the provider's routes forward other projects than when the request was authorized
      */
     409: unknown;
     /**
@@ -80881,6 +83434,8 @@ export type DeleteNotificationProviderErrors = {
      */
     500: unknown;
 };
+
+export type DeleteNotificationProviderError = DeleteNotificationProviderErrors[keyof DeleteNotificationProviderErrors];
 
 export type DeleteNotificationProviderResponses = {
     /**
@@ -80941,14 +83496,24 @@ export type UpdateNotificationProviderErrors = {
      */
     400: unknown;
     /**
+     * Insufficient permissions; or your access is limited to some projects and a route using the provider forwards a project you cannot access, or every project; or the provider receives security notifications and you may not decide who does
+     */
+    403: ProblemDetails;
+    /**
      * Provider not found
      */
     404: unknown;
+    /**
+     * The provider's routes forward other projects than when the request was authorized; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type UpdateNotificationProviderError = UpdateNotificationProviderErrors[keyof UpdateNotificationProviderErrors];
 
 export type UpdateNotificationProviderResponses = {
     /**
@@ -81082,6 +83647,10 @@ export type CreateNotificationRouteErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route name already exists
      */
     409: unknown;
@@ -81109,6 +83678,30 @@ export type GetNotificationDeliveryCoverageData = {
          * critical or emergency.
          */
         severity: string;
+        /**
+         * Project the notification would be about. Absent: the notification
+         * carries no project (an alarm of a database linked to none), so routes
+         * filtered by project do not cover it.
+         */
+        project_id?: number | null;
+        /**
+         * Environment of `project_id` the notification would be about. Absent:
+         * routes narrowed to an environment count as covering it, unless
+         * `without_environment` is set.
+         */
+        environment_id?: number | null;
+        /**
+         * The notification is known to carry no environment (a metric rule
+         * saved without one, a platform alarm), so routes narrowed to an
+         * environment do not cover it. Cannot be combined with `environment_id`.
+         */
+        without_environment?: boolean;
+        /**
+         * Kind of notification: uptime, http_check, cron_monitor,
+         * error_tracking, metric_alert, deployment or platform. Absent: routes
+         * filtered by source count as covering it.
+         */
+        source?: string | null;
     };
     url: '/notification-routes/coverage';
 };
@@ -81157,9 +83750,17 @@ export type DeleteNotificationRouteData = {
 
 export type DeleteNotificationRouteErrors = {
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route not found
      */
     404: unknown;
+    /**
+     * The route forwards other projects than when the request was authorized
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -81225,11 +83826,15 @@ export type UpdateNotificationRouteErrors = {
      */
     400: unknown;
     /**
+     * Your access is limited to some projects, and the route forwards a project you cannot access, or every project
+     */
+    403: unknown;
+    /**
      * Route not found
      */
     404: unknown;
     /**
-     * Route name already exists
+     * Route name already exists, the route was saved after `expected_updated_at`, or it forwards other projects than when the request was authorized
      */
     409: unknown;
     /**
@@ -81272,6 +83877,10 @@ export type TestNotificationRouteErrors = {
      * Route not found
      */
     404: ProblemDetails;
+    /**
+     * The route forwards other projects than when the request was authorized; nothing was sent
+     */
+    409: ProblemDetails;
     /**
      * Internal server error
      */
@@ -84695,6 +87304,33 @@ export type GetHostFactsResponses = {
 
 export type GetHostFactsResponse = GetHostFactsResponses[keyof GetHostFactsResponses];
 
+export type ListReleaseImagesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/images';
+};
+
+export type ListReleaseImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+};
+
+export type ListReleaseImagesResponses = {
+    /**
+     * The images pinned by this release
+     */
+    200: ReleaseImageList;
+};
+
+export type ListReleaseImagesResponse = ListReleaseImagesResponses[keyof ListReleaseImagesResponses];
+
 export type GetPrivateIpData = {
     body?: never;
     path?: never;
@@ -84752,6 +87388,39 @@ export type GetPublicIpResponses = {
 };
 
 export type GetPublicIpResponse = GetPublicIpResponses[keyof GetPublicIpResponses];
+
+export type GetTopologyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/topology';
+};
+
+export type GetTopologyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The nodes could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetTopologyError = GetTopologyErrors[keyof GetTopologyErrors];
+
+export type GetTopologyResponses = {
+    /**
+     * The roles each machine runs
+     */
+    200: TopologyStatus;
+};
+
+export type GetTopologyResponse = GetTopologyResponses[keyof GetTopologyResponses];
 
 export type GetPlatformVersionData = {
     body?: never;
@@ -85716,7 +88385,7 @@ export type SetGroupRepositoryErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, or no access to every project in the group
+     * Insufficient permissions, no access to every project in the group, or a git connection that is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
     /**
@@ -85919,7 +88588,7 @@ export type CreateProjectErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
+     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
      */
     403: unknown;
     /**
@@ -86186,13 +88855,17 @@ export type UpdateProjectErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -86291,7 +88964,7 @@ export type UpdateComposeSecurityData = {
 
 export type UpdateComposeSecurityErrors = {
     /**
-     * Invalid settings or missing acknowledgement
+     * Invalid settings, missing acknowledgement, or a new exception for a check this server's host policy pins (`code`: `host_policy_compose_check_pinned`, with the `checks` refused)
      */
     400: unknown;
     /**
@@ -86399,6 +89072,88 @@ export type UpdateContainerSecurityResponses = {
 };
 
 export type UpdateContainerSecurityResponse = UpdateContainerSecurityResponses[keyof UpdateContainerSecurityResponses];
+
+export type UpdateReadOnlyRootData = {
+    body: UpdateReadOnlyRootRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/read-only-root';
+};
+
+export type UpdateReadOnlyRootErrors = {
+    /**
+     * A folder that cannot be made writable
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to loosen the setting without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The setting changed since it was loaded; refresh before retrying
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateReadOnlyRootResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateReadOnlyRootResponse = UpdateReadOnlyRootResponses[keyof UpdateReadOnlyRootResponses];
+
+export type UpdateRefuseRootImagesData = {
+    body: UpdateRefuseRootImagesRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/projects/{id}/container-security/refuse-root-images';
+};
+
+export type UpdateRefuseRootImagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden, or the assistant tried to accept such images again without the owner's confirmation
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRefuseRootImagesResponses = {
+    200: ContainerSecurityResponse;
+};
+
+export type UpdateRefuseRootImagesResponse = UpdateRefuseRootImagesResponses[keyof UpdateRefuseRootImagesResponses];
 
 export type GetProjectDeploymentsData = {
     body?: never;
@@ -92548,7 +95303,7 @@ export type UpdateCronMonitorErrors = {
      */
     404: unknown;
     /**
-     * Already exists
+     * Configured since it was read, with `expect_unconfigured`
      */
     409: unknown;
     /**
@@ -95751,6 +98506,51 @@ export type GetResolvedEnvironmentVariableValueResponses = {
 
 export type GetResolvedEnvironmentVariableValueResponse = GetResolvedEnvironmentVariableValueResponses[keyof GetResolvedEnvironmentVariableValueResponses];
 
+export type GetEnvironmentVariableValuesData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only the variables of this environment, as the list filters them.
+         */
+        environment_id?: number | null;
+    };
+    url: '/projects/{project_id}/env-vars/values';
+};
+
+export type GetEnvironmentVariableValuesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions to reveal values
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error, or the reveal could not be audited
+     */
+    500: unknown;
+};
+
+export type GetEnvironmentVariableValuesResponses = {
+    /**
+     * Regular variables with their plaintext values
+     */
+    200: EnvironmentVariableValuesResponse;
+};
+
+export type GetEnvironmentVariableValuesResponse = GetEnvironmentVariableValuesResponses[keyof GetEnvironmentVariableValuesResponses];
+
 export type DetectEnvCredentialData = {
     body?: never;
     path: {
@@ -96916,6 +99716,50 @@ export type MoveComposeStackResponses = {
 
 export type MoveComposeStackResponse = MoveComposeStackResponses[keyof MoveComposeStackResponses];
 
+export type GetContainerExecAvailabilityData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/container-exec';
+};
+
+export type GetContainerExecAvailabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * The environment could not be read
+     */
+    500: unknown;
+};
+
+export type GetContainerExecAvailabilityResponses = {
+    /**
+     * Whether this server's host policy refuses container exec
+     */
+    200: ContainerExecAvailabilityResponse;
+};
+
+export type GetContainerExecAvailabilityResponse = GetContainerExecAvailabilityResponses[keyof GetContainerExecAvailabilityResponses];
+
 export type ListContainerHistoryData = {
     body?: never;
     path: {
@@ -97163,6 +100007,58 @@ export type GetContainerEnvironmentVariableResponses = {
 };
 
 export type GetContainerEnvironmentVariableResponse = GetContainerEnvironmentVariableResponses[keyof GetContainerEnvironmentVariableResponses];
+
+export type ExecCommandData = {
+    body: ContainerExecRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/exec';
+};
+
+export type ExecCommandErrors = {
+    /**
+     * Exec not enabled for this project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * Exec failed
+     */
+    500: unknown;
+};
+
+export type ExecCommandResponses = {
+    /**
+     * Command executed
+     */
+    200: ContainerExecResponse;
+};
+
+export type ExecCommandResponse = ExecCommandResponses[keyof ExecCommandResponses];
 
 export type GetContainerLogsByIdData = {
     body?: never;
@@ -97508,6 +100404,157 @@ export type StopContainerResponses = {
 };
 
 export type StopContainerResponse = StopContainerResponses[keyof StopContainerResponses];
+
+export type ContainerTerminalData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * Container ID
+         */
+        container_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal';
+};
+
+export type ContainerTerminalErrors = {
+    /**
+     * Exec not enabled
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)
+     */
+    403: unknown;
+    /**
+     * Container not found
+     */
+    404: unknown;
+    /**
+     * The terminal could not be opened
+     */
+    500: unknown;
+    /**
+     * The container's node did not open the terminal
+     */
+    502: unknown;
+    /**
+     * The container's node did not answer in time
+     */
+    504: unknown;
+};
+
+export type GetEnvironmentCredentialDeliveryData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type GetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetEnvironmentCredentialDeliveryError = GetEnvironmentCredentialDeliveryErrors[keyof GetEnvironmentCredentialDeliveryErrors];
+
+export type GetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type GetEnvironmentCredentialDeliveryResponse = GetEnvironmentCredentialDeliveryResponses[keyof GetEnvironmentCredentialDeliveryResponses];
+
+export type SetEnvironmentCredentialDeliveryData = {
+    body: SetCredentialDeliveryBody;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/credential-delivery';
+};
+
+export type SetEnvironmentCredentialDeliveryErrors = {
+    /**
+     * Invalid body
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Environment not found
+     */
+    404: ProblemDetails;
+    /**
+     * File delivery is not available for this environment
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type SetEnvironmentCredentialDeliveryError = SetEnvironmentCredentialDeliveryErrors[keyof SetEnvironmentCredentialDeliveryErrors];
+
+export type SetEnvironmentCredentialDeliveryResponses = {
+    /**
+     * Credential delivery updated
+     */
+    200: CredentialDeliveryStatus;
+};
+
+export type SetEnvironmentCredentialDeliveryResponse = SetEnvironmentCredentialDeliveryResponses[keyof SetEnvironmentCredentialDeliveryResponses];
 
 export type DeployFromImageData = {
     body: DeployFromImageRequest;
@@ -97985,6 +101032,212 @@ export type ListEnvironmentEgressRecordsResponses = {
 };
 
 export type ListEnvironmentEgressRecordsResponse = ListEnvironmentEgressRecordsResponses[keyof ListEnvironmentEgressRecordsResponses];
+
+export type DeleteImageSourceData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query: {
+        /**
+         * The `version` the source had when it was read. The source is removed
+         * only if it is still that one.
+         */
+        version: string;
+    };
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type DeleteImageSourceErrors = {
+    /**
+     * No `version` was sent
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found, or it follows no image
+     */
+    404: unknown;
+    /**
+     * The source is not the `version` the request names any more; nothing was removed
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteImageSourceResponses = {
+    /**
+     * Image source removed
+     */
+    204: void;
+};
+
+export type DeleteImageSourceResponse = DeleteImageSourceResponses[keyof DeleteImageSourceResponses];
+
+export type GetImageSourceData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type GetImageSourceErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project or environment not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetImageSourceResponses = {
+    /**
+     * The environment's image source, if it has one
+     */
+    200: ImageSourceStatusResponse;
+};
+
+export type GetImageSourceResponse = GetImageSourceResponses[keyof GetImageSourceResponses];
+
+export type PutImageSourceData = {
+    body: PutImageSourceRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source';
+};
+
+export type PutImageSourceErrors = {
+    /**
+     * Invalid image, policy or interval
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project or environment not found
+     */
+    404: unknown;
+    /**
+     * The project cannot follow an image, or the source is not the `version` the request names any more
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PutImageSourceResponses = {
+    /**
+     * Image source saved
+     */
+    200: ImageSourceResponse;
+};
+
+export type PutImageSourceResponse = PutImageSourceResponses[keyof PutImageSourceResponses];
+
+export type SyncImageSourceData = {
+    body: SyncImageSourceRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/image-source/sync';
+};
+
+export type SyncImageSourceErrors = {
+    /**
+     * No `version` was sent
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Environment not found, or it follows no image
+     */
+    404: unknown;
+    /**
+     * The image source is paused, or it is not the `version` the request names any more
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SyncImageSourceResponses = {
+    /**
+     * Scan scheduled
+     */
+    202: ImageSourceResponse;
+};
+
+export type SyncImageSourceResponse = SyncImageSourceResponses[keyof SyncImageSourceResponses];
 
 export type DeleteEnvironmentIpAccessData = {
     body?: never;
@@ -104973,13 +108226,17 @@ export type UpdateGitSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again. Or another change to its git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -105025,6 +108282,10 @@ export type ReinstallGithubWebhookErrors = {
      */
     404: unknown;
     /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -105068,6 +108329,10 @@ export type ReinstallGitlabWebhookErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * Another change to the project's git settings or webhook is still running; try again in a moment
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -108478,6 +111743,46 @@ export type SetProjectPostgresLoginResponses = {
 
 export type SetProjectPostgresLoginResponse = SetProjectPostgresLoginResponses[keyof SetProjectPostgresLoginResponses];
 
+export type PreviewProjectPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/postgres-login/preview';
+};
+
+export type PreviewProjectPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PreviewProjectPostgresLoginResponses = {
+    /**
+     * What the next deployment would do to each linked database
+     */
+    200: ProjectPostgresLoginPreview;
+};
+
+export type PreviewProjectPostgresLoginResponse = PreviewProjectPostgresLoginResponses[keyof PreviewProjectPostgresLoginResponses];
+
 export type ListProguardMappingsData = {
     body?: never;
     path: {
@@ -110361,13 +113666,17 @@ export type UpdateProjectSettingsErrors = {
      */
     401: unknown;
     /**
-     * Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
+     * Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)
      */
     403: unknown;
     /**
      * Project not found
      */
     404: unknown;
+    /**
+     * The project's git connection or repository changed while the request was being saved; reload it and try again
+     */
+    409: unknown;
     /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
@@ -111677,9 +114986,9 @@ export type ListProjectScansError = ListProjectScansErrors[keyof ListProjectScan
 
 export type ListProjectScansResponses = {
     /**
-     * List of vulnerability scans
+     * One page of the project's vulnerability scans
      */
-    200: Array<ScanResponse>;
+    200: ScanListResponse;
 };
 
 export type ListProjectScansResponse = ListProjectScansResponses[keyof ListProjectScansResponses];
@@ -113280,6 +116589,253 @@ export type GetProxyLogByIdResponses = {
 
 export type GetProxyLogByIdResponse = GetProxyLogByIdResponses[keyof GetProxyLogByIdResponses];
 
+export type ListRegistryLoginsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number, starting at 1 (default 1).
+         */
+        page?: number;
+        /**
+         * Items per page (default 20, max 100).
+         */
+        page_size?: number;
+    };
+    url: '/registry-logins';
+};
+
+export type ListRegistryLoginsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListRegistryLoginsResponses = {
+    /**
+     * Registry logins, newest first
+     */
+    200: RegistryLoginList;
+};
+
+export type ListRegistryLoginsResponse = ListRegistryLoginsResponses[keyof ListRegistryLoginsResponses];
+
+export type CreateRegistryLoginData = {
+    body: CreateRegistryLoginRequest;
+    path?: never;
+    query?: never;
+    url: '/registry-logins';
+};
+
+export type CreateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateRegistryLoginResponses = {
+    /**
+     * Login stored
+     */
+    201: RegistryLoginResponse;
+};
+
+export type CreateRegistryLoginResponse = CreateRegistryLoginResponses[keyof CreateRegistryLoginResponses];
+
+export type DeleteRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type DeleteRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteRegistryLoginResponses = {
+    /**
+     * Login deleted
+     */
+    204: void;
+};
+
+export type DeleteRegistryLoginResponse = DeleteRegistryLoginResponses[keyof DeleteRegistryLoginResponses];
+
+export type GetRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type GetRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetRegistryLoginResponses = {
+    /**
+     * The login, without its password
+     */
+    200: RegistryLoginResponse;
+};
+
+export type GetRegistryLoginResponse = GetRegistryLoginResponses[keyof GetRegistryLoginResponses];
+
+export type UpdateRegistryLoginData = {
+    body: UpdateRegistryLoginRequest;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type UpdateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project, or the password is needed
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * It changed since it was read, or the registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRegistryLoginResponses = {
+    /**
+     * Login changed
+     */
+    200: RegistryLoginResponse;
+};
+
+export type UpdateRegistryLoginResponse = UpdateRegistryLoginResponses[keyof UpdateRegistryLoginResponses];
+
+export type CheckRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}/check';
+};
+
+export type CheckRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CheckRegistryLoginResponses = {
+    /**
+     * The login with the registry's answer in `status`
+     */
+    200: RegistryLoginResponse;
+};
+
+export type CheckRegistryLoginResponse = CheckRegistryLoginResponses[keyof CheckRegistryLoginResponses];
+
 export type ListSyncedRepositoriesData = {
     body?: never;
     path?: never;
@@ -114312,6 +117868,76 @@ export type ListSandboxInternalAddressesResponses = {
 
 export type ListSandboxInternalAddressesResponse = ListSandboxInternalAddressesResponses[keyof ListSandboxInternalAddressesResponses];
 
+export type GetSecurityNotificationsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/security-notifications';
+};
+
+export type GetSecurityNotificationsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetSecurityNotificationsError = GetSecurityNotificationsErrors[keyof GetSecurityNotificationsErrors];
+
+export type GetSecurityNotificationsResponses = {
+    /**
+     * Security notifications, their settings and destinations
+     */
+    200: SecurityNotificationsResponse;
+};
+
+export type GetSecurityNotificationsResponse = GetSecurityNotificationsResponses[keyof GetSecurityNotificationsResponses];
+
+export type UpdateSecurityNotificationsData = {
+    body: UpdateSecurityNotificationsRequest;
+    path?: never;
+    query?: never;
+    url: '/security-notifications';
+};
+
+export type UpdateSecurityNotificationsErrors = {
+    /**
+     * Unknown or repeated notification or destination, a notification that cannot be turned off, or nothing to change
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type UpdateSecurityNotificationsError = UpdateSecurityNotificationsErrors[keyof UpdateSecurityNotificationsErrors];
+
+export type UpdateSecurityNotificationsResponses = {
+    /**
+     * The settings after the change
+     */
+    200: SecurityNotificationsResponse;
+};
+
+export type UpdateSecurityNotificationsResponse = UpdateSecurityNotificationsResponses[keyof UpdateSecurityNotificationsResponses];
+
 export type GeneralAccessCapabilityData = {
     body?: never;
     path?: never;
@@ -114493,7 +118119,7 @@ export type UpdateSettingsErrors = {
      */
     401: unknown;
     /**
-     * `expected_revision` is stale (the settings changed since they were read), or the public ingress hostname is in use; nothing was saved
+     * `expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, or the public ingress hostname is in use; nothing was saved
      */
     409: unknown;
     /**
@@ -115854,6 +119480,37 @@ export type UpdateOnboardingResponses = {
 
 export type UpdateOnboardingResponse = UpdateOnboardingResponses[keyof UpdateOnboardingResponses];
 
+export type GetOutboundConnectionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/outbound-connections';
+};
+
+export type GetOutboundConnectionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be read
+     */
+    500: unknown;
+};
+
+export type GetOutboundConnectionsResponses = {
+    /**
+     * The declared destinations
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type GetOutboundConnectionsResponse = GetOutboundConnectionsResponses[keyof GetOutboundConnectionsResponses];
+
 export type GetPreviewDomainStatusData = {
     body?: never;
     path?: never;
@@ -115982,6 +119639,41 @@ export type PutPrivateIngressResponses = {
 };
 
 export type PutPrivateIngressResponse = PutPrivateIngressResponses[keyof PutPrivateIngressResponses];
+
+export type UpdatePrivateServerData = {
+    body: UpdatePrivateServerRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/private-server';
+};
+
+export type UpdatePrivateServerErrors = {
+    /**
+     * The address is not one this server can be reached at
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be written
+     */
+    500: unknown;
+};
+
+export type UpdatePrivateServerResponses = {
+    /**
+     * The stored setting and what it stops
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type UpdatePrivateServerResponse = UpdatePrivateServerResponses[keyof UpdatePrivateServerResponses];
 
 export type GetPublicIngressStatusData = {
     body?: never;
@@ -116918,6 +120610,81 @@ export type UpdateTelemetrySettingsResponses = {
 
 export type UpdateTelemetrySettingsResponse = UpdateTelemetrySettingsResponses[keyof UpdateTelemetrySettingsResponses];
 
+export type GetUnenforcedRulesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/unenforced-rules';
+};
+
+export type GetUnenforcedRulesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The rules could not be read
+     */
+    500: unknown;
+};
+
+export type GetUnenforcedRulesResponses = {
+    /**
+     * The rules nothing enforces
+     */
+    200: UnenforcedRulesResponse;
+};
+
+export type GetUnenforcedRulesResponse = GetUnenforcedRulesResponses[keyof GetUnenforcedRulesResponses];
+
+export type DismissUnenforcedRuleData = {
+    body?: never;
+    path: {
+        /**
+         * The rule's stable name
+         */
+        key: string;
+    };
+    query?: never;
+    url: '/settings/unenforced-rules/{key}';
+};
+
+export type DismissUnenforcedRuleErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator
+     */
+    403: unknown;
+    /**
+     * No plugin noted this rule
+     */
+    404: unknown;
+    /**
+     * The rule is enforced; turn it off where it was set
+     */
+    409: unknown;
+    /**
+     * The notice could not be removed
+     */
+    500: unknown;
+};
+
+export type DismissUnenforcedRuleResponses = {
+    /**
+     * Dismissed
+     */
+    204: void;
+};
+
+export type DismissUnenforcedRuleResponse = DismissUnenforcedRuleResponses[keyof DismissUnenforcedRuleResponses];
+
 export type GetUpdateCapabilityData = {
     body?: never;
     path?: never;
@@ -116958,9 +120725,9 @@ export type StartUpdateErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or this server's host policy denies `self_update` (`code`: `host_policy_denied`)
      */
-    403: unknown;
+    403: ProblemDetails;
     /**
      * Update unavailable or already running
      */
@@ -120041,6 +123808,10 @@ export type DisableMfaErrors = {
      */
     403: unknown;
     /**
+     * The caller is an administrator who could not sign in again without a second factor
+     */
+    409: unknown;
+    /**
      * Second factor locked after repeated wrong codes
      */
     429: unknown;
@@ -120175,6 +123946,231 @@ export type ChangePasswordSelfResponses = {
 };
 
 export type ChangePasswordSelfResponse = ChangePasswordSelfResponses[keyof ChangePasswordSelfResponses];
+
+export type ListOwnSessionsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number (1-indexed)
+         */
+        page?: number;
+        /**
+         * Number of items per page (max 100)
+         */
+        page_size?: number;
+    };
+    url: '/users/me/sessions';
+};
+
+export type ListOwnSessionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListOwnSessionsResponses = {
+    /**
+     * The caller's sessions
+     */
+    200: UserSessionListResponse;
+};
+
+export type ListOwnSessionsResponse = ListOwnSessionsResponses[keyof ListOwnSessionsResponses];
+
+export type RevokeOtherOwnSessionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/users/me/sessions/revoke-others';
+};
+
+export type RevokeOtherOwnSessionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RevokeOtherOwnSessionsResponses = {
+    /**
+     * The other sessions were signed out
+     */
+    200: SessionsRevokedResponse;
+};
+
+export type RevokeOtherOwnSessionsResponse = RevokeOtherOwnSessionsResponses[keyof RevokeOtherOwnSessionsResponses];
+
+export type RevokeOwnSessionData = {
+    body?: never;
+    path: {
+        /**
+         * Session ID
+         */
+        session_id: number;
+    };
+    query?: never;
+    url: '/users/me/sessions/{session_id}';
+};
+
+export type RevokeOwnSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * No such session of the caller's
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RevokeOwnSessionResponses = {
+    /**
+     * The session was signed out
+     */
+    200: SessionsRevokedResponse;
+};
+
+export type RevokeOwnSessionResponse = RevokeOwnSessionResponses[keyof RevokeOwnSessionResponses];
+
+export type GetOwnSsoLinkData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/users/me/sso-link';
+};
+
+export type GetOwnSsoLinkErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetOwnSsoLinkResponses = {
+    /**
+     * The identities linked to the caller's account
+     */
+    200: SsoLinkStatusResponse;
+};
+
+export type GetOwnSsoLinkResponse = GetOwnSsoLinkResponses[keyof GetOwnSsoLinkResponses];
+
+export type AllowOwnSsoLinkData = {
+    body: AllowSsoLinkRequest;
+    path?: never;
+    query?: never;
+    url: '/users/me/sso-link/allow';
+};
+
+export type AllowOwnSsoLinkErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Caller is not a signed-in user session
+     */
+    403: unknown;
+    /**
+     * Provider not found
+     */
+    404: unknown;
+    /**
+     * The body does not name a provider
+     */
+    422: unknown;
+    /**
+     * Recent identity verification (step-up) required
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type AllowOwnSsoLinkResponses = {
+    /**
+     * The next sign-in through the provider may link an identity
+     */
+    200: AllowSsoLinkResponse;
+};
+
+export type AllowOwnSsoLinkResponse = AllowOwnSsoLinkResponses[keyof AllowOwnSsoLinkResponses];
+
+export type ListSsoRoleElevationsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number (1-indexed)
+         */
+        page?: number;
+        /**
+         * Number of items per page (max 100)
+         */
+        page_size?: number;
+    };
+    url: '/users/sso-role-elevations';
+};
+
+export type ListSsoRoleElevationsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListSsoRoleElevationsResponses = {
+    /**
+     * Open requests
+     */
+    200: SsoRoleElevationListResponse;
+};
+
+export type ListSsoRoleElevationsResponse = ListSsoRoleElevationsResponses[keyof ListSsoRoleElevationsResponses];
 
 export type DeleteUserData = {
     body?: never;
@@ -120330,7 +124326,7 @@ export type ResetUserMfaErrors = {
      */
     404: unknown;
     /**
-     * User is deleted, or has no MFA enrolled
+     * User is deleted, has no MFA enrolled, or is the only administrator who can sign in
      */
     409: unknown;
     /**
@@ -120539,6 +124535,198 @@ export type RemoveRoleResponses = {
 };
 
 export type RemoveRoleResponse = RemoveRoleResponses[keyof RemoveRoleResponses];
+
+export type RevokeUserSessionsData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+    };
+    query?: never;
+    url: '/users/{user_id}/sessions';
+};
+
+export type RevokeUserSessionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted on yourself
+     */
+    403: unknown;
+    /**
+     * User not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RevokeUserSessionsResponses = {
+    /**
+     * The user's sessions were signed out
+     */
+    200: SessionsRevokedResponse;
+};
+
+export type RevokeUserSessionsResponse = RevokeUserSessionsResponses[keyof RevokeUserSessionsResponses];
+
+export type ResetUserSsoLinkData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+        /**
+         * The provider whose link is reset
+         */
+        provider_id: number;
+    };
+    query?: never;
+    url: '/users/{user_id}/sso-link/{provider_id}';
+};
+
+export type ResetUserSsoLinkErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted to reset your own link
+     */
+    403: unknown;
+    /**
+     * User or provider not found
+     */
+    404: unknown;
+    /**
+     * User is deleted
+     */
+    409: unknown;
+    /**
+     * Recent identity verification (step-up) required
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ResetUserSsoLinkResponses = {
+    /**
+     * Identity unlinked and the user's sessions revoked
+     */
+    200: ResetUserSsoLinkResponse;
+};
+
+export type ResetUserSsoLinkResponse2 = ResetUserSsoLinkResponses[keyof ResetUserSsoLinkResponses];
+
+export type DismissSsoRoleElevationData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+        /**
+         * The `request_id` of the request being decided, from the list
+         */
+        request_id: string;
+    };
+    query?: never;
+    url: '/users/{user_id}/sso-role-elevation/{request_id}';
+};
+
+export type DismissSsoRoleElevationErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted on yourself
+     */
+    403: unknown;
+    /**
+     * User not found, or no request is waiting for them
+     */
+    404: unknown;
+    /**
+     * The request was replaced by a later sign-in
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DismissSsoRoleElevationResponses = {
+    /**
+     * The request was dismissed
+     */
+    200: SsoRoleElevationResolvedResponse;
+};
+
+export type DismissSsoRoleElevationResponse = DismissSsoRoleElevationResponses[keyof DismissSsoRoleElevationResponses];
+
+export type ConfirmSsoRoleElevationData = {
+    body?: never;
+    path: {
+        /**
+         * User ID
+         */
+        user_id: number;
+        /**
+         * The `request_id` of the request being decided, from the list
+         */
+        request_id: string;
+    };
+    query?: never;
+    url: '/users/{user_id}/sso-role-elevation/{request_id}/confirm';
+};
+
+export type ConfirmSsoRoleElevationErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * users:manage required, or attempted on yourself
+     */
+    403: unknown;
+    /**
+     * User not found, or no request is waiting for them
+     */
+    404: unknown;
+    /**
+     * The request was replaced by a later sign-in, its provider is disabled, or the user is deleted
+     */
+    409: unknown;
+    /**
+     * Recent identity verification (step-up) required
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ConfirmSsoRoleElevationResponses = {
+    /**
+     * The role was granted
+     */
+    200: SsoRoleElevationResolvedResponse;
+};
+
+export type ConfirmSsoRoleElevationResponse = ConfirmSsoRoleElevationResponses[keyof ConfirmSsoRoleElevationResponses];
 
 export type GetFeatureMaturityData = {
     body?: never;
@@ -122641,6 +126829,10 @@ export type TerminalData = {
          * Initial rows (default 24)
          */
         rows?: number;
+        /**
+         * Wait for a first text frame {"type":"env","vars":{...}} and pass those variables to the program the tab starts (never logged or stored)
+         */
+        session_env?: boolean;
     };
     url: '/v1/sandboxes/{id}/terminal';
 };
@@ -122765,6 +126957,205 @@ export type ListVaultAccessEventsResponses = {
 };
 
 export type ListVaultAccessEventsResponse = ListVaultAccessEventsResponses[keyof ListVaultAccessEventsResponses];
+
+export type GetAgentProxyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/proxy';
+};
+
+export type GetAgentProxyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type GetAgentProxyResponses = {
+    /**
+     * Whether agents can connect, and why not
+     */
+    200: AgentProxyStatus;
+};
+
+export type GetAgentProxyResponse = GetAgentProxyResponses[keyof GetAgentProxyResponses];
+
+export type UpdateAgentProxyData = {
+    body: PatchAgentProxySettings;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/proxy';
+};
+
+export type UpdateAgentProxyErrors = {
+    /**
+     * Invalid port, host or bind address
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type UpdateAgentProxyResponses = {
+    /**
+     * Saved and applied to the listener
+     */
+    200: AgentProxyStatus;
+};
+
+export type UpdateAgentProxyResponse = UpdateAgentProxyResponses[keyof UpdateAgentProxyResponses];
+
+export type StartAgentSessionData = {
+    body: StartAgentSessionRequest;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/sessions';
+};
+
+export type StartAgentSessionErrors = {
+    /**
+     * Invalid variable names, or the key expires within a minute
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key, or the key or its link is revoked
+     */
+    403: unknown;
+    /**
+     * The key's bundle is retired
+     */
+    404: unknown;
+    /**
+     * The bundle holds a service agents cannot use, or the key holds too many sessions
+     */
+    409: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again
+     */
+    503: unknown;
+};
+
+export type StartAgentSessionResponses = {
+    /**
+     * Started; the session token is shown once
+     */
+    201: AgentSessionResponse;
+};
+
+export type StartAgentSessionResponse = StartAgentSessionResponses[keyof StartAgentSessionResponses];
+
+export type EndAgentSessionData = {
+    body?: never;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/vault-agent/sessions/{session_id}';
+};
+
+export type EndAgentSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key
+     */
+    403: unknown;
+    /**
+     * No such session of this key
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * Ended, but the agent proxy has not confirmed its connections are closed: end it again
+     */
+    503: unknown;
+};
+
+export type EndAgentSessionResponses = {
+    /**
+     * Ended; its connections are closed
+     */
+    204: void;
+};
+
+export type EndAgentSessionResponse = EndAgentSessionResponses[keyof EndAgentSessionResponses];
+
+export type RenewAgentSessionData = {
+    body: StartAgentSessionRequest;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/vault-agent/sessions/{session_id}/renew';
+};
+
+export type RenewAgentSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key, or the key or its link is revoked
+     */
+    403: unknown;
+    /**
+     * No such session of this key
+     */
+    404: unknown;
+    /**
+     * The session has ended
+     */
+    409: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again
+     */
+    503: unknown;
+};
+
+export type RenewAgentSessionResponses = {
+    /**
+     * The replacing session; the old one serves its open connections until it expires
+     */
+    201: AgentSessionResponse;
+};
+
+export type RenewAgentSessionResponse = RenewAgentSessionResponses[keyof RenewAgentSessionResponses];
 
 export type GetVisitorSessionsData = {
     body?: never;

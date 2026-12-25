@@ -30,7 +30,9 @@ pub mod doctor;
 pub mod domain;
 pub mod edge;
 pub mod firecracker;
+pub mod host_policy;
 pub mod host_preflight;
+pub mod images;
 pub mod join;
 pub mod join_staged_token;
 pub mod mac_worker;
@@ -45,6 +47,8 @@ pub mod sandbox;
 pub mod schema_upgrade;
 pub mod serve;
 pub mod services;
+#[cfg(test)]
+mod settings_guard_test;
 pub mod setup;
 pub mod upgrade;
 
@@ -78,6 +82,8 @@ pub use doctor::DoctorCommand;
 pub use domain::DomainCommand;
 pub use edge::EdgeCommand;
 pub use firecracker::FirecrackerCommand;
+pub use host_policy::HostPolicyCommand;
+pub use images::ImagesCommand;
 pub use join::JoinCommand;
 pub use microsandbox::MicrosandboxCommand;
 pub use migrate::MigrateCommand;

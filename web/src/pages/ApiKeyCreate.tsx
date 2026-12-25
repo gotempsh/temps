@@ -2,22 +2,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { useLocation, useNavigate } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Check } from 'lucide-react'
+import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
+import { z } from 'zod'
 import {
   type AvailablePermissions,
   type CreateApiKeyRequest,
   type CreateApiKeyResponse,
+  type IssuedAgentKeyResponse,
 } from '@/api/client'
 import {
   createApiKeyMutation,
   getApiKeyPermissionsOptions,
+  getCredentialLimitsOptions,
   getEnvironmentsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { PermissionPicker } from '@/components/api-keys/PermissionPicker'
 import { PageHeader } from '@/components/layout/PageContainer'
+import {
+  AgentKeyForm,
+  type AgentKeyIssuedContext,
+} from '@/components/service-access/AgentKeyForm'
+import { AgentKeyIssued } from '@/components/service-access/AgentKeyIssued'
 import { ProjectSelect } from '@/components/project/ProjectSelect'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -34,6 +44,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Textarea } from '@/components/ui/textarea'
 import { useCurrentUserRole } from '@/hooks/useCurrentUserRole'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
@@ -46,7 +57,20 @@ import {
   canGrantRole,
   permissionCeiling,
 } from './api-key-ceiling'
-import { earliestExpiryDate, expiryFromDateInput } from './api-key-expiry'
+import {
+  CUSTOM_DATE,
+  LONGEST_ALLOWED,
+  earliestExpiryDate,
+  effectiveExpiryChoice,
+  expiryChoices,
+  expiryFromDateInput,
+  linkExpiryPreset,
+  longestAllowedExpiry,
+  presetExpiry,
+  type ApiKeyExpiryChoice,
+} from './api-key-expiry'
+import { dayCount, latestExpiryDate } from '@/lib/credential-limits'
+import { allowedNetworksField, parseAllowedNetworks } from './api-key-networks'
 import {
   API_KEY_EXPIRY_LABELS,
   API_KEY_EXPIRY_PRESETS,
@@ -57,15 +81,12 @@ import {
   hasIgnored,
   highRiskGrants,
   parseApiKeyLink,
-  expiryFromPreset,
-  type ApiKeyExpiryPreset,
   type ApiKeyLinkAccess,
   type ApiKeyLinkIgnored,
   type ApiKeyLinkPrefill,
 } from './api-key-link'
 
 export const API_KEY_CREATE_PATH = '/settings/keys/new'
-const CUSTOM_DATE = 'custom'
 /** How many names a notice or warning lists before "and N more". */
 const LIST_LIMIT = 12
 
@@ -162,6 +183,10 @@ function LinkHelp() {
             <code>permissions</code>: one comma-separated list, e.g.{' '}
             <code>projects:read,deployments:read</code>
           </li>
+          <li>
+            <code>networks</code>: allowed source networks, e.g.{' '}
+            <code>203.0.113.0/24,2001:db8::/32</code>
+          </li>
         </ul>
       </div>
     </HelpPopover>
@@ -216,6 +241,9 @@ function HighRiskBanner({
   )
 }
 
+const networksSchema = z.object({ networks: allowedNetworksField })
+type NetworksValues = z.infer<typeof networksSchema>
+
 interface ApiKeyCreateFormProps {
   catalog: AvailablePermissions
   ceiling: ReadonlySet<string> | undefined
@@ -239,10 +267,28 @@ function ApiKeyCreateForm({
     useSensitiveActionVerification()
 
   const [name, setName] = useState(prefill.name)
-  const [expiry, setExpiry] = useState<ApiKeyExpiryPreset | typeof CUSTOM_DATE>(
+  const [chosenExpiry, setExpiry] = useState<ApiKeyExpiryChoice>(
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
+  const { data: limits, isPending: limitsPending } = useQuery(
+    getCredentialLimitsOptions()
+  )
+  // The server's limit may be lower than the preset the form (or a link)
+  // starts with: that stands for the longest lifetime allowed, which stays
+  // a choice of its own whatever is selected.
+  const { presets: allowedPresets, longestDays } = expiryChoices(limits)
+  const expiry = effectiveExpiryChoice(chosenExpiry, limits)
+  const latestDate = latestExpiryDate(limits)
+  const networksForm = useForm<NetworksValues>({
+    resolver: zodResolver(networksSchema),
+    defaultValues: { networks: prefill.networks.join('\n') },
+  })
+  const networksText = useWatch({
+    control: networksForm.control,
+    name: 'networks',
+  })
+  const networksErrorId = useId()
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
   )
@@ -320,13 +366,22 @@ function ApiKeyCreateForm({
   const trimmedName = name.trim()
   const customDateValid =
     expiry !== CUSTOM_DATE ||
-    (customDate !== '' && customDate >= earliestExpiryDate())
+    (customDate !== '' &&
+      customDate >= earliestExpiryDate() &&
+      (latestDate === undefined || customDate <= latestDate))
   const accessReady =
     access?.kind === 'role' || (access?.kind === 'custom' && selected.size > 0)
+  // Read from the schema, not `formState.errors`, which is empty until the
+  // first edit: a link can fill the field with a list that is not valid.
+  const networksError =
+    allowedNetworksField.safeParse(networksText).error?.issues[0]?.message
   const canCreate =
     trimmedName !== '' &&
     accessReady &&
     customDateValid &&
+    networksError === undefined &&
+    // Until the limits are read, a lifetime the server refuses looks allowed.
+    !limitsPending &&
     (!needsAcknowledgement || isAcknowledged) &&
     !createMutation.isPending
 
@@ -335,14 +390,21 @@ function ApiKeyCreateForm({
     : !accessReady
       ? 'Choose an access level or at least one permission'
       : !customDateValid
-        ? 'Choose an expiration date after today'
-        : needsAcknowledgement && !isAcknowledged
-          ? 'Confirm you have reviewed the high-risk access above'
-          : undefined
+        ? latestDate === undefined
+          ? 'Choose an expiration date after today'
+          : `Choose an expiration date after today, up to ${latestDate}`
+        : networksError !== undefined
+          ? 'Fix the allowed networks'
+          : needsAcknowledgement && !isAcknowledged
+            ? 'Confirm you have reviewed the high-risk access above'
+            : limitsPending
+              ? 'Checking the longest lifetime this server allows'
+              : undefined
 
-  const handleSubmit = () => {
+  const submit = (values: NetworksValues) => {
     if (!canCreate || isSubmittingRef.current || !access) return
     isSubmittingRef.current = true
+    const allowed = parseAllowedNetworks(values.networks).entries
     const body: CreateApiKeyRequest = {
       name: trimmedName,
       project_id: projectId,
@@ -352,7 +414,13 @@ function ApiKeyCreateForm({
       expires_at:
         expiry === CUSTOM_DATE
           ? (expiryFromDateInput(customDate) ?? undefined)
-          : expiryFromPreset(expiry),
+          : expiry === LONGEST_ALLOWED
+            ? // Left to the server while its default lifetime reaches the
+              // limit, and named when the limit is longer than that.
+              longestAllowedExpiry(longestDays)
+            : presetExpiry(expiry, limits),
+      // Left out for an empty field: the key works from any address.
+      allowed_cidrs: allowed.length > 0 ? allowed : undefined,
     }
     createMutation.mutate(
       { body },
@@ -368,13 +436,14 @@ function ApiKeyCreateForm({
   // stale; with a custom date selected, Copy link is disabled and says why.
   const linkQuery = buildApiKeyLinkQuery({
     name,
-    expiresIn: expiry === CUSTOM_DATE ? null : expiry,
+    expiresIn: linkExpiryPreset(expiry),
     scope:
       projectId === null
         ? { kind: 'account' }
         : { kind: 'project', projectId, environmentId },
     access,
     permissions,
+    networks: parseAllowedNetworks(networksText).entries,
   })
   const shareLink = `${window.location.origin}${API_KEY_CREATE_PATH}?${linkQuery}`
 
@@ -385,10 +454,7 @@ function ApiKeyCreateForm({
       {verificationDialog}
       <form
         className="space-y-6"
-        onSubmit={(event) => {
-          event.preventDefault()
-          handleSubmit()
-        }}
+        onSubmit={(event) => void networksForm.handleSubmit(submit)(event)}
       >
         <LinkNotice ignored={prefill.ignored} />
 
@@ -414,14 +480,19 @@ function ApiKeyCreateForm({
               <Select
                 value={expiry}
                 onValueChange={(value) =>
-                  setExpiry(value as ApiKeyExpiryPreset | typeof CUSTOM_DATE)
+                  setExpiry(value as ApiKeyExpiryChoice)
                 }
               >
                 <SelectTrigger id="expires-in" className="w-full sm:w-[240px]">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {API_KEY_EXPIRY_PRESETS.map((preset) => (
+                  {longestDays !== null && (
+                    <SelectItem value={LONGEST_ALLOWED}>
+                      {dayCount(longestDays)} (longest allowed)
+                    </SelectItem>
+                  )}
+                  {allowedPresets.map((preset) => (
                     <SelectItem key={preset} value={preset}>
                       {API_KEY_EXPIRY_LABELS[preset]}
                     </SelectItem>
@@ -435,6 +506,7 @@ function ApiKeyCreateForm({
                   type="date"
                   value={customDate}
                   min={earliestExpiryDate()}
+                  max={latestDate}
                   onChange={(event) => setCustomDate(event.target.value)}
                   className="w-full sm:w-[240px]"
                 />
@@ -490,6 +562,29 @@ function ApiKeyCreateForm({
               )}
               <p className="text-xs text-muted-foreground">
                 Fixed once the key is created.
+              </p>
+            </div>
+            <div className="space-y-2 md:col-span-2">
+              <Label htmlFor="allowed-networks">Allowed networks</Label>
+              <Textarea
+                id="allowed-networks"
+                rows={2}
+                placeholder={'203.0.113.0/24\n2001:db8::/32'}
+                {...networksForm.register('networks')}
+                aria-invalid={networksError !== undefined}
+                aria-describedby={networksErrorId}
+                className="font-mono text-sm md:max-w-md"
+              />
+              <p
+                id={networksErrorId}
+                role={networksError ? 'alert' : undefined}
+                className={cn(
+                  'text-xs',
+                  networksError ? 'text-destructive' : 'text-muted-foreground'
+                )}
+              >
+                {networksError ??
+                  'IP addresses or CIDRs the key is accepted from, one per line. Empty: any address.'}
               </p>
             </div>
           </CardContent>
@@ -716,6 +811,14 @@ function CreatedKey({
               <dd>{new Date(createdKey.expires_at).toLocaleDateString()}</dd>
             </>
           )}
+          {createdKey.allowed_cidrs && createdKey.allowed_cidrs.length > 0 && (
+            <>
+              <dt className="text-muted-foreground">Allowed from</dt>
+              <dd className="font-mono text-xs [overflow-wrap:anywhere]">
+                {createdKey.allowed_cidrs.join(', ')}
+              </dd>
+            </>
+          )}
         </dl>
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <Button
@@ -727,6 +830,73 @@ function CreatedKey({
           <Button onClick={() => navigate(returnTo)}>
             {isHarnessSetup ? 'Continue harness setup' : 'All API keys'}
           </Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+type KeyType = 'api' | 'agent'
+
+const KEY_TYPES: Array<{ value: KeyType; title: string; description: string }> =
+  [
+    {
+      value: 'api',
+      title: 'Temps API',
+      description: 'For the CLI, CI and scripts',
+    },
+    {
+      value: 'agent',
+      title: 'Agent vault access',
+      description:
+        'Let a coding agent on your laptop call the Anthropic API without holding the key',
+    },
+  ]
+
+/** Which kind of key the page creates. */
+function KeyTypePicker({
+  value,
+  onChange,
+}: {
+  value: KeyType
+  onChange: (value: KeyType) => void
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Key type</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div
+          role="radiogroup"
+          aria-label="Key type"
+          className="grid grid-cols-1 gap-2 md:grid-cols-2"
+        >
+          {KEY_TYPES.map((type) => (
+            <button
+              key={type.value}
+              type="button"
+              role="radio"
+              aria-checked={value === type.value}
+              onClick={() => onChange(type.value)}
+              className={cn(
+                'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                value === type.value
+                  ? 'border-primary bg-primary/5'
+                  : 'hover:border-primary/50'
+              )}
+            >
+              <span className="flex items-center justify-between gap-2 font-medium">
+                {type.title}
+                {value === type.value && (
+                  <Check aria-hidden="true" className="size-4" />
+                )}
+              </span>
+              <span className="block text-xs text-muted-foreground">
+                {type.description}
+              </span>
+            </button>
+          ))}
         </div>
       </CardContent>
     </Card>
@@ -757,15 +927,24 @@ export default function ApiKeyCreate() {
   const location = useLocation()
   // Read once: the link that opened the page. After creation the query is
   // cleared from history, and the form must not re-read it.
-  const [opened] = useState(() => ({
-    search: location.search,
-    returnTo: safeReturnTo(
-      new URLSearchParams(location.search).get('returnTo')
-    ),
-  }))
+  const [opened] = useState(() => {
+    const params = new URLSearchParams(location.search)
+    return {
+      search: location.search,
+      returnTo: safeReturnTo(params.get('returnTo')),
+      type: (params.get('type') === 'agent' ? 'agent' : 'api') as KeyType,
+      vault: params.get('vault') ?? undefined,
+      bundle: params.get('bundle') ?? undefined,
+    }
+  })
+  const [keyType, setKeyType] = useState<KeyType>(opened.type)
   const [createdKey, setCreatedKey] = useState<CreateApiKeyResponse | null>(
     null
   )
+  const [agentKey, setAgentKey] = useState<{
+    key: IssuedAgentKeyResponse
+    context: AgentKeyIssuedContext
+  } | null>(null)
   const catalogQuery = useQuery(getApiKeyPermissionsOptions({}))
   const userRole = useCurrentUserRole()
   const catalog = catalogQuery.data
@@ -805,25 +984,63 @@ export default function ApiKeyCreate() {
       </div>
       {createdKey ? (
         <CreatedKey createdKey={createdKey} returnTo={opened.returnTo} />
-      ) : catalogQuery.isError && !catalog ? (
-        <ReadFailure
-          resource="API key permissions"
-          error={catalogQuery.error}
-          onRetry={() => void catalogQuery.refetch()}
-          retrying={catalogQuery.isFetching}
+      ) : agentKey ? (
+        <AgentKeyIssued
+          issued={agentKey.key}
+          context={agentKey.context}
+          done={
+            <Button onClick={() => navigate(opened.returnTo)}>
+              All API keys
+            </Button>
+          }
         />
-      ) : !catalog || !prefill ? (
-        <FormSkeleton />
       ) : (
-        <ApiKeyCreateForm
-          key={opened.search}
-          catalog={catalog}
-          ceiling={ceiling}
-          userRole={userRole}
-          prefill={prefill}
-          returnTo={opened.returnTo}
-          onCreated={handleCreated}
-        />
+        <>
+          <KeyTypePicker value={keyType} onChange={setKeyType} />
+          {/* Both forms stay mounted so switching back keeps what was typed. */}
+          <div hidden={keyType !== 'api'}>
+            {catalogQuery.isError && !catalog ? (
+              <ReadFailure
+                resource="API key permissions"
+                error={catalogQuery.error}
+                onRetry={() => void catalogQuery.refetch()}
+                retrying={catalogQuery.isFetching}
+              />
+            ) : !catalog || !prefill ? (
+              <FormSkeleton />
+            ) : (
+              <ApiKeyCreateForm
+                key={opened.search}
+                catalog={catalog}
+                ceiling={ceiling}
+                userRole={userRole}
+                prefill={prefill}
+                returnTo={opened.returnTo}
+                onCreated={handleCreated}
+              />
+            )}
+          </div>
+          <div hidden={keyType !== 'agent'}>
+            <AgentKeyForm
+              active={keyType === 'agent'}
+              initialVaultId={opened.vault}
+              initialBundleId={opened.bundle}
+              cancel={
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => navigate(opened.returnTo)}
+                >
+                  Cancel
+                </Button>
+              }
+              onIssued={(key, context) => {
+                setAgentKey({ key, context })
+                navigate(location.pathname, { replace: true })
+              }}
+            />
+          </div>
+        </>
       )}
     </div>
   )

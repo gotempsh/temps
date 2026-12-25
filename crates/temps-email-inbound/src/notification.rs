@@ -208,6 +208,21 @@ pub fn parse_notification(body: &str) -> Result<ParsedNotification, InboundError
 
 #[cfg(test)]
 pub(crate) mod fixtures {
+    use std::sync::LazyLock;
+
+    use chrono::{DateTime, Duration, SubsecRound, Utc};
+
+    /// When every fixture message was received: a minute before the test
+    /// process started, so it stays inside the "last N days" windows and the
+    /// retention periods whatever day the tests run. One value per process,
+    /// because tests rely on messages sharing it.
+    static RECEIVED_AT: LazyLock<DateTime<Utc>> =
+        LazyLock::new(|| (Utc::now() - Duration::minutes(1)).trunc_subsecs(3));
+
+    pub fn received_at() -> DateTime<Utc> {
+        *RECEIVED_AT
+    }
+
     /// A receipt notification shaped like the ones SES publishes for an S3
     /// action. Identifiers are generated, not captured.
     pub fn receipt_json(
@@ -220,7 +235,7 @@ pub(crate) mod fixtures {
         serde_json::json!({
             "notificationType": "Received",
             "mail": {
-                "timestamp": "2026-12-15T10:00:00.000Z",
+                "timestamp": received_at() - Duration::seconds(1),
                 "source": "bounce@sender.example.net",
                 "messageId": message_id,
                 "destination": recipients,
@@ -232,7 +247,7 @@ pub(crate) mod fixtures {
                 }
             },
             "receipt": {
-                "timestamp": "2026-12-15T10:00:01.000Z",
+                "timestamp": received_at(),
                 "processingTimeMillis": 420,
                 "recipients": recipients,
                 "spamVerdict": {"status": "PASS"},
@@ -278,7 +293,7 @@ mod tests {
         assert_eq!(mail.recipients, ["support@in.example.com"]);
         assert_eq!(mail.spam_verdict.as_deref(), Some("PASS"));
         assert_eq!(mail.subject.as_deref(), Some("Your verification code"));
-        assert_eq!(mail.received_at.to_rfc3339(), "2026-12-15T10:00:01+00:00");
+        assert_eq!(mail.received_at, fixtures::received_at());
     }
 
     #[test]

@@ -265,6 +265,7 @@ fn container(workload: WorkloadRef, address: &str, published: Option<u16>) -> Ob
             ipv4: Some(address.parse().unwrap()),
             ipv6: None,
         }],
+        host_network: false,
         published: published
             .map(|port| PublishedPort {
                 address: "0.0.0.0".parse().unwrap(),

@@ -96,6 +96,15 @@ pub enum Permission {
     /// This is deliberately separate from `SettingsWrite` and is granted only
     /// to the full administrator role by default.
     ClusterCaRotate,
+    /// Start, renew and end access sessions from the bundle an agent key is
+    /// scoped to (ADR-132). Held only by the `vault_launcher` role.
+    VaultAgentSessionsWrite,
+
+    /// See and check the accounts that pull private images, never their
+    /// passwords. Separate from `SettingsRead`, so that a key for rotating
+    /// registry passwords opens nothing else.
+    RegistryLoginsRead,
+    RegistryLoginsWrite,
 
     // DNS provider and unattended automation permissions
     DnsProvidersRead,
@@ -377,8 +386,11 @@ impl fmt::Display for Permission {
             Permission::SettingsRead => "settings:read",
             Permission::SettingsWrite => "settings:write",
             Permission::ClusterCaRotate => "cluster_ca:rotate",
+            Permission::VaultAgentSessionsWrite => "vault_agent_sessions:write",
             Permission::DnsProvidersRead => "dns_providers:read",
             Permission::DnsProvidersWrite => "dns_providers:write",
+            Permission::RegistryLoginsRead => "registry_logins:read",
+            Permission::RegistryLoginsWrite => "registry_logins:write",
             Permission::DnsAutomationWrite => "dns_automation:write",
             Permission::PlatformUpdate => "platform:update",
             Permission::ErrorTrackingRead => "error_tracking:read",
@@ -511,8 +523,11 @@ impl Permission {
             "settings:read" => Some(Permission::SettingsRead),
             "settings:write" => Some(Permission::SettingsWrite),
             "cluster_ca:rotate" => Some(Permission::ClusterCaRotate),
+            "vault_agent_sessions:write" => Some(Permission::VaultAgentSessionsWrite),
             "dns_providers:read" => Some(Permission::DnsProvidersRead),
             "dns_providers:write" => Some(Permission::DnsProvidersWrite),
+            "registry_logins:read" => Some(Permission::RegistryLoginsRead),
+            "registry_logins:write" => Some(Permission::RegistryLoginsWrite),
             "dns_automation:write" => Some(Permission::DnsAutomationWrite),
             "platform:update" => Some(Permission::PlatformUpdate),
             "files:read" => Some(Permission::FilesRead),
@@ -678,8 +693,11 @@ impl Permission {
             Permission::SettingsRead,
             Permission::SettingsWrite,
             Permission::ClusterCaRotate,
+            Permission::VaultAgentSessionsWrite,
             Permission::DnsProvidersRead,
             Permission::DnsProvidersWrite,
+            Permission::RegistryLoginsRead,
+            Permission::RegistryLoginsWrite,
             Permission::DnsAutomationWrite,
             Permission::PlatformUpdate,
             Permission::FilesRead,
@@ -807,6 +825,9 @@ pub enum Role {
     ApiReader,
     Custom, // For API keys with custom permissions
     MetricsIngest,
+    /// An agent key (`tkv_`): starts and ends access sessions of its own
+    /// vault bundle, and nothing else (ADR-132).
+    VaultLauncher,
 }
 
 impl fmt::Display for Role {
@@ -819,6 +840,7 @@ impl fmt::Display for Role {
             Role::ApiReader => "api_reader",
             Role::Custom => "custom",
             Role::MetricsIngest => "metrics_ingest",
+            Role::VaultLauncher => "vault_launcher",
         };
         write!(f, "{}", name)
     }
@@ -835,6 +857,7 @@ impl Role {
             "api_reader" => Some(Role::ApiReader),
             "custom" => Some(Role::Custom),
             "metrics_ingest" => Some(Role::MetricsIngest),
+            "vault_launcher" => Some(Role::VaultLauncher),
             _ => None,
         }
     }
@@ -848,6 +871,7 @@ impl Role {
             Role::ApiReader,
             Role::Custom,
             Role::MetricsIngest,
+            Role::VaultLauncher,
         ]
     }
 
@@ -927,6 +951,8 @@ impl Role {
                 Permission::ClusterCaRotate,
                 Permission::DnsProvidersRead,
                 Permission::DnsProvidersWrite,
+                Permission::RegistryLoginsRead,
+                Permission::RegistryLoginsWrite,
                 Permission::DnsAutomationWrite,
                 Permission::SecretsRead,
                 Permission::SpeedInsightsRead,
@@ -1085,6 +1111,8 @@ impl Role {
                 Permission::SettingsWrite,
                 Permission::DnsProvidersRead,
                 Permission::DnsProvidersWrite,
+                Permission::RegistryLoginsRead,
+                Permission::RegistryLoginsWrite,
                 Permission::DnsAutomationWrite,
                 Permission::SpeedInsightsRead,
                 Permission::SystemAdmin,
@@ -1338,6 +1366,7 @@ impl Role {
             ],
             Role::Custom => &[],        // Custom role has no default permissions
             Role::MetricsIngest => &[], // Auth is checked by role type string, not permission list
+            Role::VaultLauncher => &[Permission::VaultAgentSessionsWrite],
         }
     }
 
@@ -1540,6 +1569,8 @@ mod tests {
         for (permission, serialized) in [
             (Permission::DnsProvidersRead, "dns_providers:read"),
             (Permission::DnsProvidersWrite, "dns_providers:write"),
+            (Permission::RegistryLoginsRead, "registry_logins:read"),
+            (Permission::RegistryLoginsWrite, "registry_logins:write"),
             (Permission::DnsAutomationWrite, "dns_automation:write"),
         ] {
             assert_eq!(permission.to_string(), serialized);
@@ -1657,6 +1688,26 @@ mod tests {
             Some(Permission::SecretsRead)
         );
         assert!(Permission::all().contains(&Permission::SecretsRead));
+    }
+
+    #[test]
+    fn administrator_permissions_named_by_security_alerts_are_held_only_by_administrators() {
+        // The admin API key alert treats a custom key carrying one of these as
+        // an administrator key; that is only sound while no other role holds
+        // them, and while each name is a real permission.
+        for name in temps_core::security_events::ADMINISTRATOR_PERMISSIONS {
+            let permission =
+                Permission::from_str(name).unwrap_or_else(|| panic!("{name} is not a permission"));
+            for role in Role::all() {
+                if role.has_permission(&permission) {
+                    assert!(
+                        temps_core::security_events::ADMINISTRATOR_ROLES
+                            .contains(&role.to_string().as_str()),
+                        "role {role} holds {name} but is not an administrator role"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

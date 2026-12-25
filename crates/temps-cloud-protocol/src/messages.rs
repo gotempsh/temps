@@ -1071,6 +1071,7 @@ pub enum StatusSelfUpdateRestartMode {
 #[non_exhaustive]
 pub enum StatusSelfUpdateBlocker {
     DisabledByFlag,
+    DisabledByHostPolicy,
     DisabledBySetting,
     NotSupported,
     BinaryNotWritable,

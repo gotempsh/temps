@@ -10,24 +10,30 @@
 //! - [`WorkloadSpec`]: the desired state a product submits;
 //! - [`SecurityProfile`] and [`Resources`]: the admission inputs;
 //! - [`Condition`] and [`WorkloadEvent`]: how the plane explains state;
-//! - [`RuntimeDriver`]: the one trait a runtime implements.
+//! - [`RuntimeDriver`]: the one trait a runtime implements;
+//! - [`AttachmentGuard`]: what a worker refuses to attach a container to.
 //!
 //! It depends on nothing in Temps, so drivers, concern crates
 //! (`temps-workload-env`, `-netpol`, `-ingress`, `-volumes`) and products
 //! can all use it without depending on each other.
 
+pub mod attachment_guard;
 pub mod capability;
 pub mod condition;
 pub mod driver;
 pub mod egress;
 pub mod labels;
 pub mod public_access;
+pub mod read_only_root;
 pub mod reference;
 pub mod resources;
 pub mod sandbox;
 pub mod spec;
 pub mod stream;
 
+pub use attachment_guard::{
+    AttachmentGuard, AttachmentRefused, ManagedNetworks, APP_NETWORK_NAMES,
+};
 pub use capability::{
     decode_file_capabilities, CapabilityError, ContainerCapability, FileCapabilities,
     LINUX_CAPABILITIES,
@@ -51,6 +57,7 @@ pub use public_access::{
     PublicPortRule, SandboxPublicAccess, MAX_PUBLIC_PATHS_PER_RULE, MAX_PUBLIC_PATH_LEN,
     MAX_PUBLIC_RULES, RESERVED_PREVIEW_PATH_PREFIX,
 };
+pub use read_only_root::{ReadOnlyRoot, WritablePathError};
 pub use reference::{InvalidWorkloadRef, UnknownWorkloadKind, WorkloadKind, WorkloadRef};
 pub use resources::{ResourceAmounts, Resources};
 pub use sandbox::{

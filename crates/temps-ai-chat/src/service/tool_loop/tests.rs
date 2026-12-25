@@ -232,8 +232,10 @@ fn assistant_message_row() -> ai_messages::Model {
 fn api_key_row() -> temps_entities::api_keys::Model {
     let now = Utc::now();
     temps_entities::api_keys::Model {
+        allowed_cidrs: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
         id: 73,
         name: "tool-loop".to_string(),
         key_hash: "hash".to_string(),
@@ -244,6 +246,7 @@ fn api_key_row() -> temps_entities::api_keys::Model {
         permissions: None,
         is_active: true,
         expires_at: Some(now + chrono::Duration::hours(1)),
+        rotated_at: None,
         last_used_at: None,
         created_at: now,
         updated_at: now,

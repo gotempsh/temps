@@ -10,8 +10,12 @@ import {
   applyProfileChange,
   egressDenyRules,
   enforcementNotChecked,
+  applyingRefetchInterval,
   effectivePolicyEnforcementText,
+  ENFORCEMENT_NOT_REPORTED,
+  withEnforcementReport,
   egressProfileSummary,
+  ENFORCEMENT_LIMITS,
   HOST_RULES_UNAVAILABLE,
   isNodeNetworkPolicyMode,
   networkPolicyModeUnavailableReason,
@@ -250,8 +254,16 @@ describe('display helpers', () => {
             reason,
             setup_path: '/settings/network-policy',
             nodes: [
-              { node_id: 3, name: 'worker-3', mode: 'off', enforcing: false },
+              {
+                node_id: 3,
+                name: 'worker-3',
+                mode: 'off',
+                enforcing: false,
+                applying: false,
+              },
             ],
+            applying: false,
+            nodes_withheld: false,
           },
         })
       )
@@ -262,12 +274,70 @@ describe('display helpers', () => {
     expect(
       effectivePolicyEnforcementText(
         policy({
-          enforcement: { configured: true, placed: false, nodes: [] },
+          enforcement: {
+            configured: true,
+            placed: false,
+            applying: false,
+            nodes: [],
+            nodes_withheld: false,
+          },
         })
       )
     ).toBe(
       'Enforced: every node that can run this workload is in Enforce mode.'
     )
+  })
+
+  test('a reader without instance settings is told it is enforced, not where', () => {
+    expect(
+      effectivePolicyEnforcementText(
+        policy({
+          enforcement: {
+            configured: true,
+            placed: true,
+            applying: false,
+            nodes: [],
+            nodes_withheld: true,
+          },
+        })
+      )
+    ).toBe('Enforced on every node this workload runs on.')
+  })
+})
+
+describe('withEnforcementReport', () => {
+  test('a server that reports enforcement is taken as it is', () => {
+    const reported = policy()
+    expect(withEnforcementReport(reported)).toBe(reported)
+  })
+
+  test('an older server without a report reads as not checked, never enforced', () => {
+    // Its `enforced` meant that some node, anywhere, enforces.
+    const { enforcement: _absent, ...older } = policy({ enforced: true })
+    const read = withEnforcementReport(older as EffectivePolicy)
+    expect(read.enforced).toBe(false)
+    expect(enforcementNotChecked(read.enforcement)).toBe(true)
+    expect(effectivePolicyEnforcementText(read)).toBe(ENFORCEMENT_NOT_REPORTED)
+    expect(unenforcedRestrictionReason(read)).toBeNull()
+    // Its answer to a change has no report either.
+    const changed = applyProfileChange(read, {
+      egress: 'none',
+      ingress: 'open',
+      egress_source: 'override',
+      ingress_source: 'default',
+    })
+    expect(changed.profile.egress).toBe('none')
+    expect(changed.enforced).toBe(false)
+    expect(changed.enforcement.reason).toBe(ENFORCEMENT_NOT_REPORTED)
+  })
+
+  test('a report is asked for again only while nodes are applying a change', () => {
+    const applying = { ...policy().enforcement, configured: false }
+    expect(applyingRefetchInterval({ ...applying, applying: true })).toBe(
+      15_000
+    )
+    expect(applyingRefetchInterval(applying)).toBe(false)
+    expect(applyingRefetchInterval(null)).toBe(false)
   })
 })
 
@@ -290,9 +360,23 @@ function policy(overrides: Partial<EffectivePolicy> = {}): EffectivePolicy {
       configured: true,
       placed: true,
       nodes: [
-        { node_id: 0, name: 'control-plane', mode: 'enforce', enforcing: true },
-        { node_id: 3, name: 'worker-3', mode: 'enforce', enforcing: true },
+        {
+          node_id: 0,
+          name: 'control-plane',
+          mode: 'enforce',
+          enforcing: true,
+          applying: false,
+        },
+        {
+          node_id: 3,
+          name: 'worker-3',
+          mode: 'enforce',
+          enforcing: true,
+          applying: false,
+        },
       ],
+      applying: false,
+      nodes_withheld: false,
     },
     ...overrides,
   }
@@ -310,7 +394,9 @@ describe('applyProfileChange', () => {
         placed: true,
         reason: 'worker-3 is in Off mode.',
         setup_path: '/settings/network-policy',
+        applying: false,
         nodes: [],
+        nodes_withheld: false,
       },
     })
     expect(next.profile).toEqual({
@@ -351,12 +437,23 @@ describe('egressProfileSummary', () => {
     expect(egressProfileSummary('open')).toBe(
       'Reaches any address, on any port.'
     )
-    expect(egressProfileSummary('restricted')).toContain(
-      'Every other outbound connection is blocked'
-    )
+    // Neither promises more than a node does: it refuses new connections,
+    // and only where it enforces.
+    for (const profile of ['restricted', 'none']) {
+      const summary = egressProfileSummary(profile)
+      expect(summary).toContain('node that enforces it')
+      expect(summary).toContain('new connection')
+      expect(summary).not.toContain('is blocked')
+    }
     expect(egressProfileSummary('none')).toContain('Reaches nothing')
     expect(egressProfileSummary('sideways')).toBe('Unknown profile "sideways".')
   })
+})
+
+test('the limits of enforcement are named plainly', () => {
+  expect(ENFORCEMENT_LIMITS).toContain('15 seconds after it starts')
+  expect(ENFORCEMENT_LIMITS).toContain('stay open')
+  expect(ENFORCEMENT_LIMITS).toContain('A port a workload publishes')
 })
 
 describe('allowedEgressDestinations', () => {
@@ -451,7 +548,9 @@ describe('unenforcedRestrictionReason', () => {
     placed: true,
     reason: 'This environment runs on worker-3 (off).',
     setup_path: '/settings/network-policy',
+    applying: false,
     nodes: [],
+    nodes_withheld: false,
   }
   test('a restricted profile on a node that does not enforce says why', () => {
     expect(

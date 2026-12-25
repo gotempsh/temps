@@ -32,10 +32,18 @@ impl ServiceAccessService {
         db: &C,
         service_id: &str,
     ) -> Result<(), AccessError> {
+        // Until the foundation copy is complete a vault's membership comes
+        // from its array: a missing membership row never makes a
+        // vault-managed service standalone.
+        let member = crate::foundation_copy::vault_has_service(
+            self.foundation_copied(db, None).await?,
+            "v",
+            "$1",
+        );
         let row = db
             .query_one(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
-                "SELECT id FROM access_vaults WHERE retired_at IS NULL AND service_ids @> ARRAY[$1] ORDER BY id LIMIT 1",
+                format!("SELECT v.id FROM access_vaults v WHERE v.retired_at IS NULL AND {member} ORDER BY v.id LIMIT 1"),
                 [service_id.into()],
             ))
             .await
@@ -81,9 +89,15 @@ impl ServiceAccessService {
         self.lock_vault_management(&tx).await?;
         // Match the approval lock order: vault before service. Keep history while
         // removing the service from active vault selections and retiring bundles.
+        // Until the foundation copy is complete, membership comes from the
+        // arrays: a vault or bundle not copied yet is still found.
+        let copied = self.foundation_copied(&tx, None).await?;
+        let member = crate::foundation_copy::vault_has_service(copied, "v", "$1");
         tx.execute(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
-            "SELECT id FROM access_vaults WHERE service_ids @> ARRAY[$1] ORDER BY id FOR UPDATE",
+            format!(
+                "SELECT v.id FROM access_vaults v WHERE {member} ORDER BY v.id FOR UPDATE OF v"
+            ),
             [service_id.into()],
         ))
         .await
@@ -118,14 +132,18 @@ impl ServiceAccessService {
                     version: service.version,
                 })?
         };
-        capture_service_audit_scope(&tx, service_id, version).await?;
+        capture_service_audit_scope(&tx, service_id, version, copied).await?;
+        let retire_bundles = format!(
+            "UPDATE access_bundles b SET retired_at=now() WHERE retired_at IS NULL AND {}",
+            crate::foundation_copy::bundle_has_service(copied, "b", "$1")
+        );
         for sql in [
             "UPDATE sandbox_service_assignments SET revoked_at=COALESCE(revoked_at,now()),next_reconcile_at=NULL,version=version+1,updated_at=now() WHERE service_id=$1 AND (revoked_at IS NULL OR next_reconcile_at IS NOT NULL)",
-            "UPDATE sandbox_service_grants g SET revoked_at=now(),version=version+1 WHERE revoked_at IS NULL AND (service_id=$1 OR EXISTS (SELECT 1 FROM access_sessions s JOIN sandbox_service_grants affected ON s.grant_ids @> ARRAY[affected.id] WHERE affected.service_id=$1 AND s.grant_ids @> ARRAY[g.id]))",
-            "UPDATE access_sessions s SET revoked_at=now() WHERE s.revoked_at IS NULL AND EXISTS (SELECT 1 FROM sandbox_service_grants g WHERE s.grant_ids @> ARRAY[g.id] AND g.service_id=$1)",
-            "UPDATE access_bundles SET retired_at=now() WHERE service_ids @> ARRAY[$1] AND retired_at IS NULL",
+            "UPDATE access_grants g SET revoked_at=now(),version=version+1 WHERE revoked_at IS NULL AND (service_id=$1 OR EXISTS (SELECT 1 FROM access_sessions s JOIN access_grants affected ON s.grant_ids @> ARRAY[affected.id] WHERE affected.service_id=$1 AND s.grant_ids @> ARRAY[g.id]))",
+            "UPDATE access_sessions s SET revoked_at=now() WHERE s.revoked_at IS NULL AND EXISTS (SELECT 1 FROM access_grants g WHERE s.grant_ids @> ARRAY[g.id] AND g.service_id=$1)",
+            retire_bundles.as_str(),
             "UPDATE access_vaults SET service_ids=array_remove(service_ids,$1),version=version+1,updated_at=now() WHERE service_ids @> ARRAY[$1]",
-            "UPDATE sandbox_access_services SET retired_at=now(),enabled=false,credential_encrypted=NULL,version=version+1,updated_at=now() WHERE id=$1 AND retired_at IS NULL",
+            "UPDATE access_services SET retired_at=now(),enabled=false,credential_encrypted=NULL,version=version+1,updated_at=now() WHERE id=$1 AND retired_at IS NULL",
         ] {
             tx.execute(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,sql,[service_id.into()])).await
                 .map_err(|e| AccessError::resource_database("retire service and revoke dependent access", service_id, e))?;
@@ -156,7 +174,7 @@ impl ServiceAccessService {
                 .ok_or_else(|| not_found("bundle", id.into(), None))?;
         }
         for sql in [
-            "UPDATE sandbox_service_grants g SET revoked_at=now(),version=g.version+1 WHERE g.revoked_at IS NULL AND EXISTS (SELECT 1 FROM access_sessions s WHERE s.vault_id=$1 AND ($2::text IS NULL OR s.bundle_id=$2) AND s.grant_ids @> ARRAY[g.id])",
+            "UPDATE access_grants g SET revoked_at=now(),version=g.version+1 WHERE g.revoked_at IS NULL AND EXISTS (SELECT 1 FROM access_sessions s WHERE s.vault_id=$1 AND ($2::text IS NULL OR s.bundle_id=$2) AND s.grant_ids @> ARRAY[g.id])",
             "UPDATE access_sessions SET revoked_at=now() WHERE vault_id=$1 AND ($2::text IS NULL OR bundle_id=$2) AND revoked_at IS NULL",
             "UPDATE access_bundles SET retired_at=now() WHERE vault_id=$1 AND ($2::text IS NULL OR id=$2) AND retired_at IS NULL",
         ] {
@@ -215,8 +233,15 @@ impl ServiceAccessService {
         vault_id: Option<&str>,
         service_id: Option<&str>,
     ) -> Result<(), AccessError> {
+        // Membership from the arrays until the foundation copy is complete,
+        // so a vault not copied yet still conflicts.
+        let member = crate::foundation_copy::vault_has_service(
+            self.foundation_copied(db, None).await?,
+            "v",
+            "s.id",
+        );
         let conflict = db.query_one(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
-            "SELECT v.id AS vault_id, s.id AS service_id, s.project_id AS source_project_id, COALESCE(l.project_id,b.project_id) AS target_project_id FROM access_vault_links l JOIN access_vaults v ON v.id=l.vault_id JOIN sandbox_access_services s ON v.service_ids @> ARRAY[s.id] LEFT JOIN sandboxes b ON b.id=l.sandbox_id WHERE ($1::text IS NULL OR v.id=$1) AND ($2::text IS NULL OR s.id=$2) AND l.revoked_at IS NULL AND s.policy->'github_repository' IS NOT NULL AND s.policy->'github_repository' <> 'null'::jsonb AND (s.project_id IS NULL OR s.project_id IS DISTINCT FROM COALESCE(l.project_id,b.project_id)) LIMIT 1",[vault_id.map(str::to_owned).into(),service_id.map(str::to_owned).into()])).await
+            format!("SELECT v.id AS vault_id, s.id AS service_id, s.project_id AS source_project_id, COALESCE(l.project_id,b.project_id) AS target_project_id FROM access_vault_links l JOIN access_vaults v ON v.id=l.vault_id JOIN access_services s ON {member} LEFT JOIN sandboxes b ON b.id=l.sandbox_id WHERE ($1::text IS NULL OR v.id=$1) AND ($2::text IS NULL OR s.id=$2) AND l.revoked_at IS NULL AND (l.project_id IS NOT NULL OR l.sandbox_id IS NOT NULL) AND s.policy->'github_repository' IS NOT NULL AND s.policy->'github_repository' <> 'null'::jsonb AND (s.project_id IS NULL OR s.project_id IS DISTINCT FROM COALESCE(l.project_id,b.project_id)) LIMIT 1"),[vault_id.map(str::to_owned).into(),service_id.map(str::to_owned).into()])).await
             .map_err(|e| AccessError::database("validate linked GitHub sources", None, e))?;
         if let Some(row) = conflict {
             let decode = |e| AccessError::database("decode conflicting GitHub source", None, e);
@@ -267,7 +292,8 @@ impl ServiceAccessService {
         .normalized();
         let project_ids = project_ids.unwrap_or_default();
         let sandbox_ids = sandbox_ids.unwrap_or_default();
-        let predicate = "l.vault_id=$1 AND l.revoked_at IS NULL AND (NOT $2::bool OR l.project_id=ANY($3::int[]) OR b.public_id=ANY($4::text[]))";
+        // Agent-key links are listed and revoked with their keys, not here.
+        let predicate = "l.vault_id=$1 AND l.revoked_at IS NULL AND (l.project_id IS NOT NULL OR l.sandbox_id IS NOT NULL) AND (NOT $2::bool OR l.project_id=ANY($3::int[]) OR b.public_id=ANY($4::text[]))";
         let total = self
             .db
             .query_one(sea_orm::Statement::from_sql_and_values(
@@ -418,6 +444,7 @@ impl ServiceAccessService {
             vault_id: Set(vault_id.into()),
             project_id: Set(project_id),
             sandbox_id: Set(sandbox_id),
+            access_consumer_id: Set(None),
             created_at: Set(Utc::now()),
             revoked_at: Set(None),
         }
@@ -458,6 +485,14 @@ impl ServiceAccessService {
                 AccessError::resource_database("read vault link for revocation", vault_id, e)
             })?
             .ok_or_else(|| not_found("vault link", link_id.into(), None))?;
+        if row.project_id.is_none() && row.sandbox_id.is_none() {
+            // Revoking only the link would leave an active key that can never
+            // start a session again; the key is revoked as a whole instead.
+            return Err(invalid(
+                "link_id",
+                "belongs to an agent key; revoke the agent key instead",
+            ));
+        }
         if row.revoked_at.is_none() {
             // The database trigger revokes dependent sessions and their grants;
             // existing grant triggers durably wake worker reconciliation.
@@ -656,7 +691,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert!(unaffected_session.revoked_at.is_none());
-        db.execute_unprepared("UPDATE access_bundles SET retired_at=NULL,service_ids=ARRAY['svc_fixture'] WHERE id='bundle_fixture'").await.unwrap();
+        db.execute_unprepared("UPDATE access_bundles SET retired_at=NULL,service_ids=ARRAY['svc_fixture'],version=version+1 WHERE id='bundle_fixture'").await.unwrap();
         service.unlink_vault(&vault.id, &link.id).await.unwrap();
         let grant = grants::Entity::find_by_id("grant_fixture")
             .one(db.as_ref())
@@ -676,7 +711,7 @@ mod tests {
             .await
             .is_err());
         // Removing A from today's bundle must still revoke the whole older A+C session.
-        db.execute_unprepared("INSERT INTO sandbox_access_services(id,name,policy,max_ttl_seconds,enabled) VALUES('svc_retained','Retained','{}',60,true); INSERT INTO sandbox_service_grants(id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at) VALUES('grant_old_a','svc_fixture',9911,1,'{}',9911,now()+interval '60 seconds'),('grant_old_c','svc_retained',9911,1,'{}',9911,now()+interval '60 seconds'); INSERT INTO access_sessions(id,vault_id,link_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at) SELECT 'session_old',vault_id,link_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,ARRAY['grant_old_a','grant_old_c'],now(),now()+interval '60 seconds' FROM access_sessions WHERE id='session_fixture'; UPDATE access_bundles SET service_ids=ARRAY['svc_retained'] WHERE id='bundle_fixture'").await.unwrap();
+        db.execute_unprepared("INSERT INTO sandbox_access_services(id,name,policy,max_ttl_seconds,enabled) VALUES('svc_retained','Retained','{}',60,true); INSERT INTO sandbox_service_grants(id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at) VALUES('grant_old_a','svc_fixture',9911,1,'{}',9911,now()+interval '60 seconds'),('grant_old_c','svc_retained',9911,1,'{}',9911,now()+interval '60 seconds'); INSERT INTO access_sessions(id,vault_id,link_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at) SELECT 'session_old',vault_id,link_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,ARRAY['grant_old_a','grant_old_c'],now(),now()+interval '60 seconds' FROM access_sessions WHERE id='session_fixture'; UPDATE access_bundles SET service_ids=ARRAY['svc_retained'],version=version+1 WHERE id='bundle_fixture'").await.unwrap();
         db.execute(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
             "UPDATE access_vaults SET service_ids=ARRAY['svc_fixture','svc_retained'] WHERE id=$1",
@@ -788,6 +823,7 @@ mod tests {
                 protocol: GithubAccessProtocol::Api,
             }),
             delivery: None,
+            log_path: false,
         };
         db.execute(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
             "INSERT INTO sandbox_access_services(id,project_id,name,policy,max_ttl_seconds,enabled) VALUES('svc_git_fixture',9911,'Git fixture',$1,60,true)",[serde_json::to_value(policy).unwrap().into()])).await.unwrap();
@@ -831,6 +867,129 @@ mod tests {
             .unwrap()
             .services
             .is_empty());
+        test.cleanup().await;
+    }
+
+    /// Until the foundation copy is complete a vault or bundle whose
+    /// membership rows are not copied yet still has its services: a missing
+    /// row never makes a vault-managed service standalone or visible to a
+    /// project the vault is not linked to, never hides a GitHub source from
+    /// the link check, a bundle from a vault edit or a retirement, or a vault
+    /// from a version's audit scope.
+    #[tokio::test]
+    async fn membership_not_copied_yet_is_still_membership() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping membership before the copy: Docker unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        assert!(
+            temps_migrations::access_foundation_copy_pending(db.as_ref())
+                .await
+                .unwrap()
+        );
+        db.execute_unprepared(
+            r#"INSERT INTO users(id,name,email) VALUES(9931,'Fixture','uncopied-fixture@example.com');
+               INSERT INTO projects(id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at) VALUES
+                (9931,'Owner','repo','owner','/','main','nodejs','uncopied-owner',now(),now()),
+                (9932,'Other','repo','owner','/','main','nodejs','uncopied-other',now(),now());
+               INSERT INTO access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version) VALUES
+                ('svc_uncopied',9931,'Uncopied','{"origin":"https://api.example.com","path_prefixes":["/v1"],"methods":["GET"]}',600,true,'encrypted-fixture',1),
+                ('svc_git',9931,'Git','{"origin":"https://api.github.com","path_prefixes":["/repos/owner/repo"],"methods":["GET"],"github_repository":{"connection_id":1,"owner":"owner","repository":"repo","protocol":"api"}}',600,true,NULL,1);
+               INSERT INTO access_vaults(id,name,service_ids) VALUES('vault_uncopied','Uncopied',ARRAY['svc_uncopied','svc_git']);
+               INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
+                VALUES('bundle_uncopied','vault_uncopied','Uncopied',ARRAY['svc_uncopied'],60,1);
+               DELETE FROM access_vault_services WHERE vault_id='vault_uncopied';
+               DELETE FROM access_bundle_revision_services WHERE bundle_id='bundle_uncopied';"#,
+        )
+        .await
+        .unwrap();
+        let service = ServiceAccessService::new(
+            db.clone(),
+            super::super::tests::encryption(),
+            Arc::new(UnavailableTokenlessBroker),
+        );
+
+        // The vault is linked to no project, so its services are not the
+        // owning project's to read or approve on their own.
+        let listed = service
+            .list_services(
+                9931,
+                crate::types::AccessPageQuery {
+                    page: None,
+                    page_size: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.total, 0, "{:?}", listed.items);
+        assert!(matches!(
+            service.get_service(9931, "svc_uncopied").await,
+            Err(AccessError::NotFound { .. })
+        ));
+        assert!(matches!(
+            service.require_standalone_service(db.as_ref(), "svc_uncopied").await,
+            Err(AccessError::VaultSessionRequired { vault_id, .. }) if vault_id == "vault_uncopied"
+        ));
+
+        // Once the vault is linked to another project, a GitHub source of
+        // the owning project in it conflicts with that link.
+        db.execute_unprepared(
+            "INSERT INTO access_vault_links(id,vault_id,project_id,created_at) \
+             VALUES('link_uncopied','vault_uncopied',9932,now())",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            service.validate_linked_sources(db.as_ref(), None, Some("svc_git")).await,
+            Err(AccessError::GitLinkConflict { vault_id, service_id, target_project_id: Some(9932), .. })
+                if vault_id == "vault_uncopied" && service_id == "svc_git"
+        ));
+
+        // The bundle still holds the service the edit would remove.
+        assert!(matches!(
+            service
+                .save_vault(
+                    None,
+                    Some("vault_uncopied".into()),
+                    SaveAccessVault {
+                        name: "Uncopied".into(),
+                        service_ids: vec!["svc_git".into()],
+                        expected_version: Some(1),
+                    },
+                )
+                .await,
+            Err(AccessError::Validation {
+                field: "service_ids",
+                ..
+            })
+        ));
+
+        // Retiring the service retires the bundle and scopes the version.
+        assert_eq!(service.retire_service("svc_uncopied").await.unwrap(), 2);
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT (SELECT retired_at IS NOT NULL FROM access_bundles WHERE id='bundle_uncopied') AS retired, \
+                 (SELECT string_agg(vault_id, ',') FROM access_service_audit_scopes WHERE scope_key='svc_uncopied:2') AS scoped",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.try_get::<bool>("", "retired").unwrap());
+        assert_eq!(
+            row.try_get::<Option<String>>("", "scoped")
+                .unwrap()
+                .as_deref(),
+            Some("vault_uncopied")
+        );
+        drop(service);
+        drop(db);
         test.cleanup().await;
     }
 }

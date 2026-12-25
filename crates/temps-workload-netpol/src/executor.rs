@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bollard::models::{ContainerConfig, ContainerCreateBody, HostConfig};
@@ -28,9 +28,10 @@ use bollard::query_parameters::{
 };
 use bollard::Docker;
 use futures::StreamExt;
+use temps_image_pins::PinnedImage;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::binding::node_removal_ruleset;
 use crate::nft::{removal_ruleset, TableName};
@@ -82,6 +83,11 @@ pub trait NftExecutor: Send + Sync {
 
     /// `nft list table inet <table>`, or `None` when it does not exist.
     async fn list(&self, table: &TableName) -> Result<Option<String>, NftError>;
+
+    /// Whether every one of `tables` (`inet temps_netpol`, see
+    /// [`crate::nft::declared_tables`]) is in the kernel. An error when that
+    /// cannot be told: a caller must not read it as present.
+    async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError>;
 
     /// Removes both node tables (`inet` and `bridge`) that a previous
     /// process may have left behind, e.g. one that enforced and was
@@ -224,6 +230,11 @@ impl NftExecutor for HostNft {
         listing(self.location(), status, output)
     }
 
+    async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError> {
+        let (status, output) = self.run(&["list", "tables"], None).await?;
+        lists_every(self.location(), status, output, tables)
+    }
+
     async fn clear_leftover_tables(&self, table: &TableName) -> Result<(), NftError> {
         let result = self
             .run(&["-f", "-"], Some(&node_removal_ruleset(table)))
@@ -270,16 +281,34 @@ impl NftExecutor for HostNft {
 /// `nft` inside the Docker VM, through a helper container.
 pub struct DockerVmNft {
     docker: Docker,
+    /// Built from this release's base image, so its name carries that digest.
     image: String,
-    base_image: String,
     timeout: Duration,
     /// One helper at a time: applies are rare and must not interleave.
     serial: Mutex<()>,
+    /// When the tables were last seen in the VM, and which.
+    seen: Mutex<Option<(Instant, Vec<String>)>>,
 }
 
-/// The helper image: Alpine with nftables, built once per VM.
+/// How often [`DockerVmNft::tables_present`] looks: each look is a helper
+/// container, unlike the host's own `nft`, which is asked every pass. A
+/// flush inside the VM is noticed within this.
+const VM_TABLE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The helper image: Alpine with nftables, built once per VM and base image.
+/// This name alone is the one earlier releases built, from whatever `alpine`
+/// was then; see [`helper_image`].
 pub const HELPER_IMAGE: &str = "temps-netpol-nft:v1";
-const HELPER_BASE_IMAGE: &str = "alpine:3.20";
+const HELPER_BASE_IMAGE: &PinnedImage = &temps_image_pins::ALPINE;
+
+/// The name of the helper image built from the base this release pins. A new
+/// digest gives a new name, so an upgrade does not keep using the old build.
+pub fn helper_image() -> String {
+    let digest = HELPER_BASE_IMAGE.digest;
+    let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
+    let short: String = digest.chars().take(12).collect();
+    format!("{HELPER_IMAGE}-{short}")
+}
 
 /// Marks the helper containers, so their own events never wake the enforcer
 /// that started them.
@@ -303,10 +332,10 @@ impl DockerVmNft {
     pub fn new(docker: Docker) -> Self {
         Self {
             docker,
-            image: HELPER_IMAGE.to_string(),
-            base_image: HELPER_BASE_IMAGE.to_string(),
+            image: helper_image(),
             timeout: Duration::from_secs(120),
             serial: Mutex::new(()),
+            seen: Mutex::new(None),
         }
     }
 
@@ -317,29 +346,55 @@ impl DockerVmNft {
         }
     }
 
-    /// Builds the helper image if this VM does not have it yet.
-    pub async fn ensure_helper_image(&self) -> Result<(), NftError> {
+    /// The helper image to run, built if this VM does not have it yet.
+    ///
+    /// When it cannot be built (no registry or package mirror), one that an
+    /// earlier release built is used: the network policies of running
+    /// workloads must not stop being applied because of an upgrade.
+    pub async fn ensure_helper_image(&self) -> Result<String, NftError> {
         if self.docker.inspect_image(&self.image).await.is_ok() {
-            return Ok(());
+            return Ok(self.image.clone());
         }
+        let Err(error) = self.build_helper_image().await else {
+            return Ok(self.image.clone());
+        };
+        // Another process may have built it at the same time.
+        if self.docker.inspect_image(&self.image).await.is_ok() {
+            return Ok(self.image.clone());
+        }
+        if self.docker.inspect_image(HELPER_IMAGE).await.is_ok() {
+            warn!(image = HELPER_IMAGE, %error, "using the nft helper image of an earlier release");
+            return Ok(HELPER_IMAGE.to_string());
+        }
+        Err(error)
+    }
+
+    async fn build_helper_image(&self) -> Result<(), NftError> {
         let image_error = |reason: String| NftError::HelperImage {
             image: self.image.clone(),
             reason,
         };
-        if self.docker.inspect_image(&self.base_image).await.is_err() {
-            temps_docker_util::pull_image(
-                &self.docker,
-                temps_docker_util::PullSpec::new(&self.base_image),
-            )
+        let base = temps_image_pins::ready(&self.docker, HELPER_BASE_IMAGE, None)
             .await
-            .map_err(|e| image_error(format!("pulling {}: {}", self.base_image, e.cause_text())))?;
+            .map_err(|e| {
+                image_error(format!(
+                    "pulling {}: {}",
+                    HELPER_BASE_IMAGE.reference,
+                    e.cause_text()
+                ))
+            })?;
+        if base != HELPER_BASE_IMAGE.reference {
+            return Err(image_error(format!(
+                "{} could not be downloaded",
+                HELPER_BASE_IMAGE.reference
+            )));
         }
         info!(image = %self.image, "building the nft helper image in the Docker VM");
         let name = helper_name("build");
         let run = self
             .run_container(
                 &name,
-                &self.base_image,
+                base,
                 &["apk", "add", "--no-cache", "nftables"],
                 HelperMode::Plain,
                 None,
@@ -490,12 +545,12 @@ impl DockerVmNft {
         ruleset: Option<&str>,
     ) -> Result<(i64, String), NftError> {
         let _serial = self.serial.lock().await;
-        self.ensure_helper_image().await?;
+        let image = self.ensure_helper_image().await?;
         let name = helper_name("nft");
         let result = self
             .run_container(
                 &name,
-                &self.image,
+                &image,
                 &["/bin/sh", "-c", script],
                 HelperMode::NetAdmin,
                 ruleset,
@@ -509,12 +564,12 @@ impl DockerVmNft {
     /// `SYS_PTRACE` only (see [`crate::ports`]).
     pub(crate) async fn run_port_probe(&self, script: &str) -> Result<(i64, String), NftError> {
         let _serial = self.serial.lock().await;
-        self.ensure_helper_image().await?;
+        let image = self.ensure_helper_image().await?;
         let name = helper_name("ports");
         let result = self
             .run_container(
                 &name,
-                &self.image,
+                &image,
                 &["/bin/sh", "-c", script],
                 HelperMode::PortProbe,
                 None,
@@ -578,11 +633,26 @@ impl NftExecutor for DockerVmNft {
         listing(self.location(), status, output)
     }
 
+    async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError> {
+        let mut seen = self.seen.lock().await;
+        if let Some((at, held)) = seen.as_ref() {
+            if at.elapsed() < VM_TABLE_CHECK_INTERVAL && held == tables {
+                return Ok(true);
+            }
+        }
+        let (status, output) = self.run_nft("exec nft list tables", None).await?;
+        let present = lists_every(self.location(), status, output, tables)?;
+        *seen = present.then(|| (Instant::now(), tables.to_vec()));
+        Ok(present)
+    }
+
     async fn clear_leftover_tables(&self, table: &TableName) -> Result<(), NftError> {
         // Every ruleset reaches the VM through the helper image, so a VM
         // without it never received one: skip building it just to clear
         // nothing.
-        if self.docker.inspect_image(&self.image).await.is_err() {
+        if self.docker.inspect_image(&self.image).await.is_err()
+            && self.docker.inspect_image(HELPER_IMAGE).await.is_err()
+        {
             debug!(image = %self.image, table = %table, "no nft helper image in the Docker VM; no leftover network policy tables to clear");
             return Ok(());
         }
@@ -612,6 +682,28 @@ fn rejected_unless_ok(location: String, status: i64, output: String) -> Result<(
     }
 }
 
+/// Whether the output of `nft list tables` names every one of `tables`.
+fn lists_every(
+    location: String,
+    status: i64,
+    output: String,
+    tables: &[String],
+) -> Result<bool, NftError> {
+    if status != 0 {
+        return Err(NftError::Rejected {
+            location,
+            status,
+            output: output.trim().to_string(),
+        });
+    }
+    let listed: std::collections::HashSet<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("table "))
+        .map(str::trim)
+        .collect();
+    Ok(tables.iter().all(|table| listed.contains(table.as_str())))
+}
+
 fn listing(location: String, status: i64, output: String) -> Result<Option<String>, NftError> {
     if status == 0 {
         Ok(Some(output))
@@ -629,6 +721,52 @@ fn listing(location: String, status: i64, output: String) -> Result<Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn missing(fake: &temps_docker_capture::FakeDocker, method: &str, path: &str, status: u16) {
+        fake.respond(
+            method.parse().expect("a method"),
+            path,
+            status,
+            serde_json::json!({ "message": "synthetic" }),
+        );
+    }
+
+    /// The build of an earlier release is not kept in use, unless this one
+    /// cannot be made.
+    #[tokio::test]
+    async fn the_helper_of_an_earlier_release_is_only_a_fallback() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("fake Docker");
+        let nft = DockerVmNft::new(fake.docker());
+        let image = helper_image();
+        assert!(
+            HELPER_BASE_IMAGE
+                .digest
+                .contains(&image[HELPER_IMAGE.len() + 1..]),
+            "{image}"
+        );
+        let present = serde_json::json!({ "Id": "sha256:helper" });
+        for name in [image.as_str(), HELPER_IMAGE] {
+            fake.respond(
+                temps_docker_capture::Method::GET,
+                &format!("/images/{name}/json"),
+                200,
+                present.clone(),
+            );
+        }
+        assert_eq!(nft.ensure_helper_image().await.expect("ready"), image);
+
+        missing(&fake, "GET", &format!("/images/{image}/json"), 404);
+        missing(&fake, "POST", "/images/create", 500);
+        assert_eq!(
+            nft.ensure_helper_image().await.expect("ready"),
+            HELPER_IMAGE
+        );
+
+        missing(&fake, "GET", &format!("/images/{HELPER_IMAGE}/json"), 404);
+        assert!(nft.ensure_helper_image().await.is_err());
+    }
 
     #[test]
     fn helper_names_are_unique() {
@@ -667,6 +805,30 @@ mod tests {
             listing("x".into(), 0, "table".into()).unwrap(),
             Some("table".into())
         );
+    }
+
+    #[test]
+    fn a_table_counts_as_present_only_when_listed_by_family_and_name() {
+        let wanted = [
+            "inet temps_netpol".to_string(),
+            "bridge temps_netpol".to_string(),
+        ];
+        let list = |text: &str| lists_every("x".into(), 0, text.into(), &wanted).unwrap();
+        assert!(list(
+            "table ip nat\ntable inet temps_netpol\ntable bridge temps_netpol\n"
+        ));
+        assert!(
+            !list("table inet temps_netpol\n"),
+            "the bridge table is gone"
+        );
+        assert!(!list(
+            "table inet temps_netpol_hp\ntable bridge temps_netpol\n"
+        ));
+        assert!(!list(""), "a flushed ruleset lists nothing");
+        assert!(matches!(
+            lists_every("x".into(), 1, "Operation not permitted".into(), &wanted),
+            Err(NftError::Rejected { status: 1, .. })
+        ));
     }
 
     #[test]

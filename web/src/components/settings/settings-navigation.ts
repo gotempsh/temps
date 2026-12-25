@@ -4,6 +4,7 @@
 import {
   Activity,
   ArrowUpCircle,
+  ArrowUpRight,
   BarChart3,
   Boxes,
   Clock,
@@ -138,6 +139,22 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         keywords: ['tokens', 'cli', 'automation'],
       },
       {
+        title: 'Vault agent proxy',
+        url: '/settings/vault-agent-proxy',
+        icon: RadioTower,
+        description: 'The public port outside agents connect through.',
+        keywords: [
+          'agent',
+          'vault',
+          'proxy',
+          'listener',
+          'port',
+          'tkv',
+          'vault run',
+          'claude',
+        ],
+      },
+      {
         title: 'Audit log',
         url: AUDIT_LOGS_URL,
         icon: ScrollText,
@@ -211,7 +228,8 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         title: 'Docker registry',
         url: '/settings/docker-registry',
         icon: Boxes,
-        description: 'The registry built images are pushed to.',
+        description:
+          'Logins for private images, and the mirror for base images.',
       },
       {
         title: 'DNS',
@@ -312,6 +330,21 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
           'anonymous',
           'usage data',
           'opt out',
+        ],
+      },
+      {
+        title: 'Outgoing connections',
+        url: '/settings/outbound',
+        icon: ArrowUpRight,
+        description: 'Every address this server contacts, and what stops it.',
+        keywords: [
+          'private server',
+          'firewall',
+          'allow-list',
+          'air gap',
+          'egress',
+          'public address',
+          'update check',
         ],
       },
       {

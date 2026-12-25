@@ -73,6 +73,8 @@ import {
   PageSkeleton,
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
+import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
+import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
 import { ProtectedLayout } from './components/layout/ProtectedLayout'
 import SandboxPreviewAccess from './pages/SandboxPreviewAccess'
@@ -156,6 +158,7 @@ const AccessBundleDetailPage = lazy(
 )
 const AccessBundlePage = lazy(() => import('./pages/AccessBundlePage'))
 const VaultDetailPage = lazy(() => import('./pages/VaultDetailPage'))
+const AgentKeyIssuePage = lazy(() => import('./pages/AgentKeyIssuePage'))
 const VaultPage = lazy(() => import('./pages/VaultPage'))
 const AccessServicePage = lazy(() => import('./pages/AccessServicePage'))
 const Storage = lazy(() =>
@@ -464,6 +467,11 @@ const OnDemandTlsPage = lazy(() =>
     default: m.OnDemandTlsPage,
   }))
 )
+const VaultAgentProxyPage = lazy(() =>
+  import('./pages/settings/VaultAgentProxyPage').then((m) => ({
+    default: m.VaultAgentProxyPage,
+  }))
+)
 const DiskMonitoringPage = lazy(() =>
   import('./pages/settings/DiskMonitoringPage').then((m) => ({
     default: m.DiskMonitoringPage,
@@ -522,6 +530,11 @@ const NodesPage = lazy(() =>
 const McpServerPage = lazy(() =>
   import('./pages/settings/McpServerPage').then((m) => ({
     default: m.McpServerPage,
+  }))
+)
+const OutboundConnectionsPage = lazy(() =>
+  import('./pages/settings/OutboundConnectionsPage').then((m) => ({
+    default: m.OutboundConnectionsPage,
   }))
 )
 const TelemetrySettingsPage = lazy(() =>
@@ -706,6 +719,10 @@ const FullAppRoutes = () => {
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
               <AcmeContactEmailBanner />
+              {/* A plugin's rule is set and the plugin is not running. */}
+              <UnenforcedRulesBanner />
+              {/* No allowlist limits who can open the console. */}
+              <ConsoleOpenBanner />
               {/* Deployed containers cannot reach this instance: their API
               calls, telemetry and error reports are being lost. */}
               <ControlPlaneReachBanner />
@@ -836,6 +853,10 @@ const FullAppRoutes = () => {
                         <Route
                           path="/vault/vaults/:vaultId/bundles/new"
                           element={<AccessBundlePage />}
+                        />
+                        <Route
+                          path="/vault/vaults/:vaultId/agent-keys/new"
+                          element={<AgentKeyIssuePage />}
                         />
                         <Route
                           path="/vault/vaults/:vaultId/bundles/:bundleId/edit"
@@ -1088,6 +1109,10 @@ const FullAppRoutes = () => {
                             element={<OnDemandTlsPage />}
                           />
                           <Route
+                            path="vault-agent-proxy"
+                            element={<VaultAgentProxyPage />}
+                          />
+                          <Route
                             path="metrics-monitoring"
                             element={<MetricsMonitoringPage />}
                           />
@@ -1095,6 +1120,10 @@ const FullAppRoutes = () => {
                           <Route
                             path="telemetry"
                             element={<TelemetrySettingsPage />}
+                          />
+                          <Route
+                            path="outbound"
+                            element={<OutboundConnectionsPage />}
                           />
                           <Route path="nodes" element={<NodesPage />} />
                           <Route

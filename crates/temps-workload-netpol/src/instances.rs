@@ -87,6 +87,10 @@ impl InstanceSource for DockerInstanceSource {
                     .and_then(|names| names.into_iter().next())
                     .map(|n| n.trim_start_matches('/').to_string())
                     .unwrap_or_default();
+                let host_network = summary
+                    .host_config
+                    .and_then(|host| host.network_mode)
+                    .is_some_and(|mode| mode == "host");
                 let endpoints = summary
                     .network_settings
                     .and_then(|s| s.networks)
@@ -110,6 +114,7 @@ impl InstanceSource for DockerInstanceSource {
                     name,
                     labels: summary.labels.unwrap_or_default(),
                     endpoints,
+                    host_network,
                     published: summary
                         .ports
                         .unwrap_or_default()

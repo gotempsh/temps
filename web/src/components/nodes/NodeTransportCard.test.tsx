@@ -214,26 +214,37 @@ test('a refused change is reported and the check stays open', async () => {
 })
 
 test('a failed read says so instead of showing an empty card', async () => {
+  let reads = 0
   const api = mockApi({
-    [READ]: () =>
-      jsonResponse(
+    [READ]: () => {
+      reads += 1
+      return jsonResponse(
         {
           title: 'Node Transport Unavailable',
           status: 500,
           detail: 'could not list the nodes to report how each one is reached',
         },
         500
-      ),
+      )
+    },
   })
   const view = renderCard()
 
-  await waitFor(() =>
-    expect(view.container.textContent).toContain('Node transport')
-  )
-  await waitFor(() =>
-    expect(view.queryByRole('button', { name: 'Require mTLS' })).toBeNull()
-  )
-  await waitFor(() => expect(api.called('GET', '/nodes/transport')).toBe(true))
+  // Waits for the failure itself, not for the read to have been sent: the
+  // loading card has no controls either.
+  expect(
+    await view.findByText(/could not list the nodes to report/)
+  ).toBeTruthy()
+  expect(view.queryByRole('button', { name: 'Require mTLS' })).toBeNull()
   expect(view.queryByText('Every node')).toBeNull()
+
+  const before = reads
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Retry' }))
+  })
+  await waitFor(() => expect(reads).toBe(before + 1))
+  expect(
+    await view.findByText(/could not list the nodes to report/)
+  ).toBeTruthy()
   api.restore()
 })

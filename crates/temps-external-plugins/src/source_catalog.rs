@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+use temps_core::outbound::OutboundCall;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use temps_plugin_protocol::channel::PluginHostPermission;
@@ -100,6 +101,8 @@ struct Document {
 pub enum SourceCatalogError {
     #[error("GitHub plugin source catalog request failed: {reason}")]
     Fetch { reason: String },
+    #[error(transparent)]
+    PrivateServer(#[from] temps_core::outbound::OutboundBlocked),
     #[error("GitHub plugin source catalog is invalid: {reason}")]
     Invalid { reason: String },
 }
@@ -126,6 +129,8 @@ impl SourceCatalog {
         {
             return cached.result.clone();
         }
+        // Not cached: switching the setting off applies to the next read.
+        temps_core::outbound::permit(OutboundCall::PluginCatalog)?;
         #[cfg(test)]
         let source = self.test_source.as_deref().unwrap_or(SOURCE);
         #[cfg(not(test))]
@@ -574,6 +579,28 @@ mod tests {
         // No test source is set: a fetch would go to the network and fail.
         assert_eq!(catalog.list().await.unwrap().len(), 1);
         assert_eq!(catalog.list().await.unwrap()[0].name, "demo");
+    }
+
+    #[tokio::test]
+    async fn a_private_server_does_not_ask_and_remembers_nothing() {
+        let (catalog, server) = mock_catalog(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            assert!(matches!(
+                catalog.list().await,
+                Err(SourceCatalogError::PrivateServer(_))
+            ));
+            assert!(!server.is_finished(), "nothing was sent");
+        }
+        // Switched off, the next read asks at once.
+        assert!(matches!(
+            catalog.list().await,
+            Err(SourceCatalogError::Fetch { .. })
+        ));
+        server.await.unwrap();
     }
 
     #[tokio::test]

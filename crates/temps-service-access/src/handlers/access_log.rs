@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The vault access log (ADR-130 §4): admin-only, like the rest of vault
+//! The vault access log (ADR-132 §4): admin-only, like the rest of vault
 //! management.
 
 use super::AccessAppState;

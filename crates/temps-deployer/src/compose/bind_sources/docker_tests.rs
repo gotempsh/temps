@@ -2024,3 +2024,52 @@ async fn a_named_volume_in_a_previous_checkout_is_refused_before_the_stack_stops
     stack.deploy(&after, &[("data/seed", "v2")]).await;
     assert_eq!(stack.exec("app", "cat /data/database"), "rows");
 }
+
+/// Most database images start as root and run the server as their own user.
+/// The container's init, still root, must be able to pass `SIGTERM` on to it.
+#[tokio::test]
+async fn a_service_that_left_root_is_told_to_stop() {
+    let Some(stack) = Stack::new("clean-stop").await else {
+        return;
+    };
+    let compose = format!(
+        r#"
+services:
+  app:
+    image: {IMAGE}
+    command:
+      - su
+      - -s
+      - /bin/sh
+      - nobody
+      - -c
+      - 'trap "echo shut down as $$(id -un); exit 0" TERM; echo ready; while :; do sleep 0.1; done'
+"#
+    );
+    stack.deploy(&compose, &[]).await;
+    let container = stack.containers("app").pop().expect("the app container");
+    let docker = |args: &[&str]| {
+        let output = std::process::Command::new("docker")
+            .args(args)
+            .arg(&container)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    for _ in 0..100 {
+        if docker(&["logs"]).contains("ready") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    docker(&["stop"]);
+
+    let logs = docker(&["logs"]);
+    assert!(logs.contains("shut down as nobody"), "{logs}");
+    assert_eq!(
+        docker(&["inspect", "-f", "{{.State.ExitCode}}"]).trim(),
+        "0"
+    );
+}

@@ -24,11 +24,10 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, EntityTrait,
-    QuerySelect, TransactionTrait,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
+use temps_config::settings_guard::{store_settings_document, StoreSettingsError};
+use temps_core::settings_refusal::SettingsWriteRefusal;
 use thiserror::Error;
 use tracing::info;
 
@@ -42,6 +41,12 @@ const SETTINGS_CHANGE_CHANNEL: &str = "settings_change";
 /// re-read a single dropped NOTIFY strands the process on a stale allowlist
 /// forever, with nothing to tell the operator.
 const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often the log repeats that the console is open to everyone.
+const OPEN_REMINDER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Where the allowlist is edited, for messages that send the operator there.
+pub(crate) const ADMIN_GATE_SETTINGS_HINT: &str = "Settings → Security → Admin access gate";
 
 const RECONNECT_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 const RECONNECT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
@@ -68,6 +73,12 @@ pub struct AdminGateSettings {
 }
 
 impl AdminGateSettings {
+    /// No list limits the console: it answers any address and host name.
+    pub(crate) fn is_open(&self) -> bool {
+        let blank = |list: &[String]| list.iter().all(|entry| entry.trim().is_empty());
+        blank(&self.allowed_ips) && blank(&self.allowed_hosts)
+    }
+
     /// The same rules in the form the live config reports them (bare IPs as
     /// `/32` or `/128`, hosts lowercased), so an audit record compares like
     /// with like. A stored document this build cannot parse is returned as
@@ -143,8 +154,20 @@ pub enum AdminGateServiceError {
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 
+    #[error(transparent)]
+    ChangeRefused(#[from] SettingsWriteRefusal),
+
     #[error("Failed to (de)serialize admin gate settings: {0}")]
     Serde(#[from] serde_json::Error),
+}
+
+impl From<StoreSettingsError> for AdminGateServiceError {
+    fn from(error: StoreSettingsError) -> Self {
+        match error {
+            StoreSettingsError::Refused(refusal) => Self::ChangeRefused(refusal),
+            StoreSettingsError::Database(error) => Self::Database(error),
+        }
+    }
 }
 
 /// Runtime service that owns the gate handle and persists user updates.
@@ -261,6 +284,24 @@ impl AdminGateService {
     /// Snapshot the current config.
     pub fn snapshot(&self) -> Arc<AdminGateConfig> {
         self.handle.current()
+    }
+
+    /// Warn in the log while the console answers anyone who reaches the
+    /// server: at startup, then once a day, so the state shows up in recent
+    /// logs of a server that is rarely restarted. Reads the live handle, so
+    /// the reminder stops by itself once an allowlist is saved.
+    pub fn start_open_reminder(&self) {
+        let handle = self.handle.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(OPEN_REMINDER_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Some(warning) = open_console_warning(&handle.current()) {
+                    tracing::warn!(target: "temps_cli::admin_gate", "{warning}");
+                }
+            }
+        });
     }
 
     /// Persist a new config and swap the live handle.
@@ -532,6 +573,27 @@ impl AdminGateService {
     }
 }
 
+/// What to tell the operator while no allowlist restricts the console, `None`
+/// once one does.
+pub(crate) fn open_console_warning(config: &AdminGateConfig) -> Option<String> {
+    config.is_noop().then(|| {
+        format!(
+            "The console is open to everyone: any address that reaches this server gets its \
+             sign-in page. Limit it to your networks or host names under \
+             {ADMIN_GATE_SETTINGS_HINT}, or with `temps setup --console-allowed-ip` / \
+             `--console-allowed-host`"
+        )
+    })
+}
+
+/// The stored allowlist, for host commands that run without a server.
+/// `Ok(None)` when none was ever saved.
+pub(crate) async fn load_stored(
+    db: &DatabaseConnection,
+) -> Result<Option<AdminGateSettings>, AdminGateServiceError> {
+    load_from_db(db).await
+}
+
 /// Reload the gate, logging (never propagating) a failure. A failed reload
 /// retains the currently active config — see `reload_from_db`.
 async fn reload_logging_failure(service: &AdminGateService) {
@@ -608,11 +670,30 @@ fn unknown_admin_gate_keys(value: &serde_json::Value) -> Vec<String> {
 ///
 /// Returns the `admin_gate` document the write replaced, read under the same
 /// lock, so the caller can record exactly what this write changed.
-async fn persist_to_db(
+pub(crate) async fn persist_to_db(
     db: &DatabaseConnection,
     new_settings: &AdminGateSettings,
 ) -> Result<PreviousAdminGate, AdminGateServiceError> {
-    let now = chrono::Utc::now();
+    persist(db, new_settings, false)
+        .await
+        .map(|(previous, _)| previous)
+}
+
+/// [`persist_to_db`], but only while no allowlist is stored: an answer given
+/// for an open console must not replace a list saved while it was being
+/// typed. `false` when something was stored and stays.
+pub(crate) async fn persist_over_open_gate(
+    db: &DatabaseConnection,
+    new_settings: &AdminGateSettings,
+) -> Result<(PreviousAdminGate, bool), AdminGateServiceError> {
+    persist(db, new_settings, true).await
+}
+
+async fn persist(
+    db: &DatabaseConnection,
+    new_settings: &AdminGateSettings,
+    only_over_open: bool,
+) -> Result<(PreviousAdminGate, bool), AdminGateServiceError> {
     let new_value = serde_json::to_value(new_settings)?;
     let is_postgres = matches!(
         db.get_database_backend(),
@@ -632,6 +713,11 @@ async fn persist_to_db(
         row.as_ref()
             .and_then(|existing| existing.data.get("admin_gate")),
     );
+    let was_open = matches!(&previous, PreviousAdminGate::Rules(rules) if rules.is_open());
+    if only_over_open && !was_open {
+        txn.rollback().await?;
+        return Ok((previous, false));
+    }
 
     match row {
         Some(existing) => {
@@ -647,24 +733,16 @@ async fn persist_to_db(
                     data = serde_json::json!({ "admin_gate": new_value });
                 }
             }
-            let mut am: temps_entities::settings::ActiveModel = existing.into();
-            am.data = Set(data);
-            am.updated_at = Set(now);
-            am.update(&txn).await?;
+            store_settings_document(&txn, Some(existing), data).await?;
         }
         None => {
-            let am = temps_entities::settings::ActiveModel {
-                id: Set(1),
-                data: Set(serde_json::json!({ "admin_gate": new_value })),
-                created_at: Set(now),
-                updated_at: Set(now),
-            };
-            am.insert(&txn).await?;
+            let document = serde_json::json!({ "admin_gate": new_value });
+            store_settings_document(&txn, None, document).await?;
         }
     }
 
     txn.commit().await?;
-    Ok(previous)
+    Ok((previous, true))
 }
 
 /// What [`clear_stored_lists`] found and did.
@@ -756,10 +834,7 @@ pub async fn clear_stored_lists(
         // gate, so the empty rules are really stored and reloaded.
         None => data = serde_json::json!({ "admin_gate": cleared }),
     }
-    let mut row: temps_entities::settings::ActiveModel = existing.into();
-    row.data = Set(data);
-    row.updated_at = Set(chrono::Utc::now());
-    row.update(&txn).await?;
+    store_settings_document(&txn, Some(existing), data).await?;
     txn.commit().await?;
     Ok(outcome)
 }
@@ -801,6 +876,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_open_console_warning_stops_once_a_list_is_saved() {
+        let config = |ips: &[&str], hosts: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            AdminGateConfig::from_parts(&owned(ips), &owned(hosts), false, AdminGateSource::Db)
+                .unwrap()
+        };
+        let warning = open_console_warning(&config(&[], &[])).expect("an open console warns");
+        assert!(warning.contains(ADMIN_GATE_SETTINGS_HINT), "{warning}");
+        assert!(open_console_warning(&config(&["10.0.0.0/8"], &[])).is_none());
+        assert!(open_console_warning(&config(&[], &["console.example.com"])).is_none());
+    }
+
     #[tokio::test]
     async fn env_active_skips_db() {
         // MockDatabase with zero queued results — if we touched the DB this
@@ -835,6 +923,48 @@ mod tests {
         assert_eq!(cfg.allowed_nets.len(), 1);
         assert_eq!(cfg.allowed_hosts.len(), 1);
         assert!(cfg.trust_forwarded_for);
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_is_not_stored() {
+        crate::commands::settings_guard_test::refuse_marked_settings();
+        let row = settings_row(crate::commands::settings_guard_test::marked(
+            serde_json::json!({}),
+        ));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let refused = persist_to_db(&db, &AdminGateSettings::default()).await;
+        assert!(matches!(
+            refused,
+            Err(AdminGateServiceError::ChangeRefused(_))
+        ));
+        assert!(!db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.starts_with("UPDATE ")));
+    }
+
+    #[tokio::test]
+    async fn a_refused_clear_keeps_the_stored_lists() {
+        crate::commands::settings_guard_test::refuse_marked_settings();
+        let row = settings_row(crate::commands::settings_guard_test::marked(
+            serde_json::json!({ "admin_gate": { "allowed_ips": ["203.0.113.7"] } }),
+        ));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let refused = clear_stored_lists(&db).await;
+        assert!(
+            matches!(refused, Err(AdminGateServiceError::ChangeRefused(_))),
+            "{refused:?}"
+        );
+        assert!(!db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.starts_with("UPDATE ")));
     }
 
     #[tokio::test]

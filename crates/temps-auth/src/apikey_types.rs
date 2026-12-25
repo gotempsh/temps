@@ -111,6 +111,9 @@ impl RoleInfo {
             Role::ApiReader => "Read-only API access",
             Role::Custom => "Custom role with specific permissions",
             Role::MetricsIngest => "Token for infrastructure metrics ingest (si_ prefix)",
+            Role::VaultLauncher => {
+                "Agent key (tkv_ prefix): starts sessions of one vault bundle; issued from a vault"
+            }
         }
         .to_string();
 
@@ -126,12 +129,19 @@ impl RoleInfo {
 
 /// Get all available permissions and roles for frontend
 pub fn get_available_permissions() -> AvailablePermissions {
+    // Held only by agent keys, which are issued from a vault.
     let permissions = Permission::all()
         .iter()
+        .filter(|permission| **permission != Permission::VaultAgentSessionsWrite)
         .map(PermissionInfo::from_permission)
         .collect();
 
-    let roles = Role::all().iter().map(RoleInfo::from_role).collect();
+    // Agent keys are issued from a vault, never picked in the API keys form.
+    let roles = Role::all()
+        .iter()
+        .filter(|role| **role != Role::VaultLauncher)
+        .map(RoleInfo::from_role)
+        .collect();
 
     AvailablePermissions { permissions, roles }
 }

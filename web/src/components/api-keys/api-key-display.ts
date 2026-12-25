@@ -3,6 +3,7 @@
 
 import type { ApiKeyResponse } from '@/api/client'
 import type { StatusTone } from '@temps-sdk/ds'
+import { unusedNote } from '@/lib/credential-limits'
 
 /**
  * The badge for a key's status. The server computes `status` with the rule
@@ -64,13 +65,56 @@ export const API_KEY_EXPIRY_TONE_CLASS: Record<ApiKeyExpiryTone, string> = {
   normal: '',
 }
 
-/** `admin` → "Admin", `platform_admin` → "Platform admin", `custom` → "Custom". */
+/** The role of an agent key (`tkv_`), scoped to one vault access bundle. */
+export const AGENT_KEY_ROLE = 'vault_launcher'
+
+/**
+ * `admin` → "Admin", `platform_admin` → "Platform admin", `custom` → "Custom";
+ * an agent key reads "Agent vault access".
+ */
 export function apiKeyRoleLabel(roleType: string): string {
+  if (roleType === AGENT_KEY_ROLE) return 'Agent vault access'
   const words = roleType.replace(/_/g, ' ').trim()
   if (words === '') return roleType
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
+/**
+ * Whether the console offers to activate a key. A revoked agent key cannot
+ * be reactivated (the server refuses it, and revoking ended its sessions);
+ * the admin issues a new one instead.
+ */
+export function apiKeyCanActivate(
+  key: Pick<ApiKeyResponse, 'is_active' | 'role_type'>
+): boolean {
+  return !key.is_active && key.role_type !== AGENT_KEY_ROLE
+}
+
+/**
+ * Whether the console offers to deactivate a key. Deactivating an agent key
+ * revokes it for good (its sessions end and it cannot be reactivated), so it
+ * is revoked from its vault's "Agent keys" tab, with a confirmation, instead.
+ */
+export function apiKeyCanDeactivate(
+  key: Pick<ApiKeyResponse, 'is_active' | 'role_type'>
+): boolean {
+  return key.is_active && key.role_type !== AGENT_KEY_ROLE
+}
+
 export function permissionCountLabel(count: number): string {
   return `${count} ${count === 1 ? 'permission' : 'permissions'}`
+}
+
+/** What the server's limits point out about a working key. */
+export function apiKeyNotes(
+  key: Pick<ApiKeyResponse, 'outside_limits' | 'unused' | 'expires_at'>,
+  unusedWarningDays?: number | null
+): string[] {
+  const notes: string[] = []
+  if (key.outside_limits)
+    notes.push(
+      key.expires_at ? 'Lives longer than allowed now' : 'Never expires'
+    )
+  if (key.unused) notes.push(unusedNote(unusedWarningDays))
+  return notes
 }

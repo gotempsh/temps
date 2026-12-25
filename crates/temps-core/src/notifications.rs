@@ -39,6 +39,29 @@ pub trait NotificationService: Send + Sync {
         self.send_notification(notification).await.map(|()| true)
     }
 
+    /// [`send_notification`](Self::send_notification) without the providers
+    /// of the kinds in `excluded_provider_kinds` (a provider's type, such as
+    /// `"email"` or `"slack"`), for a sender whose operator turned those
+    /// channels off. Every other destination the routes select still gets
+    /// it. With no kind excluded this is `send_notification`.
+    ///
+    /// Default impl refuses to leave a kind out: a service that cannot tell
+    /// its providers apart must not send to a channel that was turned off.
+    async fn send_notification_excluding(
+        &self,
+        notification: NotificationData,
+        excluded_provider_kinds: &[&str],
+    ) -> Result<(), NotificationError> {
+        if excluded_provider_kinds.is_empty() {
+            return self.send_notification(notification).await;
+        }
+        Err(NotificationError::ServiceUnavailable(format!(
+            "This notification service cannot leave out the {} provider(s), so '{}' was not sent",
+            excluded_provider_kinds.join(", "),
+            notification.title
+        )))
+    }
+
     /// Send a one-to-one transactional email to the exact recipients in
     /// `message.to`.
     ///
@@ -66,6 +89,22 @@ pub trait NotificationService: Send + Sync {
         ))
     }
 
+    /// Tell the addresses in `message.to`, and nobody else, about a change to
+    /// an account. `Ok(false)` when nothing can send email.
+    ///
+    /// For a message that carries no secret: unlike
+    /// [`send_transactional_email`](Self::send_transactional_email), whose
+    /// links sign somebody in, it may go through any provider that sends
+    /// email, also one that is not an SMTP server.
+    ///
+    /// Default impl sends it as transactional email.
+    async fn send_account_notice(&self, message: EmailMessage) -> Result<bool, NotificationError> {
+        if !self.is_email_provider_configured().await? {
+            return Ok(false);
+        }
+        self.send_transactional_email(message).await.map(|()| true)
+    }
+
     /// Whether an enabled **email** provider exists specifically.
     ///
     /// [`is_configured`] returns true if *any* notification provider is
@@ -79,14 +118,51 @@ pub trait NotificationService: Send + Sync {
     }
 
     /// How many destinations a notification at `severity` (e.g. `"critical"`)
-    /// would reach *right now*: enabled providers on an enabled route whose
-    /// severity range covers it, plus Temps Cloud when it delivers.
+    /// about `scope` would reach *right now*: enabled providers on an enabled
+    /// route whose severity range covers it and whose project and source
+    /// filters accept `scope`, plus Temps Cloud when it delivers.
     ///
     /// This describes current configuration only; it says nothing about
     /// whether any earlier notification was delivered. `None` means this
     /// service cannot tell, which callers must not present as "zero".
-    async fn destination_count(&self, _severity: &str) -> Result<Option<usize>, NotificationError> {
+    async fn destination_count(
+        &self,
+        _severity: &str,
+        _scope: &NotificationScope,
+    ) -> Result<Option<usize>, NotificationError> {
         Ok(None)
+    }
+
+    /// [`destination_count`](Self::destination_count) for several
+    /// notifications at once, each a severity and what it is about, answered
+    /// in the order given. An implementation that reads routes answers them
+    /// all from one read, so the answers agree with each other and the cost
+    /// does not grow with the number of cases.
+    ///
+    /// Default impl asks [`destination_count`](Self::destination_count) once
+    /// per case.
+    async fn destination_counts(
+        &self,
+        cases: &[(String, NotificationScope)],
+    ) -> Result<Vec<Option<usize>>, NotificationError> {
+        let mut counts = Vec::with_capacity(cases.len());
+        for (severity, scope) in cases {
+            counts.push(self.destination_count(severity, scope).await?);
+        }
+        Ok(counts)
+    }
+
+    /// Whether some notification about `scope`, at any severity, would reach
+    /// a destination: [`is_configured`](Self::is_configured) narrowed by the
+    /// routes' project and source filters.
+    ///
+    /// Default impl answers [`is_configured`](Self::is_configured), for a
+    /// service without route filters.
+    async fn is_configured_for(
+        &self,
+        _scope: &NotificationScope,
+    ) -> Result<bool, NotificationError> {
+        self.is_configured().await
     }
 
     /// Send `notification` under `batch_key` once per episode: when no
@@ -112,6 +188,11 @@ pub trait NotificationService: Send + Sync {
     }
 }
 
+/// The metadata key naming the cron monitor a notification is about, set on
+/// its failures and their recoveries. Two monitors can share a title (the same
+/// slug in two projects), so repeats are only counted within one monitor.
+pub const CRON_MONITOR_ID_KEY: &str = "cron_monitor_id";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationData {
     pub id: String,
@@ -123,6 +204,100 @@ pub struct NotificationData {
     pub timestamp: DateTime<Utc>,
     pub metadata: std::collections::HashMap<String, String>,
     pub bypass_throttling: bool,
+    /// Project the notification is about; `None` for instance-wide ones.
+    /// Routes filtered by project match on it.
+    pub project_id: Option<i32>,
+    /// Environment the notification is about, within `project_id`.
+    pub environment_id: Option<i32>,
+    /// What raised the notification. Routes filtered by source match on it;
+    /// `None` reaches only routes without a source filter.
+    pub source: Option<NotificationSource>,
+    /// Further sources of a notification that combines several, such as one
+    /// recovery for a container's lifecycle and metric alarms. A route
+    /// filtered by source receives it when it accepts any of them.
+    pub extra_sources: Vec<NotificationSource>,
+}
+
+/// The project, environment and source a notification carries, which routes
+/// filtered on them match exactly: `None` is "this notification has none",
+/// never "unknown".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotificationScope {
+    pub project_id: Option<i32>,
+    pub environment_id: Option<i32>,
+    pub source: Option<NotificationSource>,
+}
+
+/// What raised a notification, for routes that forward only some kinds.
+///
+/// A closed set: a new sender picks the closest existing kind, or adds one
+/// here and to the `notification_routes.sources` CHECK constraint.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSource {
+    /// Uptime monitors: outages, degradations and recoveries.
+    Uptime,
+    /// Scheduled HTTP checks.
+    HttpCheck,
+    /// Cron jobs and cron check-in monitors.
+    CronMonitor,
+    /// Error tracking alert rules.
+    ErrorTracking,
+    /// Metric thresholds: containers, databases, app metrics, experiments.
+    MetricAlert,
+    /// Deployments and the containers they run.
+    Deployment,
+    /// The platform itself: TLS, disk, proxy, DNS, nodes, backups.
+    Platform,
+}
+
+impl NotificationSource {
+    pub const ALL: [NotificationSource; 7] = [
+        Self::Uptime,
+        Self::HttpCheck,
+        Self::CronMonitor,
+        Self::ErrorTracking,
+        Self::MetricAlert,
+        Self::Deployment,
+        Self::Platform,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Uptime => "uptime",
+            Self::HttpCheck => "http_check",
+            Self::CronMonitor => "cron_monitor",
+            Self::ErrorTracking => "error_tracking",
+            Self::MetricAlert => "metric_alert",
+            Self::Deployment => "deployment",
+            Self::Platform => "platform",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|source| source.as_str().eq_ignore_ascii_case(value))
+    }
+}
+
+impl std::fmt::Display for NotificationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +328,10 @@ impl Default for NotificationData {
             timestamp: chrono::Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            project_id: None,
+            environment_id: None,
+            source: None,
+            extra_sources: Vec::new(),
         }
     }
 }
@@ -319,3 +498,87 @@ pub enum NotificationError {
 }
 
 pub type DynNotificationService = Arc<dyn NotificationService>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn notification_sources_round_trip_through_their_names() {
+        for source in NotificationSource::ALL {
+            assert_eq!(NotificationSource::parse(source.as_str()), Some(source));
+            assert_eq!(
+                serde_json::to_value(source).expect("source should serialize"),
+                serde_json::Value::String(source.as_str().to_string())
+            );
+        }
+        assert_eq!(
+            NotificationSource::parse(" Error_Tracking "),
+            Some(NotificationSource::ErrorTracking)
+        );
+        assert_eq!(NotificationSource::parse("backup"), None);
+    }
+
+    /// A service that only knows how to send to everybody.
+    #[derive(Default)]
+    struct SendsToEverybody(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl NotificationService for SendsToEverybody {
+        async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(
+            &self,
+            notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            self.0.lock().expect("sent lock").push(notification.title);
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+    }
+
+    fn notification(title: &str) -> NotificationData {
+        NotificationData {
+            id: "notification-1".to_string(),
+            title: title.to_string(),
+            message: String::new(),
+            notification_type: NotificationType::Warning,
+            priority: NotificationPriority::Normal,
+            severity: None,
+            timestamp: Utc::now(),
+            metadata: Default::default(),
+            bypass_throttling: false,
+            project_id: None,
+            environment_id: None,
+            source: None,
+            extra_sources: Vec::new(),
+        }
+    }
+
+    /// A service that cannot leave a provider kind out must not send to it
+    /// anyway: the operator turned that channel off.
+    #[tokio::test]
+    async fn a_service_that_cannot_exclude_a_provider_kind_sends_nothing() {
+        let service = SendsToEverybody::default();
+
+        service
+            .send_notification_excluding(notification("everybody"), &[])
+            .await
+            .expect("nothing excluded is an ordinary send");
+        let refused = service
+            .send_notification_excluding(notification("without slack"), &["slack"])
+            .await
+            .expect_err("the default cannot exclude");
+
+        assert!(
+            matches!(&refused, NotificationError::ServiceUnavailable(reason)
+                if reason.contains("slack") && reason.contains("without slack")),
+            "{refused}"
+        );
+        assert_eq!(*service.0.lock().expect("sent lock"), ["everybody"]);
+    }
+}

@@ -24,7 +24,8 @@ use temps_core::environment_address::{
     ReachabilityWarning,
 };
 use temps_core::notifications::{
-    NotificationData, NotificationPriority, NotificationService, NotificationType,
+    NotificationData, NotificationPriority, NotificationService, NotificationSource,
+    NotificationType,
 };
 use temps_entities::{
     deployment_containers, deployments, ingress_connector_nodes, ingress_connectors,
@@ -505,6 +506,9 @@ fn notification(project_id: i32, warning: &ReachabilityWarning) -> NotificationD
         priority: NotificationPriority::Normal,
         severity: Some("info".to_string()),
         metadata,
+        project_id: Some(project_id),
+        environment_id: Some(warning.environment_id),
+        source: Some(NotificationSource::Platform),
         ..Default::default()
     }
 }
@@ -710,6 +714,11 @@ mod tests {
             data.metadata.get("environment_id").map(String::as_str),
             Some("9")
         );
+        // What a route filtered by project, environment or source matches on.
+        assert_eq!(data.project_id, Some(3));
+        assert_eq!(data.environment_id, Some(9));
+        assert_eq!(data.source, Some(NotificationSource::Platform));
+        assert!(data.extra_sources.is_empty());
         assert!(
             !data.bypass_throttling,
             "the episode decides, not the caller"

@@ -84,9 +84,11 @@ impl CertHostCache {
 
     /// Reload the cert-host snapshot from the database. Executes a single
     /// `SELECT domain FROM domains WHERE certificate IS NOT NULL AND private_key
-    /// IS NOT NULL` and splits results into exact vs wildcard sets.
+    /// IS NOT NULL` over live rows (a superseded duplicate is never served)
+    /// and splits results into exact vs wildcard sets.
     pub async fn refresh(&self) -> Result<(), CertHostCacheError> {
         let rows = domains::Entity::find()
+            .filter(domains::live())
             .filter(domains::Column::Certificate.is_not_null())
             .filter(domains::Column::PrivateKey.is_not_null())
             .all(self.db.as_ref())
@@ -181,6 +183,9 @@ mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         }

@@ -38,7 +38,10 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { ReadFailure } from '@/components/ui/read-failure'
 import {
   API_KEY_EXPIRY_TONE_CLASS,
+  apiKeyCanActivate,
+  apiKeyCanDeactivate,
   apiKeyExpiryTone,
+  apiKeyNotes,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
   permissionCountLabel,
@@ -50,6 +53,8 @@ interface ApiKeyTableProps {
   total?: number
   /** Days ahead the server counts as expiring soon, for the tooltip. */
   expiringSoonDays?: number
+  /** Days without use after which the server marks a key unused. */
+  unusedWarningDays?: number | null
   pagination?: ResponsivePaginationProps
   isLoading: boolean
   /** The list read's error. A failed read is never an empty list. */
@@ -195,15 +200,32 @@ function ExpiresCell({
   )
 }
 
-function StatusCell({ apiKey }: { apiKey: ApiKeyResponse }) {
+function StatusCell({
+  apiKey,
+  unusedWarningDays,
+}: {
+  apiKey: ApiKeyResponse
+  unusedWarningDays?: number | null
+}) {
   const { tone, label } = apiKeyStatusDisplay(apiKey)
-  return <Status tone={tone} label={label} />
+  const notes = apiKeyNotes(apiKey, unusedWarningDays)
+  return (
+    <div className="space-y-1">
+      <Status tone={tone} label={label} />
+      {notes.map((note) => (
+        <p key={note} className="text-xs text-warning-strong">
+          {note}
+        </p>
+      ))}
+    </div>
+  )
 }
 
 export function ApiKeyTable({
   apiKeys,
   total,
   expiringSoonDays,
+  unusedWarningDays,
   pagination,
   isLoading,
   error,
@@ -299,7 +321,9 @@ export function ApiKeyTable({
     {
       key: 'status',
       header: 'Status',
-      render: (key) => <StatusCell apiKey={key} />,
+      render: (key) => (
+        <StatusCell apiKey={key} unusedWarningDays={unusedWarningDays} />
+      ),
     },
     {
       key: 'created_at',
@@ -342,11 +366,12 @@ export function ApiKeyTable({
             <DropdownMenuItem onClick={() => onEdit(key)}>
               Edit
             </DropdownMenuItem>
-            {key.is_active ? (
+            {apiKeyCanDeactivate(key) && (
               <DropdownMenuItem onClick={() => onDeactivate(key.id)}>
                 Deactivate
               </DropdownMenuItem>
-            ) : (
+            )}
+            {apiKeyCanActivate(key) && (
               <DropdownMenuItem onClick={() => onActivate(key.id)}>
                 Activate
               </DropdownMenuItem>

@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ProjectEnvironmentSelect } from '@/components/project-frame/ProjectEnvironmentBar'
 import { useProjectEnvironment } from '@/components/project-frame/project-environment-context'
 import { AddMonitoredEnvironmentDialog } from '@/components/project/AddMonitoredEnvironmentDialog'
+import { ServiceIcon } from '@/components/project/ServiceIcon'
 import {
   ArrowRight,
   BarChart3,
@@ -189,7 +190,10 @@ export function MonitoringProjectHeader({
         aria-label="Project and environment"
         className="flex min-w-0 flex-wrap items-center gap-3"
       >
-        <h1 className="truncate font-semibold">{project.name}</h1>
+        <span className="flex min-w-0 items-center gap-2">
+          <ServiceIcon service={project} size="sm" />
+          <h1 className="truncate font-semibold">{project.name}</h1>
+        </span>
         <Badge variant="secondary">External</Badge>
         {isPending ? (
           <Skeleton className="h-8 w-36" />

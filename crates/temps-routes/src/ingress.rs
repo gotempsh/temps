@@ -36,6 +36,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, RelationTrait,
 };
 use temps_config::RateLimitSettings;
+use temps_entities::deployment_config::{SecurityConfig, SecurityFeature};
 use temps_entities::ingress_mode::{IngressMode, SandboxPreviewAccess};
 use temps_entities::{
     environments, ingress_access_policies, ingress_endpoints, ingress_login_grants,
@@ -290,8 +291,7 @@ fn rate_limit_policies(access: &EnvironmentAccess<'_>, policies: &mut Vec<Access
     let project_rl = effective
         .security
         .as_ref()
-        .filter(|security| security.enabled == Some(true))
-        .and_then(|security| security.rate_limiting.as_ref());
+        .map_or(SecurityFeature::Inherit, SecurityConfig::rate_limit_feature);
     let instance_blacklist: &[String] = if instance.enabled {
         &instance.blacklist_ips
     } else {
@@ -299,7 +299,7 @@ fn rate_limit_policies(access: &EnvironmentAccess<'_>, policies: &mut Vec<Access
     };
 
     let (blacklist, whitelist, per_minute, per_hour, scope) = match project_rl {
-        Some(rl) => (
+        SecurityFeature::On(rl) => (
             listed(&[instance_blacklist, &rl.blacklist_ips]),
             listed(&[&rl.whitelist_ips]),
             rl.max_requests_per_minute
@@ -308,14 +308,22 @@ fn rate_limit_policies(access: &EnvironmentAccess<'_>, policies: &mut Vec<Access
                 .unwrap_or(instance.max_requests_per_hour),
             RateLimitScope::Endpoint,
         ),
-        None if instance.enabled => (
+        // Off lifts the instance limits here, never the operator's blacklist.
+        SecurityFeature::Off => (
+            listed(&[instance_blacklist]),
+            Vec::new(),
+            0,
+            0,
+            RateLimitScope::Endpoint,
+        ),
+        SecurityFeature::Inherit if instance.enabled => (
             listed(&[&instance.blacklist_ips]),
             listed(&[&instance.whitelist_ips]),
             instance.max_requests_per_minute,
             instance.max_requests_per_hour,
             RateLimitScope::Instance,
         ),
-        None => return,
+        SecurityFeature::Inherit => return,
     };
 
     if !blacklist.is_empty() {
@@ -734,6 +742,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: IngressMode::Enforce,
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }
@@ -827,6 +836,8 @@ mod tests {
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
             allowed_capabilities: Vec::new(),
+            read_only_root_paths: None,
+            refuse_root_images: false,
             identical_build_mode: Default::default(),
             identical_build_scope: Default::default(),
         }
@@ -891,6 +902,7 @@ mod tests {
             security: Some(SecurityConfig {
                 enabled: Some(true),
                 rate_limiting: Some(RateLimitConfig {
+                    enabled: None,
                     max_requests_per_minute: Some(10),
                     max_requests_per_hour: None,
                     whitelist_ips: vec!["198.51.100.7".into()],

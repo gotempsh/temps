@@ -30,6 +30,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 use tracing::{debug, info, warn};
 
 /// Cloudflare's published egress ranges (<https://www.cloudflare.com/ips/>),
@@ -125,11 +126,11 @@ impl CloudflareIpTrust {
         };
         info!("Cloudflare-fronted traffic detected; starting IP-range refresher");
         let ranges = Arc::clone(&self.ranges);
-        handle.spawn(refresh_loop(ranges));
+        handle.spawn(refresh_loop(ranges, CLOUDFLARE_IPS_URL));
     }
 }
 
-async fn refresh_loop(ranges: Arc<ArcSwap<Vec<IpNetwork>>>) {
+async fn refresh_loop(ranges: Arc<ArcSwap<Vec<IpNetwork>>>, url: &str) {
     let Ok(client) = temps_core::http_client::client_builder()
         .timeout(FETCH_TIMEOUT)
         .build()
@@ -139,7 +140,12 @@ async fn refresh_loop(ranges: Arc<ArcSwap<Vec<IpNetwork>>>) {
         return;
     };
     loop {
-        let delay = match refresh_once(&client, &ranges).await {
+        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::CloudflareRanges) {
+            debug!("{blocked}; keeping the last known Cloudflare ranges");
+            tokio::time::sleep(RETRY_INTERVAL).await;
+            continue;
+        }
+        let delay = match refresh_once(&client, &ranges, url).await {
             Ok(count) => {
                 debug!("Cloudflare IP ranges refreshed: {count} networks");
                 REFRESH_INTERVAL
@@ -156,22 +162,18 @@ async fn refresh_loop(ranges: Arc<ArcSwap<Vec<IpNetwork>>>) {
 async fn refresh_once(
     client: &reqwest::Client,
     ranges: &ArcSwap<Vec<IpNetwork>>,
+    url: &str,
 ) -> Result<usize, String> {
     let response = client
-        .get(CLOUDFLARE_IPS_URL)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("request failed: {e}"))?
         .error_for_status()
         .map_err(|e| format!("bad status: {e}"))?;
-    let body_bytes = read_body_capped(
-        response.bytes_stream(),
-        MAX_RESPONSE_BYTES,
-        CLOUDFLARE_IPS_URL,
-    )
-    .await?;
+    let body_bytes = read_body_capped(response.bytes_stream(), MAX_RESPONSE_BYTES, url).await?;
     let body = String::from_utf8(body_bytes)
-        .map_err(|e| format!("body from {CLOUDFLARE_IPS_URL} was not valid UTF-8: {e}"))?;
+        .map_err(|e| format!("body from {url} was not valid UTF-8: {e}"))?;
     let parsed = parse_cloudflare_ips_response(&body)?;
     let count = parsed.len();
     ranges.store(Arc::new(parsed));
@@ -251,6 +253,65 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// A private server asks nobody and keeps the ranges it knows; the same
+    /// refresher asks once the setting is off.
+    #[tokio::test]
+    async fn a_private_server_does_not_refresh_the_ranges() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]).await;
+                let body = r#"{"success":true,"result":{"ipv4_cidrs":["203.0.113.0/24"],"ipv6_cidrs":["2001:db8::/32"]}}"#;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let known: IpNetwork = "198.51.100.0/24".parse().unwrap();
+        let ranges = Arc::new(ArcSwap::from_pointee(vec![known]));
+
+        let private = temps_core::outbound::testing::private_server(true);
+        let waited = tokio::time::timeout(
+            Duration::from_millis(500),
+            refresh_loop(ranges.clone(), &url),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "the refresher keeps waiting for the setting"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(**ranges.load(), vec![known]);
+        drop(private);
+
+        let _open = temps_core::outbound::testing::private_server(false);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                () = refresh_loop(ranges.clone(), &url) => {}
+                () = async {
+                    while **ranges.load() == vec![known] {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(ranges.load().contains(&"203.0.113.0/24".parse().unwrap()));
     }
 
     /// Every vendored CIDR must parse — a typo in the builtin list would

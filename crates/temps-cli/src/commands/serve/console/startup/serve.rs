@@ -16,6 +16,8 @@ pub(super) struct ServeInputs {
     pub(super) upgrade_probe: Option<crate::commands::serve::upgrade_telemetry::UpgradeProbe>,
     pub(super) startup_state: Arc<temps_core::console_startup::ConsoleStartupState>,
     pub(super) release_listeners: temps_core::ReleaseSignal,
+    /// Released on Ctrl+C ([`temps_core::HandoffGates::drain`]).
+    pub(super) drain: temps_core::ReleaseSignal,
 }
 
 /// Start the platform-console listener when configured, hand the console
@@ -49,6 +51,7 @@ pub(super) async fn serve(
         upgrade_probe,
         startup_state,
         release_listeners,
+        drain,
     } = inputs;
 
     if let (Some(router), Some(addr)) = (platform_router, PLATFORM_CONSOLE_ADDR.get()) {
@@ -172,9 +175,10 @@ pub(super) async fn serve(
             // wound down; the difference is only that after a handoff another
             // process picks them straight up.
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => info!(
-                    "Console API received shutdown signal, stopping background services..."
-                ),
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Console API received shutdown signal, stopping background services...");
+                    crate::commands::serve::shutdown::drain_before_shutdown(&drain).await;
+                }
                 () = release_listeners.wait() => info!(
                     "Releasing the console listeners to the new version, stopping background \
                      services..."

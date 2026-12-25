@@ -191,6 +191,7 @@ impl DeploymentService {
             health_check_path,
             command,
             None,
+            None,
             caller,
         )
         .await
@@ -210,6 +211,7 @@ impl DeploymentService {
         health_check_path: Option<String>,
         command: Option<Vec<String>>,
         recovery_of_deployment_id: Option<i32>,
+        continues_deployment_id: Option<i32>,
         caller: temps_core::docker_socket_grant::DeployCaller,
     ) -> Result<(), DeploymentError> {
         let project = projects::Entity::find_by_id(project_id)
@@ -241,9 +243,11 @@ impl DeploymentService {
                     health_check_path,
                     command,
                     recovery_of_deployment_id,
+                    continues_deployment_id,
                     // ADR 045: carried on the job because the consumer plans
                     // the deployment with no request to re-derive it from.
                     docker_socket_authorized: caller.may_deploy_granted_project(),
+                    image_automation: None,
                 },
             ))
             .await

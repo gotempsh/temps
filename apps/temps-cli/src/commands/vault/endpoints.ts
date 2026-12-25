@@ -26,7 +26,9 @@ import {
   getAccessSessionGeneral,
   getAccessVault,
   getAccessVaultGeneral,
+  getAgentProxy,
   getVaultEligibility,
+  issueAgentKey,
   listAccessBundles,
   listAccessBundlesGeneral,
   listAccessServicesGeneral,
@@ -34,11 +36,13 @@ import {
   listAccessSessionsGeneral,
   listAccessVaults,
   listAccessVaultsGeneral,
+  listAgentKeys,
   listVaultAccessEvents,
   listVaultLinks,
   projectAccessVaults,
   revokeAccessSession,
   revokeAccessSessionGeneral,
+  revokeAgentKey,
   sandboxAccessVaults,
   serviceCatalog,
   updateAccessBundle,
@@ -46,6 +50,7 @@ import {
   updateAccessServiceGeneral,
   updateAccessVault,
   updateAccessVaultGeneral,
+  updateAgentProxy,
 } from '../../api/sdk.gen.js'
 import { endpoint, topGroup } from '../../lib/endpoint.js'
 
@@ -428,6 +433,50 @@ export function registerVaultEndpoints(program: Command): void {
       page_size: 'int',
       search: 'string',
       id: 'string',
+    },
+  })
+
+  endpoint(group, listAgentKeys, {
+    name: "agent-keys list",
+    description: "List the agent keys issued for a vault's bundles",
+    path: { vault_id: 'string' },
+    query: {
+      page: 'int',
+      page_size: 'int',
+    },
+  })
+
+  endpoint(group, issueAgentKey, {
+    name: "agent-keys issue",
+    description: "Issue an agent key (tkv_) for one bundle of a vault; the key is shown once",
+    path: { vault_id: 'string' },
+    body: {
+      name: 'string!',
+      bundle_id: 'string!',
+      expires_at: { kind: 'string!', help: "When the key stops working (RFC 3339), at most 90 days ahead" },
+    },
+  })
+
+  endpoint(group, revokeAgentKey, {
+    name: "agent-keys revoke",
+    description: "Revoke an agent key and end its sessions",
+    path: { vault_id: 'string', key_id: 'int' },
+    confirm: "This will revoke the agent key and end its live sessions.",
+  })
+
+  endpoint(group, getAgentProxy, {
+    name: "agent-proxy get",
+    description: "Show the agent proxy listener temps vault run connects to",
+  })
+
+  endpoint(group, updateAgentProxy, {
+    name: "agent-proxy set",
+    description: "Turn the agent proxy listener on or off, or change its port, bind address or public host",
+    body: {
+      enabled: 'bool',
+      port: 'int',
+      public_host: { kind: 'string', help: "Host name agents connect to (default: the external URL's host)" },
+      bind_address: { kind: 'string', help: "IP address of this server to listen on: 0.0.0.0 (default, every IPv4 interface), :: (every interface) or one interface's address" },
     },
   })
 }

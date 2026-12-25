@@ -85,6 +85,7 @@ impl Permission {
             | Permission::ExternalServicesRead
             | Permission::SettingsRead
             | Permission::DnsProvidersRead
+            | Permission::RegistryLoginsRead
             | Permission::GithubRead
             | Permission::LoadBalancerRead
             | Permission::NotificationsRead
@@ -109,7 +110,10 @@ impl Permission {
             Permission::SecretsRead
             | Permission::WorkflowPayloadsRead
             | Permission::ImportsRead
-            | Permission::ImportsCreate => PluginReadAccess::Never("Secrets and plaintext values"),
+            | Permission::ImportsCreate
+            | Permission::VaultAgentSessionsWrite => {
+                PluginReadAccess::Never("Secrets and plaintext values")
+            }
             Permission::ApiKeysRead
             | Permission::ApiKeysWrite
             | Permission::ApiKeysDelete
@@ -151,6 +155,7 @@ impl Permission {
             | Permission::ExternalServicesCreate
             | Permission::SettingsWrite
             | Permission::DnsProvidersWrite
+            | Permission::RegistryLoginsWrite
             | Permission::DnsAutomationWrite
             | Permission::FilesWrite
             | Permission::FilesDelete

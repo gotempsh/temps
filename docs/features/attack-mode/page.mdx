@@ -240,22 +240,23 @@ Choose from built-in presets or configure headers individually:
 
 ```bash {{ title: 'API' }}
 # Set project-level security headers to "strict" preset
-curl -X PATCH "https://your-temps-instance.com/api/projects/{project_id}/settings" \
+# `security` replaces the stored object: send every part you want to keep
+curl -X PATCH "https://your-temps-instance.com/api/projects/{project_id}/deployment-config" \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "deployment_config": {
-      "security": {
+    "security": {
+      "headers": {
         "enabled": true,
-        "headers": {
-          "preset": "strict"
-        }
+        "preset": "strict"
       }
     }
   }'
 ```
 
 </CodeGroup>
+
+A project's security headers are **On**, **Off** or **Inherit from global**. On uses the project's preset. Header values of its own replace the preset and the global headers as a whole; with neither, On uses the global headers. The preset `disabled` adds no headers, even with header values of its own: pick another preset to use them. Off adds none, even when the global headers are on. Rate limiting has the same three choices in its own switch (`security.rateLimiting.enabled`), and changing one never changes the other.
 
 ---
 

@@ -42,7 +42,9 @@ function settings(
       placed: false,
       reason: REASON,
       setup_path: '/settings/network-policy',
+      applying: false,
       nodes: [],
+      nodes_withheld: false,
     },
     ...overrides,
   }
@@ -225,13 +227,52 @@ test('a restricted default that every node enforces has no warning', () => {
   expect(
     restrictedDefaultNotEnforcedReason({
       default_environment_egress: 'restricted',
-      enforcement: { configured: true, placed: false, nodes: [] },
+      enforcement: {
+        configured: true,
+        placed: false,
+        applying: false,
+        nodes: [],
+        nodes_withheld: false,
+      },
     })
   ).toBeNull()
   expect(
     restrictedDefaultNotEnforcedReason({
       default_environment_egress: 'restricted',
-      enforcement: { configured: false, placed: false, nodes: [] },
+      enforcement: {
+        configured: false,
+        placed: false,
+        applying: false,
+        nodes: [],
+        nodes_withheld: false,
+      },
     })
   ).toContain('Not every node is in Enforce mode')
+})
+
+test('a restricted default that nodes are still applying is not called unenforced', async () => {
+  const api = mockApi({
+    [READ]: () =>
+      jsonResponse(
+        settings({
+          default_environment_egress: 'restricted',
+          enforcement: {
+            configured: false,
+            placed: false,
+            applying: true,
+            reason: 'worker-1 has not confirmed applying the latest rules yet.',
+            setup_path: '/settings/network-policy',
+            nodes: [],
+            nodes_withheld: false,
+          },
+        })
+      ),
+  })
+  const view = renderSection(true)
+  expect(
+    await view.findByText('Nodes are applying the latest policy')
+  ).toBeTruthy()
+  expect(view.getByText(/worker-1 has not confirmed/)).toBeTruthy()
+  expect(view.queryByText('Not enforced on every node')).toBeNull()
+  api.restore()
 })

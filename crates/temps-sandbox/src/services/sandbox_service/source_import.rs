@@ -120,19 +120,68 @@ pub(super) fn tarball_extract_command(
     )
 }
 
-pub(super) fn clean_git_environment(auth_dir: &str, askpass_path: Option<&str>) -> String {
-    let mut environment = format!(
+pub(super) fn clean_git_environment(auth_dir: &str) -> String {
+    format!(
         "env -i PATH={} HOME={} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 GIT_SSL_NO_VERIFY=false GIT_TERMINAL_PROMPT=0",
         shell_escape_service(SOURCE_IMPORT_SYSTEM_PATH),
         shell_escape_service(auth_dir),
-    );
-    if let Some(askpass_path) = askpass_path {
-        environment.push_str(&format!(
-            " GIT_ASKPASS={}",
-            shell_escape_service(askpass_path)
+    )
+}
+
+/// The `-c` options that make Git take a clone's credentials from the
+/// root-only files in `auth_dir`, and from nowhere else.
+///
+/// The empty `credential.helper=` drops any helper configured elsewhere, so
+/// nothing can store what Git was given. With credentials, one helper is
+/// added after it: `sh` reading `credential.sh`. Git hands the helper to a
+/// shell, so its path is quoted for that shell too. Git runs a `!` helper
+/// through the shell, so the script needs no execute permission, and the
+/// directory may sit on a `noexec` tmpfs, as Docker mounts `/run/secrets`.
+/// A `GIT_ASKPASS` program, by contrast, Git executes directly, which a
+/// `noexec` mount refuses.
+pub(super) fn git_credential_options(auth_dir: &str, with_credentials: bool) -> String {
+    let mut options = " -c credential.helper=".to_string();
+    if with_credentials {
+        options.push_str(&format!(
+            " -c {}",
+            shell_escape_service(&format!(
+                "credential.helper=!sh {}",
+                shell_escape_service(&git_credential_helper_path(auth_dir))
+            ))
         ));
     }
-    environment
+    options
+}
+
+/// Git's credential protocol is one `key=value` per line, so a value with a
+/// line break or NUL cannot reach Git intact through the helper. Refuse it
+/// before anything is written, without echoing the value.
+pub(super) fn validate_git_credential_values(
+    username: &str,
+    password: &str,
+) -> Result<(), SandboxError> {
+    let unrepresentable = |value: &str| value.contains(['\n', '\r', '\0']);
+    if unrepresentable(username) || unrepresentable(password) {
+        return Err(SandboxError::Validation {
+            message: "git credentials may not contain a line break or NUL character".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn git_credential_helper_path(auth_dir: &str) -> String {
+    format!("{auth_dir}/credential.sh")
+}
+
+/// The helper `git_credential_options` names: on `get` it answers the
+/// username and password files' contents, and it ignores `store` and
+/// `erase`, so Git keeps nothing. The paths must already be shell-escaped.
+pub(super) fn git_credential_helper_script(user_file: &str, password_file: &str) -> String {
+    format!(
+        "test \"$1\" = get || exit 0\n\
+         printf 'username=%s\\n' \"$(cat {user_file})\"\n\
+         printf 'password=%s\\n' \"$(cat {password_file})\"\n"
+    )
 }
 
 pub(super) fn git_source_network_options(
@@ -350,20 +399,25 @@ fn effective_base_url(provider: &temps_entities::git_providers::Model) -> Option
 /// and the path before that repository's `<owner>/<name>`, so a server
 /// mounted under a path keeps its prefix.
 ///
-/// When the directory holding that clone URL's repository ends with the
-/// owner `repository` names (`owner` may be a nested `group/subgroup`), the
-/// prefix is what precedes that owner, whatever the repository's own name:
-/// the connection's repository and its siblings under the same owner share
-/// one root, and a repository matched beneath it is always in that same
-/// directory. Otherwise the stored URL is read as `<prefix>/<owner>/<name>`
-/// with a single-segment owner.
+/// Such a server has no base URL to say where its repositories start, so
+/// which of the clone URL's segments are a mount path and which a (possibly
+/// nested) owner cannot be known: `/group/sub/api.git` may be `/group` +
+/// `sub/api` or a root-mounted `group/sub/api`, and a root derived for any
+/// other repository would be a guess. With a `repository`, a root is
+/// therefore derived only when it is the connection's own -- the clone URL's
+/// directory ends with its owner and its last segment is its name (without
+/// `.git`) -- so the only address matched beneath it is that clone URL
+/// itself, however it is split. Any other repository, a sibling in the same
+/// directory included, yields `None`: the project's grant never rests on a
+/// guess, and such a repository is cloned under the ordinary rules for a
+/// connection. A team that shares more of the server sets the provider's
+/// base URL.
 ///
 /// Without a `repository` (an explicit source, whose clone is checked only
 /// against the connection's origin) the origin is derived even when the
-/// clone URL has no `<owner>/<name>` to split, and the prefix is then empty.
-/// With one, a clone URL too short to hold a prefix, an owner and a name
-/// yields `None`, so no repository is matched by guessing a root.
-/// `None` when the connection stores no usable clone URL.
+/// clone URL has no `<owner>/<name>` to split, with the stored URL read as
+/// `<prefix>/<owner>/<name>` and a single-segment owner. `None` when the
+/// connection stores no usable clone URL.
 fn generic_repository_root(
     connection: &temps_entities::git_provider_connections::Model,
     repository: Option<(&str, &str)>,
@@ -390,15 +444,16 @@ fn generic_repository_root(
             .map(|segment| format!("/{segment}"))
             .collect()
     };
-    // The directory the connection's repository sits in: every segment but
-    // the repository's own name.
-    let directory = segments
+    // The connection's own repository: its directory (every segment but the
+    // last) and its name (the last, without `.git`).
+    let (own_name, directory) = segments
         .split_last()
-        .map(|(_, directory)| joined(directory))
+        .map(|(last, directory)| (last.strip_suffix(".git").unwrap_or(last), joined(directory)))
         .unwrap_or_default();
     let owner_root = repository.and_then(|(owner, name)| {
         let owner = owner.trim_matches('/');
-        if owner.is_empty() || name.trim_matches('/').is_empty() {
+        let name = name.trim_matches('/');
+        if owner.is_empty() || name.is_empty() || name != own_name {
             return None;
         }
         directory.strip_suffix(&format!("/{owner}"))
@@ -410,7 +465,9 @@ fn generic_repository_root(
         .map(|prefix_len| joined(&segments[..prefix_len]));
     let prefix = match (owner_root, repository) {
         (Some(prefix), _) => prefix.to_string(),
-        (None, Some(_)) => single_owner_prefix?,
+        // Not the connection's own repository: where the server's
+        // repositories start cannot be known, so no root and no grant.
+        (None, Some(_)) => return None,
         // Only the origin is compared for an explicit source.
         (None, None) => single_owner_prefix.unwrap_or_default(),
     };
@@ -757,8 +814,8 @@ impl ProjectRepositoryGrant {
 /// username configured with a username-and-password credential when there
 /// is one, otherwise the username the provider type expects with a token
 /// (`oauth2` for GitLab, `x-token-auth` for Bitbucket, `x-access-token`
-/// otherwise). The token goes in the password slot and is injected via
-/// GIT_ASKPASS (never argv, never URL).
+/// otherwise). The token goes in the password slot and reaches Git through a
+/// credential helper reading root-only files (never argv, never URL).
 pub(super) fn connection_clone_credentials(
     provider_type: &str,
     basic_auth_username: Option<&str>,
@@ -788,6 +845,9 @@ fn basic_auth_username(auth_config: serde_json::Value) -> Option<String> {
 pub(super) enum SeedConnectionAuthority {
     /// The caller owns the connection: any repository at its provider.
     CallerOwned,
+    /// Someone else connected it and shared it with the team: any repository
+    /// it reaches, with the narrowest credential it can give.
+    SharedWithTeam,
     /// The project-derived seed of the project's own repository.
     ProjectRepository,
 }
@@ -818,40 +878,64 @@ fn require_active_connection(
     }
 }
 
-fn connection_not_owned(connection_id: i32) -> SandboxError {
+fn connection_not_usable(connection_id: i32) -> SandboxError {
     SandboxError::Validation {
-        message: format!("Git connection {connection_id} is not owned by the requesting user"),
+        message: format!(
+            "Git connection {connection_id} is someone else's and is not shared with the team"
+        ),
     }
 }
 
-/// Decide whether `user_id` may clone `clone_url` with a stored connection.
+/// `owner/name` of a GitHub-style clone URL (`https://host/owner/name(.git)`),
+/// for minting a token scoped to that one repository. `None` for any other
+/// shape; the caller still checks the URL is that repository at the
+/// connection's provider ([`clone_url_names_repository`]).
+pub(super) fn two_segment_repository(clone_url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(clone_url).ok()?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let mut segments = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty());
+    let owner = segments.next()?;
+    let name = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    (!owner.is_empty() && !name.is_empty()).then(|| (owner.to_string(), name.to_string()))
+}
+
+/// Decide whether a caller may clone `clone_url` with a stored connection.
 ///
-/// A caller-supplied `git_connection_id` must belong to the caller. A
-/// project-derived seed (`project_repository` is `Some`) may also use the
-/// project's own connection, including an organization-level one with no
-/// owner, but only for that project's repository. A caller who owns the
-/// connection keeps the ownership rule even when the project binding does
-/// not hold.
+/// `caller_grant` is what [`temps_git::GitProviderManager::authorize`]'s rule
+/// says about the caller and the connection: `Some` when they connected it or
+/// it is shared with the team, `None` otherwise. A caller-supplied
+/// `git_connection_id` needs it. A project-derived seed (`project_repository`
+/// is `Some`) may also use the project's own connection, including an
+/// organization-level one or someone else's personal one, but only for that
+/// project's repository. A caller allowed to use the connection keeps that
+/// right even when the project binding does not hold.
 pub(super) fn authorize_seed_connection(
-    user_id: i32,
     connection_id: i32,
-    connection_owner: Option<i32>,
+    caller_grant: Option<temps_git::services::git_provider_manager::ConnectionGrant>,
     clone_url: &str,
     provider: &temps_entities::git_providers::Model,
     project_repository: Option<&ProjectRepositoryGrant>,
 ) -> Result<SeedConnectionAuthority, SandboxError> {
-    let caller_owns = connection_owner == Some(user_id);
+    use temps_git::services::git_provider_manager::ConnectionGrant;
     if let Some(grant) = project_repository {
         match grant.authorize(connection_id, clone_url, provider) {
             Ok(()) => return Ok(SeedConnectionAuthority::ProjectRepository),
-            Err(error) if !caller_owns => return Err(error),
+            Err(error) if caller_grant.is_none() => return Err(error),
             Err(_) => {}
         }
     }
-    if caller_owns {
-        Ok(SeedConnectionAuthority::CallerOwned)
-    } else {
-        Err(connection_not_owned(connection_id))
+    match caller_grant {
+        Some(ConnectionGrant::Owner) => Ok(SeedConnectionAuthority::CallerOwned),
+        Some(ConnectionGrant::Shared) => Ok(SeedConnectionAuthority::SharedWithTeam),
+        None => Err(connection_not_usable(connection_id)),
     }
 }
 
@@ -1035,10 +1119,10 @@ impl SandboxService {
     /// Uses the provider's exec to keep the source-specific commands
     /// (`git`, `curl`, `tar`) out of the service crate.
     ///
-    /// For git sources, credentials are injected via `GIT_ASKPASS` + a
-    /// per-clone shim script rather than embedded in the URL or argv.
-    /// This keeps the token out of `.git/config`, `ps`, and the provider's
-    /// exec logs. The shim is shredded immediately after clone.
+    /// For git sources, credentials reach Git through a per-clone credential
+    /// helper reading root-only files, rather than embedded in the URL or
+    /// argv. This keeps the token out of `.git/config`, `ps`, and the
+    /// provider's exec logs. The files are shredded immediately after clone.
     ///
     /// `project_repository` is `Some` only for a source derived from
     /// `project_id`; it lets that project's connection authenticate the
@@ -1154,9 +1238,9 @@ impl SandboxService {
 
     /// Resolve a stored git provider connection to an HTTP-Basic
     /// (username, password) pair. [`authorize_seed_connection`] decides
-    /// whether the caller may use the connection: one user can't clone repos
-    /// using another user's token, except a project's own repository through
-    /// that project's connection.
+    /// whether the caller may use the connection: their own, one shared with
+    /// the team, or a project's own repository through that project's
+    /// connection.
     ///
     /// If the connection's grant is replaced while the read-only token is
     /// minted (a PAT replacing the GitHub App installation, a
@@ -1214,10 +1298,33 @@ impl SandboxService {
                 message: format!("Git connection {} not available: {}", connection_id, e),
             })?;
 
+        // The one rule for using a connection. The HTTP handlers required
+        // `git_repositories:read` before a stored connection reaches here.
+        let caller = temps_git::ConnectionCaller::with_checked_permission(
+            user_id,
+            temps_git::ConnectionAccess::Read,
+        );
+        let caller_grant = temps_git::services::git_provider_manager::decide_connection_access(
+            &connection,
+            &caller,
+            temps_git::ConnectionAccess::Read,
+        )
+        .ok();
         // A caller-supplied connection is refused before anything else about
-        // it is read when the caller does not own it.
-        if project_repository.is_none() && connection.user_id != Some(user_id) {
-            return Err(connection_not_owned(connection_id));
+        // it is read when the caller may not use it. The manager's refusal
+        // names whose it is and who can share it.
+        if project_repository.is_none() && caller_grant.is_none() && connection.is_active {
+            return match self
+                .git_provider_manager
+                .authorize(&caller, connection_id, temps_git::ConnectionAccess::Read)
+                .await
+            {
+                // Shared or reassigned since it was read: read it again.
+                Ok(_) => Ok(ConnectionCreds::GrantReplaced),
+                Err(error) => Err(SandboxError::Validation {
+                    message: error.to_string(),
+                }),
+            };
         }
         // Checked again here, not only when the project's repository was
         // resolved: the connection may have been deactivated since, and its
@@ -1248,13 +1355,70 @@ impl SandboxService {
         validate_connection_clone_origin(clone_url, &provider)?;
 
         let authority = authorize_seed_connection(
-            user_id,
             connection_id,
-            connection.user_id,
+            caller_grant,
             clone_url,
             &provider,
             project_repository,
         )?;
+
+        // A GitHub App shared with the team gives a teammate a token for the
+        // one repository being cloned, never the installation's. A shared
+        // personal token or OAuth grant cannot be narrowed; its owner chose to
+        // share it.
+        if authority == SeedConnectionAuthority::SharedWithTeam
+            && connection.installation_id.is_some()
+        {
+            let Some((owner, name)) = two_segment_repository(clone_url).filter(|(owner, name)| {
+                clone_url_names_repository(clone_url, &provider, owner, name)
+            }) else {
+                return Err(SandboxError::Validation {
+                    message: format!(
+                        "Git connection {connection_id} is a GitHub App shared with the team, which \
+                         clones only an https://<host>/<owner>/<repository> address at its provider"
+                    ),
+                });
+            };
+            let minted = self
+                .git_provider_manager
+                .mint_scoped_repo_token_for_grant(
+                    &connection,
+                    &owner,
+                    &name,
+                    temps_git::ScopedTokenOp::Fetch,
+                )
+                .await;
+            if let Err(
+                temps_git::services::git_provider_manager::GitProviderManagerError::ConnectionGrantReplaced { .. },
+            ) = minted
+            {
+                return Ok(ConnectionCreds::GrantReplaced);
+            }
+            let scoped = minted.map_err(|error| {
+                tracing::warn!(
+                    connection_id,
+                    repository = %format!("{owner}/{name}"),
+                    reason = %error,
+                    "could not mint a read-only token through a shared GitHub App connection"
+                );
+                SandboxError::ExecFailed {
+                    sandbox_id: format!("connection#{}", connection_id),
+                    reason: format!(
+                        "could not mint a read-only token for {owner}/{name} through git \
+                         connection {connection_id}; check that its GitHub App installation \
+                         has access to the repository"
+                    ),
+                }
+            })?;
+            tracing::info!(
+                connection_id,
+                "seeding a sandbox with a repository-scoped read-only token from a shared GitHub App"
+            );
+            return Ok(ConnectionCreds::Resolved((
+                scoped.username,
+                scoped.password,
+            )));
+        }
 
         // A GitHub App installation can mint a token for this one repository
         // with `contents: read`; use it whenever the project's repository is
@@ -1363,32 +1527,54 @@ impl SandboxService {
                         provider.id, connection_id, error
                     ),
                 })?;
+            // Deactivated meanwhile: nothing more is cloned through it.
+            if !current.is_active {
+                return Err(SandboxError::Validation {
+                    message: format!(
+                        "Git provider {} for connection {} is inactive",
+                        current.id, connection_id
+                    ),
+                });
+            }
             if current.auth_config != provider.auth_config
                 || !current.auth_method.eq_ignore_ascii_case("basic")
             {
-                return Ok(ConnectionCreds::GrantReplaced);
-            }
-            // Equal credentials do not prove nothing happened: a rotation to
-            // another credential and a restore of this one, both between the
-            // reads, leave the provider's credential as it was while the
-            // password read is the other credential's. Every password
-            // rotation advances the connection's `credential_generation` in
-            // the same transaction, so the pair is one credential's only if
-            // that generation is still the one read before the username.
-            let reread = self
-                .git_provider_manager
-                .get_connection(connection_id)
-                .await
-                .map_err(|e| SandboxError::Validation {
-                    message: format!("Git connection {} not available: {}", connection_id, e),
-                })?;
-            if reread.credential_generation != connection.credential_generation {
                 return Ok(ConnectionCreds::GrantReplaced);
             }
             username
         } else {
             None
         };
+        // The token was read by connection id, after the caller was authorized
+        // on the row read first. Its owner may have replaced it with another
+        // one and stopped sharing it in between, and the caller was never
+        // allowed that one: the generation, which every replacement advances
+        // in the same transaction, must be the one they were authorized on,
+        // and they must still be allowed. A project keeps its own repository
+        // whoever the connection is shared with.
+        //
+        // The generation also settles what the comparison of the provider's
+        // credential above cannot: a rotation and a restore, both between the
+        // reads, leave the username as it was while the password read is the
+        // other credential's.
+        let reread = self
+            .git_provider_manager
+            .get_connection(connection_id)
+            .await
+            .map_err(|e| SandboxError::Validation {
+                message: format!("Git connection {} not available: {}", connection_id, e),
+            })?;
+        require_active_connection(&reread)?;
+        let still_allowed = project_repository.is_some()
+            || temps_git::services::git_provider_manager::decide_connection_access(
+                &reread,
+                &caller,
+                temps_git::ConnectionAccess::Read,
+            )
+            .is_ok();
+        if !still_allowed || reread.credential_generation != connection.credential_generation {
+            return Ok(ConnectionCreds::GrantReplaced);
+        }
         Ok(ConnectionCreds::Resolved(connection_clone_credentials(
             &provider.provider_type,
             basic_username.as_deref(),
@@ -1397,8 +1583,8 @@ impl SandboxService {
     }
 
     /// Run the actual `git clone` inside the sandbox. Credentials (if any)
-    /// are injected via an ephemeral `GIT_ASKPASS` shim and exported env
-    /// vars. We never log `env_map` values and never embed the token in
+    /// arrive as exported env vars, are written to root-only files and are
+    /// read by an ephemeral credential helper (see `git_credential_options`). We never log `env_map` values and never embed the token in
     /// argv or the URL.
     #[allow(
         clippy::too_many_arguments,
@@ -1417,6 +1603,9 @@ impl SandboxService {
         strip_git_metadata: bool,
         network_pin: Option<&SourceNetworkPin>,
     ) -> Result<(), SandboxError> {
+        if let Some((username, password)) = &creds {
+            validate_git_credential_values(username, password)?;
+        }
         // Destination creation is deliberately performed as the sandbox user.
         // The privileged phase only opens and validates an already-existing
         // directory, so a malicious symlink cannot make root create paths
@@ -1431,22 +1620,23 @@ impl SandboxService {
             _ => "/run/secrets",
         };
         let auth_dir = format!("{private_root}/.temps-source-auth-{internal_id}");
-        let askpass_path = format!("{auth_dir}/askpass.sh");
-        let askpass_user_path = format!("{auth_dir}/username");
-        let askpass_password_path = format!("{auth_dir}/password");
+        let credential_helper_path = git_credential_helper_path(&auth_dir);
+        let credential_user_path = format!("{auth_dir}/username");
+        let credential_password_path = format!("{auth_dir}/password");
         let staging_dir = source_import_staging_dir(handle.backend, internal_id);
 
-        // Build the clone command. `-c credential.helper=` disables any
-        // host-level credential helper so the password lands only via
-        // the askpass shim and is never persisted to `.git/config`.
+        // Build the clone command. `git_credential_options` disables any
+        // host-level credential helper and, with credentials, adds the one
+        // that reads the root-only files, so the password is never persisted
+        // to `.git/config`.
         // Redirects are disabled for anonymous and authenticated clones. The
         // source host was DNS-validated before this point; following a new
         // location would otherwise bypass that decision.
         let git_network_config = git_source_network_options(handle.backend, network_pin);
-        let git_environment =
-            clean_git_environment(&auth_dir, creds.is_some().then_some(askpass_path.as_str()));
+        let git_environment = clean_git_environment(&auth_dir);
+        let git_credentials = git_credential_options(&auth_dir, creds.is_some());
         let mut clone_cmd = format!(
-            "{git_environment} git -c credential.helper= -c http.followRedirects=false{git_network_config}"
+            "{git_environment} git{git_credentials} -c http.followRedirects=false{git_network_config}"
         );
         clone_cmd.push_str(&format!(
             " clone --depth {} --filter=blob:limit=33554432",
@@ -1468,10 +1658,12 @@ impl SandboxService {
 
         // If revision didn't resolve to a branch/tag (e.g. raw SHA),
         // fall back to a post-clone checkout. Harmless when --branch
-        // already did the right thing.
+        // already did the right thing. The checkout gets the same
+        // credentials and network options as the fetch: in a partial clone
+        // it fetches the blobs the filter left out.
         let checkout_cmd = match revision {
             Some(r) if !r.is_empty() => format!(
-                " || ({git_environment} git -C {wd} -c credential.helper= -c http.followRedirects=false{git_network_config} fetch origin {rev} && {git_environment} git -C {wd} checkout {rev})",
+                " || ({git_environment} git -C {wd}{git_credentials} -c http.followRedirects=false{git_network_config} fetch origin {rev} && {git_environment} git -C {wd}{git_credentials} -c http.followRedirects=false{git_network_config} checkout {rev})",
                 wd = shell_escape_service(&staging_dir),
                 rev = shell_escape_service(r),
             ),
@@ -1489,8 +1681,9 @@ impl SandboxService {
         let restore_target = source_target_restore_script();
 
         // Compose the shell script. When creds are present we write the
-        // root-only credential files plus an askpass shim. Git itself runs
-        // under `env -i`; the shim reads those files, so secrets enter neither
+        // root-only credential files plus a credential helper script. Git
+        // itself runs under `env -i`; the helper reads those files, so secrets
+        // enter neither
         // Git's argv nor its inherited environment. The script unsets the
         // variables once the files exist, so no later step of the import
         // (the quota monitor, `cp`) inherits them. We always shred/remove the
@@ -1502,21 +1695,21 @@ impl SandboxService {
                  {target_guard} {staging_prepare} {auth_prepare} \
                  trap 'find {auth_dir} -type f -exec shred -u {{}} \\; 2>/dev/null || true; find {auth_dir} -depth -delete 2>/dev/null || true; {restore_target}' EXIT; \
                  umask 077; printf '%s' \"$GIT_USER\" > {user_file}; printf '%s' \"$GIT_PASS\" > {password_file}; unset GIT_USER GIT_PASS; \
-                 cat > {ask} <<'TEMPS_ASKPASS_EOF'\n\
-#!/bin/sh\n\
-case \"$1\" in\n\
-  Username*) cat {user_file} ;;\n\
-  *)         cat {password_file} ;;\n\
-esac\n\
-TEMPS_ASKPASS_EOF\n\
-                 chmod 700 {ask}; \
+                 cat > {helper} <<'TEMPS_CREDENTIAL_EOF'\n\
+{helper_script}\
+TEMPS_CREDENTIAL_EOF\n\
+                 chmod 600 {helper}; \
                  {bounded_clone}{cleanup}{bounds}{aggregate_bounds}; {finalize}",
                 target_guard = target_guard,
                 staging_prepare = staging_prepare,
                 auth_prepare = auth_prepare,
-                ask = askpass_path,
-                user_file = shell_escape_service(&askpass_user_path),
-                password_file = shell_escape_service(&askpass_password_path),
+                helper = shell_escape_service(&credential_helper_path),
+                helper_script = git_credential_helper_script(
+                    &shell_escape_service(&credential_user_path),
+                    &shell_escape_service(&credential_password_path),
+                ),
+                user_file = shell_escape_service(&credential_user_path),
+                password_file = shell_escape_service(&credential_password_path),
                 auth_dir = shell_escape_service(&auth_dir),
                 restore_target = restore_target,
                 bounded_clone = bounded_clone,

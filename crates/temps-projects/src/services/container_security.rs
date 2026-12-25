@@ -10,6 +10,12 @@
 //! capability needs an explicit acknowledgement, and the write is a
 //! compare-and-set against the value the editor loaded, under a row lock,
 //! so a stale tab cannot silently undo a newer change.
+//!
+//! And whether they run with a read-only root filesystem, and which folders
+//! then stay writable (`projects.read_only_root_paths`), written the same way.
+//!
+//! And whether an image that runs as root is refused
+//! (`projects.refuse_root_images`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -20,7 +26,7 @@ use sea_orm::{
 };
 use temps_core::problemdetails::Problem;
 use temps_entities::projects;
-use temps_workload::{CapabilityError, ContainerCapability};
+use temps_workload::{CapabilityError, ContainerCapability, ReadOnlyRoot, WritablePathError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContainerSecurityError {
@@ -33,6 +39,12 @@ pub enum ContainerSecurityError {
         project_id: i32,
         #[source]
         source: CapabilityError,
+    },
+    #[error("Invalid writable folder for project {project_id}: {source}")]
+    InvalidWritablePath {
+        project_id: i32,
+        #[source]
+        source: WritablePathError,
     },
     #[error("Allowing {added} for project {project_id} weakens its container hardening; confirm it explicitly (acknowledge_risks) to save")]
     AcknowledgementRequired { project_id: i32, added: String },
@@ -53,6 +65,7 @@ impl From<ContainerSecurityError> for Problem {
             ContainerSecurityError::NotFound { .. } => StatusCode::NOT_FOUND,
             ContainerSecurityError::Conflict { .. } => StatusCode::CONFLICT,
             ContainerSecurityError::InvalidCapability { .. }
+            | ContainerSecurityError::InvalidWritablePath { .. }
             | ContainerSecurityError::AcknowledgementRequired { .. } => StatusCode::BAD_REQUEST,
             ContainerSecurityError::Database { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -67,6 +80,22 @@ impl From<ContainerSecurityError> for Problem {
 pub struct ContainerSecurityChange {
     pub previous: Vec<ContainerCapability>,
     pub current: Vec<ContainerCapability>,
+}
+
+/// The read-only root filesystem setting before and after an update.
+/// `None` is a writable root filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlyRootChange {
+    pub previous: Option<ReadOnlyRoot>,
+    pub current: Option<ReadOnlyRoot>,
+}
+
+/// Everything the project's container security page shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerSecurity {
+    pub allowed_capabilities: Vec<ContainerCapability>,
+    pub read_only_root: Option<ReadOnlyRoot>,
+    pub refuse_root_images: bool,
 }
 
 fn db_error(
@@ -124,12 +153,39 @@ impl ContainerSecurityService {
         Self { db }
     }
 
-    /// The project's allowed capabilities (empty: fully hardened).
-    pub async fn allowed_capabilities(
+    /// The project's saved settings.
+    pub async fn get(&self, project_id: i32) -> Result<ContainerSecurity, ContainerSecurityError> {
+        read(self.db.as_ref(), project_id).await
+    }
+
+    /// Turn the read-only root filesystem on with `requested` as its
+    /// writable folders, or off with `None`; see [`update_root`].
+    pub async fn update_read_only_root(
         &self,
         project_id: i32,
-    ) -> Result<Vec<ContainerCapability>, ContainerSecurityError> {
-        read(self.db.as_ref(), project_id).await
+        requested: Option<&[String]>,
+        expected: Option<&[String]>,
+    ) -> Result<ReadOnlyRootChange, ContainerSecurityError> {
+        update_root(self.db.as_ref(), project_id, requested, expected).await
+    }
+
+    /// Refuse images that run as root, or accept them again. Returns
+    /// whether that changed anything.
+    pub async fn update_refuse_root_images(
+        &self,
+        project_id: i32,
+        refuse: bool,
+    ) -> Result<bool, ContainerSecurityError> {
+        let changed = projects::Entity::update_many()
+            .col_expr(projects::Column::RefuseRootImages, Expr::value(refuse))
+            .col_expr(projects::Column::UpdatedAt, Expr::value(chrono::Utc::now()))
+            .filter(projects::Column::Id.eq(project_id))
+            .filter(projects::Column::IsDeleted.eq(false))
+            .filter(projects::Column::RefuseRootImages.ne(refuse))
+            .exec(self.db.as_ref())
+            .await
+            .map_err(|e| db_error(project_id, "save", e))?;
+        Ok(changed.rows_affected > 0)
     }
 
     /// Replace the project's allowed capabilities; see [`update`].
@@ -151,25 +207,98 @@ impl ContainerSecurityService {
     }
 }
 
-/// The project's allowed capabilities, sorted. Unknown stored values are
-/// dropped (fail closed).
+/// The project's saved settings. Unknown stored capabilities are dropped and
+/// a stored folder this build refuses stays read-only (fail closed).
 async fn read(
     db: &temps_database::DbConnection,
     project_id: i32,
-) -> Result<Vec<ContainerCapability>, ContainerSecurityError> {
-    let row = projects::Entity::find_by_id(project_id)
+) -> Result<ContainerSecurity, ContainerSecurityError> {
+    let (capabilities, root, refuse_root_images) = projects::Entity::find_by_id(project_id)
         .filter(projects::Column::IsDeleted.eq(false))
         .select_only()
         .column(projects::Column::AllowedCapabilities)
-        .into_tuple::<Vec<String>>()
+        .column(projects::Column::ReadOnlyRootPaths)
+        .column(projects::Column::RefuseRootImages)
+        .into_tuple::<(Vec<String>, Option<Vec<String>>, bool)>()
         .one(db)
         .await
         .map_err(|e| db_error(project_id, "read", e))?
         .ok_or(ContainerSecurityError::NotFound { project_id })?;
-    Ok(ContainerCapability::from_stored(&row)
-        .0
-        .into_iter()
-        .collect())
+    Ok(ContainerSecurity {
+        allowed_capabilities: ContainerCapability::from_stored(&capabilities)
+            .0
+            .into_iter()
+            .collect(),
+        read_only_root: root.as_deref().map(ReadOnlyRoot::from_stored),
+        refuse_root_images,
+    })
+}
+
+/// Replace the project's read-only root filesystem setting, provided the
+/// saved one is still `expected`.
+async fn update_root(
+    db: &temps_database::DbConnection,
+    project_id: i32,
+    requested: Option<&[String]>,
+    expected: Option<&[String]>,
+) -> Result<ReadOnlyRootChange, ContainerSecurityError> {
+    // Checked before the row is locked, like the capabilities.
+    let check = |paths: Option<&[String]>| {
+        paths
+            .map(ReadOnlyRoot::parse)
+            .transpose()
+            .map_err(|source| ContainerSecurityError::InvalidWritablePath { project_id, source })
+    };
+    let requested = check(requested)?;
+    let expected = check(expected)?;
+
+    let tx = db
+        .begin()
+        .await
+        .map_err(|e| db_error(project_id, "begin update of", e))?;
+    let previous = projects::Entity::find_by_id(project_id)
+        .filter(projects::Column::IsDeleted.eq(false))
+        .select_only()
+        .column(projects::Column::ReadOnlyRootPaths)
+        .lock_exclusive()
+        .into_tuple::<Option<Vec<String>>>()
+        .one(&tx)
+        .await
+        .map_err(|e| db_error(project_id, "lock project for", e))?
+        .ok_or(ContainerSecurityError::NotFound { project_id })?
+        .as_deref()
+        .map(ReadOnlyRoot::from_stored);
+    if previous != expected {
+        return Err(ContainerSecurityError::Conflict {
+            project_id,
+            current: match &previous {
+                None => "writable root filesystem".to_string(),
+                Some(root) => format!(
+                    "read-only root filesystem, writable: {}",
+                    root.writable().collect::<Vec<_>>().join(", ")
+                ),
+            },
+        });
+    }
+    if requested != previous {
+        projects::Entity::update_many()
+            .col_expr(
+                projects::Column::ReadOnlyRootPaths,
+                Expr::value(requested.clone().map(Vec::<String>::from)),
+            )
+            .col_expr(projects::Column::UpdatedAt, Expr::value(chrono::Utc::now()))
+            .filter(projects::Column::Id.eq(project_id))
+            .exec(&tx)
+            .await
+            .map_err(|e| db_error(project_id, "save", e))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| db_error(project_id, "commit", e))?;
+    Ok(ReadOnlyRootChange {
+        previous,
+        current: requested,
+    })
 }
 
 /// Replace the project's allowed capabilities with `requested`, provided
@@ -244,11 +373,22 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn stored(values: &[&str]) -> BTreeMap<&'static str, Value> {
-        BTreeMap::from([(
-            "allowed_capabilities",
-            Value::from(values.iter().map(|v| v.to_string()).collect::<Vec<_>>()),
-        )])
+        BTreeMap::from([
+            (
+                "allowed_capabilities",
+                Value::from(values.iter().map(|v| v.to_string()).collect::<Vec<_>>()),
+            ),
+            ("read_only_root_paths", Value::from(None::<Vec<String>>)),
+            ("refuse_root_images", Value::from(false)),
+        ])
     }
+
+    /// The only column [`update_root`] selects.
+    fn stored_root(paths: Option<&[&str]>) -> BTreeMap<&'static str, Value> {
+        let paths = paths.map(|paths| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        BTreeMap::from([("read_only_root_paths", Value::from(paths))])
+    }
+
     /// The save statement as it appears in the Debug-formatted log.
     const SAVE: &str = r#"SET \"allowed_capabilities\""#;
 
@@ -274,11 +414,61 @@ mod tests {
             .append_query_results([[stored(&[])]])
             .append_query_results([[stored(&["NET_BIND_SERVICE"])]])
             .into_connection();
-        assert!(read(&db, 7).await.unwrap().is_empty());
+        let default = read(&db, 7).await.unwrap();
+        assert!(default.allowed_capabilities.is_empty());
+        assert_eq!(default.read_only_root, None);
         assert_eq!(
-            read(&db, 7).await.unwrap(),
+            read(&db, 7).await.unwrap().allowed_capabilities,
             vec![ContainerCapability::NetBindService]
         );
+    }
+
+    #[tokio::test]
+    async fn a_read_only_root_is_saved_only_over_the_value_the_editor_saw() {
+        let paths = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let saved = MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[stored_root(None)], [stored_root(Some(&["/data"]))]])
+            .append_exec_results([saved])
+            .into_connection();
+        let change = update_root(&db, 7, Some(&paths(&["/data/", "/tmp"])), None)
+            .await
+            .unwrap();
+        assert_eq!(change.previous, None);
+        assert_eq!(change.current.unwrap().paths(), ["/data"]);
+
+        // The second editor still sees the writable default.
+        let error = update_root(&db, 7, Some(&[]), None).await.unwrap_err();
+        assert!(
+            matches!(&error, ContainerSecurityError::Conflict { project_id: 7, current } if current.contains("/data")),
+            "{error:?}"
+        );
+        let log = format!("{:?}", db.into_transaction_log());
+        assert_eq!(
+            log.matches(r#"SET \"read_only_root_paths\""#).count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains("FOR UPDATE"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_writable_is_refused_before_the_database() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        for bad in ["/", "data", "/proc", "/a/../b"] {
+            let error = update_root(&db, 7, Some(&[bad.to_string()]), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                Problem::from(error).status_code,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        assert!(db.into_transaction_log().is_empty());
     }
 
     #[tokio::test]

@@ -720,8 +720,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_new_pairing_returns_an_uncacheable_join_command_and_is_audited() {
+    /// The database and the enrollment-token database of a pairing that is
+    /// created successfully.
+    fn creation_dbs() -> (DatabaseConnection, DatabaseConnection) {
         let count = |n: i64| {
             let mut row = BTreeMap::new();
             row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(n)));
@@ -745,6 +746,14 @@ mod tests {
         let tokens_db = mock_db()
             .append_query_results(vec![vec![enrollment_token(11)]])
             .into_connection();
+        (db, tokens_db)
+    }
+
+    mod disconnects;
+
+    #[tokio::test]
+    async fn a_new_pairing_returns_an_uncacheable_join_command_and_is_audited() {
+        let (db, tokens_db) = creation_dbs();
         let audit = Arc::new(RecordingAuditLogger::default());
         let app = app(
             db,
