@@ -130,6 +130,8 @@ export function environmentReachUrl(
     addresses: {
       address: string
       extent?: ReachExtent | null
+      source?: string
+      way_in?: string | null
       internal?: { url?: string | null } | null
     }[]
     primary_address?: { address: string } | null
@@ -144,7 +146,21 @@ export function environmentReachUrl(
   const best = own ?? named(reach.primary_address?.address) ?? candidates[0]
   if (!best) return mainUrl
   if (best.internal?.url) return best.internal.url
-  return best === own ? mainUrl : `https://${best.address}`
+  if (best === own) return mainUrl
+  // A tunnel serves its hosts itself, over HTTPS. Everything else is served by
+  // the same listener as the environment's own link, at its scheme and port.
+  const tunnel = best.source === 'tunnel_host' || best.way_in?.startsWith('tunnel')
+  return tunnel ? `https://${best.address}` : onListenerOf(mainUrl, best.address)
+}
+
+/** `host` at the scheme and port of `url`; over HTTPS when that is no URL. */
+function onListenerOf(url: string, host: string): string {
+  try {
+    const { protocol, port } = new URL(url)
+    return `${protocol}//${host}${port ? `:${port}` : ''}`
+  } catch {
+    return `https://${host}`
+  }
 }
 
 function hostOf(url: string): string | undefined {

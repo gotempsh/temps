@@ -227,7 +227,7 @@ impl Failure {
             ),
             Failure::NoSignIn { .. } => Some(ReachAction::new(
                 ActionKind::MakeReachable,
-                "Set up the sign-in again",
+                "Set up sign-in",
             )),
             Failure::Redirects { .. } => None,
         }
