@@ -67,6 +67,15 @@ pub const PROFILE_NONE: u8 = 2;
 pub const DIR_EGRESS: u8 = 0;
 pub const DIR_INGRESS: u8 = 1;
 
+/// Whether a workload may open nothing in a direction, whatever any entry
+/// says. True for egress under `none`: the allows for every subject cover the
+/// host's addresses, and through them every port published on it. Not for
+/// ingress, where they are the host's own proxy and health checks.
+#[inline(always)]
+pub const fn opens_nothing(dir: u8, profile: u8) -> bool {
+    dir == DIR_EGRESS && profile == PROFILE_NONE
+}
+
 pub const VERDICT_ALLOW: u8 = 1;
 pub const VERDICT_DENY: u8 = 2;
 
@@ -201,6 +210,14 @@ mod tests {
         assert_eq!(size_of::<PolicyKey>(), 12);
         assert_eq!(size_of::<PolicyValue>(), 8);
         assert_eq!(size_of::<Sample>(), 48);
+    }
+
+    #[test]
+    fn only_none_egress_overrides_the_allows_for_every_subject() {
+        assert!(opens_nothing(DIR_EGRESS, PROFILE_NONE));
+        assert!(!opens_nothing(DIR_EGRESS, PROFILE_RESTRICTED));
+        assert!(!opens_nothing(DIR_EGRESS, PROFILE_OPEN));
+        assert!(!opens_nothing(DIR_INGRESS, PROFILE_NONE));
     }
 
     #[test]

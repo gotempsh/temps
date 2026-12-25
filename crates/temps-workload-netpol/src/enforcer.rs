@@ -26,6 +26,12 @@
 //!    DNS view open. `enforce`: applies the transaction **only when it
 //!    changed**, then publishes the DNS view ([`DnsPolicy`]).
 //!
+//! An address no pass has seen yet has no rules. In `enforce` with nftables
+//! it is held until the next pass, which a container start wakes, and the
+//! connections it managed to open before (its network was new, or the node
+//! did not enforce yet) are forgotten when its rules first apply; see
+//! [`crate::hold`] and [`crate::conntrack`].
+//!
 //! Leaving `enforce` (to `shadow` or `off`) removes both tables in the
 //! next pass, so rolling back is one mode change.
 //!
@@ -43,7 +49,6 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use bollard::Docker;
 use serde::{Deserialize, Serialize};
 use temps_workload::{labels, WorkloadKind, WorkloadRef};
 use tracing::{debug, info, warn};
@@ -57,15 +62,20 @@ use crate::ebpf::{
 };
 use crate::egress::{EgressPolicy, EgressTable};
 use crate::executor::{NftError, NftExecutor};
+use crate::hold::{hold_ruleset, Hold, ObservedNetwork};
 use crate::identity::IdentityMap;
 use crate::nft::{
     compile, declared_tables, host_port_ruleset, host_port_table, removal_ruleset, CompileError,
-    TableName,
+    PublishedPort, PublishedPorts, TableName,
 };
 use crate::ports::{PortQuery, PortResolver};
 use crate::rule::{
     Action, Cidr, Direction, L4Protocol, Origin, Peer, PortRange, Profile, Rule, WorkloadPolicy,
 };
+
+mod new_containers;
+
+use new_containers::{published_ports, Enforced, Holder};
 
 /// The legacy label deployment containers carry: the environment id.
 pub const ENVIRONMENT_LABEL: &str = labels::ENVIRONMENT;
@@ -215,6 +225,8 @@ pub struct ObservedContainer {
     /// It runs in the host's network namespace (`network_mode: host`): it
     /// has no address of its own, so no rule can name its traffic.
     pub host_network: bool,
+    /// Ports it publishes on the host.
+    pub published: Vec<PublishedPort>,
 }
 
 #[async_trait]
@@ -224,6 +236,11 @@ pub trait InstanceSource: Send + Sync {
     /// The init PID of a container, for port resolution. `None` when it
     /// is gone.
     async fn pid(&self, container_id: &str) -> Result<Option<i64>, EnforcerError>;
+    /// The networks whose unknown addresses may be held (see
+    /// [`crate::hold`]). None: nothing is held.
+    async fn networks(&self) -> Result<Vec<ObservedNetwork>, EnforcerError> {
+        Ok(Vec::new())
+    }
 }
 
 /// An address every restricted workload may reach regardless of its
@@ -275,6 +292,15 @@ pub struct PolicySnapshot {
     /// see [`crate::nft::host_port_ruleset`]. Empty from an older control
     /// plane.
     pub node_hosts: Vec<Cidr>,
+}
+
+impl PolicySnapshot {
+    /// Which of Temps's own containers `container` is, if any.
+    fn system_container(&self, container: &ObservedContainer) -> Option<&SystemContainer> {
+        self.system_containers
+            .iter()
+            .find(|system| container.name.starts_with(&system.name_prefix))
+    }
 }
 
 /// The report protocol an agent speaks, sent in
@@ -552,6 +578,9 @@ pub struct NodePlan {
     pub local: BTreeSet<WorkloadRef>,
     /// Addresses of this node's own workloads.
     pub local_addresses: BTreeSet<IpAddr>,
+    /// Who holds each address the plan lets through.
+    holders: HashMap<IpAddr, Holder>,
+    published: PublishedPorts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,6 +614,9 @@ pub struct NodeEnforcer {
     /// when `nft` is missing and nothing could be applied); `None` in a
     /// fresh process, which may have inherited one.
     host_ports: Option<(u64, Vec<String>)>,
+    enforced: Enforced,
+    /// Networks workloads run on even while none does.
+    workload_networks: BTreeSet<String>,
     datapath: Option<DatapathSlot>,
     wake: Option<Arc<tokio::sync::Notify>>,
 }
@@ -644,6 +676,8 @@ impl NodeEnforcer {
             installed: Installed::Unknown,
             tables: Vec::new(),
             host_ports: None,
+            enforced: Enforced::default(),
+            workload_networks: BTreeSet::new(),
             datapath: None,
             wake: None,
         }
@@ -681,6 +715,14 @@ impl NodeEnforcer {
         self
     }
 
+    /// Names a network new workloads join, so its unknown addresses are held
+    /// before the first one is identified there. Networks Temps labels and
+    /// networks an identified workload is on need no naming.
+    pub fn with_workload_network(mut self, name: impl Into<String>) -> Self {
+        self.workload_networks.insert(name.into());
+        self
+    }
+
     /// Whether passes go through the eBPF datapath.
     pub fn uses_datapath(&self) -> bool {
         self.datapath.is_some()
@@ -691,10 +733,21 @@ impl NodeEnforcer {
     }
 
     /// One pass. See the module documentation.
+    ///
+    /// While the policy cannot be read, a node that enforces with nftables
+    /// passes over the one it holds, so a workload that restarts with another
+    /// address is not held for as long as the control plane is away. A
+    /// container that policy knows nothing about stays held.
     pub async fn reconcile(&mut self) -> Result<PassOutcome, EnforcerError> {
-        let mode = self.policies.mode().await?;
+        let (mode, held) = match self.policies.mode().await {
+            Ok(mode) => (mode, None),
+            Err(error) => (NodeMode::Enforce, Some(self.held_after(error)?)),
+        };
         if self.datapath.is_some() {
             return self.reconcile_datapath(mode).await;
+        }
+        if mode != NodeMode::Enforce {
+            self.enforced.forget_snapshot();
         }
         if mode == NodeMode::Off {
             self.sync_host_ports(None).await?;
@@ -710,11 +763,23 @@ impl NodeEnforcer {
                 Installed::Nothing | Installed::Shadow(_) => PassOutcome::Off,
             };
             self.installed = Installed::Nothing;
+            self.enforced = Enforced::default();
             self.observe_only().await?;
             return Ok(outcome);
         }
-        let snapshot = self.policies.snapshot().await?;
-        let plan = self.plan(&snapshot).await?;
+        let mut current = held.is_none();
+        let snapshot = match held {
+            Some(snapshot) => snapshot,
+            None => match self.policies.snapshot().await {
+                Ok(snapshot) => Arc::new(snapshot),
+                Err(error) if mode == NodeMode::Enforce => {
+                    current = false;
+                    self.held_after(error)?
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let plan = self.plan_with(&snapshot, current).await?;
         let summary = PassSummary {
             digest: plan.digest,
             local_workloads: plan.local.len(),
@@ -760,6 +825,7 @@ impl NodeEnforcer {
                 debug!(node = %self.node, ruleset = %plan.ruleset, "network policy shadow ruleset");
                 self.dns.store(Arc::new(DnsPolicy::open()));
                 self.installed = Installed::Shadow(plan.digest);
+                self.enforced = Enforced::default();
                 Ok(PassOutcome::Shadowed(summary))
             }
             NodeMode::Enforce => {
@@ -772,9 +838,14 @@ impl NodeEnforcer {
                     &self.table,
                     &plan.local_addresses,
                     &snapshot.node_hosts,
+                    &plan.published,
                 )))
                 .await?;
+                if self.installed == Installed::Unknown {
+                    self.inherit_known().await;
+                }
                 if self.installed == Installed::Enforced(plan.digest) {
+                    self.settle(&plan, &snapshot, current).await;
                     return Ok(PassOutcome::Unchanged {
                         mode,
                         digest: plan.digest,
@@ -800,6 +871,7 @@ impl NodeEnforcer {
                 }
                 self.installed = Installed::Enforced(plan.digest);
                 self.tables = declared_tables(&plan.ruleset);
+                self.settle(&plan, &snapshot, current).await;
                 Ok(PassOutcome::Applied(summary))
             }
         }
@@ -840,8 +912,8 @@ impl NodeEnforcer {
             .map(|s| s.host.addresses())
             .unwrap_or_default();
         let mut system_egress = observed.system_peers.clone();
-        // The node itself (its resolver, its proxy) is always reachable,
-        // as it is with nftables, which only filters forwarded traffic.
+        // The node itself (its resolver, its proxy) is reachable from every
+        // workload whose egress profile is not `none`.
         system_egress.extend(host.iter().map(|addr| SystemPeer {
             cidr: Cidr::host(*addr),
             ports: None,
@@ -878,10 +950,13 @@ impl NodeEnforcer {
         let identities = observed.identities.clone();
         if mode == NodeMode::Enforce {
             self.forget_missing_tables().await?;
+            let networks = self.workload_networks(&observed).await?;
+            let published = published_ports(&observed, &policies, &networks);
             self.sync_host_ports(Some(host_port_ruleset(
                 &self.table,
                 &observed.local_addresses,
                 &snapshot.node_hosts,
+                &published,
             )))
             .await?;
             let local_egress: Vec<EgressPolicy> = snapshot
@@ -1235,6 +1310,8 @@ impl NodeEnforcer {
             );
             if matches!(self.installed, Installed::Enforced(_)) {
                 self.installed = Installed::Unknown;
+                // Whatever was opened meanwhile was never judged.
+                self.enforced.rules_lost();
             }
             self.host_ports = None;
         }
@@ -1339,11 +1416,7 @@ impl NodeEnforcer {
 
         let mut system_peers = snapshot.system_peers.clone();
         for container in &containers {
-            let Some(system) = snapshot
-                .system_containers
-                .iter()
-                .find(|s| container.name.starts_with(&s.name_prefix))
-            else {
+            let Some(system) = snapshot.system_container(container) else {
                 continue;
             };
             for addr in container_addresses(container) {
@@ -1366,6 +1439,21 @@ impl NodeEnforcer {
 
     /// Computes the transaction for the current instances and policies.
     pub async fn plan(&mut self, snapshot: &PolicySnapshot) -> Result<NodePlan, EnforcerError> {
+        self.plan_with(snapshot, true).await
+    }
+
+    /// [`Self::plan`]; without `current`, `snapshot` is the policy last read
+    /// and says nothing about workloads that appeared since.
+    async fn plan_with(
+        &mut self,
+        snapshot: &PolicySnapshot,
+        current: bool,
+    ) -> Result<NodePlan, EnforcerError> {
+        let observed = self.observe(snapshot).await?;
+        let networks = self.workload_networks(&observed).await?;
+        let published = published_ports(&observed, &snapshot.policies, &networks);
+        let holders = self.holders(&observed, snapshot, current);
+        let hold = Hold::new(&networks, holders.keys().copied());
         let Observed {
             containers,
             local_addresses,
@@ -1373,7 +1461,7 @@ impl NodeEnforcer {
             local,
             owned,
             system_peers,
-        } = self.observe(snapshot).await?;
+        } = observed;
         let owned: Vec<(WorkloadRef, &ObservedContainer)> = owned
             .into_iter()
             .map(|(workload, index)| (workload, &containers[index]))
@@ -1415,6 +1503,7 @@ impl NodeEnforcer {
             })?;
         let mut ruleset = compiled.ruleset;
         ruleset.push_str(&bridge);
+        ruleset.push_str(&hold_ruleset(&self.table, &hold));
         let mut hasher = DefaultHasher::new();
         ruleset.hash(&mut hasher);
         Ok(NodePlan {
@@ -1426,6 +1515,8 @@ impl NodeEnforcer {
             warnings: compiled.warnings,
             local,
             local_addresses,
+            holders,
+            published,
         })
     }
 
@@ -1513,8 +1604,12 @@ impl NodeEnforcer {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let wake = self.wake.clone();
         loop {
+            // With nftables a container start only matters while enforcing;
+            // elsewhere the interval is enough and an idle node stays idle.
+            let follows_containers =
+                self.datapath.is_some() || matches!(self.installed, Installed::Enforced(_));
             match &wake {
-                Some(wake) => {
+                Some(wake) if follows_containers => {
                     tokio::select! {
                         _ = ticker.tick() => {}
                         _ = wake.notified() => {
@@ -1525,7 +1620,7 @@ impl NodeEnforcer {
                         }
                     }
                 }
-                None => {
+                _ => {
                     ticker.tick().await;
                 }
             }
@@ -1642,93 +1737,6 @@ fn merge_remote(
     }
 }
 
-/// Observes the containers of the local Docker daemon.
-pub struct DockerInstanceSource {
-    node: String,
-    docker: Docker,
-}
-
-impl DockerInstanceSource {
-    pub fn new(node: impl Into<String>, docker: Docker) -> Self {
-        Self {
-            node: node.into(),
-            docker,
-        }
-    }
-}
-
-#[async_trait]
-impl InstanceSource for DockerInstanceSource {
-    async fn observe(&self) -> Result<Vec<ObservedContainer>, EnforcerError> {
-        let summaries = self
-            .docker
-            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
-                all: false,
-                ..Default::default()
-            }))
-            .await
-            .map_err(|e| EnforcerError::Docker {
-                node: self.node.clone(),
-                operation: "list containers".to_string(),
-                reason: e.to_string(),
-            })?;
-        Ok(summaries
-            .into_iter()
-            .filter_map(|summary| {
-                let id = summary.id?;
-                let name = summary
-                    .names
-                    .and_then(|names| names.into_iter().next())
-                    .map(|n| n.trim_start_matches('/').to_string())
-                    .unwrap_or_default();
-                let host_network = summary
-                    .host_config
-                    .and_then(|host| host.network_mode)
-                    .is_some_and(|mode| mode == "host");
-                let endpoints = summary
-                    .network_settings
-                    .and_then(|s| s.networks)
-                    .map(|networks| {
-                        let mut endpoints: Vec<Endpoint> = networks
-                            .into_iter()
-                            .map(|(network, e)| Endpoint {
-                                network,
-                                endpoint_id: e.endpoint_id.unwrap_or_default(),
-                                mac: e.mac_address.filter(|m| !m.is_empty()),
-                                ipv4: e.ip_address.and_then(|a| a.parse().ok()),
-                                ipv6: e.global_ipv6_address.and_then(|a| a.parse().ok()),
-                            })
-                            .collect();
-                        endpoints.sort_by(|a, b| a.network.cmp(&b.network));
-                        endpoints
-                    })
-                    .unwrap_or_default();
-                Some(ObservedContainer {
-                    id,
-                    name,
-                    labels: summary.labels.unwrap_or_default(),
-                    endpoints,
-                    host_network,
-                })
-            })
-            .collect())
-    }
-
-    async fn pid(&self, container_id: &str) -> Result<Option<i64>, EnforcerError> {
-        match self.docker.inspect_container(container_id, None).await {
-            Ok(inspect) => Ok(inspect.state.and_then(|s| s.pid).filter(|p| *p > 0)),
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => Ok(None),
-            Err(e) => Err(EnforcerError::Docker {
-                node: self.node.clone(),
-                operation: format!("inspect container {container_id}"),
-                reason: e.to_string(),
-            }),
-        }
-    }
-}
-
 /// Picks the node's datapath: eBPF when this build embeds the programs, the
 /// Docker daemon is on this host and the host meets the requirements;
 /// nftables otherwise. The choice and the reason are logged once.
@@ -1755,49 +1763,6 @@ pub fn with_best_datapath(enforcer: NodeEnforcer, daemon_is_local: bool) -> Node
             enforcer
         }
     }
-}
-
-/// Container events that change what a node enforces.
-const WAKE_EVENTS: [&str; 4] = ["start", "die", "connect", "disconnect"];
-
-/// Notifies the returned handle whenever a container starts, stops or
-/// changes networks on the local daemon, so the enforcer identifies a new
-/// container within a pass instead of an interval. The watch reconnects
-/// with a growing delay when the stream ends.
-pub fn spawn_container_wake(node: String, docker: Docker) -> Arc<tokio::sync::Notify> {
-    use futures::StreamExt;
-    let wake = Arc::new(tokio::sync::Notify::new());
-    let notify = wake.clone();
-    tokio::spawn(async move {
-        let mut delay = Duration::from_secs(1);
-        loop {
-            let mut filters: HashMap<String, Vec<String>> = HashMap::new();
-            filters.insert("type".to_string(), vec!["container".to_string()]);
-            filters.insert(
-                "event".to_string(),
-                WAKE_EVENTS.iter().map(|e| e.to_string()).collect(),
-            );
-            let mut stream = docker.events(Some(bollard::query_parameters::EventsOptions {
-                filters: Some(filters),
-                ..Default::default()
-            }));
-            while let Some(event) = stream.next().await {
-                match event {
-                    Ok(_) => {
-                        delay = Duration::from_secs(1);
-                        notify.notify_one();
-                    }
-                    Err(e) => {
-                        debug!(node = %node, error = %e, "container event stream failed; reconnecting");
-                        break;
-                    }
-                }
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(30));
-        }
-    });
-    wake
 }
 
 /// A fixed snapshot, for tests and for nodes whose policy is pushed
@@ -1863,6 +1828,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
 
+    mod start_gap;
+
+    use crate::conntrack::Forget;
+
     #[derive(Default)]
     struct RecordingExecutor {
         applied: Mutex<Vec<String>>,
@@ -1874,6 +1843,11 @@ mod tests {
         kernel: Mutex<BTreeSet<String>>,
         /// Makes asking for the tables fail.
         blind: std::sync::atomic::AtomicBool,
+        /// What `nft list` answers: the table a previous process left.
+        listing: Mutex<Option<String>>,
+        /// Addresses and kept sources of every request to forget connections.
+        forgotten: Mutex<Vec<(BTreeSet<IpAddr>, Vec<Cidr>)>>,
+        fail_forget: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -1905,7 +1879,20 @@ mod tests {
             Ok(())
         }
         async fn list(&self, _table: &TableName) -> Result<Option<String>, NftError> {
-            Ok(None)
+            Ok(self.listing.lock().await.clone())
+        }
+        async fn forget_connections(&self, request: Forget) -> Result<usize, NftError> {
+            self.forgotten
+                .lock()
+                .await
+                .push((request.addresses, request.keep));
+            if self.fail_forget.load(Ordering::Relaxed) {
+                return Err(NftError::Connections {
+                    location: self.location(),
+                    reason: "refused".to_string(),
+                });
+            }
+            Ok(1)
         }
         async fn tables_present(&self, tables: &[String]) -> Result<bool, NftError> {
             if self.blind.load(Ordering::Relaxed) {
@@ -1924,6 +1911,7 @@ mod tests {
 
     struct FixedInstances {
         containers: std::sync::Mutex<Vec<ObservedContainer>>,
+        networks: std::sync::Mutex<Vec<ObservedNetwork>>,
         observed: AtomicUsize,
     }
 
@@ -1939,6 +1927,9 @@ mod tests {
         }
         async fn pid(&self, container_id: &str) -> Result<Option<i64>, EnforcerError> {
             Ok(container_id.trim_start_matches('c').parse().ok())
+        }
+        async fn networks(&self) -> Result<Vec<ObservedNetwork>, EnforcerError> {
+            Ok(self.networks.lock().map(|n| n.clone()).unwrap_or_default())
         }
     }
 
@@ -1976,6 +1967,7 @@ mod tests {
                 ipv6: None,
             }],
             host_network: false,
+            published: Vec::new(),
         }
     }
 
@@ -2053,6 +2045,7 @@ mod tests {
                 container(2, &[], "10.237.1.3"),
                 container(3, &[(ENVIRONMENT_LABEL, "7")], "10.237.1.4"),
             ]),
+            networks: std::sync::Mutex::new(Vec::new()),
             observed: AtomicUsize::new(0),
         });
         let snapshot = harness_snapshot();
@@ -2774,6 +2767,11 @@ mod tests {
                 "{gone}"
             );
             assert!(h.executor.kernel.lock().await.contains(gone), "{gone}");
+            assert_eq!(
+                h.executor.forgotten.lock().await.len(),
+                2,
+                "{gone}: connections opened meanwhile are judged"
+            );
             assert!(
                 matches!(
                     h.enforcer.reconcile().await.unwrap(),

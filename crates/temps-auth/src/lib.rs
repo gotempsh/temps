@@ -21,6 +21,7 @@ mod auth_service;
 mod avatar;
 pub mod cli_auth_handler;
 pub mod cli_device_handler;
+mod cli_device_service;
 mod deployment_token_service;
 mod email_templates;
 mod handler_task;

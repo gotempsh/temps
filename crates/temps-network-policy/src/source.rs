@@ -36,9 +36,8 @@ pub const PASS_INTERVAL: Duration = Duration::from_secs(15);
 pub struct DbPolicySource {
     service: Arc<NetworkPolicyService>,
     node_id: i32,
-    /// The mode and policy revision the last `mode` call read, for
-    /// `off_snapshot` and `observed` in the same pass.
-    last: std::sync::Mutex<(NodeMode, i64)>,
+    /// What this pass read, for `observed` and `applied`.
+    pass: std::sync::Mutex<PassRead>,
     /// Whether the previous pass succeeded: a pass that starts without it
     /// takes back what an earlier one confirmed.
     pass_succeeded: std::sync::atomic::AtomicBool,
@@ -46,19 +45,33 @@ pub struct DbPolicySource {
     unenforceable: std::sync::Mutex<BTreeSet<WorkloadRef>>,
 }
 
+/// The policy revisions a pass moves through. Only `in_force` is confirmed: a
+/// pass that cannot read a policy goes on with the last one that was applied,
+/// which is not the last one read when applying that one failed.
+#[derive(Debug, Clone, Copy, Default)]
+struct PassRead {
+    mode: NodeMode,
+    /// Read with the mode, before the snapshot.
+    announced: i64,
+    /// `announced`, once the policy of that revision was read in this pass.
+    read: Option<i64>,
+    /// The revision the last pass that succeeded applied.
+    in_force: i64,
+}
+
 impl DbPolicySource {
     pub fn new(service: Arc<NetworkPolicyService>, node_id: i32) -> Self {
         Self {
             service,
             node_id,
-            last: std::sync::Mutex::new((NodeMode::default(), 0)),
+            pass: std::sync::Mutex::default(),
             pass_succeeded: std::sync::atomic::AtomicBool::new(false),
             unenforceable: std::sync::Mutex::default(),
         }
     }
 
-    fn last(&self) -> (NodeMode, i64) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    fn pass(&self) -> std::sync::MutexGuard<'_, PassRead> {
+        self.pass.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn node(&self) -> String {
@@ -70,6 +83,7 @@ impl DbPolicySource {
 impl PolicySource for DbPolicySource {
     /// One query: the mode and the policy revision.
     async fn mode(&self) -> Result<NodeMode, EnforcerError> {
+        self.pass().read = None;
         if !self
             .pass_succeeded
             .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -85,7 +99,13 @@ impl PolicySource for DbPolicySource {
                 node: self.node(),
                 reason: e.to_string(),
             })?;
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = (mode, revision);
+        {
+            let mut pass = self.pass();
+            pass.mode = mode;
+            pass.announced = revision;
+            // No snapshot is read in `off`.
+            pass.read = (mode == NodeMode::Off).then_some(revision);
+        }
         if mode == NodeMode::Off {
             // In `off` nothing is observed (`off_snapshot` is None), so what
             // this node advertised in another mode is dropped now, however
@@ -105,19 +125,24 @@ impl PolicySource for DbPolicySource {
     }
 
     async fn snapshot(&self) -> Result<PolicySnapshot, EnforcerError> {
-        self.service
+        let snapshot = self
+            .service
             .snapshot()
             .await
             .map_err(|e| EnforcerError::Source {
                 node: self.node(),
                 reason: e.to_string(),
-            })
+            })?;
+        let mut pass = self.pass();
+        pass.read = Some(pass.announced);
+        drop(pass);
+        Ok(snapshot)
     }
 
     /// Node 0's workloads, for the workers: the same record a worker's
     /// report makes.
     fn observed(&self, local: &IdentityMap) {
-        let (mode, _) = self.last();
+        let mode = self.pass().mode;
         self.service
             .record_observed(self.node_id, local.clone(), mode);
     }
@@ -129,7 +154,11 @@ impl PolicySource for DbPolicySource {
     /// Node 0's confirmation: the same one a worker's next report makes. The
     /// revision was read before the snapshot the pass applied.
     async fn applied(&self, outcome: &PassOutcome) {
-        let (_, revision) = self.last();
+        let revision = {
+            let mut pass = self.pass();
+            pass.in_force = pass.read.unwrap_or(pass.in_force);
+            pass.in_force
+        };
         self.service.record_applied(
             self.node_id,
             outcome.enforces().then_some(revision),
@@ -175,12 +204,11 @@ pub fn spawn_control_plane_enforcer(
         dns,
         Arc::new(ArcSwap::from_pointee(EgressTable::default())),
     );
-    let enforcer = with_best_datapath(enforcer, daemon_is_local);
-    let enforcer = if enforcer.uses_datapath() {
-        enforcer.with_wake(spawn_container_wake(node.clone(), docker))
-    } else {
-        enforcer
-    };
+    // Whatever the backend, a container start is a pass: with nftables a new
+    // container is held until one identifies it.
+    let enforcer = with_best_datapath(enforcer, daemon_is_local)
+        .with_workload_network(temps_core::NETWORK_NAME.as_str())
+        .with_wake(spawn_container_wake(node.clone(), docker));
     info!(
         node = %node,
         interval_secs = PASS_INTERVAL.as_secs(),

@@ -1,11 +1,17 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::delivery::{
+    BoundedProvider, Deadline, DeliveryTimeout, HttpLimits, ADMIN_LOOKUP_TIMEOUT,
+    CLOUD_DELIVERY_TIMEOUT, CLOUD_PROVIDER_TYPE, DELIVERY_TIMEOUT, HOLD_REPEATS_TIMEOUT,
+    MAX_CONCURRENT_DELIVERIES, RECIPIENTS_TIMEOUT, RESOLVE_TIMEOUT,
+};
 use crate::error::{
     config_parse_reason, retry_after, webhook_url_display, NotificationError, RequestFailure,
     Result,
 };
 use crate::routing::AuthorizedRouteProjects;
+use crate::smtp::{SmtpLimits, SmtpMailer, SmtpSendError};
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
 use crate::types::{
     Notification, NotificationPriority, NotificationSeverity, NotificationSource, NotificationType,
@@ -16,10 +22,14 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use futures::{stream, StreamExt};
 use lettre::{
     message::{header::ContentType, Mailbox, MultiPart, SinglePart},
-    transport::smtp::{authentication::Credentials, client::TlsParametersBuilder},
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    transport::smtp::{
+        authentication::Credentials,
+        client::{Tls, TlsParameters, TlsParametersBuilder},
+    },
+    Message,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, JoinType, ModelTrait,
@@ -714,18 +724,45 @@ struct EmailDeliveryReport {
     refused: usize,
     /// How many of `refused` the server refused for good (a 5xx reply).
     refused_for_good: usize,
+    timed_out: usize,
+    /// The first timeout, marked as possibly delivered if any of them was.
+    timeout: Option<DeliveryTimeout>,
 }
 
 impl EmailDeliveryReport {
     fn attempted(&self) -> usize {
-        self.accepted + self.invalid + self.refused
+        self.accepted + self.invalid + self.refused + self.timed_out
+    }
+
+    fn record(&mut self, result: std::result::Result<(), SmtpSendError>) {
+        match result {
+            Ok(()) => self.accepted += 1,
+            Err(SmtpSendError::Refused(error)) => {
+                self.refused += 1;
+                if error.is_permanent() {
+                    self.refused_for_good += 1;
+                }
+            }
+            Err(SmtpSendError::RefusedThenSilent | SmtpSendError::Unresolved { .. }) => {
+                self.refused += 1;
+            }
+            Err(SmtpSendError::TimedOut(timeout)) => {
+                self.timed_out += 1;
+                let unconfirmed = timeout.may_have_been_delivered;
+                self.timeout.get_or_insert(timeout).may_have_been_delivered |= unconfirmed;
+            }
+        }
     }
 
     fn describe_failures(&self) -> String {
-        format!(
+        let mut failures = format!(
             "{} invalid address(es), {} SMTP delivery failure(s)",
             self.invalid, self.refused
-        )
+        );
+        if self.timed_out > 0 {
+            failures.push_str(&format!(", {} timed out", self.timed_out));
+        }
+        failures
     }
 }
 
@@ -748,7 +785,7 @@ pub struct EmailProvider {
     #[serde(default = "default_accept_invalid_certs")]
     pub accept_invalid_certs: bool, // Accept self-signed certificates (use with caution)
     #[serde(skip)]
-    mailer: Option<AsyncSmtpTransport<Tokio1Executor>>,
+    mailer: Option<SmtpMailer>,
     #[serde(skip)]
     db: Arc<DatabaseConnection>,
 }
@@ -814,18 +851,53 @@ async fn validate_webhook_url(url: &str) -> std::result::Result<(), WebhookDeliv
                 url: webhook_url_display(url),
             }
         })?;
-        resolve_and_validate_domain(domain, port)
-            .await
-            .map_err(|error| invalid(error.to_string()))?;
+        resolve_webhook_host(domain, port, &webhook_url_display(url), RESOLVE_TIMEOUT).await?;
     }
     Ok(())
 }
 
+/// Resolve and check a webhook host, for at most `limit`: the system resolver
+/// can take much longer to give up on name servers that do not answer.
+async fn resolve_webhook_host(
+    domain: &str,
+    port: u16,
+    display: &str,
+    limit: std::time::Duration,
+) -> std::result::Result<Vec<std::net::SocketAddr>, WebhookDeliveryError> {
+    match Deadline::after(limit)
+        .run(limit, resolve_and_validate_domain(domain, port))
+        .await
+    {
+        Ok(resolved) => resolved.map_err(|error| WebhookDeliveryError::InvalidUrl {
+            url: display.to_string(),
+            reason: error.to_string(),
+        }),
+        Err(elapsed) => Err(WebhookDeliveryError::TimedOut(DeliveryTimeout {
+            provider_id: None,
+            provider_type: webhook_provider_type(display).to_string(),
+            activity: "resolving the host of",
+            destination: display.to_string(),
+            limit: elapsed.limit,
+            may_have_been_delivered: false,
+        })),
+    }
+}
+
+/// Slack and generic webhook deliveries share the client code; only Slack
+/// shows this fixed text in place of its URL.
+fn webhook_provider_type(display: &str) -> &'static str {
+    if display == SLACK_WEBHOOK_DISPLAY {
+        "slack"
+    } else {
+        "webhook"
+    }
+}
+
 async fn webhook_http_client(
     url: &str,
-    timeout_secs: u64,
+    limits: HttpLimits,
 ) -> std::result::Result<reqwest::Client, WebhookDeliveryError> {
-    pinned_webhook_http_client(url, &webhook_url_display(url), timeout_secs).await
+    pinned_webhook_http_client(url, &webhook_url_display(url), limits).await
 }
 
 /// Why an outbound webhook client could not be built or a webhook delivery
@@ -856,19 +928,9 @@ pub enum WebhookDeliveryError {
         /// How far the request got; see [`RequestFailure`].
         failure: RequestFailure,
     },
-}
 
-/// Longest a connection to a destination may take to be made.
-const DESTINATION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// A client for a destination whose requests take `timeout` at most.
-/// Connecting has a shorter limit of its own, so that a destination that was
-/// never connected to is told from one that has the request and did not
-/// answer ([`RequestFailure::NotSent`]).
-fn destination_client_builder(timeout: std::time::Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout((timeout / 2).min(DESTINATION_CONNECT_TIMEOUT))
+    #[error(transparent)]
+    TimedOut(#[from] DeliveryTimeout),
 }
 
 /// Build the hardened outbound client for `url`: SSRF-validated, DNS-pinned
@@ -880,13 +942,14 @@ fn destination_client_builder(timeout: std::time::Duration) -> reqwest::ClientBu
 async fn pinned_webhook_http_client(
     url: &str,
     display: &str,
-    timeout_secs: u64,
+    limits: HttpLimits,
 ) -> std::result::Result<reqwest::Client, WebhookDeliveryError> {
     let parsed = validate_external_url(url).map_err(|error| WebhookDeliveryError::InvalidUrl {
         url: display.to_string(),
         reason: error.to_string(),
     })?;
-    let mut builder = destination_client_builder(std::time::Duration::from_secs(timeout_secs))
+    let mut builder = limits
+        .client_builder()
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(domain) = parsed
@@ -898,12 +961,7 @@ async fn pinned_webhook_http_client(
                 url: display.to_string(),
             }
         })?;
-        let addrs = resolve_and_validate_domain(domain, port)
-            .await
-            .map_err(|error| WebhookDeliveryError::InvalidUrl {
-                url: display.to_string(),
-                reason: error.to_string(),
-            })?;
+        let addrs = resolve_webhook_host(domain, port, display, limits.resolve()).await?;
         builder = builder.resolve_to_addrs(domain, &addrs);
     }
 
@@ -950,6 +1008,9 @@ impl CloudflareProvider {
     /// Cloudflare API base. Kept as an associated const so tests and call sites
     /// build the same URL.
     const API_BASE: &'static str = "https://api.cloudflare.com/client/v4";
+
+    /// What a timeout names as the destination.
+    const DESTINATION: &'static str = "the Cloudflare Email Sending API";
 
     /// Effective API base — the test override if set, otherwise the real one.
     fn api_base(&self) -> &str {
@@ -1007,6 +1068,7 @@ impl CloudflareProvider {
         subject: &str,
         html: &str,
         text: &str,
+        limits: HttpLimits,
     ) -> Result<()> {
         let payload = serde_json::json!({
             "to": to,
@@ -1020,13 +1082,24 @@ impl CloudflareProvider {
             .post(self.send_endpoint())
             .bearer_auth(&self.api_token)
             .header("Content-Type", "application/json")
+            .timeout(limits.request)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| NotificationError::CloudflareRequest {
-                to: to.to_string(),
-                failure: RequestFailure::of(&e),
-                reason: e.without_url().to_string(),
+            .map_err(|e| {
+                match DeliveryTimeout::from_request(
+                    "cloudflare",
+                    Self::DESTINATION.to_string(),
+                    limits,
+                    &e,
+                ) {
+                    Some(timeout) => timeout.into(),
+                    None => NotificationError::CloudflareRequest {
+                        to: to.to_string(),
+                        failure: RequestFailure::of(&e),
+                        reason: e.without_url().to_string(),
+                    },
+                }
             })?;
 
         if !response.status().is_success() {
@@ -1039,6 +1112,92 @@ impl CloudflareProvider {
                 body,
                 retry_after,
             });
+        }
+
+        Ok(())
+    }
+
+    /// Send one message per recipient, all of them within `total`.
+    async fn send_within(
+        &self,
+        notification: &Notification,
+        limits: HttpLimits,
+        total: std::time::Duration,
+    ) -> Result<()> {
+        // Each message gets what is left of `total` when it is sent.
+        let client = limits
+            .client_builder()
+            .build()
+            .map_err(cloudflare_client_error)?;
+        let deadline = Deadline::after(total);
+
+        let priority_prefix = match notification.priority {
+            NotificationPriority::Low => "[LOW] ",
+            NotificationPriority::Normal => "",
+            NotificationPriority::High => "[HIGH] ",
+            NotificationPriority::Critical => "[CRITICAL] ",
+        };
+        let subject = format!("{}{}", priority_prefix, notification.title);
+
+        // Reuse the shared notification email template unless the message is
+        // already a full HTML document (matching EmailProvider's behaviour).
+        let trimmed = notification.message.trim_start();
+        let is_full_document = trimmed.starts_with("<!DOCTYPE")
+            || trimmed.starts_with("<!doctype")
+            || trimmed.starts_with("<html")
+            || trimmed.starts_with("<HTML");
+        let html = if is_full_document {
+            notification.message.clone()
+        } else {
+            EmailProvider::render_notification_email(notification)
+        };
+        let text = Self::render_text_body(notification);
+
+        // De-duplicate recipients while preserving determinism.
+        let mut recipients = self.to_addresses.clone();
+        recipients.sort();
+        recipients.dedup();
+
+        let mut last_err: Option<NotificationError> = None;
+        let mut delivered = false;
+        for addr in &recipients {
+            let remaining = deadline.remaining();
+            if remaining.is_zero() {
+                let timeout = DeliveryTimeout {
+                    provider_id: None,
+                    provider_type: "cloudflare".to_string(),
+                    activity: "sending to every recipient through",
+                    destination: Self::DESTINATION.to_string(),
+                    limit: deadline.limit(),
+                    may_have_been_delivered: false,
+                };
+                error!(
+                    "Not every recipient was sent the Cloudflare email: {}",
+                    timeout
+                );
+                last_err.get_or_insert(timeout.into());
+                break;
+            }
+            let limits = HttpLimits {
+                request: limits.request.min(remaining),
+                ..limits
+            };
+            match self
+                .post_email(&client, addr, &subject, &html, &text, limits)
+                .await
+            {
+                Ok(()) => delivered = true,
+                Err(e) => {
+                    error!("Failed to send Cloudflare email to {}: {}", addr, e);
+                    last_err = Some(e.unless_unconfirmed(last_err));
+                }
+            }
+        }
+
+        // Surface a failure only if every recipient failed — partial delivery
+        // still counts as a successful notification, consistent with SMTP.
+        if !delivered {
+            return Err(last_err.unwrap_or(NotificationError::CloudflareNoRecipients));
         }
 
         Ok(())
@@ -1075,56 +1234,8 @@ impl NotificationProvider for CloudflareProvider {
     }
 
     async fn send(&self, notification: &Notification) -> Result<()> {
-        let client = destination_client_builder(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(cloudflare_client_error)?;
-
-        let priority_prefix = match notification.priority {
-            NotificationPriority::Low => "[LOW] ",
-            NotificationPriority::Normal => "",
-            NotificationPriority::High => "[HIGH] ",
-            NotificationPriority::Critical => "[CRITICAL] ",
-        };
-        let subject = format!("{}{}", priority_prefix, notification.title);
-
-        // Reuse the shared notification email template unless the message is
-        // already a full HTML document (matching EmailProvider's behaviour).
-        let trimmed = notification.message.trim_start();
-        let is_full_document = trimmed.starts_with("<!DOCTYPE")
-            || trimmed.starts_with("<!doctype")
-            || trimmed.starts_with("<html")
-            || trimmed.starts_with("<HTML");
-        let html = if is_full_document {
-            notification.message.clone()
-        } else {
-            EmailProvider::render_notification_email(notification)
-        };
-        let text = Self::render_text_body(notification);
-
-        // De-duplicate recipients while preserving determinism.
-        let mut recipients = self.to_addresses.clone();
-        recipients.sort();
-        recipients.dedup();
-
-        let mut last_err: Option<NotificationError> = None;
-        let mut delivered = false;
-        for addr in &recipients {
-            match self.post_email(&client, addr, &subject, &html, &text).await {
-                Ok(()) => delivered = true,
-                Err(e) => {
-                    error!("Failed to send Cloudflare email to {}: {}", addr, e);
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        // Surface a failure only if every recipient failed — partial delivery
-        // still counts as a successful notification, consistent with SMTP.
-        if !delivered {
-            return Err(last_err.unwrap_or(NotificationError::CloudflareNoRecipients));
-        }
-
-        Ok(())
+        self.send_within(notification, HttpLimits::default(), RECIPIENTS_TIMEOUT)
+            .await
     }
 
     async fn health_check(&self) -> Result<bool> {
@@ -1133,6 +1244,7 @@ impl NotificationProvider for CloudflareProvider {
         // check that fails fast on bad/expired credentials without sending a real
         // email. It is account-independent by design.
         let client = reqwest::Client::builder()
+            .connect_timeout(HttpLimits::default().connect)
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(cloudflare_client_error)?;
@@ -1228,12 +1340,19 @@ pub(crate) fn html_escape(s: &str) -> String {
 /// logs) the moment a delivery or health check fails.
 fn webhook_request_error(
     stage: &'static str,
-    url: &str,
+    display: String,
+    limits: HttpLimits,
     error: reqwest::Error,
 ) -> WebhookDeliveryError {
+    let provider_type = webhook_provider_type(&display);
+    if let Some(timeout) =
+        DeliveryTimeout::from_request(provider_type, display.clone(), limits, &error)
+    {
+        return timeout.into();
+    }
     WebhookDeliveryError::Request {
         stage,
-        url: webhook_url_display(url),
+        url: display,
         failure: RequestFailure::of(&error),
         reason: error.without_url().to_string(),
     }
@@ -1644,101 +1763,45 @@ impl EmailProvider {
         Ok(Mailbox::new(self.from_name.clone(), parsed))
     }
 
-    fn initialize_mailer(&mut self, db: Arc<DatabaseConnection>) -> Result<()> {
-        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.smtp_host)
-            .port(self.smtp_port);
-
-        // Configure authentication if username is provided
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            if !username.is_empty() {
-                let creds = Credentials::new(username.clone(), password.clone());
-                builder = builder.credentials(creds);
+    fn initialize_mailer(&mut self, db: Arc<DatabaseConnection>, limits: SmtpLimits) -> Result<()> {
+        let credentials = match (&self.username, &self.password) {
+            (Some(username), Some(password)) if !username.is_empty() => {
+                Some(Credentials::new(username.clone(), password.clone()))
             }
-        }
-
-        // Configure TLS based on the mode
-        let mailer = match self.tls_mode {
-            TlsMode::None => {
-                // No TLS at all
-                builder.build()
-            }
-            TlsMode::Starttls => {
-                // STARTTLS - upgrade plain connection to TLS
-                if self.starttls_required {
-                    // Require STARTTLS - accept self-signed certificates based on configuration
-                    let tls = TlsParametersBuilder::new(self.smtp_host.clone())
-                        .dangerous_accept_invalid_certs(
-                            self.accept_invalid_certs
-                                || self.smtp_host == "localhost"
-                                || self.smtp_host == "127.0.0.1",
-                        )
-                        .dangerous_accept_invalid_hostnames(
-                            self.accept_invalid_certs
-                                || self.smtp_host == "localhost"
-                                || self.smtp_host == "127.0.0.1",
-                        )
-                        .build()
-                        .map_err(|e| self.smtp_transport_error(e))?;
-                    builder
-                        .tls(lettre::transport::smtp::client::Tls::Required(tls))
-                        .build()
-                } else {
-                    // Opportunistic STARTTLS (use if available) - accept self-signed certificates based on configuration
-                    let tls = TlsParametersBuilder::new(self.smtp_host.clone())
-                        .dangerous_accept_invalid_certs(
-                            self.accept_invalid_certs
-                                || self.smtp_host == "localhost"
-                                || self.smtp_host == "127.0.0.1",
-                        )
-                        .dangerous_accept_invalid_hostnames(
-                            self.accept_invalid_certs
-                                || self.smtp_host == "localhost"
-                                || self.smtp_host == "127.0.0.1",
-                        )
-                        .build()
-                        .map_err(|e| self.smtp_transport_error(e))?;
-                    builder
-                        .tls(lettre::transport::smtp::client::Tls::Opportunistic(tls))
-                        .build()
-                }
-            }
-            TlsMode::Tls => {
-                // Direct TLS connection (SMTPS) - accept self-signed certificates based on configuration
-                let tls = TlsParametersBuilder::new(self.smtp_host.clone())
-                    .dangerous_accept_invalid_certs(
-                        self.accept_invalid_certs
-                            || self.smtp_host == "localhost"
-                            || self.smtp_host == "127.0.0.1",
-                    )
-                    .dangerous_accept_invalid_hostnames(
-                        self.accept_invalid_certs
-                            || self.smtp_host == "localhost"
-                            || self.smtp_host == "127.0.0.1",
-                    )
-                    .build()
-                    .map_err(|e| self.smtp_transport_error(e))?;
-                let mut relay_builder =
-                    AsyncSmtpTransport::<Tokio1Executor>::relay(&self.smtp_host)
-                        .map_err(|e| self.smtp_transport_error(e))?
-                        .port(self.smtp_port)
-                        .tls(lettre::transport::smtp::client::Tls::Wrapper(tls));
-
-                // Add credentials if provided
-                if let (Some(username), Some(password)) = (&self.username, &self.password) {
-                    if !username.is_empty() {
-                        relay_builder = relay_builder
-                            .credentials(Credentials::new(username.clone(), password.clone()));
-                    }
-                }
-
-                relay_builder.build()
-            }
+            _ => None,
         };
-
-        self.mailer = Some(mailer);
+        let tls = match self.tls_mode {
+            TlsMode::None => Tls::None,
+            // Upgrade the plain connection, or refuse to send without TLS.
+            TlsMode::Starttls if self.starttls_required => Tls::Required(self.tls_parameters()?),
+            // Upgrade it only if the server offers to.
+            TlsMode::Starttls => Tls::Opportunistic(self.tls_parameters()?),
+            // TLS from the first byte (SMTPS).
+            TlsMode::Tls => Tls::Wrapper(self.tls_parameters()?),
+        };
+        self.mailer = Some(SmtpMailer {
+            host: self.smtp_host.clone(),
+            port: self.smtp_port,
+            tls,
+            credentials,
+            limits,
+        });
         self.db = db;
 
         Ok(())
+    }
+
+    /// Self-signed certificates are accepted when configured, and always for a
+    /// server on this machine.
+    fn tls_parameters(&self) -> Result<TlsParameters> {
+        let accept_invalid = self.accept_invalid_certs
+            || self.smtp_host == "localhost"
+            || self.smtp_host == "127.0.0.1";
+        TlsParametersBuilder::new(self.smtp_host.clone())
+            .dangerous_accept_invalid_certs(accept_invalid)
+            .dangerous_accept_invalid_hostnames(accept_invalid)
+            .build()
+            .map_err(|e| self.smtp_transport_error(e))
     }
 
     /// Sends one message per recipient and records which ones the SMTP
@@ -1746,7 +1809,7 @@ impl EmailProvider {
     async fn deliver(&self, notification: &Notification) -> Result<EmailDeliveryReport> {
         // Combine configured addresses and admin emails into a single list
         let mut all_recipients = self.to_addresses.clone();
-        all_recipients.extend(admin_addresses(&self.db).await);
+        all_recipients.extend(admin_addresses(&self.db, ADMIN_LOOKUP_TIMEOUT).await);
         self.deliver_to(notification, all_recipients).await
     }
 
@@ -1802,6 +1865,7 @@ impl EmailProvider {
 
         // Send individual emails to each recipient
         let mut report = EmailDeliveryReport::default();
+        let mut session = mailer.session();
         for addr in &all_recipients {
             match addr.parse::<Mailbox>() {
                 Ok(to_mailbox) => {
@@ -1816,19 +1880,12 @@ impl EmailProvider {
                             reason: "could not construct the notification message".into(),
                         })?;
 
-                    match mailer.send(email_msg).await {
-                        Ok(_) => report.accepted += 1,
-                        Err(error) => {
-                            report.refused += 1;
-                            if error.is_permanent() {
-                                report.refused_for_good += 1;
-                            }
-                        }
-                    }
+                    report.record(session.send(&email_msg).await);
                 }
                 Err(_) => report.invalid += 1,
             }
         }
+        session.finish();
 
         Ok(report)
     }
@@ -1836,18 +1893,22 @@ impl EmailProvider {
     /// Maps a delivery report onto the provider contract. With
     /// `require_all`, any recipient the SMTP server refused is an error
     /// (provider tests); otherwise only a send that reached nobody is.
-    fn delivery_result(
-        &self,
-        report: &EmailDeliveryReport,
-        require_all: bool,
-    ) -> std::result::Result<(), EmailDeliveryError> {
+    ///
+    /// A recipient whose send timed out counts as not reached, even when the
+    /// server may have accepted the message without saying so: the caller's
+    /// retry can then deliver it twice, which beats never.
+    fn delivery_result(&self, report: &EmailDeliveryReport, require_all: bool) -> Result<()> {
         if report.attempted() == 0 {
             return Err(EmailDeliveryError::NoRecipients {
                 smtp_host: self.smtp_host.clone(),
                 smtp_port: self.smtp_port,
-            });
+            }
+            .into());
         }
         if report.accepted == 0 {
+            if let Some(timeout) = &report.timeout {
+                return Err(timeout.clone().into());
+            }
             return Err(EmailDeliveryError::AllRecipientsFailed {
                 smtp_host: self.smtp_host.clone(),
                 smtp_port: self.smtp_port,
@@ -1855,7 +1916,8 @@ impl EmailProvider {
                 attempted: report.attempted(),
                 failures: report.describe_failures(),
                 may_pass: report.refused > report.refused_for_good,
-            });
+            }
+            .into());
         }
         if report.accepted < report.attempted() {
             let partial = EmailDeliveryError::PartialDelivery {
@@ -1866,7 +1928,7 @@ impl EmailProvider {
                 failures: report.describe_failures(),
             };
             if require_all {
-                return Err(partial);
+                return Err(partial.into());
             }
             // A real alert reached some recipients; resending would duplicate
             // it for them, so it counts as delivered but is logged loudly.
@@ -1879,7 +1941,7 @@ impl EmailProvider {
 #[async_trait]
 impl NotificationProvider for EmailProvider {
     async fn initialize(&mut self, db: Arc<DatabaseConnection>) -> Result<()> {
-        self.initialize_mailer(db)
+        self.initialize_mailer(db, SmtpLimits::default())
     }
 
     async fn send(&self, notification: &Notification) -> Result<()> {
@@ -1933,6 +1995,7 @@ impl EmailProvider {
             return Err(NotificationError::NoTransactionalRecipient);
         }
 
+        let mut session = mailer.session();
         let mut last_err: Option<NotificationError> = None;
         let mut delivered = false;
         for addr in recipients {
@@ -1940,10 +2003,11 @@ impl EmailProvider {
                 Ok(m) => m,
                 Err(e) => {
                     error!("Invalid transactional email recipient {}: {}", addr, e);
-                    last_err = Some(NotificationError::InvalidRecipient {
+                    let invalid = NotificationError::InvalidRecipient {
                         address: addr.clone(),
                         reason: e.to_string(),
-                    });
+                    };
+                    last_err = Some(invalid.unless_unconfirmed(last_err));
                     continue;
                 }
             };
@@ -1959,17 +2023,24 @@ impl EmailProvider {
                     reason: e.to_string(),
                 })?;
 
-            match mailer.send(email_msg).await {
-                Ok(_) => delivered = true,
+            match session.send(&email_msg).await {
+                Ok(()) => delivered = true,
                 Err(e) => {
                     error!("Failed to send transactional email to {}: {}", addr, e);
-                    last_err = Some(NotificationError::SmtpSend {
-                        address: addr.clone(),
-                        reason: e.to_string(),
-                    });
+                    let e = match e {
+                        SmtpSendError::TimedOut(timeout) => timeout.into(),
+                        e @ (SmtpSendError::Refused(_)
+                        | SmtpSendError::RefusedThenSilent
+                        | SmtpSendError::Unresolved { .. }) => NotificationError::SmtpSend {
+                            address: addr.clone(),
+                            reason: e.to_string(),
+                        },
+                    };
+                    last_err = Some(e.unless_unconfirmed(last_err));
                 }
             }
         }
+        session.finish();
 
         if delivered {
             Ok(())
@@ -2149,7 +2220,8 @@ impl EmailProvider {
         // First, prove the SMTP connection itself works. If this fails we
         // return Ok(false) (the contract of health_check) rather than bubble
         // an error — operators see "provider unhealthy" instead of a 500.
-        if let Err(e) = mailer.test_connection().await {
+        let mut session = mailer.session();
+        if let Err(e) = session.check().await {
             error!(
                 "Email provider health check failed at connection stage ({}): {}",
                 self.smtp_host, e
@@ -2161,6 +2233,7 @@ impl EmailProvider {
         // is still a useful signal, so we report healthy without bouncing an
         // unaddressable email.
         let Some(recipient) = self.to_addresses.first() else {
+            session.finish();
             return Ok(true);
         };
         let to_mailbox = match recipient.parse::<Mailbox>() {
@@ -2171,6 +2244,7 @@ impl EmailProvider {
                     recipient, e
                 );
                 // The connection is fine; the misconfiguration is on the recipient list.
+                session.finish();
                 return Ok(true);
             }
         };
@@ -2240,8 +2314,11 @@ impl EmailProvider {
                 reason: e.to_string(),
             })?;
 
-        match mailer.send(message).await {
-            Ok(_) => Ok(true),
+        match session.send(&message).await {
+            Ok(()) => {
+                session.finish();
+                Ok(true)
+            }
             Err(e) => {
                 error!(
                     "Email provider health check failed at send stage ({} → {}): {}",
@@ -2357,21 +2434,6 @@ const SLACK_WEBHOOK_PREFIX: &str = "https://hooks.slack.com/";
 /// Shown in errors instead of the Slack webhook URL, which is the credential.
 const SLACK_WEBHOOK_DISPLAY: &str = "https://hooks.slack.com/services/***";
 
-/// Typed counterpart of [`webhook_request_error`] for Slack: the URL is
-/// stripped from the reqwest error and replaced by the redacted display form.
-fn slack_request_error(
-    stage: &'static str,
-    error: reqwest::Error,
-    failure: RequestFailure,
-) -> WebhookDeliveryError {
-    WebhookDeliveryError::Request {
-        stage,
-        url: SLACK_WEBHOOK_DISPLAY.to_string(),
-        reason: error.without_url().to_string(),
-        failure,
-    }
-}
-
 impl SlackProvider {
     /// The hardened client every Slack request goes through: host allowlist,
     /// SSRF validation of the resolved addresses, DNS pinning to them, and no
@@ -2387,7 +2449,7 @@ impl SlackProvider {
         pinned_webhook_http_client(
             &self.webhook_url,
             SLACK_WEBHOOK_DISPLAY,
-            default_timeout_secs(),
+            HttpLimits::default(),
         )
         .await
     }
@@ -2400,6 +2462,14 @@ impl SlackProvider {
         client: &reqwest::Client,
         notification: &Notification,
     ) -> std::result::Result<(), WebhookDeliveryError> {
+        let request_error = |stage: &'static str, error: reqwest::Error| {
+            webhook_request_error(
+                stage,
+                SLACK_WEBHOOK_DISPLAY.to_string(),
+                HttpLimits::default(),
+                error,
+            )
+        };
         let color = match notification.notification_type {
             NotificationType::Info => "#0088cc",
             NotificationType::Warning => "#ffa500",
@@ -2436,17 +2506,19 @@ impl SlackProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| {
-                let failure = RequestFailure::of(&e);
-                slack_request_error("Slack webhook request failed", e, failure)
-            })?;
+            .map_err(|e| request_error("Slack webhook request failed", e))?;
         let answered = RequestFailure::Answered {
             status: response.status().as_u16(),
             retry_after: retry_after(response.headers()),
         };
         response
             .error_for_status()
-            .map_err(|e| slack_request_error("Slack webhook rejected the request", e, answered))?;
+            .map_err(|e| WebhookDeliveryError::Request {
+                stage: "Slack webhook rejected the request",
+                url: SLACK_WEBHOOK_DISPLAY.to_string(),
+                reason: e.without_url().to_string(),
+                failure: answered,
+            })?;
 
         Ok(())
     }
@@ -2494,6 +2566,26 @@ impl NotificationProvider for SlackProvider {
 }
 
 impl WebhookProvider {
+    /// The configured request timeout. Clamped to what the API accepts, for a
+    /// value stored before that range was enforced.
+    fn limits(&self) -> HttpLimits {
+        HttpLimits::with_request(std::time::Duration::from_secs(
+            self.timeout_secs
+                .clamp(MIN_WEBHOOK_TIMEOUT_SECS, MAX_WEBHOOK_TIMEOUT_SECS),
+        ))
+    }
+
+    /// Everything about the configuration that can be checked without the
+    /// network.
+    fn validate_method(&self) -> Result<()> {
+        if !WEBHOOK_METHODS.contains(&self.method.to_uppercase().as_str()) {
+            return Err(NotificationError::InvalidWebhookMethod {
+                method: self.method.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Production supplies an SSRF-checked client; tests can inspect delivery
     /// against a local mock server without weakening the production checks.
     async fn send_with_client(
@@ -2537,10 +2629,14 @@ impl WebhookProvider {
             request = request.header(key.as_str(), value.as_str());
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| webhook_request_error("Webhook request failed", &self.url, e))?;
+        let response = request.send().await.map_err(|e| {
+            webhook_request_error(
+                "Webhook request failed",
+                webhook_url_display(&self.url),
+                self.limits(),
+                e,
+            )
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -2565,25 +2661,17 @@ impl NotificationProvider for WebhookProvider {
         // loopback, cloud metadata, link-local, etc.)
         validate_webhook_url(&self.url).await?;
 
-        // Validate HTTP method
-        let method = self.method.to_uppercase();
-        if !["POST", "PUT", "PATCH"].contains(&method.as_str()) {
-            return Err(NotificationError::InvalidWebhookMethod {
-                method: self.method.clone(),
-            });
-        }
-
-        Ok(())
+        self.validate_method()
     }
 
     async fn send(&self, notification: &Notification) -> Result<()> {
-        let client = webhook_http_client(&self.url, self.timeout_secs).await?;
+        let client = webhook_http_client(&self.url, self.limits()).await?;
 
         self.send_with_client(&client, notification).await
     }
 
     async fn health_check(&self) -> Result<bool> {
-        let client = webhook_http_client(&self.url, self.timeout_secs).await?;
+        let client = webhook_http_client(&self.url, self.limits()).await?;
 
         // Send a test payload
         let test_payload = serde_json::json!({
@@ -2618,16 +2706,94 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
+/// Send `notification` through every provider and count those that accepted it.
+/// `first_accepted` runs as soon as one has, next to the sends still under way:
+/// their time runs on, so a slow database update must not stop their work.
+///
+/// They run at the same time, so one that stalls until its timeout does not
+/// hold back the others, up to [`MAX_CONCURRENT_DELIVERIES`] of them.
+async fn send_to_all(
+    providers: &[&dyn NotificationProvider],
+    notification: &Notification,
+    first_accepted: impl std::future::Future<Output = ()>,
+) -> usize {
+    let sends: Vec<_> = providers
+        .iter()
+        .map(|provider| provider.send(notification))
+        .collect();
+    // Unordered, so that a finished send makes room at once. In order, it would
+    // keep its place until every stalled one before it ended.
+    let mut results = stream::iter(sends).buffer_unordered(MAX_CONCURRENT_DELIVERIES);
+    let mut first_accepted = std::pin::pin!(first_accepted);
+    let mut update_runs = false;
+    let mut sending = true;
+    let mut accepted = 0;
+    while sending || update_runs {
+        tokio::select! {
+            () = &mut first_accepted, if update_runs => update_runs = false,
+            result = results.next(), if sending => match result {
+                Some(Ok(())) => {
+                    accepted += 1;
+                    update_runs |= accepted == 1;
+                }
+                Some(Err(e)) => error!("Failed to send notification via provider: {}", e),
+                None => sending = false,
+            },
+        }
+    }
+    accepted
+}
+
 /// The email addresses of the administrators, which every email provider
-/// also writes ordinary notifications to. Empty when they cannot be read.
-async fn admin_addresses(db: &DatabaseConnection) -> Vec<String> {
-    match admin_users(db).await {
+/// also writes ordinary notifications to. Empty when they cannot be read
+/// `within` the time allowed.
+async fn admin_addresses(db: &DatabaseConnection, within: std::time::Duration) -> Vec<String> {
+    let Ok(administrators) = tokio::time::timeout(within, admin_users(db)).await else {
+        error!(
+            "Reading the administrators' addresses took longer than {:?}; the notification goes to the configured recipients only",
+            within
+        );
+        return Vec::new();
+    };
+    match administrators {
         Ok(admin_users) => admin_users
             .into_iter()
             .map(|user| user.email)
             .filter(|email| !email.trim().is_empty())
             .collect(),
         Err(_) => Vec::new(),
+    }
+}
+
+/// Hold back repeats of the notification recorded as row `id` until
+/// `next_allowed`. When this cannot be saved `within` the time allowed, the
+/// short gap the row was recorded with stays, so a repeat goes out early rather
+/// than never.
+async fn hold_repeats_until(
+    db: &DatabaseConnection,
+    id: i32,
+    next_allowed: DateTime<Utc>,
+    within: std::time::Duration,
+) {
+    let update = notifications::Entity::update_many()
+        .col_expr(
+            notifications::Column::NextAllowedAt,
+            sea_orm::sea_query::Expr::value(next_allowed),
+        )
+        .filter(notifications::Column::Id.eq(id))
+        .exec(db);
+    match tokio::time::timeout(within, update).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => warn!(
+            notification_row = id,
+            error = %e,
+            "Could not record when a notification may be repeated; a repeat may be sent early"
+        ),
+        Err(_) => warn!(
+            notification_row = id,
+            limit = ?within,
+            "Recording when a notification may be repeated took too long; a repeat may be sent early"
+        ),
     }
 }
 
@@ -2757,7 +2923,7 @@ impl NotificationService {
                 &RouteQuery::for_notification(notification),
             )
             .await?;
-        let mut providers = vec![];
+        let mut providers: Vec<Box<dyn NotificationProvider>> = vec![];
         for db_provider in db_providers {
             if excluded_provider_kinds.contains(&db_provider.provider_type.as_str()) {
                 debug!(
@@ -2778,15 +2944,20 @@ impl NotificationService {
             }
         }
         if let Some(cloud) = self.temps_cloud_provider() {
-            providers.push(Box::new(cloud));
+            providers.push(Box::new(BoundedProvider {
+                provider_id: None,
+                provider_type: CLOUD_PROVIDER_TYPE.to_string(),
+                limit: CLOUD_DELIVERY_TIMEOUT,
+                inner: Box::new(cloud),
+            }));
         }
         Ok(providers)
     }
 
     /// Load only enabled `email`-type providers, initialized and ready to
     /// send. Used by the transactional email path so reset/verification
-    /// links never route to Slack/webhook providers.
-    async fn get_enabled_email_providers(&self) -> Result<Vec<EmailProvider>> {
+    /// links never route to Slack/webhook providers. Each comes with its id.
+    async fn get_enabled_email_providers(&self) -> Result<Vec<(i32, EmailProvider)>> {
         let records = notification_providers::Entity::find()
             .filter(notification_providers::Column::Enabled.eq(true))
             .filter(notification_providers::Column::ProviderType.eq("email"))
@@ -2818,7 +2989,7 @@ impl NotificationService {
                 error!("Failed to initialize email provider {}: {}", record.name, e);
                 continue;
             }
-            providers.push(config);
+            providers.push((record.id, config));
         }
         Ok(providers)
     }
@@ -3070,7 +3241,7 @@ impl NotificationService {
         })?;
         let next_allowed = Self::get_next_allowed_time(&notification.priority, previous_attempts);
         // Repeats are held back for the whole gap only once a destination
-        // accepted this one ([`Self::hold_repeats_until`]). Until then a
+        // accepted this one ([`hold_repeats_until`]). Until then a
         // short gap applies, also when every destination fails or the caller
         // gives up waiting: an alert nobody received must not keep its own
         // retry quiet for a day.
@@ -3130,46 +3301,21 @@ impl NotificationService {
             .map_err(|source| NotificationError::ProviderResolution { source })?;
         if providers.is_empty() {
             // Nothing was tried, so there is nothing to retry soon.
-            self.hold_repeats_until(inserted.id, next_allowed).await;
+            hold_repeats_until(&self.db, inserted.id, next_allowed, HOLD_REPEATS_TIMEOUT).await;
         }
-        let mut accepted = 0;
-        for provider in &providers {
-            match provider.send(&notification).await {
-                Ok(()) => {
-                    accepted += 1;
-                    if accepted == 1 {
-                        self.hold_repeats_until(inserted.id, next_allowed).await;
-                    }
-                }
-                Err(e) => error!("Failed to send notification via provider: {}", e),
-            }
-        }
+        let providers: Vec<&dyn NotificationProvider> =
+            providers.iter().map(|provider| provider.as_ref()).collect();
+        let accepted = send_to_all(
+            &providers,
+            &notification,
+            hold_repeats_until(&self.db, inserted.id, next_allowed, HOLD_REPEATS_TIMEOUT),
+        )
+        .await;
 
         Ok(Delivery::Sent {
             row: Box::new(inserted),
             accepted,
         })
-    }
-
-    /// Hold back repeats of the notification recorded as row `id` until
-    /// `next_allowed`. When this cannot be saved the short gap the row was
-    /// recorded with stays, so a repeat goes out early rather than never.
-    async fn hold_repeats_until(&self, id: i32, next_allowed: DateTime<Utc>) {
-        if let Err(e) = notifications::Entity::update_many()
-            .col_expr(
-                notifications::Column::NextAllowedAt,
-                sea_orm::sea_query::Expr::value(next_allowed),
-            )
-            .filter(notifications::Column::Id.eq(id))
-            .exec(self.db.as_ref())
-            .await
-        {
-            warn!(
-                notification_row = id,
-                error = %e,
-                "Could not record when a notification may be repeated; a repeat may be sent early"
-            );
-        }
     }
 
     pub async fn is_configured(&self) -> Result<bool> {
@@ -3491,9 +3637,13 @@ impl NotificationService {
                 Box::new(config)
             }
             "webhook" => {
-                let mut config: WebhookProvider =
+                let config: WebhookProvider =
                     serde_json::from_str(&decrypted_config).map_err(parse_error)?;
-                config.initialize(self.db.clone()).await?;
+                // Not `initialize`, which also resolves the host: every
+                // request resolves it, checks it and connects only to the
+                // addresses that passed. Doing it here too would let one
+                // stalled name server delay the other providers.
+                config.validate_method()?;
                 Box::new(config)
             }
             "cloudflare" => {
@@ -3515,7 +3665,12 @@ impl NotificationService {
                 })
             }
         };
-        Ok(provider)
+        Ok(Box::new(BoundedProvider {
+            provider_id: Some(record.id),
+            provider_type: record.provider_type.clone(),
+            limit: DELIVERY_TIMEOUT,
+            inner: provider,
+        }))
     }
 
     pub async fn get_provider(
@@ -4268,8 +4423,10 @@ impl NotificationService {
         )
         .with_severity(severity);
 
-        let mut deliveries = Vec::with_capacity(providers.len());
-        for provider in providers {
+        // Together, so the operator waits for the slowest provider and not for
+        // the sum of every one that stalls.
+        let notification = &notification;
+        let sends = providers.into_iter().map(|provider| async move {
             let (status, message) = if !provider.enabled {
                 (
                     RouteTestDeliveryStatus::SkippedDisabled,
@@ -4277,7 +4434,7 @@ impl NotificationService {
                 )
             } else {
                 match self.load_provider(&provider).await {
-                    Ok(loaded) => match loaded.send_test(&notification).await {
+                    Ok(loaded) => match loaded.send_test(notification).await {
                         Ok(_) => (RouteTestDeliveryStatus::Sent, None),
                         Err(error) => {
                             tracing::warn!(
@@ -4308,14 +4465,20 @@ impl NotificationService {
                     }
                 }
             };
-            deliveries.push(RouteTestDelivery {
+            RouteTestDelivery {
                 provider_id: provider.id,
                 provider_name: provider.name,
                 provider_type: provider.provider_type,
                 status,
                 message,
-            });
-        }
+            }
+        });
+        let mut deliveries: Vec<_> = stream::iter(sends)
+            .buffer_unordered(MAX_CONCURRENT_DELIVERIES)
+            .collect()
+            .await;
+        // Report them in the order the route lists them.
+        deliveries.sort_by_key(|delivery| delivery.provider_id);
 
         Ok(NotificationRouteTestResult {
             route_id: route.id,
@@ -4399,9 +4562,11 @@ impl CoreNotificationService for NotificationService {
             .unwrap_or_else(|| message.body.clone());
 
         // Try each email provider until one delivers. We don't fan out to
-        // all of them — a transactional message should arrive once.
+        // all of them — a transactional message should arrive once. A provider
+        // that timed out counts as failed even if it may have taken the
+        // message: a second copy is better than a reset link that never comes.
         let mut last_err: Option<NotificationError> = None;
-        for provider in &providers {
+        for (provider_id, provider) in &providers {
             match provider
                 .send_to(
                     &message.to,
@@ -4413,7 +4578,8 @@ impl CoreNotificationService for NotificationService {
             {
                 Ok(_) => return Ok(()),
                 Err(e) => {
-                    error!("Transactional email provider failed: {}", e);
+                    let e = e.for_provider(*provider_id);
+                    error!("Transactional email provider {} failed: {}", provider_id, e);
                     last_err = Some(e);
                 }
             }
@@ -4967,6 +5133,8 @@ impl NotificationPreferencesService {
 
 #[cfg(test)]
 mod provider_channel_tests;
+#[cfg(test)]
+mod timeout_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5155,7 +5323,7 @@ mod tests {
         }
     }
 
-    fn episode_row(metadata: &str) -> notifications::Model {
+    pub(super) fn episode_row(metadata: &str) -> notifications::Model {
         notifications::Model {
             id: 7,
             notification_id: "n-7".to_string(),
@@ -7473,7 +7641,7 @@ mod tests {
         let error = pinned_webhook_http_client(
             "https://127.0.0.1/services/T000/B000/SECRETTOKEN",
             SLACK_WEBHOOK_DISPLAY,
-            5,
+            HttpLimits::default(),
         )
         .await
         .expect_err("loopback must be refused");
@@ -9833,7 +10001,8 @@ mod typed_error_tests {
 
         let error = webhook_request_error(
             "Webhook request failed",
-            "http://127.0.0.1:9/hooks/SECRETPATH",
+            webhook_url_display("http://127.0.0.1:9/hooks/SECRETPATH"),
+            HttpLimits::default(),
             source,
         );
         let message = error.to_string();

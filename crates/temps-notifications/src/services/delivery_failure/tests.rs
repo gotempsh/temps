@@ -5,6 +5,7 @@
 //! that can be pointed at one, and from the typed error for the others.
 
 use super::*;
+use crate::delivery::{DeliveryTimeout, HttpLimits};
 use crate::security_events::destinations::{SecurityDeliveryAttempt, SecurityDestinationId};
 use crate::services::security_delivery::outcome_at;
 use crate::services::{
@@ -100,7 +101,8 @@ async fn a_webhook_that_could_not_be_connected_to_is_tried_again() {
 async fn a_connection_never_made_in_time_is_a_request_not_sent() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
     let url = format!("https://{}", listener.local_addr().expect("address"));
-    let client = crate::services::destination_client_builder(Duration::from_secs(1))
+    let client = HttpLimits::with_request(Duration::from_secs(1))
+        .client_builder()
         .build()
         .expect("client");
     let error = webhook(url)
@@ -235,7 +237,11 @@ async fn telegram_out_of_its_own_attempts_is_not_started_again() {
     })))
     .await;
     let error = telegram(&server)
-        .send_message(&Notification::new("t", "m"), &quick_retry())
+        .send_message(
+            &Notification::new("t", "m"),
+            &quick_retry(),
+            HttpLimits::default(),
+        )
         .await
         .expect_err("a server error");
     assert_eq!(requests(&server).await, 3, "its own attempts");
@@ -254,7 +260,11 @@ async fn telegram_asking_for_a_long_wait_is_not_asked_again() {
     })))
     .await;
     let error = telegram(&server)
-        .send_message(&Notification::new("t", "m"), &quick_retry())
+        .send_message(
+            &Notification::new("t", "m"),
+            &quick_retry(),
+            HttpLimits::default(),
+        )
         .await
         .expect_err("rate limited");
     assert_eq!(requests(&server).await, 1);
@@ -278,6 +288,41 @@ fn a_telegram_request_that_may_have_arrived_is_not_known_to_have_failed() {
         outcome_of(&request(RequestFailure::NotSent)),
         DeliveryOutcome::GaveUp
     );
+}
+
+/// Which provider ran out of time, and whether it may have the message, decide.
+#[test]
+fn a_timeout_is_sent_again_only_when_nothing_arrived_and_nobody_else_retries() {
+    let timeout = |provider_type: &str, may_have_been_delivered| {
+        NotificationError::DeliveryTimeout(DeliveryTimeout {
+            provider_id: None,
+            provider_type: provider_type.to_string(),
+            activity: "connecting to",
+            destination: "the destination".to_string(),
+            limit: Duration::from_secs(10),
+            may_have_been_delivered,
+        })
+    };
+    let providers = [
+        ("email", DeliveryOutcome::TryAgain { after: None }),
+        ("cloudflare", DeliveryOutcome::TryAgain { after: None }),
+        ("webhook", DeliveryOutcome::TryAgain { after: None }),
+        ("slack", DeliveryOutcome::TryAgain { after: None }),
+        (TELEGRAM_PROVIDER_TYPE, DeliveryOutcome::GaveUp),
+        (CLOUD_PROVIDER_TYPE, DeliveryOutcome::GaveUp),
+    ];
+    for (provider, not_sent) in providers {
+        assert_eq!(
+            outcome_of(&timeout(provider, false)),
+            not_sent,
+            "{provider}"
+        );
+        assert_eq!(
+            outcome_of(&timeout(provider, true)),
+            DeliveryOutcome::TimedOut,
+            "{provider}"
+        );
+    }
 }
 
 #[test]

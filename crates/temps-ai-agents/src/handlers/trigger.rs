@@ -19,6 +19,7 @@ use utoipa::ToSchema;
 
 use temps_authz::{permission_guard, project_access_guard, RequireAuth};
 use temps_core::audit::{AuditContext, AuditOperation};
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::RequestMetadata;
 
@@ -1099,36 +1100,63 @@ async fn invalidate_legacy_agent_token_caches(
 pub async fn save_agent_token(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<SaveAgentTokenRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
 
-    // Encrypt the token
-    let encrypted = app_state
-        .encryption_service
-        .encrypt_string(&request.token)
-        .map_err(|e| {
-            Problem::from(AgentError::EncryptionError {
-                message: format!("Failed to encrypt token: {}", e),
-            })
-        })?;
+    run_to_completion("save the Claude CLI agent token", async move {
+        store_agent_token(
+            app_state.encryption_service.as_ref(),
+            app_state.platform_config_service.as_ref(),
+            app_state.ai_service.as_ref(),
+            app_state.audit_service.as_ref(),
+            &auth,
+            &metadata,
+            &request.token,
+        )
+        .await
+    })
+    .await?;
 
-    app_state
-        .platform_config_service
+    Ok(Json(SaveAgentTokenResponse { saved: true }))
+}
+
+/// Store the Claude CLI token, stop using the old one, and record who
+/// replaced it.
+async fn store_agent_token(
+    encryption_service: &temps_core::EncryptionService,
+    platform_config_service: &temps_config::ConfigService,
+    ai_service: Option<&Arc<dyn temps_ai::AiService>>,
+    audit_service: &dyn temps_core::AuditLogger,
+    auth: &temps_authz::AuthContext,
+    metadata: &RequestMetadata,
+    token: &str,
+) -> Result<(), Problem> {
+    let encrypted = encryption_service.encrypt_string(token).map_err(|e| {
+        Problem::from(AgentError::EncryptionError {
+            message: format!("Failed to encrypt token: {}", e),
+        })
+    })?;
+    platform_config_service
         .set_legacy_agent_token(encrypted)
         .await
         .map_err(super::ai_providers::provider_credential_persist_problem)?;
-
     // Legacy settings still feed `provider_config("claude_cli")`. Make this
     // writer the same hard freshness boundary as the provider-specific route
     // so the next turn cannot reuse the old decrypted token or model catalog.
-    invalidate_legacy_agent_token_caches(
-        app_state.platform_config_service.as_ref(),
-        app_state.ai_service.as_ref(),
+    // Before the record: a slow audit store must not keep the old token in use.
+    invalidate_legacy_agent_token_caches(platform_config_service, ai_service).await;
+    super::ai_providers::write_provider_credential_audit(
+        audit_service,
+        auth,
+        metadata,
+        "claude_cli",
+        "agent_token",
+        "manual",
     )
     .await;
-
-    Ok(Json(SaveAgentTokenResponse { saved: true }))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1222,6 +1250,112 @@ mod tests {
             .await
             .expect("settings cache was invalidated");
         assert_eq!(refreshed.agent_sandbox.default_provider, "new-provider");
+    }
+
+    /// Keeps what was audited, then fails when `broken`. A record must find
+    /// the old token already `invalidated`.
+    struct RecordingAudit {
+        invalidated: Arc<AtomicBool>,
+        records: std::sync::Mutex<Vec<(String, String)>>,
+        broken: bool,
+    }
+
+    #[async_trait]
+    impl temps_core::AuditLogger for RecordingAudit {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            assert!(self.invalidated.load(Ordering::SeqCst));
+            self.records
+                .lock()
+                .unwrap()
+                .push((operation.operation_type(), operation.serialize()?));
+            if self.broken {
+                return Err(temps_core::AuditError::write(
+                    operation.operation_type(),
+                    "the audit store is down",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_the_agent_token_is_audited_without_the_token() {
+        let now = chrono::Utc::now();
+        let auth = temps_authz::AuthContext::new_session(
+            temps_entities::users::Model {
+                id: 42,
+                name: "Example user".to_string(),
+                email: "agent-token@example.test".to_string(),
+                password_hash: None,
+                email_verified: true,
+                email_verification_token: None,
+                email_verification_expires: None,
+                password_reset_token: None,
+                password_reset_expires: None,
+                must_change_password: false,
+                deleted_at: None,
+                mfa_secret: None,
+                mfa_enabled: false,
+                mfa_recovery_codes: None,
+                oidc_subject: None,
+                oidc_provider_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            temps_authz::Role::Admin,
+        );
+        let metadata = temps_core::RequestMetadata {
+            ip_address: "198.51.100.4".to_string(),
+            user_agent: "test".to_string(),
+            headers: Default::default(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://localhost".to_string(),
+            scheme: "http".to_string(),
+            host: "localhost".to_string(),
+            is_secure: false,
+        };
+        for broken in [false, true] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[settings_row("claude_cli")], [settings_row("claude_cli")]])
+                .into_connection();
+            let invalidated = Arc::new(AtomicBool::new(false));
+            let ai_service: Arc<dyn AiService> = Arc::new(InvalidationTrackingAiService {
+                invalidated: invalidated.clone(),
+            });
+            let audit = RecordingAudit {
+                invalidated,
+                records: Default::default(),
+                broken,
+            };
+            let db = Arc::new(db);
+            super::store_agent_token(
+                &temps_core::EncryptionService::new_from_password("agent-token-test"),
+                &temps_config::ConfigService::new(test_server_config(), db),
+                Some(&ai_service),
+                &audit,
+                &auth,
+                &metadata,
+                "fixture-agent-token",
+            )
+            .await
+            .expect("the token is saved whether or not it could be audited");
+
+            let records = audit.records.lock().unwrap();
+            let [(operation, body)] = records.as_slice() else {
+                panic!("expected one record, got {records:?}");
+            };
+            assert_eq!(operation, "AI_PROVIDER_CREDENTIAL_SAVED");
+            assert!(!body.contains("fixture-agent-token"), "{body}");
+            let recorded: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(recorded["context"]["user_id"], 42);
+            assert_eq!(recorded["context"]["ip_address"], "198.51.100.4");
+            assert_eq!(recorded["provider_id"], "claude_cli");
+            assert_eq!(recorded["auth_type"], "agent_token");
+        }
     }
 
     /// The column holds a digest, so the token the caller was handed still

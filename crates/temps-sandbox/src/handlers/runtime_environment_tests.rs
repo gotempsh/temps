@@ -147,6 +147,17 @@ async fn ask(auth: AuthContext, role: &'static [Permission]) -> (StatusCode, ser
             sensitive_action_authorizer: Arc::new(Allow),
             image_preparation,
         }))
+        .layer(Extension(temps_core::RequestMetadata {
+            ip_address: "198.51.100.4".to_string(),
+            user_agent: "test".to_string(),
+            headers: axum::http::HeaderMap::new(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://localhost".to_string(),
+            scheme: "http".to_string(),
+            host: "localhost".to_string(),
+            is_secure: false,
+        }))
         .layer(Extension(auth));
     let request = axum::http::Request::builder()
         .method("POST")

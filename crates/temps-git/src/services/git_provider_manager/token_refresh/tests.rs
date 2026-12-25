@@ -292,6 +292,19 @@ impl Harness {
             .unwrap();
     }
 
+    /// A user entering a new token, as the update-token route does it.
+    async fn replace_token(
+        &self,
+        replaced_by: i32,
+        token: &str,
+    ) -> Result<TokenReplacement, GitProviderManagerError> {
+        let checked = self
+            .manager
+            .check_replacement_token(replaced_by, CONNECTION_ID, token.to_string(), None)
+            .await?;
+        self.manager.store_replacement_token(checked).await
+    }
+
     /// Another process's refresh landing: new tokens in the same generation.
     async fn rotate(&self) {
         let mut row = self.row().await.into_active_model();
@@ -1129,10 +1142,7 @@ async fn replacing_the_token_through_update_token_bumps_the_generation() {
     };
     let before = h.row().await;
 
-    h.manager
-        .update_connection_token(1, CONNECTION_ID, "replacement-access".to_string(), None)
-        .await
-        .unwrap();
+    h.replace_token(1, "replacement-access").await.unwrap();
 
     let after = h.row().await;
     assert_eq!(
@@ -1174,13 +1184,9 @@ async fn an_app_given_a_token_belongs_to_whoever_entered_it() {
     app.scope = Set(GitConnectionScope::Team);
     app.update(h.db.as_ref()).await.unwrap();
 
-    let replaced = h
-        .manager
-        .update_connection_token(replacer, CONNECTION_ID, "my-token".to_string(), None)
-        .await
-        .unwrap();
+    let replaced = h.replace_token(replacer, "my-token").await.unwrap();
     assert_eq!(replaced.previous_scope, GitConnectionScope::Team);
-    assert_eq!(replaced.scope, GitConnectionScope::Personal);
+    assert_eq!(replaced.connection.scope, GitConnectionScope::Personal);
     let row = h.row().await;
     assert_eq!(row.scope, GitConnectionScope::Personal);
     assert_eq!(row.owner_id(), Some(replacer));
@@ -1189,12 +1195,8 @@ async fn an_app_given_a_token_belongs_to_whoever_entered_it() {
     let mut shared: git_provider_connections::ActiveModel = row.into();
     shared.scope = Set(GitConnectionScope::Team);
     shared.update(h.db.as_ref()).await.unwrap();
-    let rotated = h
-        .manager
-        .update_connection_token(replacer + 1, CONNECTION_ID, "rotated".to_string(), None)
-        .await
-        .unwrap();
-    assert_eq!(rotated.previous_scope, rotated.scope);
+    let rotated = h.replace_token(replacer + 1, "rotated").await.unwrap();
+    assert_eq!(rotated.previous_scope, rotated.connection.scope);
     let row = h.row().await;
     assert_eq!(row.scope, GitConnectionScope::Team);
     assert_eq!(row.owner_id(), Some(replacer), "a rotation keeps the owner");
@@ -1214,13 +1216,9 @@ async fn a_connection_nobody_owns_is_taken_over_by_entering_a_token() {
         ownerless.scope = Set(scope);
         ownerless.update(h.db.as_ref()).await.unwrap();
 
-        let replaced = h
-            .manager
-            .update_connection_token(person, CONNECTION_ID, "my-token".to_string(), None)
-            .await
-            .unwrap();
+        let replaced = h.replace_token(person, "my-token").await.unwrap();
         assert_eq!(replaced.previous_scope, scope);
-        assert_eq!(replaced.scope, GitConnectionScope::Personal);
+        assert_eq!(replaced.connection.scope, GitConnectionScope::Personal);
         let row = h.row().await;
         assert_eq!(row.owner_id(), Some(person));
         assert_eq!(row.scope, GitConnectionScope::Personal);
@@ -1243,22 +1241,18 @@ async fn replacing_a_token_reports_the_scope_it_found_when_writing() {
         is_admin: false,
     };
 
-    let (replaced, ()) = tokio::join!(
+    let (replaced, ()) = tokio::join!(h.replace_token(owner, "rotated"), async {
+        h.wait_for_user_calls(1).await;
         h.manager
-            .update_connection_token(owner, CONNECTION_ID, "rotated".to_string(), None),
-        async {
-            h.wait_for_user_calls(1).await;
-            h.manager
-                .set_connection_scope(changer, CONNECTION_ID, GitConnectionScope::Team)
-                .await
-                .unwrap();
-            gate.add_permits(1);
-        }
-    );
+            .set_connection_scope(changer, CONNECTION_ID, GitConnectionScope::Team)
+            .await
+            .unwrap();
+        gate.add_permits(1);
+    });
 
     let replaced = replaced.unwrap();
     assert_eq!(replaced.previous_scope, GitConnectionScope::Team);
-    assert_eq!(replaced.scope, GitConnectionScope::Team);
+    assert_eq!(replaced.connection.scope, GitConnectionScope::Team);
     assert_eq!(h.row().await.scope, GitConnectionScope::Team);
 }
 
@@ -1314,12 +1308,10 @@ async fn token_updates_from_the_same_read_each_move_the_generation() {
     let before = h.row().await.credential_generation;
     let gate = h.gate_user_route();
 
-    let update = |token: &'static str| {
-        h.manager
-            .update_connection_token(1, CONNECTION_ID, token.to_string(), None)
-    };
-    let (first, second, refresh_started_from) =
-        tokio::join!(update("first-access"), update("second-access"), async {
+    let (first, second, refresh_started_from) = tokio::join!(
+        h.replace_token(1, "first-access"),
+        h.replace_token(1, "second-access"),
+        async {
             h.wait_for_user_calls(2).await;
             gate.add_permits(1);
             let row = loop {
@@ -1331,7 +1323,8 @@ async fn token_updates_from_the_same_read_each_move_the_generation() {
             };
             gate.add_permits(1);
             row
-        });
+        }
+    );
     first.unwrap();
     second.unwrap();
 
@@ -1357,18 +1350,14 @@ async fn a_connection_deleted_during_validation_is_named_in_the_error() {
     };
     let gate = h.gate_user_route();
 
-    let (result, ()) = tokio::join!(
-        h.manager
-            .update_connection_token(1, CONNECTION_ID, "orphan-access".to_string(), None),
-        async {
-            h.wait_for_user_calls(1).await;
-            git_provider_connections::Entity::delete_by_id(CONNECTION_ID)
-                .exec(h.db.as_ref())
-                .await
-                .unwrap();
-            gate.add_permits(1);
-        }
-    );
+    let (result, ()) = tokio::join!(h.replace_token(1, "orphan-access"), async {
+        h.wait_for_user_calls(1).await;
+        git_provider_connections::Entity::delete_by_id(CONNECTION_ID)
+            .exec(h.db.as_ref())
+            .await
+            .unwrap();
+        gate.add_permits(1);
+    });
 
     assert!(matches!(
         &result,

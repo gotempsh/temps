@@ -110,6 +110,13 @@ struct StoppedStack {
     changed_volumes: Vec<ChangedVolume>,
 }
 
+impl StoppedStack {
+    fn had(&self, container: &ContainerSummary) -> bool {
+        let id = container.id.as_ref();
+        id.is_some_and(|id| self.containers.contains_key(id))
+    }
+}
+
 impl ComposeExecutor {
     /// The project's containers, running or not, in the order they were
     /// created.
@@ -376,6 +383,27 @@ impl ComposeExecutor {
         let only_lost = failures.len() == lost_reasons;
         let command = if only_lost { String::new() } else { command };
         stopped(failures.join("; "), command)
+    }
+
+    /// The containers of the stack that was stopped for `generation`, without
+    /// those of the new one that could not be removed. When what was stopped is
+    /// not known, any of them may belong to it.
+    pub(super) async fn containers_of_previous_stack(
+        &self,
+        project_name: &str,
+        generation: &str,
+    ) -> Result<Vec<ContainerSummary>, ComposeError> {
+        let mut containers = self.project_containers(project_name).await?;
+        match self.read_stopped(project_name).await {
+            Ok(Some(stack)) if stack.generation == generation => {
+                containers.retain(|container| stack.had(container));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(project = %project_name, %error, "Cannot tell the containers of the previous Compose stack from those of the failed deployment");
+            }
+        }
+        Ok(containers)
     }
 
     /// The containers of the new stack, if they can be given up for the old
@@ -755,6 +783,69 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A Docker API that answers every request with `body`.
+    async fn docker_answering(body: String) -> bollard::Docker {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        bollard::Docker::connect_with_http(&url, 5, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    /// A container of the failed deployment that could not be removed does not
+    /// keep the providers only that deployment had.
+    #[tokio::test]
+    async fn only_the_previous_stack_keeps_its_providers() {
+        let of = |id: &str, provider: &str| {
+            serde_json::json!({
+                "Id": id,
+                "Labels": {
+                    "com.docker.compose.service": "app",
+                    "com.docker.compose.project.working_dir": "/checkout",
+                    "com.docker.compose.project.config_files": "/prepared/docker-compose.yml",
+                    (super::super::stop_hooks::ON_STOP_LABEL): serde_json::json!({
+                        "service": {},
+                        "providers": {provider: {"provider": {"type": "model"}}},
+                    }).to_string(),
+                },
+            })
+        };
+        let containers = serde_json::json!([of("old", "shared"), of("new", "added")]);
+        let docker = docker_answering(containers.to_string()).await;
+        let data_dir = tempfile::tempdir().unwrap();
+        let executor =
+            ComposeExecutor::new(std::sync::Arc::new(docker), data_dir.path().to_path_buf());
+        let stack = StoppedStack {
+            generation: "generation".to_string(),
+            containers: BTreeMap::from([("old".to_string(), BTreeMap::new())]),
+            running: Vec::new(),
+            changed_volumes: Vec::new(),
+        };
+        executor.write_stopped("temps-1-2", &stack).await.unwrap();
+
+        let in_use = async |generation: &str| -> Vec<String> {
+            let in_use = executor.providers_in_use("temps-1-2", generation).await;
+            let mut names: Vec<String> = in_use.unwrap().unwrap().keys().cloned().collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(in_use("generation").await, ["shared"]);
+        // Stopped for some other deployment: which are its containers is not
+        // known, and none of them may lose a provider.
+        assert_eq!(in_use("another").await, ["added", "shared"]);
     }
 
     fn container(service: &str, state: State, depends_on: &str) -> ContainerSummary {
