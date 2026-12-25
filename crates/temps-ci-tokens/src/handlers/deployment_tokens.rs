@@ -791,6 +791,20 @@ mod tests {
         }
     }
 
+    fn metadata() -> RequestMetadata {
+        RequestMetadata {
+            ip_address: "192.0.2.1".to_string(),
+            user_agent: "test".to_string(),
+            headers: Default::default(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://localhost".to_string(),
+            scheme: "http".to_string(),
+            host: "localhost".to_string(),
+            is_secure: false,
+        }
+    }
+
     /// Asks for the second factor before the one action it expects.
     struct AskFirst(SensitiveAction);
 
@@ -834,6 +848,7 @@ mod tests {
         let response = create_deployment_token(
             RequireAuth(auth_with(Role::Admin)),
             State(state),
+            Extension(metadata()),
             Path(5),
             Json(request),
         )
@@ -952,6 +967,7 @@ mod tests {
             let response = update_deployment_token(
                 RequireAuth(auth_with(Role::Admin)),
                 State(state),
+                Extension(metadata()),
                 Path((5, 9)),
                 Json(request),
             )
@@ -1023,6 +1039,7 @@ mod tests {
         let response = update_deployment_token(
             RequireAuth(auth_with(Role::Admin)),
             State(state),
+            Extension(metadata()),
             Path((5, 9)),
             Json(UpdateDeploymentTokenRequest {
                 is_active: Some(true),
