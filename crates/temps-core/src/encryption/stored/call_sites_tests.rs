@@ -97,6 +97,10 @@ const WRITERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "temps-ci-tokens/src/services/deployment_token_service/api_access.rs",
+        &["deployment_tokens.encrypted_token"],
+    ),
+    (
         "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
         &["deployment_tokens.encrypted_token"],
     ),
