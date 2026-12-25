@@ -60,23 +60,24 @@ impl ContainerAccessAudit {
         self.node_id = container.node_id;
     }
 
-    /// Write down how the request ended. A record that cannot be written is
-    /// logged and changes nothing for the caller.
-    pub(super) async fn write<T>(mut self, logger: &dyn AuditLogger, result: &Result<T, Problem>) {
-        self.outcome = match result {
-            Ok(_) => ContainerAccessOutcome::Allowed,
+    /// Write down how the request ended: with `problem`, or as it was asked.
+    /// A record that cannot be written is logged and changes nothing for the
+    /// caller.
+    pub(super) async fn write(mut self, logger: &dyn AuditLogger, problem: Option<&Problem>) {
+        self.outcome = match problem {
+            None => ContainerAccessOutcome::Allowed,
             // Once the runtime has the request, only a 403 says that nothing
             // ran: the node's own host policy refused it.
-            Err(problem) if self.reached_container => match problem.status_code {
+            Some(problem) if self.reached_container => match problem.status_code {
                 StatusCode::FORBIDDEN => ContainerAccessOutcome::Refused,
                 _ => ContainerAccessOutcome::Failed,
             },
-            Err(problem) if problem.status_code.is_client_error() => {
+            Some(problem) if problem.status_code.is_client_error() => {
                 ContainerAccessOutcome::Refused
             }
-            Err(_) => ContainerAccessOutcome::Failed,
+            Some(_) => ContainerAccessOutcome::Failed,
         };
-        self.reason = result.as_ref().err().map(|problem| {
+        self.reason = problem.map(|problem| {
             problem
                 .body
                 .get("title")

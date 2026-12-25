@@ -132,7 +132,8 @@ pub enum ContainerAccessKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerAccessOutcome {
-    /// The command ran, or the terminal was opened.
+    /// The command ran, or the terminal was opened: its shell was started,
+    /// or the worker the container runs on accepted the terminal.
     Allowed,
     /// The request was turned down and nothing ran in the container.
     Refused,

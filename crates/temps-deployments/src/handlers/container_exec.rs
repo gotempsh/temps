@@ -254,6 +254,11 @@ async fn run_command(
     timeout_seconds: u64,
     record: &mut ContainerAccessAudit,
 ) -> Result<ContainerExecResult, Problem> {
+    if command.is_empty() {
+        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title("Invalid Command")
+            .with_detail("Command cannot be empty"));
+    }
     let container = verify_container_exec_access(state, auth, container_id, record).await?;
     let operations = state
         .deployment_service
@@ -320,12 +325,6 @@ pub async fn exec_command(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ContainersExec);
 
-    if request.command.is_empty() {
-        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Command")
-            .with_detail("Command cannot be empty"));
-    }
-
     let timeout = std::cmp::min(request.timeout_seconds.unwrap_or(30), 300);
     let mut record = ContainerAccessAudit::requested(
         ContainerAccessKind::Command,
@@ -358,7 +357,9 @@ pub async fn exec_command(
                     "Container exec completed"
                 );
             }
-            record.write(state.audit_service.as_ref(), &result).await;
+            record
+                .write(state.audit_service.as_ref(), result.as_ref().err())
+                .await;
             result
         },
     )
@@ -407,7 +408,8 @@ pub async fn container_terminal(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Problem> {
-    validate_websocket_origin(&headers)?;
+    // Checked before any work; a refusal is recorded below like any other.
+    let origin = validate_websocket_origin(&headers);
     permission_guard!(auth, ContainersExec);
 
     let mut record = ContainerAccessAudit::requested(
@@ -425,7 +427,10 @@ pub async fn container_terminal(
     let terminal = run_to_completion(
         format!("open a terminal in container {}", record.container_id),
         async move {
-            let result = open_terminal(&state, &auth, container_id, &mut record).await;
+            let result = match origin {
+                Ok(()) => open_terminal(&state, &auth, container_id, &mut record).await,
+                Err(problem) => Err(problem),
+            };
             if result.is_ok() {
                 info!(
                     container_id = %record.container_id,
@@ -434,7 +439,9 @@ pub async fn container_terminal(
                     "Terminal session opened"
                 );
             }
-            record.write(state.audit_service.as_ref(), &result).await;
+            record
+                .write(state.audit_service.as_ref(), result.as_ref().err())
+                .await;
             result
         },
     )
@@ -468,7 +475,7 @@ mod tests {
         let body_start = start + source[start..].find(") -> ").unwrap_or(0);
         let body = &source[body_start..];
         let check = body
-            .find("validate_websocket_origin(&headers)?")
+            .find("validate_websocket_origin(&headers)")
             .unwrap_or_else(|| panic!("{name} must call validate_websocket_origin"));
         let first_await = body.find(".await").unwrap_or(usize::MAX);
         assert!(
@@ -549,6 +556,9 @@ mod tests {
         request
             .extensions_mut()
             .insert(crate::handlers::deployments::tests::create_test_auth_context());
+        request
+            .extensions_mut()
+            .insert(super::audit_tests::metadata());
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

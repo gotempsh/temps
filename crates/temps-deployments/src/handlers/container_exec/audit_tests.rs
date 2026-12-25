@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::StreamExt;
 use sea_orm::{DatabaseBackend, MockDatabase, Value as DbValue};
 use serde_json::{json, Value};
 use temps_auth::{AuthContext, Permission, Role};
@@ -340,6 +341,8 @@ enum Daemon {
     Runs(Arc<Semaphore>),
     /// Cannot create it, with an answer that quotes the command.
     QuotesTheCommand,
+    /// Creates it and cannot start it.
+    CannotStart,
 }
 
 impl Daemon {
@@ -376,6 +379,10 @@ impl Daemon {
                     json!({ "message": format!("exec: \"migrate {ARGUMENT}\": not found") }),
                 );
             }
+            Self::CannotStart if line.contains("/start") => {
+                return http_answer("400 Bad Request", json!({ "message": "no shell" }));
+            }
+            Self::CannotStart => return http_answer("201 Created", json!({ "Id": "exec-1" })),
             Self::Runs(permits) => permits,
         };
         if line.contains("/start") {
@@ -488,7 +495,17 @@ async fn an_opened_terminal_is_recorded() {
     setup.auth = AuthContext::new_session(user(), Role::Admin);
     let server = setup.serve().await;
 
-    assert_eq!(server.open_terminal().await, 101);
+    let url = server.url("ws", CONTAINER_ID, "terminal");
+    let (mut terminal, response) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("the terminal opens");
+    assert_eq!(response.status().as_u16(), 101);
+    let shown = tokio::time::timeout(Duration::from_secs(10), terminal.next())
+        .await
+        .expect("output arrives")
+        .expect("the terminal is open")
+        .expect("a message");
+    assert_eq!(shown.into_data(), OUTPUT.as_bytes());
 
     let (kind, record) = server.record();
     assert_eq!(kind, "CONTAINER_TERMINAL");
@@ -595,6 +612,64 @@ async fn a_failed_command_is_recorded_without_the_runtimes_message() {
     assert_eq!(record["outcome"], "failed", "{record}");
     assert_eq!(record["reached_container"], true, "{record}");
     assert_eq!(record["reason"], "Container Operation Failed", "{record}");
+}
+
+/// A terminal is opened once its shell runs: one that cannot be created or
+/// started is an HTTP answer, and a failed record.
+#[tokio::test]
+async fn a_terminal_without_a_shell_is_an_error_and_recorded_as_failed() {
+    for daemon in [Daemon::QuotesTheCommand, Daemon::CannotStart] {
+        let server = Setup::new(daemon.start().await).serve().await;
+
+        assert_eq!(server.open_terminal().await, 500);
+
+        let (kind, record) = server.record();
+        assert_eq!(kind, "CONTAINER_TERMINAL");
+        assert_eq!(record["outcome"], "failed", "{record}");
+        assert_eq!(record["reached_container"], true, "{record}");
+        assert_eq!(record["reason"], "Container Operation Failed", "{record}");
+    }
+}
+
+/// What is refused before the container is looked up is recorded as well.
+#[tokio::test]
+async fn an_empty_command_and_a_foreign_origin_are_recorded_as_refused() {
+    let server = Setup::new(Daemon::runs().start().await).serve().await;
+    let response = reqwest::Client::new()
+        .post(server.url("http", CONTAINER_ID, "exec"))
+        .json(&json!({ "command": [] }))
+        .send()
+        .await
+        .expect("answer");
+    assert_eq!(response.status().as_u16(), 400);
+    let (kind, record) = server.record();
+    assert_eq!(kind, "CONTAINER_COMMAND");
+    assert_eq!(record["outcome"], "refused", "{record}");
+    assert_eq!(record["reason"], "Invalid Command", "{record}");
+
+    let server = Setup::new(Daemon::runs().start().await).serve().await;
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(server.url(
+            "ws",
+            CONTAINER_ID,
+            "terminal",
+        ))
+        .expect("request");
+    request.headers_mut().insert(
+        "origin",
+        "https://other.example.test".parse().expect("origin"),
+    );
+    let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+        tokio_tungstenite::connect_async(request).await
+    else {
+        panic!("a terminal for another origin must be refused");
+    };
+    assert_eq!(response.status().as_u16(), 403);
+    let (kind, record) = server.record();
+    assert_eq!(kind, "CONTAINER_TERMINAL");
+    assert_eq!(record["outcome"], "refused", "{record}");
+    assert_eq!(record["reached_container"], false, "{record}");
+    assert_eq!(record["container_id"], CONTAINER_ID, "{record}");
 }
 
 #[tokio::test]
