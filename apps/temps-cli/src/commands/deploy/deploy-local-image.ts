@@ -593,7 +593,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
       didBuild = true
     } catch (err) {
       if (!quiet) newline()
-      warning('Docker build failed')
+      failure('Docker build failed')
       if (err instanceof Error) {
         warning(err.message)
       }

@@ -181,17 +181,17 @@ bunx @temps-sdk/cli --help
 Trigger a deployment for a specific branch, tag, or commit:
 
 ```bash
-# Deploy the current branch
-temps deploy git --project my-app --environment production
+# Deploy the project's main branch and wait for the result
+temps deploy --project my-app --environment production --yes
+
+# Deploy another branch
+temps deploy --project my-app --environment production --branch release --yes
 
 # Deploy a specific commit
-temps deploy git --project my-app --environment production --commit abc123
+temps deploy --project my-app --environment production --commit abc123 --yes
 
-# Deploy a tag
-temps deploy git --project my-app --environment production --tag v1.2.3
-
-# Wait for deployment to complete (with timeout)
-temps deploy git --project my-app --environment production --wait --timeout 300
+# Start the deployment without waiting for it
+temps deploy --project my-app --environment production --no-wait --yes
 ```
 
 ### Deploy a pre-built image
@@ -199,11 +199,11 @@ temps deploy git --project my-app --environment production --wait --timeout 300
 If your CI builds a Docker image, deploy it directly without rebuilding on Temps:
 
 ```bash
-temps deploy image \
+temps deploy:image \
   --image ghcr.io/your-org/your-app:latest \
   --project my-app \
   --environment production \
-  --wait
+  --yes
 ```
 
 ### Deploy static files
@@ -211,10 +211,11 @@ temps deploy image \
 Upload static files from your CI build output:
 
 ```bash
-temps deploy static \
+temps deploy:static \
   --path ./dist \
   --project my-app \
-  --environment production
+  --environment production \
+  --yes
 ```
 
 ### Authentication
@@ -229,20 +230,20 @@ export TEMPS_API_TOKEN=your-api-token
 An API key limited to one project may not look the project up by name, and one limited to one environment may not look up the environment either. Pass numeric IDs instead. To deploy an image or static files with a key limited to one environment:
 
 ```bash
-temps deploy image \
+temps deploy:image \
   --image ghcr.io/your-org/your-app:latest \
   --project 7 \
   --environment-id 9 \
-  --wait
+  --yes
 ```
 
-`--wait` also needs the `deployments:read` permission.
+The command waits for the deployment to finish, which also needs the `deployments:read` permission. Pass `--no-wait` to only start it.
 
 ### Exit codes
 
 | Code | Meaning |
 |------|---------|
-| `0` | The deployment succeeded, or was started without `--wait` |
+| `0` | The deployment succeeded, or was started with `--no-wait` |
 | `1` | It failed or timed out, or it was never started |
 | `3` | It was started, but its status could not be read, so its outcome is unknown. It may still succeed: check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment |
 

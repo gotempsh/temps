@@ -8,9 +8,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { registerDeployCommands } from './index.js'
 import { runWithApi, type MockRoute, type MockRun } from '../../lib/mock-api.js'
 
@@ -211,6 +211,42 @@ describe('a deployment that was started and cannot be followed', () => {
     const background = await run([...args, '--no-wait'], routes)
     expect(background.requests).not.toContain('GET /projects/7/deployments/42')
     expect(background.exitCode).toBe(0)
+  })
+
+  test('deploy:local-image exits 3 too, 1 when the deployment failed, and 1 when the build did', async () => {
+    const bin = join(site, 'bin')
+    await mkdir(bin, { recursive: true })
+    // The only things the command asks Docker for. A real `docker` is never run.
+    await writeFile(
+      join(bin, 'docker'),
+      '#!/bin/sh\ncase "$1" in\n  build) echo "no such base image" >&2; exit 1 ;;\n  image) echo 5 ;;\n  save) printf image ;;\n  *) exit 64 ;;\nesac\n',
+      { mode: 0o755 },
+    )
+    const upload = 'POST /projects/7/environments/9/deploy/image-upload'
+    const deployed = (status: MockRoute) =>
+      confined({ [upload]: { id: 42, slug: 'd-42' }, 'GET /projects/7/deployments/42': status })
+    const target = ['--yes', '-p', '7', '--environment-id', '9']
+    const existing = ['deploy:local-image', '--image', 'shop:local', '--no-build', ...target]
+    const path = process.env.PATH
+    process.env.PATH = `${bin}${delimiter}${path}`
+    try {
+      const refused = await run(existing, deployed(outOfScope))
+      expect(refused.error).toBeUndefined()
+      expect(deploys(refused)).toHaveLength(1)
+      expect(refused.exitCode).toBe(3)
+      expect((await run(existing, deployed({ id: 42, status: 'failed' }))).exitCode).toBe(1)
+      expect((await run(existing, deployed({ id: 42, status: 'completed' }))).exitCode).toBe(0)
+
+      await writeFile(join(site, 'Dockerfile'), 'FROM missing\n')
+      const build = ['deploy:local-image', '--dockerfile', join(site, 'Dockerfile'), '--context', site, ...target]
+      const unbuilt = await run(build, deployed({ id: 42, status: 'completed' }))
+      expect(unbuilt.stdout + unbuilt.stderr).toContain('Docker build failed')
+      expect(unbuilt.stdout + unbuilt.stderr).toContain('no such base image')
+      expect(deploys(unbuilt)).toEqual([])
+      expect(unbuilt.exitCode).toBe(1)
+    } finally {
+      process.env.PATH = path
+    }
   })
 
   test('drop exits 3 too, and keeps the project it created', async () => {
