@@ -132,35 +132,6 @@ pub(crate) fn describe_reuse(reused: &ReusedBuild) -> String {
     )
 }
 
-/// How the lines above name a deployment, before its ID.
-const NAMED_DEPLOYMENT: &str = "deployment #";
-
-/// `log` for a reader confined to the environment of `deployment_id`.
-///
-/// The lines above name the deployment that built the same thing. It can be
-/// of another environment, and the line does not say of which, so such a
-/// reader is only told that it was another deployment.
-pub(crate) fn without_other_deployments(log: &str, deployment_id: i32) -> String {
-    let own = deployment_id.to_string();
-    let mut text = String::with_capacity(log.len());
-    let mut rest = log;
-    while let Some(start) = rest.find(NAMED_DEPLOYMENT) {
-        let (before, named) = rest.split_at(start);
-        let id = &named[NAMED_DEPLOYMENT.len()..];
-        let id = &id[..id.find(|c: char| !c.is_ascii_digit()).unwrap_or(id.len())];
-        let (named, after) = named.split_at(NAMED_DEPLOYMENT.len() + id.len());
-        text.push_str(before);
-        text.push_str(if id.is_empty() || id == own {
-            named
-        } else {
-            "another deployment"
-        });
-        rest = after;
-    }
-    text.push_str(rest);
-    text
-}
-
 /// Logs admission events to the build log.
 struct BuildLogObserver<'a> {
     job: &'a BuildImageJob,
@@ -658,25 +629,10 @@ mod tests {
         }
         for line in &lines {
             assert!(line.contains("41"), "names the other deployment: {line}");
-            let shown = without_other_deployments(line, 42);
+            let shown = OtherDeployments::of(42, &[]).unnamed_in(line);
             assert!(!shown.contains("41"), "{shown}");
             assert!(shown.contains("another deployment"), "{shown}");
         }
-        // The whole log, line by line, with nothing else touched.
-        let log = format!(
-            "Step 1 of 41\nópera deployment #42 deployment #\n{}\nTearing down deployment 40\n",
-            lines.join("\n")
-        );
-        let shown = without_other_deployments(&log, 42);
-        assert!(shown.starts_with("Step 1 of 41\nópera deployment #42 deployment #\n"));
-        assert!(shown.ends_with("\nTearing down deployment 40\n"));
-        assert_eq!(shown.lines().count(), log.lines().count());
-        assert!(!shown.contains("#41"));
-        // The end of the log can cut an ID off.
-        assert_eq!(
-            without_other_deployments("see deployment #41", 4),
-            "see another deployment"
-        );
     }
 
     #[test]

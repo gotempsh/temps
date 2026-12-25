@@ -804,9 +804,12 @@ impl DeploymentJobResponse {
     /// describe where the image came from (the deployment that built it, the
     /// nodes that hold it), which can be another environment's, so they are
     /// left out as a whole rather than by a list of names that can go stale.
-    pub(crate) fn for_one_environment(self) -> Self {
+    /// Its texts can name the image, and with it that deployment.
+    pub(crate) fn for_one_environment(self, others: &crate::jobs::OtherDeployments) -> Self {
         Self {
             outputs: None,
+            description: self.description.map(|text| others.unnamed_in(&text)),
+            error_message: self.error_message.map(|text| others.unnamed_in(&text)),
             ..self
         }
     }

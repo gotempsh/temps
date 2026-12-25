@@ -655,7 +655,20 @@ pub async fn get_deployment(
         .deployment_service
         .get_deployment(project_id, deployment_id, auth.api_key_environment())
         .await?;
-    let response = deployment_response_with_service_urls(&state, project_id, deployment).await?;
+    let mut response =
+        deployment_response_with_service_urls(&state, project_id, deployment).await?;
+    if auth.api_key_environment().is_some() {
+        if let Some(reason) = response.cancelled_reason.take() {
+            // The reason can name the image, whose tag can name another
+            // environment's deployment.
+            let jobs = state
+                .deployment_service
+                .get_deployment_jobs(project_id, deployment_id, auth.api_key_environment())
+                .await?;
+            let others = crate::jobs::OtherDeployments::of(deployment_id, &jobs);
+            response.cancelled_reason = Some(others.unnamed_in(&reason));
+        }
+    }
     Ok(Json(response).into_response())
 }
 
@@ -1808,13 +1821,19 @@ pub async fn get_deployment_jobs(
         .await?;
 
     let total = jobs.len();
-    let mut job_responses: Vec<DeploymentJobResponse> = jobs.into_iter().map(Into::into).collect();
-    if auth.api_key_environment().is_some() {
-        job_responses = job_responses
-            .into_iter()
-            .map(DeploymentJobResponse::for_one_environment)
-            .collect();
-    }
+    let others = auth
+        .api_key_environment()
+        .map(|_| crate::jobs::OtherDeployments::of(deployment_id, &jobs));
+    let job_responses: Vec<DeploymentJobResponse> = jobs
+        .into_iter()
+        .map(|job| {
+            let job = DeploymentJobResponse::from(job);
+            match &others {
+                Some(others) => job.for_one_environment(others),
+                None => job,
+            }
+        })
+        .collect();
 
     Ok(Json(DeploymentJobsResponse {
         jobs: job_responses,
@@ -1887,7 +1906,7 @@ pub async fn get_deployment_job_logs(
         Err(error) => job_logs_read_failure(&job_id, deployment_id, &job.status, &error)?,
     };
     let log_content = match auth.api_key_environment() {
-        Some(_) => crate::jobs::build_image::without_other_deployments(&log_content, deployment_id),
+        Some(_) => crate::jobs::OtherDeployments::of(deployment_id, &jobs).unnamed_in(&log_content),
         None => log_content,
     };
 
@@ -5231,7 +5250,10 @@ pub(crate) mod tests {
     ) -> Arc<AppState> {
         let log_service = Arc::new(LogService::new(temp_dir.clone()));
         let docker = Arc::new(
-            bollard::Docker::connect_with_local_defaults().expect("Failed to connect to Docker"),
+            // Without a local socket, a client that only fails when used.
+            bollard::Docker::connect_with_local_defaults()
+                .or_else(|_| bollard::Docker::connect_with_http_defaults())
+                .expect("Failed to create a Docker client"),
         );
         let docker_handle = Arc::new(temps_core::DockerHandle::available(docker.clone()));
         let docker_log_service = Arc::new(DockerLogService::new(docker_handle.clone()));

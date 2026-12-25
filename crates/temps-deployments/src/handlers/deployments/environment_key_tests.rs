@@ -29,14 +29,8 @@ struct Fixture {
     sibling_environment: i32,
     own: i32,
     sibling: i32,
-    logs: std::path::PathBuf,
+    _logs: tempfile::TempDir,
     _database: TestDatabase,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.logs);
-    }
 }
 
 struct Answer {
@@ -68,7 +62,8 @@ async fn environment(db: &DatabaseConnection, project: i32, name: &str) -> i32 {
     .id
 }
 
-/// A deployment with one job whose log and outputs name deployment `built_by`.
+/// A deployment that failed, with one job, on an image that deployment
+/// `built_by` built: its reason and the job's texts, outputs and log name it.
 async fn deployment(
     db: &DatabaseConnection,
     logs: &std::path::Path,
@@ -80,7 +75,8 @@ async fn deployment(
         project_id: Set(project),
         environment_id: Set(environment),
         slug: Set(format!("deployment-{}", uuid::Uuid::new_v4())),
-        state: Set("deployed".to_string()),
+        state: Set("failed".to_string()),
+        cancelled_reason: Set(Some(format!("cannot run temps-shop:{built_by}"))),
         metadata: Set(Some(Default::default())),
         ..Default::default()
     }
@@ -94,7 +90,9 @@ async fn deployment(
         job_type: Set("BuildImageJob".to_string()),
         name: Set("Build Image".to_string()),
         log_id: Set(format!("log-{id}")),
-        status: Set(JobStatus::Success),
+        description: Set(Some(format!("Promote: deploy image temps-shop:{built_by}"))),
+        error_message: Set(Some(format!("cannot run temps-shop:{built_by}"))),
+        status: Set(JobStatus::Failure),
         outputs: Set(Some(
             serde_json::json!({ "reused_image_from_deployment_id": built_by }),
         )),
@@ -105,22 +103,29 @@ async fn deployment(
     .expect("insert job");
     std::fs::write(
         logs.join(format!("log-{id}.log")),
-        format!("log of {id}\nReused image from deployment #{built_by} of this project\n"),
+        format!(
+            "log of {id}\nReused image from deployment #{built_by} of this project\n\
+             Starting temps-shop:{built_by}\n"
+        ),
     )
     .expect("write log");
     id
 }
 
-/// One project with two environments and a deployment in each; `None`
-/// without a test database, which needs Docker.
+/// One project with two environments and a deployment in each; `None` where
+/// there is no container runtime to run the test database in. Any other
+/// failure to set it up fails the test.
 async fn fixture() -> Option<Fixture> {
-    let Ok(database) = TestDatabase::with_migrations().await else {
-        println!("Skipping environment key route test: no test database");
-        return None;
+    let database = match TestDatabase::with_migrations().await {
+        Ok(database) => database,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Skipping environment key route test: {error}");
+            return None;
+        }
+        Err(error) => panic!("set up the test database: {error:#}"),
     };
     let db: Arc<DatabaseConnection> = database.connection_arc();
-    let logs = std::env::temp_dir().join(format!("test_env_key_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&logs).expect("create log directory");
+    let logs = tempfile::tempdir().expect("create log directory");
     let project = projects::ActiveModel {
         name: Set("Shop".to_string()),
         slug: Set("shop".to_string()),
@@ -137,9 +142,9 @@ async fn fixture() -> Option<Fixture> {
     .id;
     let own_environment = environment(&db, project, "staging").await;
     let sibling_environment = environment(&db, project, "production").await;
-    let sibling = deployment(&db, &logs, project, sibling_environment, MISSING).await;
-    let own = deployment(&db, &logs, project, own_environment, sibling).await;
-    let state = create_test_app_state_for_http(db, logs.clone()).await;
+    let sibling = deployment(&db, logs.path(), project, sibling_environment, MISSING).await;
+    let own = deployment(&db, logs.path(), project, own_environment, sibling).await;
+    let state = create_test_app_state_for_http(db, logs.path().to_path_buf()).await;
     Some(Fixture {
         app: super::configure_routes().with_state(state),
         project,
@@ -147,7 +152,7 @@ async fn fixture() -> Option<Fixture> {
         sibling_environment,
         own,
         sibling,
-        logs,
+        _logs: logs,
         _database: database,
     })
 }
@@ -236,19 +241,28 @@ async fn an_environment_key_reads_its_own_deployment_and_nothing_of_a_sibling() 
     assert_eq!(answer.json()["id"], fixture.own);
     assert_eq!(answer.json()["environment_id"], fixture.environment);
     assert!(!answer.body.contains("production"), "{}", answer.body);
+    let unnamed = "cannot run [another deployment's image]";
+    assert_eq!(answer.json()["cancelled_reason"], unnamed);
 
     let answer = fixture.send(&key, Method::GET, &jobs).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert_eq!(answer.json()["total"], 1);
     assert_eq!(answer.json()["jobs"][0]["job_id"], "build_image");
-    assert!(answer.json()["jobs"][0]["outputs"].is_null());
+    let job = &answer.json()["jobs"][0];
+    assert!(job["outputs"].is_null());
+    assert_eq!(
+        job["description"],
+        "Promote: deploy image [another deployment's image]"
+    );
+    assert_eq!(job["error_message"], unnamed);
 
     let answer = fixture.send(&key, Method::GET, &logs).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert_eq!(
         answer.body,
         format!(
-            "log of {}\nReused image from another deployment of this project\n",
+            "log of {}\nReused image from another deployment of this project\n\
+             Starting [another deployment's image]\n",
             fixture.own
         )
     );
@@ -380,6 +394,8 @@ async fn project_keys_and_sessions_read_every_environment_as_before() {
             let answer = fixture.send(&auth, Method::GET, &deployment).await;
             assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
             assert_eq!(answer.json()["environment_id"], environment);
+            let reason = answer.json()["cancelled_reason"].to_string();
+            assert!(reason.contains("temps-shop:"), "{reason}");
             let answer = fixture.send(&auth, Method::GET, &jobs).await;
             assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
             assert!(

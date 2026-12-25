@@ -264,7 +264,7 @@ curl -X POST https://temps.example.com/api/projects/$PROJECT_ID/environments/$EN
   -d '{"image_ref": "ghcr.io/example/app:'"$GIT_SHA"'", "health_check_path": "/healthz"}'
 ```
 
-The response (`202 Accepted`) contains the deployment `id`. Follow it with `GET /api/projects/{project_id}/deployments/{deployment_id}` until `status` reaches a final state, and read the job logs at `GET /api/projects/{project_id}/deployments/{deployment_id}/jobs`. Reading them needs `deployments:read`. A key limited to one environment can read the deployments of that environment there, and nothing else about the project's deployments; see [Scope an API key for deployment](/docs/set-up-ci-cd-pipeline#scope-an-api-key-for-deployment).
+The response (`202 Accepted`) contains the deployment `id`. Follow it with `GET /api/projects/{project_id}/deployments/{deployment_id}` until `status` reaches a final state, list its jobs with `GET /api/projects/{project_id}/deployments/{deployment_id}/jobs`, and read a job's log at `GET /api/projects/{project_id}/deployments/{deployment_id}/jobs/{job_id}/logs`, with the `job_id` from that list. Reading them needs `deployments:read`. A key limited to one environment can read the deployments of that environment there, and nothing else about the project's deployments; see [Scope an API key for deployment](/docs/set-up-ci-cd-pipeline#scope-an-api-key-for-deployment).
 
 The CLI does the waiting for you:
 

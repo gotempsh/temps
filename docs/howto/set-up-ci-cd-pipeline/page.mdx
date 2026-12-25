@@ -275,8 +275,9 @@ deployment of its own environment, on exactly these three URLs and only with
 - `/api/projects/{project_id}/deployments/{deployment_id}/jobs/{job_id}/logs`
 
 A deployment of another environment answers `404`, the same as one that does not
-exist. Job `outputs` are `null` for such a key, and a build log does not say which
-other deployment an image was reused from. When a container
+exist. Job `outputs` are `null` for such a key. When the image was built by another
+deployment (promoted, or reused from an identical build), the answers do not say
+by which. When a container
 of the deployment fails to start, the job log and the failure reason can include
 the last lines it printed.
 
