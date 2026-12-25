@@ -165,6 +165,9 @@ describe('effectiveZone with a preview domain', () => {
     expect(effectiveZone(null, null, '*.apps.example.com')).toBe(
       'apps.example.com'
     )
+    expect(effectiveZone(null, null, '203-0-113-7.sslip.io')).toBe(
+      '203-0-113-7.sslip.io'
+    )
   })
 
   test('a sslip.io external URL and an explicit zone still win', () => {
@@ -186,6 +189,9 @@ describe('effectiveZone with a preview domain', () => {
       'apps.localho.st',
       'localhost',
       '127.0.0.1.sslip.io',
+      // Resolves everywhere, answers only inside: nothing can be issued.
+      '192-168-1-20.sslip.io',
+      '10.0.0.4.sslip.io',
       'no-dot',
       'https://apps.example.com',
       '',

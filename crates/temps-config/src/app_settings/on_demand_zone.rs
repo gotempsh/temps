@@ -5,6 +5,7 @@
 //! admits a hostname only when it is a direct subdomain of it, and the
 //! reachability check of a generated address's certificate asks the same.
 
+use super::ip_names::names_inside_address;
 use super::AppSettings;
 
 /// Why on-demand TLS issues nothing on this install.
@@ -112,7 +113,8 @@ pub(crate) fn external_url_is_loopback(external_url: &str) -> bool {
 ///   3. the `preview_domain`, when it is a public name. Environment URLs are
 ///      direct subdomains of it, so a custom base domain works without a
 ///      separate zone setting. Loopback names (`localho.st`, `localhost`,
-///      `127.0.0.1…`) never qualify: Let's Encrypt cannot reach them.
+///      `127.0.0.1…`) never qualify, nor do names for a private address
+///      (`192-168-1-20.sslip.io`): Let's Encrypt cannot reach them.
 ///
 /// Returns `None` when no zone can be derived — the caller then disables the
 /// feature (an empty zone makes the gate reject all SNI anyway).
@@ -170,7 +172,7 @@ fn public_preview_domain(preview_domain: Option<&str>) -> Option<String> {
         && domain.split('.').all(|label| {
             !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         });
-    (is_bare_dns_name && !is_loopback).then_some(domain)
+    (is_bare_dns_name && !is_loopback && !names_inside_address(&domain)).then_some(domain)
 }
 
 #[cfg(test)]
@@ -252,6 +254,9 @@ mod tests {
             "app.localhost",
             "127.0.0.1.sslip.io",
             "127-0-0-1.sslip.io",
+            // Resolves everywhere, answers only inside: nothing can be issued.
+            "192-168-1-20.sslip.io",
+            "10.0.0.4.sslip.io",
             "",
             "no-dot",
             "bad host.example.com",
