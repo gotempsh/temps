@@ -276,11 +276,14 @@ async fn a_sibling_environments_deployment_looks_like_a_missing_one() {
             assert_eq!(there.status, StatusCode::NOT_FOUND, "{method} {sibling}");
             assert_eq!(nowhere.status, StatusCode::NOT_FOUND, "{method} {missing}");
             // The ID the caller sent is the only difference, and it can be of
-            // another length.
+            // another length. Only the ID after "deployment" is replaced: a
+            // fresh database can give the project the same number.
             let comparable = |answer: &Answer, id: i32| {
                 let mut headers = answer.headers.clone();
                 headers.retain(|header| !header.starts_with("content-length"));
-                (headers, answer.body.replace(&id.to_string(), "ID"))
+                let named = format!("deployment {id} ");
+                assert!(!headers.iter().any(|header| header.contains(&named)));
+                (headers, answer.body.replace(&named, "deployment ID "))
             };
             assert_eq!(
                 comparable(&there, fixture.sibling),
