@@ -94,7 +94,7 @@ export interface IncrResponse {
  * Response from EXPIRE operation
  */
 export interface ExpireResponse {
-  result: number;
+  success: boolean;
 }
 
 /**
