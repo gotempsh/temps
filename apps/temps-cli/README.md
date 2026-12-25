@@ -598,7 +598,7 @@ steps:
 
 ## Requirements
 
-- Node.js 18+ or Bun
+- Node.js 20 or newer. The `temps` command runs on it, also when you install it with Bun
 - A running Temps instance (self-hosted or Temps Cloud)
 
 ## Related
