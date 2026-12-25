@@ -146,8 +146,9 @@ reason, where it was `unknown` for lack of a check.
   that is merely private is not reachable; one that answered is.
 - **What is not claimed.** The check runs on the server. It does not show that
   a VPN client or another subnet gets through, and the reason says so. An
-  address of another machine is `not_checked`. A worker's private listener is
-  still checked by the worker (D7).
+  address of another machine is `not_checked`, and so is a name that also
+  resolves to another machine when it does not open on this one. A worker's
+  private listener is still checked by the worker (D7).
 - **`localhost` and `localho.st`** open only on the computer they are typed
   on. They are `this_computer`, never `network`, and the console offers such a
   link only to a browser that is itself on that computer.
@@ -161,10 +162,12 @@ reason, where it was `unknown` for lack of a check.
   is not recorded: it raises nothing and is no outage on a status page.
 - **The check cannot be aimed.** It asks only for hostnames already attached
   to the environment, connects only to this server's own loopback, private and
-  CGNAT addresses, on the ports Temps itself serves, with the name pinned to
-  the address that was judged. It sends `HEAD`, follows at most the one
-  redirect from HTTP to HTTPS on the same host, and reports a fixed reason,
-  never what answered. A project member learns nothing about other machines.
+  CGNAT addresses, with the name pinned to the address that was judged. The
+  ports are a fixed list: the ones Temps serves, the external URL's, which an
+  administrator set, and 80 and 443. It sends `HEAD`, follows no redirect (one
+  to HTTPS on the same host only defers to that URL when it is on the list),
+  and reports a fixed reason, never what answered. A project member learns
+  nothing about other machines.
 
 ### D4. The plan is computed by the server and applied as one run
 

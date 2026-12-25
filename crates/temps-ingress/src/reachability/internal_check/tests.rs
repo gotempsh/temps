@@ -153,6 +153,7 @@ fn an_address_that_is_not_this_servers_is_never_dialed() {
     .expect("asked")
     .expect("dialed");
     assert_eq!(mixed.ips, vec![ip(LAN)]);
+    assert!(mixed.elsewhere, "and the other is known not to be asked");
 }
 
 /// Link-local addresses are on this server's interfaces as well, and are
@@ -512,6 +513,61 @@ fn an_address_that_was_not_checked_claims_nothing() {
     );
 }
 
+/// The name resolves to this server and to another machine, and only this
+/// server was asked. That the app is not here does not say it opens nowhere:
+/// the other machine was not checked, so nothing is settled.
+#[test]
+fn what_does_not_open_here_may_open_on_the_other_machine_the_name_points_at() {
+    let judge = |ips: &[&str], probe: InternalProbe| {
+        let (before, resolution) = verdict(HOST, ips);
+        let asked = question(HOST, Audience::Public, &resolution, &targets()).expect("a question");
+        judged(before, asked, Some(probe))
+    };
+    let url = || "http://app.example.test:8080/".to_string();
+    let both = judge(
+        &[LAN, OTHER_LAN],
+        InternalProbe::Fails(Failure::Silent { url: url() }),
+    );
+    assert_eq!(both.state, ReachState::Unknown);
+    let internal = both.internal.expect("said");
+    assert_eq!(internal.state, InternalState::NotChecked);
+    assert!(
+        both.reason
+            .contains("nothing answers at http://app.example.test:8080/ on this server")
+            && both.reason.contains("addresses of other machines"),
+        "{}",
+        both.reason
+    );
+    assert!(!internal.reason.contains(OTHER_LAN), "{}", internal.reason);
+
+    // Without the other machine the same failure settles it.
+    let alone = judge(&[LAN], InternalProbe::Fails(Failure::Silent { url: url() }));
+    assert_eq!(alone.state, ReachState::NotReachable);
+
+    // It opening here is said with what was not checked.
+    let opened = judge(&[LAN, OTHER_LAN], opens(&url()));
+    assert_eq!(opened.reach_extent(), Some(ReachExtent::Network));
+    assert!(
+        opened.reason.ends_with("which were not checked."),
+        "{}",
+        opened.reason
+    );
+    let loopback = judge(&["127.0.0.1", OTHER_LAN], opens(&url()));
+    assert_eq!(loopback.reach_extent(), Some(ReachExtent::ThisComputer));
+    assert!(
+        !loopback.reason.contains("only there"),
+        "{}",
+        loopback.reason
+    );
+
+    // Letting people in without the sign-in is wrong wherever else it opens.
+    let open_to_all = judge(
+        &[LAN, OTHER_LAN],
+        InternalProbe::Fails(Failure::NoSignIn { url: url() }),
+    );
+    assert_eq!(open_to_all.state, ReachState::NotReachable);
+}
+
 // ── Over a socket ───────────────────────────────────────────────────────────
 
 type Heads = Arc<Mutex<Vec<String>>>;
@@ -574,6 +630,7 @@ fn at(urls: Vec<String>) -> Question {
     Question {
         host: HOST.into(),
         ips: vec![ip("127.0.0.1")],
+        elsewhere: false,
         urls,
         signed_in: false,
     }
@@ -667,6 +724,76 @@ async fn a_redirect_to_another_host_is_not_followed() {
     assert!(asked.lock().expect("heads").is_empty());
 }
 
+/// A listener sends the check to HTTPS on another port of the same host. The
+/// host is this server, but the port is not one of the list, so whatever
+/// listens there is never asked, and the answer says it was not checked.
+#[tokio::test]
+async fn a_redirect_never_leads_to_a_port_that_is_not_on_the_list() {
+    let (other, asked) = serve(proxy_answer).await;
+    let (port, _) = serve(move |_| {
+        reply(
+            "301 Moved Permanently",
+            &format!("{TEMPS_ANSWER_HEADER}: 1\r\nLocation: https://{HOST}:{other}/\r\n"),
+        )
+    })
+    .await;
+    let url = format!("http://{HOST}:{port}/");
+    let found = probe(&at(vec![url.clone()]), KEY, ProbeMode::Cached).await;
+    let InternalProbe::Unchecked(why) = found else {
+        panic!("{found:?}");
+    };
+    assert!(
+        why.starts_with(&format!("{url} redirects to a port")),
+        "{why}"
+    );
+    assert!(!why.contains(&other.to_string()), "{why}");
+    assert!(asked.lock().expect("heads").is_empty());
+}
+
+/// A listener that accepts and never answers, as a port a firewall drops
+/// looks to the check.
+async fn swallow() -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let holding = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    (port, holding)
+}
+
+/// Two ports that never answer do not keep the third from being asked, nor
+/// hide what another one said, and it all ends within two timeouts.
+#[tokio::test]
+async fn ports_that_never_answer_do_not_hide_the_others() {
+    let (first, _first) = swallow().await;
+    let (second, _second) = swallow().await;
+    let url = |port: u16| format!("http://{HOST}:{port}/");
+    let started = std::time::Instant::now();
+
+    let (app, _) = serve(proxy_answer).await;
+    let (no_route, _) = serve(|_| reply("404 Not Found", &format!("{SOURCE}: no-route\r\n"))).await;
+    let silent = vec![url(first), url(second)];
+    let with = |port: u16| at([silent.clone(), vec![url(port)]].concat());
+    let (opens, fails) = (with(app), with(no_route));
+    let (opened, failed) = tokio::join!(
+        probe(&opens, KEY, ProbeMode::Cached),
+        probe(&fails, KEY, ProbeMode::Cached),
+    );
+    assert_eq!(opened, InternalProbe::Opens { url: url(app) });
+    assert_eq!(
+        failed,
+        InternalProbe::Fails(Failure::NoRoute { url: url(no_route) })
+    );
+    assert!(
+        started.elapsed() < PROBE_TIMEOUT * 2 + Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// Right after a deployment the route can be a moment behind it: a fresh
 /// check asks again, a read from the cache's own refresh does not wait.
 #[tokio::test]
@@ -741,8 +868,8 @@ async fn an_untrusted_certificate_behind_the_redirect_is_the_reason() {
         )
     })
     .await;
-    let question = at(vec![format!("http://{HOST}:{port}/")]);
     let https = format!("https://{HOST}:{tls}/");
+    let question = at(vec![format!("http://{HOST}:{port}/"), https.clone()]);
     assert_eq!(
         probe(&question, KEY, ProbeMode::Cached).await,
         InternalProbe::Fails(Failure::Certificate {
