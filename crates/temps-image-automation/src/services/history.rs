@@ -7,11 +7,10 @@
 //! source. Nothing copies it to the source, so it is never behind and there
 //! is nothing to repair after a crash.
 
-use sea_orm::{ActiveEnum, DatabaseBackend, FromQueryResult, Statement};
+use sea_orm::{ActiveEnum, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement};
 use temps_entities::environment_image_sources as sources;
 use temps_entities::types::JobStatus;
 
-use super::source_service::ImageSourceService;
 use crate::error::ImageAutomationError;
 
 /// A deployment a source asked for.
@@ -40,7 +39,7 @@ pub struct SourceHistory {
 /// The newest deployment of each outcome. A paused one is live and not
 /// running. One that was superseded after it went live is `stopped`, and so is
 /// one that failed and was torn down: the job that takes a deployment live
-/// tells them apart.
+/// tells the first, and any job that failed tells the second.
 const HISTORY_SQL: &str = r#"
 WITH of_source AS (
     SELECT d.id AS deployment_id,
@@ -55,7 +54,10 @@ WITH of_source AS (
                      AND job.job_id = 'mark_deployment_complete'
                      AND job.status = $4
                ) THEN 'deployed'
-               WHEN d.state = 'failed' THEN 'failed'
+               WHEN d.state = 'failed' OR (d.state = 'stopped' AND EXISTS (
+                   SELECT 1 FROM deployment_jobs job
+                   WHERE job.deployment_id = d.id AND job.status = $5
+               )) THEN 'failed'
                ELSE 'other'
            END AS outcome,
            d.context_vars->>'image_attempt' AS attempt
@@ -69,36 +71,36 @@ FROM of_source
 ORDER BY outcome, deployment_id DESC
 "#;
 
-impl ImageSourceService {
-    pub async fn history(
-        &self,
-        source: &sources::Model,
-    ) -> Result<SourceHistory, ImageAutomationError> {
-        let rows = SourceDeployment::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            HISTORY_SQL,
-            [
-                source.project_id.into(),
-                source.environment_id.into(),
-                source.id.to_string().into(),
-                JobStatus::Success.to_value().into(),
-            ],
-        ))
-        .all(self.db())
-        .await
-        .map_err(ImageAutomationError::database(
-            "load the deployments of the image source",
-        ))?;
-        let newest = |outcome: &str| rows.iter().find(|row| row.outcome == outcome).cloned();
-        Ok(SourceHistory {
-            last_deployed: newest("deployed"),
-            last_failed: newest("failed"),
-            last_deployment: rows
-                .into_iter()
-                .max_by_key(|row| row.deployment_id)
-                .filter(|newest| is_of_last_request(newest, source)),
-        })
-    }
+/// Read the history of `source`.
+pub(super) async fn of_source(
+    db: &DatabaseConnection,
+    source: &sources::Model,
+) -> Result<SourceHistory, ImageAutomationError> {
+    let rows = SourceDeployment::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        HISTORY_SQL,
+        [
+            source.project_id.into(),
+            source.environment_id.into(),
+            source.id.to_string().into(),
+            JobStatus::Success.to_value().into(),
+            JobStatus::Failure.to_value().into(),
+        ],
+    ))
+    .all(db)
+    .await
+    .map_err(ImageAutomationError::database(
+        "load the deployments of the image source",
+    ))?;
+    let newest = |outcome: &str| rows.iter().find(|row| row.outcome == outcome).cloned();
+    Ok(SourceHistory {
+        last_deployed: newest("deployed"),
+        last_failed: newest("failed"),
+        last_deployment: rows
+            .into_iter()
+            .max_by_key(|row| row.deployment_id)
+            .filter(|newest| is_of_last_request(newest, source)),
+    })
 }
 
 /// Whether `deployment` is what the source's last request led to. A rollback

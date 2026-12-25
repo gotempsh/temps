@@ -47,7 +47,7 @@ use crate::error::{
 use crate::image_ref::ImageRepository;
 use crate::policy::{Policy, PolicyKind};
 use crate::registry::ResolvedImage;
-use crate::services::history::SourceHistory;
+use crate::services::history::{self, SourceHistory};
 
 /// Longest failure message stored on a source.
 const MAX_STORED_ERROR_CHARS: usize = 500;
@@ -144,10 +144,6 @@ impl ImageSourceService {
         Self { db }
     }
 
-    pub(super) fn db(&self) -> &DatabaseConnection {
-        self.db.as_ref()
-    }
-
     /// The image source of an environment, or `None` when it follows none.
     /// Fails when the environment is not in the project.
     pub async fn get(
@@ -162,6 +158,14 @@ impl ImageSourceService {
             .one(self.db.as_ref())
             .await
             .map_err(ImageAutomationError::database("load the image source"))
+    }
+
+    /// What became of the deployments the source asked for.
+    pub async fn history(
+        &self,
+        source: &sources::Model,
+    ) -> Result<SourceHistory, ImageAutomationError> {
+        history::of_source(self.db.as_ref(), source).await
     }
 
     /// The environment's source together with the reason it cannot have

@@ -1880,25 +1880,35 @@ async fn the_history_is_that_of_the_sources_own_deployments() {
     assert_eq!(history.last_deployed.expect("live").deployment_id, 9002);
     assert_eq!(history.last_failed.expect("failed").deployment_id, 9003);
 
-    // Torn down after it failed, or replaced after it went live: only the
-    // job that takes it live tells which.
+    // Stopped: cancelled on its way, torn down after it failed, or replaced
+    // after it went live. Only its jobs tell which.
     db.execute_unprepared(&deployment(9007, ENVIRONMENT, "stopped", source.id))
         .await
         .unwrap();
-    let live = || async {
+    let live_and_failed = || async {
         let status = service.status(PROJECT, ENVIRONMENT).await.unwrap();
-        status.history.last_deployed.expect("live").deployment_id
+        (
+            status.history.last_deployed.expect("live").deployment_id,
+            status.history.last_failed.expect("failed").deployment_id,
+        )
     };
-    assert_eq!(live().await, 9002);
-    db.execute_unprepared(
-        "INSERT INTO deployment_jobs (deployment_id, job_id, job_type, name, status, log_id, \
-             created_at, updated_at) \
-         VALUES (9007, 'mark_deployment_complete', 'MarkDeploymentCompleteJob', 'Complete', 3, \
-             'log-9007', now(), now())",
-    )
-    .await
-    .unwrap();
-    assert_eq!(live().await, 9007);
+    let job = |job_id: &str, status: i32| {
+        format!(
+            "INSERT INTO deployment_jobs (deployment_id, job_id, job_type, name, status, \
+                 log_id, created_at, updated_at) \
+             VALUES (9007, '{job_id}', 'Job', 'Job', {status}, 'log-{job_id}', now(), now())"
+        )
+    };
+    assert_eq!(live_and_failed().await, (9002, 9003));
+    db.execute_unprepared(&job("deploy_container", 4))
+        .await
+        .unwrap();
+    assert_eq!(live_and_failed().await, (9002, 9007));
+    // One that went live and whose later, optional work failed did go live.
+    db.execute_unprepared(&job("mark_deployment_complete", 3))
+        .await
+        .unwrap();
+    assert_eq!(live_and_failed().await, (9007, 9003));
     db.execute_unprepared(
         "DELETE FROM deployment_jobs WHERE deployment_id = 9007; \
          DELETE FROM deployments WHERE id = 9007",
@@ -1974,6 +1984,7 @@ async fn a_rollback_pauses_only_where_people_depend_on_it() {
         assert_eq!(after.paused, paused || pauses, "{what}");
         assert_eq!(after.pause_reason.as_deref(), reason, "{what}");
         assert_eq!(after.generation, before.generation + i32::from(pauses));
+        assert_eq!(after.claim_seq, before.claim_seq + 1, "{what}");
         assert_eq!(after.last_attempt_seq, None, "{what}");
         assert_eq!(after.last_attempted_digest.as_deref(), Some("sha256:x"));
     }
